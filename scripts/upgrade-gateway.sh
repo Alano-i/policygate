@@ -3,7 +3,7 @@
 # PolicyGate Native Gateway Safe Kernel Upgrade & Rollback Guard
 # ==============================================================================
 # Upgrades ONLY the immutable `policygate-gateway` image tag with:
-#   1. Zero-impact read-only preflight (`docker run --rm --network none ... sing-box check`)
+#   1. Zero-impact read-only preflight (`docker run --rm --network none|host --cap-drop ALL ... sing-box check`)
 #      against the live `gateway-state` volume before touching any running container.
 #   2. State recording (`.gateway-upgrade.prev`) and gateway-only rollout
 #      (`docker compose ... up -d --no-deps gateway`, never touching `panel` or `dns`).
@@ -14,11 +14,15 @@
 set -euo pipefail
 
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.stack.yml}"
+COMPOSE_FILES=()
+OVERRIDE_FILES=()
+RESOLVED_COMPOSE_FILES=()
 ENV_FILE="${ENV_FILE:-.env}"
 IMAGE_REPO="${GATEWAY_IMAGE:-}"
 TARGET_TAG=""
 STATE_VOLUME="${GATEWAY_STATE_VOLUME:-}"
 CONFIG_PATH="/var/lib/policygate-gateway/config.json"
+PREFLIGHT_NETWORK="${GATEWAY_PREFLIGHT_NETWORK:-auto}"
 HEALTH_TIMEOUT=15
 STATE_FILE=".gateway-upgrade.prev"
 SKIP_PULL=0
@@ -34,18 +38,22 @@ Usage:
   scripts/upgrade-gateway.sh --rollback [options]
 
 Options:
-  --target-tag <tag>       Target gateway image tag (e.g. singbox-1.12.26)
-  --rollback               Roll back gateway to the previous tag recorded in state file
-  --image <repo>           Gateway image repository (default: GATEWAY_IMAGE from env file or policygate-gateway)
-  --compose-file <path>    Docker Compose file path (default: docker-compose.stack.yml)
-  --env-file <path>        Compose env file path (default: .env)
-  --state-volume <vol>     Docker volume name or host path mounted at /var/lib/policygate-gateway
-  --config-path <path>     Config path inside container (default: /var/lib/policygate-gateway/config.json)
-  --health-timeout <sec>   Seconds to wait for healthy status (default: 15)
-  --state-file <path>      Previous-tag state record path (default: .gateway-upgrade.prev)
-  --skip-pull              Skip `docker pull` (use local image)
-  --dry-run                Run read-only preflight check only without switching containers
-  -h, --help               Show this help message
+  --target-tag <tag>                Target gateway image tag (e.g. singbox-1.14.9)
+  --rollback                        Roll back gateway to the previous tag recorded in state file
+  --image <repo>                    Gateway image repository (default: GATEWAY_IMAGE from env file or policygate-gateway)
+  -f, --compose-file <path>         Docker Compose file path (repeatable; default: docker-compose.stack.yml)
+  --override-file <path>            Additional Compose override file path (repeatable; e.g. docker-compose.lxc-override.yml)
+  --env-file <path>                 Compose env file path (default: .env)
+  --state-volume <vol>              Docker volume name or host path mounted at /var/lib/policygate-gateway
+  --config-path <path>              Config path inside container (default: /var/lib/policygate-gateway/config.json)
+  --preflight-network <auto|none|host>
+                                    Network mode for read-only sing-box check preflight (default: auto;
+                                    tries none first and falls back to host on Docker 29 + unprivileged LXC sysctl restriction)
+  --health-timeout <sec>            Seconds to wait for healthy status (default: 15)
+  --state-file <path>               Previous-tag state record path (default: .gateway-upgrade.prev)
+  --skip-pull                       Skip `docker pull` (use local image)
+  --dry-run                         Run read-only preflight check only without switching containers
+  -h, --help                        Show this help message
 EOF
 }
 
@@ -109,8 +117,47 @@ write_env_var() {
   mv "$tmp" "$file"
 }
 
+resolve_compose_files() {
+  RESOLVED_COMPOSE_FILES=()
+  if (( ${#COMPOSE_FILES[@]} > 0 )); then
+    RESOLVED_COMPOSE_FILES+=("${COMPOSE_FILES[@]}")
+  else
+    RESOLVED_COMPOSE_FILES+=("$COMPOSE_FILE")
+  fi
+  if (( ${#OVERRIDE_FILES[@]} > 0 )); then
+    RESOLVED_COMPOSE_FILES+=("${OVERRIDE_FILES[@]}")
+  fi
+}
+
+all_compose_files_exist() {
+  local f
+  if (( ${#RESOLVED_COMPOSE_FILES[@]} == 0 )); then
+    return 1
+  fi
+  for f in "${RESOLVED_COMPOSE_FILES[@]}"; do
+    if [[ ! -f "$f" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+require_compose_files() {
+  local f
+  for f in "${RESOLVED_COMPOSE_FILES[@]}"; do
+    if [[ ! -f "$f" ]]; then
+      log_err "Compose file not found: ${f}"
+      exit 1
+    fi
+  done
+}
+
 compose_cmd() {
-  local args=(docker compose -f "$COMPOSE_FILE")
+  local args=(docker compose)
+  local f
+  for f in "${RESOLVED_COMPOSE_FILES[@]}"; do
+    args+=(-f "$f")
+  done
   if [[ -f "$ENV_FILE" ]]; then
     args+=(--env-file "$ENV_FILE")
   fi
@@ -119,7 +166,7 @@ compose_cmd() {
 
 detect_gateway_container_id() {
   local cid=""
-  if [[ -f "$COMPOSE_FILE" ]]; then
+  if all_compose_files_exist; then
     cid="$(compose_cmd ps -q "$SERVICE_NAME" 2>/dev/null | head -n 1 || true)"
   fi
   if [[ -z "$cid" ]]; then
@@ -208,6 +255,22 @@ wait_gateway_healthy() {
   return 1
 }
 
+run_singbox_check_container() {
+  local net_mode="$1"
+  local full_image="$2"
+  local volume_src="$3"
+  local cfg_path="$4"
+
+  docker run --rm \
+    --network "$net_mode" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --entrypoint /usr/local/bin/sing-box \
+    -v "${volume_src}:/var/lib/policygate-gateway:ro" \
+    "$full_image" \
+    check -c "$cfg_path"
+}
+
 run_preflight_check() {
   local full_image="$1"
   local volume_src="$2"
@@ -235,18 +298,49 @@ run_preflight_check() {
     return 1
   fi
 
-  log_info "Running zero-impact read-only preflight: sing-box check -c ${cfg_path} (volume=${volume_src}, network=none)"
-  if ! docker run --rm --network none \
-    --entrypoint /usr/local/bin/sing-box \
-    -v "${volume_src}:/var/lib/policygate-gateway:ro" \
-    "$full_image" \
-    check -c "$cfg_path"; then
-    log_err "Preflight sing-box check FAILED for ${full_image}. Production gateway was NOT touched."
-    return 1
+  if [[ "$PREFLIGHT_NETWORK" == "none" || "$PREFLIGHT_NETWORK" == "host" ]]; then
+    log_info "Running zero-impact read-only preflight: sing-box check -c ${cfg_path} (volume=${volume_src}, network=${PREFLIGHT_NETWORK})"
+    if ! run_singbox_check_container "$PREFLIGHT_NETWORK" "$full_image" "$volume_src" "$cfg_path"; then
+      log_err "Preflight sing-box check FAILED for ${full_image}. Production gateway was NOT touched."
+      return 1
+    fi
+    log_info "Preflight sing-box check PASSED for ${full_image}."
+    return 0
   fi
 
-  log_info "Preflight sing-box check PASSED for ${full_image}."
-  return 0
+  # auto mode: try --network none first; fall back to --network host ONLY on Docker 29 + unprivileged LXC sysctl restriction.
+  log_info "Running zero-impact read-only preflight: sing-box check -c ${cfg_path} (volume=${volume_src}, network=none [auto])"
+  local out=""
+  local rc=0
+  set +e
+  out="$(run_singbox_check_container "none" "$full_image" "$volume_src" "$cfg_path" 2>&1)"
+  rc=$?
+  set -e
+
+  if (( rc == 0 )); then
+    if [[ -n "$out" ]]; then
+      printf '%s\n' "$out"
+    fi
+    log_info "Preflight sing-box check PASSED for ${full_image}."
+    return 0
+  fi
+
+  if printf '%s' "$out" | grep -Eiq 'ip_unprivileged_port_start|reopen fd'; then
+    log_info "Detected Docker 29 / unprivileged LXC network namespace sysctl restriction (ip_unprivileged_port_start / reopen fd)."
+    log_info "Retrying zero-privilege read-only static preflight with --network host --cap-drop ALL --security-opt no-new-privileges:true (sing-box check binds no ports)."
+    if ! run_singbox_check_container "host" "$full_image" "$volume_src" "$cfg_path"; then
+      log_err "Preflight sing-box check FAILED for ${full_image} (network=host fallback). Production gateway was NOT touched."
+      return 1
+    fi
+    log_info "Preflight sing-box check PASSED for ${full_image} (via network=host fallback)."
+    return 0
+  fi
+
+  if [[ -n "$out" ]]; then
+    printf '%s\n' "$out" >&2
+  fi
+  log_err "Preflight sing-box check FAILED for ${full_image}. Production gateway was NOT touched."
+  return 1
 }
 
 # ---------------- Argument Parsing ----------------
@@ -267,9 +361,14 @@ while [[ $# -gt 0 ]]; do
       IMAGE_REPO="$2"
       shift 2
       ;;
-    --compose-file)
-      [[ $# -ge 2 ]] || { log_err "--compose-file requires a value"; exit 2; }
-      COMPOSE_FILE="$2"
+    -f|--compose-file)
+      [[ $# -ge 2 ]] || { log_err "$1 requires a value"; exit 2; }
+      COMPOSE_FILES+=("$2")
+      shift 2
+      ;;
+    --override-file)
+      [[ $# -ge 2 ]] || { log_err "--override-file requires a value"; exit 2; }
+      OVERRIDE_FILES+=("$2")
       shift 2
       ;;
     --env-file)
@@ -285,6 +384,11 @@ while [[ $# -gt 0 ]]; do
     --config-path)
       [[ $# -ge 2 ]] || { log_err "--config-path requires a value"; exit 2; }
       CONFIG_PATH="$2"
+      shift 2
+      ;;
+    --preflight-network)
+      [[ $# -ge 2 ]] || { log_err "--preflight-network requires a value"; exit 2; }
+      PREFLIGHT_NETWORK="$2"
       shift 2
       ;;
     --health-timeout)
@@ -332,6 +436,16 @@ if ! [[ "$HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] || (( HEALTH_TIMEOUT < 1 )); then
   exit 2
 fi
 
+case "$PREFLIGHT_NETWORK" in
+  auto|none|host) ;;
+  *)
+    log_err "--preflight-network must be one of auto, none, host (got: ${PREFLIGHT_NETWORK})"
+    exit 2
+    ;;
+esac
+
+resolve_compose_files
+
 if ! command -v docker >/dev/null 2>&1; then
   log_err "docker CLI is required but not found in PATH."
   exit 1
@@ -356,10 +470,7 @@ if (( ROLLBACK_MODE == 1 )); then
     log_err "Rollback state file is empty: ${STATE_FILE}"
     exit 1
   fi
-  if [[ ! -f "$COMPOSE_FILE" ]]; then
-    log_err "Compose file not found: ${COMPOSE_FILE}"
-    exit 1
-  fi
+  require_compose_files
   log_info "Rolling back gateway to previous tag: ${IMAGE_REPO}:${PREV_TAG}"
   write_env_var "$ENV_FILE" "GATEWAY_IMAGE" "$IMAGE_REPO"
   write_env_var "$ENV_FILE" "GATEWAY_IMAGE_TAG" "$PREV_TAG"
@@ -393,10 +504,7 @@ if (( DRY_RUN == 1 )); then
   exit 0
 fi
 
-if [[ ! -f "$COMPOSE_FILE" ]]; then
-  log_err "Compose file not found: ${COMPOSE_FILE}"
-  exit 1
-fi
+require_compose_files
 
 # Step 2: Record previous tag and roll out ONLY `gateway`
 PREV_TAG="$(detect_current_tag)"

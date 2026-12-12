@@ -49,7 +49,7 @@ flowchart TB
 
 | 容器 | 镜像 | 网络模式 | Capabilities / 权限 | 持久化与运行时卷 | 安全边界 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`gateway`** | `policygate-gateway:singbox-<ver>`（`gateway/Dockerfile` 构建） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；仅挂载单一控制令牌文件 |
+| **`gateway`** | `policygate-gateway:singbox-<ver>`（`gateway/Dockerfile` 构建，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；仅挂载单一控制令牌文件 |
 | **`dns`** | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW` |
 | **`panel`** | `policygate-panel:<ver>`（根目录 `Dockerfile`） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 零网络特权、无 `host` 网络、无 Docker Socket |
 | **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
@@ -222,7 +222,7 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 `policygate-gateway` 与 `policygate-panel` 镜像完全解耦，摆脱第三方插件发版滞后，并通过 4 道护栏防翻车：
 
-1. **构建期强制官方 SHA256 校验**：`gateway/Dockerfile` 从官方 `SagerNet/sing-box` Release 下载后强制核对 `gateway/singbox-checksums.txt`（或自定义 `--build-arg SINGBOX_SHA256=<hex>`），校验不匹配立即终止构建。
+1. **构建期强制官方 SHA256 校验与双轨兼容**：原生栈默认构建 `sing-box 1.14.9`（`gateway/Dockerfile`、`docker-compose.stack.yml`、`.env.stack.example` 默认值均为 `1.14.9`），同时在 `gateway/singbox-checksums.txt` 完整保留 `1.12.25` 与 `1.14.9` 官方 SHA256 校验和，支持按 `SINGBOX_VERSION=1.12.25` 构建或双轨回滚（也支持自定义 `--build-arg SINGBOX_SHA256=<hex>`），从官方 `SagerNet/sing-box` Release 下载后强制校验，不匹配立即终止构建。
 2. **目标内核优先校验 + 能力协商**：`panel` 在预演与发布时优先以目标 `gateway` 的 `/v1/validate` 为权威结果，并根据 `/v1/info` 上报的 `capabilities` 与编译标签给出版本差异或缺失标签告警。
 3. **升级前零影响只读预检**：使用 `scripts/upgrade-gateway.sh` 在不停止运行中 `gateway` 的前提下，以 `--network none` + 只读挂载 `gateway-state` 对当前生产 `config.json` 实跑新版本 `sing-box check`。
 4. **双层回滚**：配置异常由 `gateway-ctl` 自动回滚至 `config.json.lkg`；内核升级后若 15 秒内未进入 `healthy`，脚本自动切回旧镜像 Tag，约 3 秒恢复上线。
@@ -248,6 +248,12 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
   --rollback
+```
+
+若非特权 LXC 启用了覆盖文件（如 `docker-compose.lxc-override.yml`），可重复追加 `--override-file`（或 `-f`）一并完成升级与回滚；预检默认 `--preflight-network auto` 在遇到 Docker 29 非特权 LXC `ip_unprivileged_port_start` 限制时会自动以零特权 `--network host` 重试只读校验：
+
+```bash
+./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag singbox-1.14.9 --skip-pull
 ```
 
 如需在本地构建自定义版本的 `sing-box` 网关镜像（例如跟进官方最新 Release）：
@@ -314,7 +320,7 @@ PolicyGate 支持运行时免重启热切换驱动，无需推倒重建 `policy.
   docker compose -f docker-compose.stack.yml --env-file .env.stack restart panel
   ```
   确认测试机业务连接零中断、DNS 解析零失败，且 `policygate-gateway` 未重启。
-- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag singbox-1.12.25 --dry-run --skip-pull`，确认返回码 `0`。
+- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag singbox-1.14.9 --dry-run --skip-pull`（或指定回滚版本 `singbox-1.12.25`），确认返回码 `0`。
 - [ ] **24 小时稳定性观察**：检查 `docker stats policygate-gateway` 内存稳定、`gateway-ctl` `/v1/healthz` 中 `singbox.restarts == 0`。
 
 ### 阶段 D：切流与 10 秒紧急回退预案

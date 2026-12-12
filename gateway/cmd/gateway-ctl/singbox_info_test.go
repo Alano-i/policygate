@@ -27,14 +27,54 @@ CGO: disabled`
 	if !info.Capabilities.RuleActions || !info.Capabilities.TypedDNS || !info.Capabilities.DefaultDomainResolver {
 		t.Fatalf("expected 1.12 capabilities to be true: %+v", info.Capabilities)
 	}
-	if info.Capabilities.LegacyOutboundFieldsRemoved {
-		t.Fatalf("expected legacy_outbound_fields_removed=false for 1.12")
+	if info.Capabilities.LegacyOutboundFieldsRemoved || info.Capabilities.LegacyInboundFieldsRemoved {
+		t.Fatalf("expected legacy removal flags=false for 1.12: %+v", info.Capabilities)
+	}
+	if info.Capabilities.OptimisticDNS || info.Capabilities.KTLS {
+		t.Fatalf("expected 1.13/1.14 flags=false for 1.12: %+v", info.Capabilities)
 	}
 
-	// Verify 1.13+ capability detection
+	// Verify 1.13 capability detection
 	info13 := ParseSingBoxVersionOutput("sing-box version 1.13.1\nTags: with_clash_api")
-	if info13.Capabilities.Profile != "v1.13+" || !info13.Capabilities.LegacyOutboundFieldsRemoved {
+	if info13.Capabilities.Profile != "v1.13" || !info13.Capabilities.LegacyOutboundFieldsRemoved || !info13.Capabilities.LegacyInboundFieldsRemoved || !info13.Capabilities.KTLS || !info13.Capabilities.DNSEvaluate {
 		t.Fatalf("unexpected 1.13 capabilities: %+v", info13.Capabilities)
+	}
+	if info13.Capabilities.OptimisticDNS || info13.Capabilities.LegacyDomainStrategyRemoved {
+		t.Fatalf("expected 1.14-only capabilities=false for 1.13: %+v", info13.Capabilities)
+	}
+
+	// Verify real sing-box 1.14.9 output parsing and capabilities
+	raw14 := `sing-box version 1.14.9
+
+Environment: go1.26.11 linux/arm64
+Tags: with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_ccm,with_ocm,with_cloudflared,with_naive_outbound,with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0,with_purego
+Revision: 45705f2fd5aaece9b64ee55802b5ec04e658c6a0
+CGO: disabled`
+	info14 := ParseSingBoxVersionOutput(raw14)
+	if info14.Version != "1.14.9" {
+		t.Fatalf("expected version 1.14.9, got %q", info14.Version)
+	}
+	if len(info14.Tags) != 18 {
+		t.Fatalf("expected 18 build tags for 1.14.9, got %d (%v)", len(info14.Tags), info14.Tags)
+	}
+	c14 := info14.Capabilities
+	if c14.Major != 1 || c14.Minor != 14 || c14.Patch != 9 || c14.Profile != "v1.14" {
+		t.Fatalf("unexpected 1.14.9 version/profile: %+v", c14)
+	}
+	if !c14.RuleActions || !c14.TypedDNS || !c14.TypedDNSServers || !c14.DefaultDomainResolver || !c14.TunAddressArray {
+		t.Fatalf("expected 1.12 base capabilities preserved for 1.14.9: %+v", c14)
+	}
+	if !c14.LegacyOutboundFieldsRemoved || !c14.LegacyInboundFieldsRemoved || !c14.LegacyDomainStrategyRemoved || !c14.LegacyDNSOutboundRuleRemoved || !c14.StoreRDRCDeprecated {
+		t.Fatalf("expected 1.13/1.14 deprecation/removal flags true for 1.14.9: %+v", c14)
+	}
+	if !c14.KTLS || !c14.DNSEvaluate || !c14.OptimisticDNS || !c14.RulesetInitialPath || !c14.SourceMACRule {
+		t.Fatalf("expected 1.13/1.14 feature capabilities true for 1.14.9: %+v", c14)
+	}
+
+	// Verify 1.15+ forward profile
+	info15 := ParseSingBoxVersionOutput("sing-box version 1.15.0-beta.1\nTags: with_clash_api")
+	if info15.Capabilities.Profile != "v1.14+" || info15.Capabilities.Minor != 15 {
+		t.Fatalf("unexpected 1.15 capabilities: %+v", info15.Capabilities)
 	}
 }
 

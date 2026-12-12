@@ -874,6 +874,7 @@ class NativeAgentDriver(GatewayDriver):
         self._control_token = (control_token or "").strip()
         self.control_token_file = (control_token_file or "").strip()
         self.request_timeout = float(request_timeout)
+        self.last_validate_warnings: list[str] = []
 
     @property
     def control_socket(self) -> str:
@@ -1102,6 +1103,7 @@ class NativeAgentDriver(GatewayDriver):
         }
 
     def validate_remote_config(self, singbox_json: str) -> tuple[str, str]:
+        self.last_validate_warnings = []
         if self.deployment_mode == "client_only":
             return "skipped", "当前为纯客户端订阅模式，跳过原生网关 sing-box 校验"
         if not self.control_available:
@@ -1116,6 +1118,9 @@ class NativeAgentDriver(GatewayDriver):
         if status in (401, 403):
             return "error", "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）"
         if status == 200 and data is not None:
+            raw_warns = data.get("warnings")
+            if isinstance(raw_warns, list):
+                self.last_validate_warnings = [str(w).strip() for w in raw_warns if str(w).strip()]
             if data.get("ok"):
                 ver = str(data.get("singbox_version") or "").strip()
                 ver_label = f"sing-box {ver}" if ver and ver != "unknown" else "sing-box"

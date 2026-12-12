@@ -12,17 +12,26 @@ import (
 
 // SingBoxCapabilities describes version-derived feature capabilities of the local sing-box binary.
 type SingBoxCapabilities struct {
-	Semver                      string `json:"semver"`
-	Major                       int    `json:"major"`
-	Minor                       int    `json:"minor"`
-	Patch                       int    `json:"patch"`
-	Profile                     string `json:"profile"`
-	RuleActions                 bool   `json:"rule_actions"`
-	TypedDNS                    bool   `json:"typed_dns"`
-	TypedDNSServers             bool   `json:"typed_dns_servers"`
-	DefaultDomainResolver       bool   `json:"default_domain_resolver"`
-	TunAddressArray             bool   `json:"tun_address_array"`
-	LegacyOutboundFieldsRemoved bool   `json:"legacy_outbound_fields_removed"`
+	Semver                       string `json:"semver"`
+	Major                        int    `json:"major"`
+	Minor                        int    `json:"minor"`
+	Patch                        int    `json:"patch"`
+	Profile                      string `json:"profile"`
+	RuleActions                  bool   `json:"rule_actions"`
+	TypedDNS                     bool   `json:"typed_dns"`
+	TypedDNSServers              bool   `json:"typed_dns_servers"`
+	DefaultDomainResolver        bool   `json:"default_domain_resolver"`
+	TunAddressArray              bool   `json:"tun_address_array"`
+	LegacyOutboundFieldsRemoved  bool   `json:"legacy_outbound_fields_removed"`
+	LegacyInboundFieldsRemoved   bool   `json:"legacy_inbound_fields_removed"`
+	LegacyDomainStrategyRemoved  bool   `json:"legacy_domain_strategy_removed"`
+	LegacyDNSOutboundRuleRemoved bool   `json:"legacy_dns_outbound_rule_removed"`
+	StoreRDRCDeprecated          bool   `json:"store_rdrc_deprecated"`
+	KTLS                         bool   `json:"ktls"`
+	DNSEvaluate                  bool   `json:"dns_evaluate"`
+	OptimisticDNS                bool   `json:"optimistic_dns"`
+	RulesetInitialPath           bool   `json:"ruleset_initial_path"`
+	SourceMACRule                bool   `json:"source_mac_rule"`
 }
 
 // SingBoxVersionInfo summarizes `sing-box version` output.
@@ -109,27 +118,42 @@ func buildCapabilities(semver string, major, minor, patch int) SingBoxCapabiliti
 	ge111 := major > 1 || (major == 1 && minor >= 11)
 	ge112 := major > 1 || (major == 1 && minor >= 12)
 	ge113 := major > 1 || (major == 1 && minor >= 13)
+	ge114 := major > 1 || (major == 1 && minor >= 14)
+	gt114 := major > 1 || (major == 1 && minor > 14)
 	profile := "legacy"
 	switch {
+	case gt114:
+		profile = "v1.14+"
+	case ge114:
+		profile = "v1.14"
 	case ge113:
-		profile = "v1.13+"
+		profile = "v1.13"
 	case ge112:
 		profile = "v1.12"
 	case ge111:
 		profile = "v1.11"
 	}
 	return SingBoxCapabilities{
-		Semver:                      semver,
-		Major:                       major,
-		Minor:                       minor,
-		Patch:                       patch,
-		Profile:                     profile,
-		RuleActions:                 ge111,
-		TypedDNS:                    ge112,
-		TypedDNSServers:             ge112,
-		DefaultDomainResolver:       ge112,
-		TunAddressArray:             ge111,
-		LegacyOutboundFieldsRemoved: ge113,
+		Semver:                       semver,
+		Major:                        major,
+		Minor:                        minor,
+		Patch:                        patch,
+		Profile:                      profile,
+		RuleActions:                  ge111,
+		TypedDNS:                     ge112,
+		TypedDNSServers:              ge112,
+		DefaultDomainResolver:        ge112,
+		TunAddressArray:              ge111,
+		LegacyOutboundFieldsRemoved:  ge113,
+		LegacyInboundFieldsRemoved:   ge113,
+		LegacyDomainStrategyRemoved:  ge114,
+		LegacyDNSOutboundRuleRemoved: ge114,
+		StoreRDRCDeprecated:          ge114,
+		KTLS:                         ge113,
+		DNSEvaluate:                  ge113,
+		OptimisticDNS:                ge114,
+		RulesetInitialPath:           ge114,
+		SourceMACRule:                ge114,
 	}
 }
 

@@ -376,6 +376,12 @@ def _validate_singbox_detailed(
 
         try:
             r_status, r_detail = driver.validate_remote_config(content)
+            remote_warnings = getattr(driver, "last_validate_warnings", None)
+            if isinstance(remote_warnings, list):
+                for rw in remote_warnings:
+                    rw_text = str(rw or "").strip()
+                    if rw_text and rw_text not in warnings:
+                        warnings.append(f"目标网关校验告警：{rw_text}")
             if r_status == "ok":
                 return "ok", r_detail, warnings
             if r_status == "error":
@@ -733,6 +739,10 @@ async def run_validation_pipeline(
                 caps = sb_meta.get("capabilities")
                 if isinstance(caps, dict) and caps:
                     singbox_compat = caps
+                else:
+                    ver_str = str(sb_meta.get("version") or "").strip()
+                    if ver_str and ver_str.lower() != "unknown":
+                        singbox_compat = ver_str
         except Exception:
             gateway_info = None
 

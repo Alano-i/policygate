@@ -14,7 +14,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
 # Stage 2: Download and strictly SHA256-verify official sing-box binary
 FROM debian:bookworm-slim AS singbox-fetcher
 ARG TARGETARCH
-ARG SINGBOX_VERSION=1.12.25
+ARG SINGBOX_VERSION=1.14.9
 ARG SINGBOX_SHA256=""
 
 RUN apt-get update && \

@@ -4,7 +4,7 @@ services:
       context: ..
       dockerfile: gateway/Dockerfile
       args:
-        SINGBOX_VERSION: "${SINGBOX_VERSION:-1.12.25}"
+        SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
         AGENT_VERSION: "${POLICYGATE_VERSION:-0.2.0}"
     image: policygate-sandbox-gateway-native:local
     container_name: sandbox-gateway

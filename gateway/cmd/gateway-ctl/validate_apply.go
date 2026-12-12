@@ -141,6 +141,19 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 		return resp
 	}
 
+	if checkOut := strings.TrimSpace(string(out)); checkOut != "" {
+		for _, line := range strings.Split(checkOut, "\n") {
+			ln := strings.TrimSpace(line)
+			if ln == "" {
+				continue
+			}
+			upper := strings.ToUpper(ln)
+			if strings.Contains(upper, "WARN") || strings.Contains(upper, "DEPRECATED") {
+				resp.Warnings = append(resp.Warnings, s.logs.Redact(ln))
+			}
+		}
+	}
+
 	resp.OK = true
 	return resp
 }

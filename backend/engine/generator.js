@@ -126,15 +126,34 @@ function parseDurationSeconds(raw, fallbackSeconds) {
   return fallbackSeconds;
 }
 
+// Compile a region filter/prefer regex supporting leading PCRE inline flags like (?i).
+function compileFilterRegExp(pattern, fallback) {
+  var raw = typeof pattern === "string" ? pattern : "";
+  if (!raw) {
+    return fallback !== undefined ? fallback : /.*/;
+  }
+  var flags = "";
+  var body = raw;
+  var m = body.match(/^\(\?([ims]+)\)/);
+  if (m) {
+    var inline = m[1];
+    if (inline.indexOf("i") !== -1) flags += "i";
+    if (inline.indexOf("m") !== -1) flags += "m";
+    if (inline.indexOf("s") !== -1) flags += "s";
+    body = body.slice(m[0].length);
+  }
+  try {
+    return new RegExp(body, flags);
+  } catch (_err) {
+    return fallback !== undefined ? fallback : /.*/;
+  }
+}
+
 // Region node ordering: nodes matching region.prefer (regex) go first, original order otherwise kept.
 function orderByPrefer(names, region) {
   if (!region || !region.prefer) return names;
-  var re;
-  try {
-    re = new RegExp(region.prefer);
-  } catch (_err) {
-    return names;
-  }
+  var re = compileFilterRegExp(region.prefer, null);
+  if (!re) return names;
   var head = names.filter(function (n) { return re.test(n); });
   var tail = names.filter(function (n) { return !re.test(n); });
   return head.concat(tail);
@@ -704,12 +723,7 @@ function buildClientPolicyGraph(target, config, activeNodes, overlay) {
   });
 
   normalRegions.forEach(function (region) {
-    var regex;
-    try {
-      regex = new RegExp(region.filter || ".*");
-    } catch (_err) {
-      regex = /.*/;
-    }
+    var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = activeProxyNames.filter(function (name) {
       return regex.test(name);
     });
@@ -986,12 +1000,7 @@ function buildOutbounds(config, proxies) {
   var activeRegionIds = {};
   var regionOutbounds = [];
   normalRegions.forEach(function (region) {
-    var regex;
-    try {
-      regex = new RegExp(region.filter || ".*");
-    } catch (_err) {
-      regex = /.*/;
-    }
+    var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = proxyList
       .filter(function (node) {
         return regex.test(node.tag || "");
@@ -1180,9 +1189,51 @@ function resolveSingBoxCompat(compat) {
     default_domain_resolver: true,
     tun_address_array: true,
     legacy_outbound_fields_removed: false,
+    legacy_inbound_fields_removed: false,
+    legacy_domain_strategy_removed: false,
+    legacy_dns_outbound_rule_removed: false,
+    store_rdrc_deprecated: false,
+    ktls: false,
+    dns_evaluate: false,
+    optimistic_dns: false,
+    ruleset_initial_path: false,
+    source_mac_rule: false,
   };
   if (!compat) {
     return defaults;
+  }
+
+  function applyVersionDerivedFlags(target, maj, min) {
+    var ge111 = maj > 1 || (maj === 1 && min >= 11);
+    var ge112 = maj > 1 || (maj === 1 && min >= 12);
+    var ge113 = maj > 1 || (maj === 1 && min >= 13);
+    var ge114 = maj > 1 || (maj === 1 && min >= 14);
+    var gt114 = maj > 1 || (maj === 1 && min > 14);
+    target.profile = gt114
+      ? "v1.14+"
+      : ge114
+        ? "v1.14"
+        : ge113
+          ? "v1.13"
+          : ge112
+            ? "v1.12"
+            : ge111
+              ? "v1.11"
+              : "legacy";
+    target.rule_actions = ge111;
+    target.typed_dns_servers = ge112;
+    target.default_domain_resolver = ge112;
+    target.tun_address_array = ge111;
+    target.legacy_outbound_fields_removed = ge113;
+    target.legacy_inbound_fields_removed = ge113;
+    target.legacy_domain_strategy_removed = ge114;
+    target.legacy_dns_outbound_rule_removed = ge114;
+    target.store_rdrc_deprecated = ge114;
+    target.ktls = ge113;
+    target.dns_evaluate = ge113;
+    target.optimistic_dns = ge114;
+    target.ruleset_initial_path = ge114;
+    target.source_mac_rule = ge114;
   }
 
   var parsed = deepMerge({}, defaults);
@@ -1195,37 +1246,44 @@ function resolveSingBoxCompat(compat) {
       parsed.semver = m[0];
       parsed.major = maj;
       parsed.minor = min;
-      var ge111 = maj > 1 || (maj === 1 && min >= 11);
-      var ge112 = maj > 1 || (maj === 1 && min >= 12);
-      var ge113 = maj > 1 || (maj === 1 && min >= 13);
-      parsed.profile = ge113 ? "v1.13+" : ge112 ? "v1.12" : ge111 ? "v1.11" : "legacy";
-      parsed.rule_actions = ge111;
-      parsed.typed_dns_servers = ge112;
-      parsed.default_domain_resolver = ge112;
-      parsed.tun_address_array = ge111;
-      parsed.legacy_outbound_fields_removed = ge113;
+      applyVersionDerivedFlags(parsed, maj, min);
     }
     return parsed;
   }
 
   if (typeof compat === "object") {
     var src = compat.features && typeof compat.features === "object" ? compat.features : compat;
+    var hasVersion = false;
     if (typeof compat.semver === "string" && compat.semver.trim()) {
       parsed.semver = compat.semver.trim();
+      var sm = parsed.semver.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+      if (sm) {
+        parsed.major = parseInt(sm[1], 10);
+        parsed.minor = parseInt(sm[2], 10);
+        hasVersion = true;
+      }
     }
     if (typeof compat.major === "number" && Number.isFinite(compat.major)) {
       parsed.major = Math.floor(compat.major);
+      hasVersion = true;
     }
     if (typeof compat.minor === "number" && Number.isFinite(compat.minor)) {
       parsed.minor = Math.floor(compat.minor);
+      hasVersion = true;
+    }
+    if (!hasVersion && typeof compat.profile === "string" && compat.profile.trim()) {
+      var pm = compat.profile.trim().match(/(\d+)\.(\d+)/);
+      if (pm) {
+        parsed.major = parseInt(pm[1], 10);
+        parsed.minor = parseInt(pm[2], 10);
+        hasVersion = true;
+      }
+    }
+    if (hasVersion) {
+      applyVersionDerivedFlags(parsed, parsed.major, parsed.minor);
     }
     if (typeof compat.profile === "string" && compat.profile.trim()) {
       parsed.profile = compat.profile.trim();
-    } else if (typeof compat.major === "number" && typeof compat.minor === "number") {
-      var objGe113 = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 13);
-      var objGe112 = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 12);
-      var objGe111 = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 11);
-      parsed.profile = objGe113 ? "v1.13+" : objGe112 ? "v1.12" : objGe111 ? "v1.11" : "legacy";
     }
     if (typeof src.rule_actions === "boolean") {
       parsed.rule_actions = src.rule_actions;
@@ -1243,12 +1301,50 @@ function resolveSingBoxCompat(compat) {
     }
     if (typeof src.legacy_outbound_fields_removed === "boolean") {
       parsed.legacy_outbound_fields_removed = src.legacy_outbound_fields_removed;
-    } else if (parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 13)) {
-      parsed.legacy_outbound_fields_removed = true;
+    }
+    if (typeof src.legacy_inbound_fields_removed === "boolean") {
+      parsed.legacy_inbound_fields_removed = src.legacy_inbound_fields_removed;
+    }
+    if (typeof src.legacy_domain_strategy_removed === "boolean") {
+      parsed.legacy_domain_strategy_removed = src.legacy_domain_strategy_removed;
+    }
+    if (typeof src.legacy_dns_outbound_rule_removed === "boolean") {
+      parsed.legacy_dns_outbound_rule_removed = src.legacy_dns_outbound_rule_removed;
+    }
+    if (typeof src.store_rdrc_deprecated === "boolean") {
+      parsed.store_rdrc_deprecated = src.store_rdrc_deprecated;
+    }
+    if (typeof src.ktls === "boolean") {
+      parsed.ktls = src.ktls;
+    }
+    if (typeof src.dns_evaluate === "boolean") {
+      parsed.dns_evaluate = src.dns_evaluate;
+    }
+    if (typeof src.optimistic_dns === "boolean") {
+      parsed.optimistic_dns = src.optimistic_dns;
+    }
+    if (typeof src.ruleset_initial_path === "boolean") {
+      parsed.ruleset_initial_path = src.ruleset_initial_path;
+    }
+    if (typeof src.source_mac_rule === "boolean") {
+      parsed.source_mac_rule = src.source_mac_rule;
     }
   }
   return parsed;
 }
+
+var DNS_RULE_ACTION_ONLY_KEYS = {
+  server: true,
+  action: true,
+  disable_cache: true,
+  rewrite_ttl: true,
+  client_subnet: true,
+  strategy: true,
+  rcode: true,
+  no_drop: true,
+  invert: true,
+  mode: true,
+};
 
 function applySingBoxCompatAdapters(output, compat) {
   if (!output || typeof output !== "object" || !compat) {
@@ -1273,14 +1369,160 @@ function applySingBoxCompatAdapters(output, compat) {
       return cloned;
     });
   }
-  if (compat.legacy_outbound_fields_removed && Array.isArray(output.outbounds)) {
-    // Isolate sing-box 1.13+ schema evolution: strip deprecated legacy outbound/rule fields cleanly
-    output.outbounds.forEach(function (ob) {
-      if (!ob || typeof ob !== "object") return;
-      if (ob.type === "direct" || ob.type === "block" || ob.type === "dns") {
-        delete ob.domain_strategy;
+  if (compat.legacy_inbound_fields_removed && Array.isArray(output.inbounds)) {
+    // sing-box 1.13+ removed legacy inbound sniff/domain_strategy fields (replaced by route rule actions).
+    var needsSniffAction = false;
+    var sniffTimeout = "";
+    output.inbounds = output.inbounds.map(function (ib) {
+      if (!ib || typeof ib !== "object") return ib;
+      var hasLegacy =
+        Object.prototype.hasOwnProperty.call(ib, "sniff") ||
+        Object.prototype.hasOwnProperty.call(ib, "sniff_override_destination") ||
+        Object.prototype.hasOwnProperty.call(ib, "sniff_timeout") ||
+        Object.prototype.hasOwnProperty.call(ib, "domain_strategy") ||
+        Object.prototype.hasOwnProperty.call(ib, "udp_disable_domain_unmapping");
+      if (!hasLegacy) return ib;
+      var cloned = deepMerge({}, ib);
+      if (cloned.sniff === true) {
+        needsSniffAction = true;
+        if (!sniffTimeout && typeof cloned.sniff_timeout === "string" && cloned.sniff_timeout.trim()) {
+          sniffTimeout = cloned.sniff_timeout.trim();
+        }
       }
+      delete cloned.sniff;
+      delete cloned.sniff_override_destination;
+      delete cloned.sniff_timeout;
+      delete cloned.domain_strategy;
+      delete cloned.udp_disable_domain_unmapping;
+      return cloned;
     });
+    if (needsSniffAction && output.route && Array.isArray(output.route.rules)) {
+      var hasSniffRule = output.route.rules.some(function (r) {
+        return r && typeof r === "object" && r.action === "sniff";
+      });
+      if (!hasSniffRule) {
+        var sniffRule = { action: "sniff" };
+        if (sniffTimeout) {
+          sniffRule.timeout = sniffTimeout;
+        }
+        var insertAt = 0;
+        while (
+          insertAt < output.route.rules.length &&
+          output.route.rules[insertAt] &&
+          output.route.rules[insertAt].action === "hijack-dns"
+        ) {
+          insertAt++;
+        }
+        output.route.rules.splice(insertAt, 0, sniffRule);
+      }
+    }
+  }
+  if (
+    (compat.legacy_outbound_fields_removed || compat.legacy_domain_strategy_removed) &&
+    Array.isArray(output.outbounds)
+  ) {
+    var defaultResolverTag = "";
+    if (output.route && output.route.default_domain_resolver) {
+      if (typeof output.route.default_domain_resolver === "string") {
+        defaultResolverTag = output.route.default_domain_resolver.trim();
+      } else if (
+        typeof output.route.default_domain_resolver === "object" &&
+        typeof output.route.default_domain_resolver.server === "string"
+      ) {
+        defaultResolverTag = output.route.default_domain_resolver.server.trim();
+      }
+    }
+    var adaptedOutbounds = [];
+    output.outbounds.forEach(function (ob) {
+      if (!ob || typeof ob !== "object") {
+        adaptedOutbounds.push(ob);
+        return;
+      }
+      // sing-box 1.13+ removed `dns` outbound type (hijack-dns rule action replaces it).
+      if (compat.legacy_outbound_fields_removed && ob.type === "dns") {
+        return;
+      }
+      if (
+        compat.legacy_domain_strategy_removed &&
+        Object.prototype.hasOwnProperty.call(ob, "domain_strategy")
+      ) {
+        // sing-box 1.14+ removed outbound `domain_strategy`; migrate proxy nodes to `domain_resolver`.
+        var cloned = deepMerge({}, ob);
+        var ds = typeof cloned.domain_strategy === "string" ? cloned.domain_strategy.trim() : "";
+        delete cloned.domain_strategy;
+        var isStructural =
+          cloned.type === "direct" ||
+          cloned.type === "block" ||
+          cloned.type === "selector" ||
+          cloned.type === "urltest";
+        if (!isStructural && ds) {
+          if (typeof cloned.domain_resolver === "string" && cloned.domain_resolver.trim()) {
+            cloned.domain_resolver = {
+              server: cloned.domain_resolver.trim(),
+              strategy: ds,
+            };
+          } else if (
+            cloned.domain_resolver &&
+            typeof cloned.domain_resolver === "object" &&
+            !cloned.domain_resolver.strategy
+          ) {
+            cloned.domain_resolver = deepMerge({}, cloned.domain_resolver);
+            cloned.domain_resolver.strategy = ds;
+          } else if (!cloned.domain_resolver && defaultResolverTag) {
+            cloned.domain_resolver = {
+              server: defaultResolverTag,
+              strategy: ds,
+            };
+          }
+        }
+        adaptedOutbounds.push(cloned);
+        return;
+      }
+      if (
+        compat.legacy_outbound_fields_removed &&
+        (ob.type === "direct" || ob.type === "block") &&
+        Object.prototype.hasOwnProperty.call(ob, "domain_strategy")
+      ) {
+        var clonedDirect = deepMerge({}, ob);
+        delete clonedDirect.domain_strategy;
+        adaptedOutbounds.push(clonedDirect);
+        return;
+      }
+      adaptedOutbounds.push(ob);
+    });
+    output.outbounds = adaptedOutbounds;
+  }
+  if (
+    compat.legacy_dns_outbound_rule_removed &&
+    output.dns &&
+    Array.isArray(output.dns.rules)
+  ) {
+    // sing-box 1.14+ removed `outbound` DNS rule item (replaced by route.default_domain_resolver).
+    output.dns.rules = output.dns.rules
+      .map(function (rule) {
+        if (!rule || typeof rule !== "object" || !Object.prototype.hasOwnProperty.call(rule, "outbound")) {
+          return rule;
+        }
+        var cloned = deepMerge({}, rule);
+        delete cloned.outbound;
+        var hasMatcher = Object.keys(cloned).some(function (k) {
+          return !DNS_RULE_ACTION_ONLY_KEYS[k];
+        });
+        return hasMatcher ? cloned : null;
+      })
+      .filter(function (rule) {
+        return rule !== null;
+      });
+  }
+  if (
+    compat.store_rdrc_deprecated &&
+    output.experimental &&
+    output.experimental.cache_file &&
+    typeof output.experimental.cache_file === "object"
+  ) {
+    // sing-box 1.14+ deprecated `experimental.cache_file.store_rdrc` (silences deprecation warning).
+    delete output.experimental.cache_file.store_rdrc;
+    delete output.experimental.cache_file.rdrc_timeout;
   }
   return output;
 }
@@ -1889,12 +2131,7 @@ function generateClash(config, proxies, clientOverlay) {
   var proxyGroups = [];
 
   normalRegions.forEach(function (region) {
-    var regex;
-    try {
-      regex = new RegExp(region.filter || ".*");
-    } catch (_err) {
-      regex = /.*/;
-    }
+    var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = orderByPrefer(
       proxyNames.filter(function (name) {
         return regex.test(name);
@@ -2452,12 +2689,7 @@ function generateSurge(config, proxies, clientOverlay) {
   var activeRegionIds = {};
   var regionLines = [];
   normalRegions.forEach(function (region) {
-    var regex;
-    try {
-      regex = new RegExp(region.filter || ".*");
-    } catch (_err) {
-      regex = /.*/;
-    }
+    var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = orderByPrefer(
       proxyNames.filter(function (name) {
         return regex.test(name);

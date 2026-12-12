@@ -69,6 +69,7 @@ class _MockCtlServer:
         proxy_engine: str = "tproxy",
         lkg_available: bool = True,
         validate_ok: bool = True,
+        validate_warnings: list[str] | None = None,
     ) -> None:
         self.token = token
         self.singbox_version = singbox_version
@@ -87,6 +88,8 @@ class _MockCtlServer:
         self.proxy_engine = proxy_engine
         self.lkg_available = lkg_available
         self.validate_ok = validate_ok
+        self.validate_warnings = list(validate_warnings or [])
+        self.last_validated_config: dict[str, Any] | None = None
         self.calls: list[tuple[str, str]] = []
         self._server: socketserver.TCPServer | None = None
         self._thread: threading.Thread | None = None
@@ -174,9 +177,15 @@ class _MockCtlServer:
                     return
                 path = urlparse(self.path).path
                 length = int(self.headers.get("Content-Length") or "0")
-                _ = self.rfile.read(length) if length > 0 else b""
+                raw_body = self.rfile.read(length) if length > 0 else b""
                 outer.calls.append(("POST", path))
                 if path == "/v1/validate":
+                    try:
+                        req_json = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(req_json, dict) and isinstance(req_json.get("config_json"), str):
+                            outer.last_validated_config = json.loads(req_json["config_json"])
+                    except Exception:
+                        outer.last_validated_config = None
                     if outer.validate_ok:
                         self._send(
                             200,
@@ -184,7 +193,7 @@ class _MockCtlServer:
                                 "ok": True,
                                 "singbox_version": outer.singbox_version,
                                 "duration_ms": 18,
-                                "warnings": [],
+                                "warnings": outer.validate_warnings,
                                 "error": None,
                             },
                         )
@@ -540,3 +549,231 @@ def test_generator_singbox_compat_parameter():
     assert "default_domain_resolver" not in out_legacy["route"]
     assert "address" not in out_legacy["inbounds"][0]
     assert out_legacy["inbounds"][0]["inet4_address"] == "172.19.0.1/30"
+
+
+def test_generator_singbox_v114_dual_track_adaptation_and_pcre_region_regex():
+    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    rules_json = {
+        "settings": {},
+        "dns": {
+            "servers": {
+                "local": {"type": "udp", "server": "223.5.5.5"},
+                "public": {"type": "https", "server": "dns.alidns.com", "domain_resolver": "local"},
+            },
+            "rules": [
+                {"outbound": "any", "server": "local"},
+                {"clash_mode": "direct", "server": "local"},
+            ],
+            "final": "public",
+            "strategy": "ipv4_only",
+        },
+        "regions": [
+            {"id": "🇭🇰 香港", "type": "fallback", "filter": "(?i)港|HK"},
+            {"id": "🇸🇬 新加坡", "type": "fallback", "filter": "(?i)新|SG"},
+        ],
+        "groups": [
+            {"id": "🚀 默认代理", "type": "selector", "children": ["🇭🇰 香港", "🇸🇬 新加坡"]},
+        ],
+        "rules": [],
+        "final": "🚀 默认代理",
+    }
+    proxies = [
+        {
+            "tag": "🇭🇰hk-node",
+            "type": "trojan",
+            "server": "hk.example.test",
+            "server_port": 443,
+            "password": "pw",
+            "domain_strategy": "ipv4_only",
+        },
+        {
+            "tag": "🇸🇬sg-chained",
+            "type": "anytls",
+            "server": "sg.example.test",
+            "server_port": 443,
+            "password": "pw",
+            "detour": "🇭🇰 香港",
+        },
+    ]
+    overlay = {
+        "native_gateway": True,
+        "inbounds": [
+            {
+                "type": "tproxy",
+                "tag": "tproxy-in",
+                "listen": "::",
+                "listen_port": 7895,
+                "sniff": True,
+                "sniff_override_destination": True,
+                "sniff_timeout": "300ms",
+                "domain_strategy": "ipv4_only",
+            },
+        ],
+        "route_prepend_rules": [
+            {"inbound": "dns-in", "action": "hijack-dns"},
+        ],
+        "experimental": {
+            "cache_file": {
+                "enabled": True,
+                "path": "/var/lib/policygate-gateway/cache.db",
+                "store_rdrc": True,
+                "rdrc_timeout": "7d",
+            },
+        },
+    }
+
+    caps_114 = {
+        "semver": "1.14.9",
+        "major": 1,
+        "minor": 14,
+        "patch": 9,
+        "profile": "v1.14",
+        "rule_actions": True,
+        "typed_dns": True,
+        "typed_dns_servers": True,
+        "default_domain_resolver": True,
+        "tun_address_array": True,
+        "legacy_outbound_fields_removed": True,
+        "legacy_inbound_fields_removed": True,
+        "legacy_domain_strategy_removed": True,
+        "legacy_dns_outbound_rule_removed": True,
+        "store_rdrc_deprecated": True,
+        "ktls": True,
+        "dns_evaluate": True,
+        "optimistic_dns": True,
+        "ruleset_initial_path": True,
+        "source_mac_rule": True,
+    }
+    out_114 = json.loads(renderer.render("singbox", rules_json, proxies, overlay, compat=caps_114))
+
+    # 1. (?i) region filters accurately split HK and SG (no circular detour into 🇭🇰 香港)
+    by_tag = {ob["tag"]: ob for ob in out_114["outbounds"]}
+    assert by_tag["🇭🇰 香港"]["outbounds"] == ["🇭🇰hk-node"]
+    assert by_tag["🇸🇬 新加坡"]["outbounds"] == ["🇸🇬sg-chained"]
+
+    # 2. Legacy inbound fields stripped and sniff rule action injected after hijack-dns
+    tproxy_ib = out_114["inbounds"][0]
+    for legacy_key in ("sniff", "sniff_override_destination", "sniff_timeout", "domain_strategy"):
+        assert legacy_key not in tproxy_ib
+    assert out_114["route"]["rules"][0]["action"] == "hijack-dns"
+    assert out_114["route"]["rules"][1] == {"action": "sniff", "timeout": "300ms"}
+
+    # 3. Outbound domain_strategy migrated to domain_resolver
+    assert "domain_strategy" not in by_tag["🇭🇰hk-node"]
+    assert by_tag["🇭🇰hk-node"]["domain_resolver"] == {"server": "public", "strategy": "ipv4_only"}
+
+    # 4. Legacy DNS outbound rule dropped while valid clash_mode rule preserved
+    assert out_114["dns"]["rules"] == [{"clash_mode": "direct", "server": "local"}]
+
+    # 5. Deprecated experimental.cache_file.store_rdrc / rdrc_timeout stripped
+    assert "store_rdrc" not in out_114["experimental"]["cache_file"]
+    assert "rdrc_timeout" not in out_114["experimental"]["cache_file"]
+    assert out_114["experimental"]["cache_file"]["enabled"] is True
+
+    # 6. String compat="1.14.9" yields identical output to structured capabilities dict
+    out_114_str = json.loads(renderer.render("singbox", rules_json, proxies, overlay, compat="1.14.9"))
+    assert out_114_str == out_114
+
+
+def test_target_first_pipeline_passes_1149_capabilities_and_does_not_reject_via_local_112(tmp_path: Path, monkeypatch):
+    token = "val-1149-token"
+    caps_114 = {
+        "semver": "1.14.9",
+        "major": 1,
+        "minor": 14,
+        "patch": 9,
+        "profile": "v1.14",
+        "rule_actions": True,
+        "typed_dns": True,
+        "typed_dns_servers": True,
+        "default_domain_resolver": True,
+        "tun_address_array": True,
+        "legacy_outbound_fields_removed": True,
+        "legacy_inbound_fields_removed": True,
+        "legacy_domain_strategy_removed": True,
+        "legacy_dns_outbound_rule_removed": True,
+        "store_rdrc_deprecated": True,
+        "ktls": True,
+        "dns_evaluate": True,
+        "optimistic_dns": True,
+        "ruleset_initial_path": True,
+        "source_mac_rule": True,
+    }
+    with _MockCtlServer(
+        token=token,
+        singbox_version="1.14.9",
+        singbox_tags=["with_gvisor", "with_quic", "with_utls", "with_clash_api"],
+        capabilities=caps_114,
+        validate_ok=True,
+    ) as mock_ctl:
+        fake_sb = tmp_path / "fake-sing-box-112"
+        fake_sb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_sb.chmod(0o755)
+
+        orig_run = subprocess.run
+
+        def _fake_subprocess(cmd, *args, **kwargs):
+            if cmd and str(cmd[0]) == str(fake_sb):
+                if len(cmd) >= 2 and cmd[1] == "version":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="sing-box version 1.12.25\n", stderr="")
+                if len(cmd) >= 2 and cmd[1] == "check":
+                    raise AssertionError("Local 1.12.25 sing-box check must NOT run when target native_agent is 1.14.9")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return orig_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr("app.validator.subprocess.run", _fake_subprocess)
+
+        app, _client, _data_dir, secrets_dir = _make_app(
+            tmp_path / "pipeline_1149",
+            singbox_bin=str(fake_sb),
+            gateway_driver="native_agent",
+            gateway_ctl_url=mock_ctl.url,
+            gateway_ctl_token=token,
+        )
+        # Seed a legacy singbox-overlay with deprecated 1.13/1.14 fields to verify capabilities pass-through
+        legacy_overlay = {
+            "native_gateway": True,
+            "inbounds": [
+                {
+                    "type": "tproxy",
+                    "tag": "tproxy-in",
+                    "listen": "::",
+                    "listen_port": 7895,
+                    "sniff": True,
+                    "domain_strategy": "ipv4_only",
+                },
+            ],
+            "experimental": {
+                "cache_file": {
+                    "enabled": True,
+                    "path": "/var/lib/policygate-gateway/cache.db",
+                    "store_rdrc": True,
+                },
+            },
+        }
+        (secrets_dir / "singbox-overlay.json").write_text(json.dumps(legacy_overlay), encoding="utf-8")
+
+        async def _collect():
+            events = []
+            async for ev, data in run_validation_pipeline(
+                app.state.store,
+                app.state.renderer,
+                app.state.settings,
+                apply=False,
+                check_remote=False,
+                check_router=True,
+                gateway_driver=app.state.gateway_driver,
+            ):
+                events.append((ev, data))
+            return events
+
+        events = asyncio.run(_collect())
+        result_ev = [d for ev, d in events if ev == "result"][-1]
+        assert result_ev["passed"] is True, f"Pipeline failed: errors={result_ev.get('errors')} steps={result_ev.get('steps')}"
+        assert any("1.12.25" in w and "1.14.9" in w for w in result_ev["warnings"])
+        # Confirm the config sent to POST /v1/validate was adapted with 1.14.9 capabilities
+        sent_cfg = mock_ctl.last_validated_config
+        assert sent_cfg is not None
+        assert "sniff" not in sent_cfg["inbounds"][0]
+        assert "domain_strategy" not in sent_cfg["inbounds"][0]
+        assert "store_rdrc" not in sent_cfg["experimental"]["cache_file"]
