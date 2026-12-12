@@ -42,7 +42,7 @@ function loadGenerator() {
   return sandbox;
 }
 
-function renderOne(gen, job) {
+function renderOne(gen, job, metaCollector) {
   const target = String(job.target || "singbox").toLowerCase();
   const config = job.config || {};
   const proxies = Array.isArray(job.proxies) ? job.proxies : [];
@@ -60,7 +60,14 @@ function renderOne(gen, job) {
     return gen.generateSurge(config, proxies, overlay);
   }
   const compat = job.compat !== undefined ? job.compat : undefined;
-  return JSON.stringify(gen.generateSingBox(config, proxies, overlay, compat), null, 2);
+  const renderMeta = { degradations: [] };
+  const rendered = JSON.stringify(gen.generateSingBox(config, proxies, overlay, compat, renderMeta), null, 2);
+  if (metaCollector && Array.isArray(renderMeta.degradations) && renderMeta.degradations.length > 0) {
+    for (const item of renderMeta.degradations) {
+      metaCollector.degradations.push(item);
+    }
+  }
+  return rendered;
 }
 
 function main() {
@@ -70,15 +77,17 @@ function main() {
 
   if (Array.isArray(input.batch)) {
     const results = {};
+    const meta = { degradations: [] };
     for (const job of input.batch) {
-      results[job.id] = renderOne(gen, job);
+      results[job.id] = renderOne(gen, job, meta);
     }
-    process.stdout.write(JSON.stringify({ ok: true, results }));
+    process.stdout.write(JSON.stringify({ ok: true, results, meta }));
     return;
   }
 
-  const content = renderOne(gen, input);
-  process.stdout.write(JSON.stringify({ ok: true, content }));
+  const meta = { degradations: [] };
+  const content = renderOne(gen, input, meta);
+  process.stdout.write(JSON.stringify({ ok: true, content, meta }));
 }
 
 try {

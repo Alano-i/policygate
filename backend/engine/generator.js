@@ -1183,7 +1183,10 @@ function resolveSingBoxCompat(compat) {
     semver: "1.12.0",
     major: 1,
     minor: 12,
+    patch: 0,
     profile: "v1.12",
+    tags: [],
+    options: {},
     rule_actions: true,
     typed_dns_servers: true,
     default_domain_resolver: true,
@@ -1194,10 +1197,19 @@ function resolveSingBoxCompat(compat) {
     legacy_dns_outbound_rule_removed: false,
     store_rdrc_deprecated: false,
     ktls: false,
+    tls_ktls: false,
+    dial_tcp_keep_alive: false,
     dns_evaluate: false,
     optimistic_dns: false,
+    dns_optimistic: false,
+    dns_timeout: false,
     ruleset_initial_path: false,
     source_mac_rule: false,
+    source_hostname_rule: false,
+    hysteria2_v114: false,
+    snell_outbound: false,
+    naive_outbound: false,
+    icmp_proxy: false,
   };
   if (!compat) {
     return defaults;
@@ -1230,10 +1242,19 @@ function resolveSingBoxCompat(compat) {
     target.legacy_dns_outbound_rule_removed = ge114;
     target.store_rdrc_deprecated = ge114;
     target.ktls = ge113;
-    target.dns_evaluate = ge113;
+    target.tls_ktls = ge113;
+    target.dial_tcp_keep_alive = ge113;
+    target.dns_evaluate = ge114;
     target.optimistic_dns = ge114;
+    target.dns_optimistic = ge114;
+    target.dns_timeout = ge114;
     target.ruleset_initial_path = ge114;
     target.source_mac_rule = ge114;
+    target.source_hostname_rule = ge114;
+    target.hysteria2_v114 = ge114;
+    target.snell_outbound = ge114;
+    target.naive_outbound = ge113;
+    target.icmp_proxy = ge113;
   }
 
   var parsed = deepMerge({}, defaults);
@@ -1243,9 +1264,11 @@ function resolveSingBoxCompat(compat) {
     if (m) {
       var maj = parseInt(m[1], 10);
       var min = parseInt(m[2], 10);
+      var pat = m[3] ? parseInt(m[3], 10) : 0;
       parsed.semver = m[0];
       parsed.major = maj;
       parsed.minor = min;
+      parsed.patch = pat;
       applyVersionDerivedFlags(parsed, maj, min);
     }
     return parsed;
@@ -1260,6 +1283,7 @@ function resolveSingBoxCompat(compat) {
       if (sm) {
         parsed.major = parseInt(sm[1], 10);
         parsed.minor = parseInt(sm[2], 10);
+        parsed.patch = sm[3] ? parseInt(sm[3], 10) : 0;
         hasVersion = true;
       }
     }
@@ -1270,6 +1294,9 @@ function resolveSingBoxCompat(compat) {
     if (typeof compat.minor === "number" && Number.isFinite(compat.minor)) {
       parsed.minor = Math.floor(compat.minor);
       hasVersion = true;
+    }
+    if (typeof compat.patch === "number" && Number.isFinite(compat.patch)) {
+      parsed.patch = Math.floor(compat.patch);
     }
     if (!hasVersion && typeof compat.profile === "string" && compat.profile.trim()) {
       var pm = compat.profile.trim().match(/(\d+)\.(\d+)/);
@@ -1284,6 +1311,12 @@ function resolveSingBoxCompat(compat) {
     }
     if (typeof compat.profile === "string" && compat.profile.trim()) {
       parsed.profile = compat.profile.trim();
+    }
+    if (Array.isArray(compat.tags)) {
+      parsed.tags = compat.tags.slice();
+    }
+    if (compat.options && typeof compat.options === "object") {
+      parsed.options = deepMerge({}, compat.options);
     }
     if (typeof src.rule_actions === "boolean") {
       parsed.rule_actions = src.rule_actions;
@@ -1314,20 +1347,49 @@ function resolveSingBoxCompat(compat) {
     if (typeof src.store_rdrc_deprecated === "boolean") {
       parsed.store_rdrc_deprecated = src.store_rdrc_deprecated;
     }
-    if (typeof src.ktls === "boolean") {
+    if (typeof src.tls_ktls === "boolean") {
+      parsed.tls_ktls = src.tls_ktls;
+      parsed.ktls = src.tls_ktls;
+    } else if (typeof src.ktls === "boolean") {
       parsed.ktls = src.ktls;
+      parsed.tls_ktls = src.ktls;
+    }
+    if (typeof src.dial_tcp_keep_alive === "boolean") {
+      parsed.dial_tcp_keep_alive = src.dial_tcp_keep_alive;
     }
     if (typeof src.dns_evaluate === "boolean") {
       parsed.dns_evaluate = src.dns_evaluate;
     }
-    if (typeof src.optimistic_dns === "boolean") {
+    if (typeof src.dns_optimistic === "boolean") {
+      parsed.dns_optimistic = src.dns_optimistic;
+      parsed.optimistic_dns = src.dns_optimistic;
+    } else if (typeof src.optimistic_dns === "boolean") {
       parsed.optimistic_dns = src.optimistic_dns;
+      parsed.dns_optimistic = src.optimistic_dns;
+    }
+    if (typeof src.dns_timeout === "boolean") {
+      parsed.dns_timeout = src.dns_timeout;
     }
     if (typeof src.ruleset_initial_path === "boolean") {
       parsed.ruleset_initial_path = src.ruleset_initial_path;
     }
     if (typeof src.source_mac_rule === "boolean") {
       parsed.source_mac_rule = src.source_mac_rule;
+    }
+    if (typeof src.source_hostname_rule === "boolean") {
+      parsed.source_hostname_rule = src.source_hostname_rule;
+    }
+    if (typeof src.hysteria2_v114 === "boolean") {
+      parsed.hysteria2_v114 = src.hysteria2_v114;
+    }
+    if (typeof src.snell_outbound === "boolean") {
+      parsed.snell_outbound = src.snell_outbound;
+    }
+    if (typeof src.naive_outbound === "boolean") {
+      parsed.naive_outbound = src.naive_outbound;
+    }
+    if (typeof src.icmp_proxy === "boolean") {
+      parsed.icmp_proxy = src.icmp_proxy;
     }
   }
   return parsed;
@@ -1346,12 +1408,43 @@ var DNS_RULE_ACTION_ONLY_KEYS = {
   mode: true,
 };
 
-function applySingBoxCompatAdapters(output, compat) {
+function applySingBoxCompatAdapters(output, compat, degradations) {
   if (!output || typeof output !== "object" || !compat) {
     return output;
   }
+  var degList = Array.isArray(degradations) ? degradations : null;
+  function recordDeg(capabilityId, action, target, message) {
+    if (degList) {
+      degList.push({
+        capability_id: capabilityId,
+        action: action,
+        target: target,
+        message: message,
+      });
+    }
+  }
+
+  if (!compat.typed_dns_servers && output.dns && Array.isArray(output.dns.servers)) {
+    var hasTypedServer = output.dns.servers.some(function (srv) {
+      return srv && typeof srv === "object" && typeof srv.type === "string" && srv.type.trim() !== "";
+    });
+    if (hasTypedServer) {
+      recordDeg(
+        "typed_dns_servers",
+        "block_with_warning",
+        "dns.servers",
+        "目标内核 sing-box " + compat.semver + " 低于 1.12.0，不支持强类型 DNS 服务器语法，请升级目标内核"
+      );
+    }
+  }
   if (!compat.default_domain_resolver && output.route && output.route.default_domain_resolver) {
     delete output.route.default_domain_resolver;
+    recordDeg(
+      "default_domain_resolver",
+      "omit_safely",
+      "route.default_domain_resolver",
+      "目标内核 sing-box " + compat.semver + " 不支持 route.default_domain_resolver，已在渲染输出中安全剥离"
+    );
   }
   if (!compat.tun_address_array && Array.isArray(output.inbounds)) {
     output.inbounds = output.inbounds.map(function (ib) {
@@ -1524,11 +1617,84 @@ function applySingBoxCompatAdapters(output, compat) {
     delete output.experimental.cache_file.store_rdrc;
     delete output.experimental.cache_file.rdrc_timeout;
   }
+
+  // Safe non-destructive downgrade hooks for version-gated optional fields (never modifies source files).
+  if (output.dns && typeof output.dns === "object") {
+    if (!compat.dns_optimistic && Object.prototype.hasOwnProperty.call(output.dns, "optimistic")) {
+      delete output.dns.optimistic;
+      recordDeg(
+        "dns_optimistic",
+        "omit_safely",
+        "dns.optimistic",
+        "目标内核 sing-box " + compat.semver + " 未启用 DNS 乐观缓存（需 >= 1.14.0 且在设置中开启），发布时已安全跳过"
+      );
+    }
+    if (!compat.dns_timeout && Object.prototype.hasOwnProperty.call(output.dns, "timeout")) {
+      delete output.dns.timeout;
+      recordDeg(
+        "dns_timeout",
+        "omit_safely",
+        "dns.timeout",
+        "目标内核 sing-box " + compat.semver + " 未启用 DNS 全局超时控制（需 >= 1.14.0 且在设置中开启），发布时已安全跳过"
+      );
+    }
+  }
+  if (
+    !compat.ruleset_initial_path &&
+    output.route &&
+    Array.isArray(output.route.rule_set)
+  ) {
+    var strippedInitialPaths = 0;
+    output.route.rule_set.forEach(function (rs) {
+      if (rs && typeof rs === "object" && Object.prototype.hasOwnProperty.call(rs, "initial_path")) {
+        delete rs.initial_path;
+        strippedInitialPaths++;
+      }
+    });
+    if (strippedInitialPaths > 0) {
+      recordDeg(
+        "ruleset_initial_path",
+        "omit_safely",
+        "route.rule_set[].initial_path",
+        "目标内核 sing-box " + compat.semver + " 未启用规则集本地预置，已安全剥离 " + strippedInitialPaths + " 项 initial_path"
+      );
+    }
+  }
+  if (!compat.tls_ktls && Array.isArray(output.outbounds)) {
+    var strippedKtls = 0;
+    output.outbounds.forEach(function (ob) {
+      if (ob && ob.tls && typeof ob.tls === "object") {
+        var changed = false;
+        if (Object.prototype.hasOwnProperty.call(ob.tls, "kernel_tx")) {
+          delete ob.tls.kernel_tx;
+          changed = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(ob.tls, "kernel_rx")) {
+          delete ob.tls.kernel_rx;
+          changed = true;
+        }
+        if (changed) strippedKtls++;
+      }
+    });
+    if (strippedKtls > 0) {
+      recordDeg(
+        "tls_ktls",
+        "omit_safely",
+        "outbounds[].tls.kernel_tx",
+        "目标环境不支持 Linux kTLS，已安全剥离 " + strippedKtls + " 个节点的 kTLS 字段"
+      );
+    }
+  }
+
   return output;
 }
 
-function generateSingBox(config, proxies, overlay, compat) {
+function generateSingBox(config, proxies, overlay, compat, renderMeta) {
   var resolvedCompat = resolveSingBoxCompat(compat);
+  var degradations = [];
+  if (renderMeta && typeof renderMeta === "object") {
+    renderMeta.degradations = degradations;
+  }
   var settings = (config && config.settings) || {};
   var ghProxy = settings.gh_proxy || "";
   var dns = (config && config.dns) || {};
@@ -1727,7 +1893,7 @@ function generateSingBox(config, proxies, overlay, compat) {
     delete output.route.default_domain_resolver;
   }
 
-  return applySingBoxCompatAdapters(output, resolvedCompat);
+  return applySingBoxCompatAdapters(output, resolvedCompat, degradations);
 }
 
 function parseSingSSPluginOpts(pluginName, optsStr) {

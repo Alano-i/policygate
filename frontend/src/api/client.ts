@@ -17,6 +17,7 @@ import type {
   DomainTestResponse,
   EnrichConnectionsResponse,
   FeatureFlags,
+  GatewayCapabilitiesResponse,
   GatewayDriverKind,
   GatewayOverlayDetectResponse,
   GatewayOverlayResponse,
@@ -46,6 +47,7 @@ import type {
   SubscriptionSyncResult,
   SurgeVerifyResponse,
   SystemStatus,
+  TargetSingBoxVersion,
   TrafficDevicesResponse,
   TrafficLeaksResponse,
   TrafficRange,
@@ -87,6 +89,10 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStatus: () => req<SystemStatus>("/api/status"),
   getFeatures: () => req<FeatureFlags>("/api/features"),
+  getGatewayCapabilities: (refresh = false) =>
+    req<GatewayCapabilitiesResponse>(
+      refresh ? "/api/gateway/capabilities?refresh=1" : "/api/gateway/capabilities"
+    ),
 
   // Policy
   getPolicy: () => req<PolicyResponse>("/api/policy"),
@@ -420,6 +426,8 @@ export const api = {
     diag_overseas_domain?: string;
     diag_dns_server?: string;
     diag_pbr_probe_enabled?: boolean | null;
+    target_singbox_version?: TargetSingBoxVersion;
+    kernel_feature_toggles?: Record<string, boolean>;
   }) =>
     req<RuntimeSettingsResponse>("/api/settings", {
       method: "PUT",

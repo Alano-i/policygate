@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from ..device_registry import (
@@ -37,6 +37,7 @@ from ..gateway_driver import (
     refresh_gateway_driver,
     sanitize_secret,
 )
+from ..kernel_capabilities import KernelCapabilityResolver, parse_singbox_version_output
 from ..runtime_settings import (
     DEFAULT_GATEWAY_CTL_SOCKET,
     RuntimeSettingsStore,
@@ -137,6 +138,8 @@ class RuntimeSettingsUpdateRequest(BaseModel):
     diag_overseas_domain: str | None = None
     diag_dns_server: str | None = None
     diag_pbr_probe_enabled: bool | None = None
+    target_singbox_version: Literal["auto", "1.12", "1.13", "1.14"] | None = None
+    kernel_feature_toggles: dict[str, bool] | None = None
 
 
 class GatewayTestRequest(BaseModel):
@@ -571,6 +574,24 @@ def put_runtime_settings(payload: RuntimeSettingsUpdateRequest, request: Request
     return updated
 
 
+@router.get("/api/gateway/capabilities")
+async def get_gateway_capabilities(
+    request: Request,
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    kc = getattr(request.app.state, "kernel_capabilities", None)
+    if kc is None:
+        rt = _get_rt(request)
+        kc = KernelCapabilityResolver(
+            request.app.state.settings,
+            rt,
+            lambda: getattr(request.app.state, "gateway_driver", None),
+            data_dir=request.app.state.settings.data_dir,
+        )
+        request.app.state.kernel_capabilities = kc
+    return await asyncio.to_thread(kc.resolve, refresh=bool(refresh), allow_probe=True)
+
+
 # ---------------- Gateway Test & Overlay Routes ----------------
 
 
@@ -627,11 +648,27 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
                 "error": str(info.get("error") or "无法连接原生网关控制口"),
             }
 
-        sb = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
+        singbox_info = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
         active_cfg = info.get("active_config") if isinstance(info.get("active_config"), dict) else {}
-        sb_ver = str(sb.get("version") or "").strip() or None
-        raw_tags = sb.get("tags")
+        sb_ver = str(singbox_info.get("version") or "").strip() or None
+        raw_tags = singbox_info.get("tags")
         sb_tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+        rt_hints = singbox_info.get("runtime") if isinstance(singbox_info.get("runtime"), dict) else (
+            info.get("runtime") if isinstance(info.get("runtime"), dict) else {}
+        )
+        kc = getattr(request.app.state, "kernel_capabilities", None)
+        if kc is not None and sb_ver:
+            kc.record_probe(
+                version=sb_ver,
+                source="native_agent_live",
+                tags=sb_tags,
+                tags_known=True,
+                network_mode=info.get("network_mode"),
+                proxy_engine=info.get("proxy_engine"),
+                runtime_hints=rt_hints,
+                driver_name="native_agent",
+                endpoint=native_drv.control_endpoint,
+            )
 
         clash_api_ok: bool | None = None
         clash_url = explicit_url or rt.gateway_api_url()
@@ -658,7 +695,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
             "status_code": 200,
             "singbox_version": sb_ver,
             "singbox_tags": sb_tags,
-            "capabilities": sb.get("capabilities") if isinstance(sb.get("capabilities"), dict) else {},
+            "capabilities": singbox_info.get("capabilities") if isinstance(singbox_info.get("capabilities"), dict) else {},
             "network_mode": info.get("network_mode"),
             "proxy_engine": info.get("proxy_engine"),
             "lkg_available": bool(active_cfg.get("lkg_available", False)),
@@ -693,6 +730,15 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         if resp.status_code == 200:
             data = resp.json() if resp.content else {}
             version = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
+            kc = getattr(request.app.state, "kernel_capabilities", None)
+            if kc is not None and version:
+                kc.record_probe(
+                    version=version,
+                    source="clash_api_version",
+                    tags_known=False,
+                    driver_name="legacy_ssh",
+                    endpoint=f"{rt.router_ssh()}|{url}",
+                )
             return {
                 "ok": True,
                 "driver": "legacy_ssh",
@@ -878,7 +924,21 @@ async def post_detect_gateway_overlay(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return await asyncio.to_thread(native_drv.probe_singbox_overlay)
+        res = await asyncio.to_thread(native_drv.probe_singbox_overlay)
+        if isinstance(res, dict) and res.get("ok") and res.get("singbox_version"):
+            kc = getattr(request.app.state, "kernel_capabilities", None)
+            if kc is not None:
+                kc.record_probe(
+                    version=res.get("singbox_version"),
+                    source="native_agent_live",
+                    tags=res.get("singbox_tags") or [],
+                    tags_known=True,
+                    network_mode=res.get("network_mode"),
+                    proxy_engine=res.get("proxy_engine"),
+                    driver_name="native_agent",
+                    endpoint=native_drv.control_endpoint,
+                )
+        return res
 
     raw_target = (
         payload.router_ssh
@@ -993,7 +1053,14 @@ async def post_test_ssh(payload: SSHTestRequest, request: Request) -> dict[str, 
             )
 
         ssh_cmd = driver.build_ssh_cmd(
-            "echo SSH_OK && (sing-box version 2>/dev/null | head -n 1 || true)",
+            (
+                "echo SSH_OK && ("
+                "SINGBOX_BIN=$(command -v sing-box 2>/dev/null || true); "
+                "if [ -z \"$SINGBOX_BIN\" ]; then "
+                "for p in /usr/bin/sing-box /usr/local/bin/sing-box /opt/bin/sing-box; do "
+                "if [ -x \"$p\" ]; then SINGBOX_BIN=\"$p\"; break; fi; done; fi; "
+                "if [ -n \"$SINGBOX_BIN\" ]; then \"$SINGBOX_BIN\" version 2>&1; fi || true)"
+            ),
             connect_timeout=6,
             target_override=target,
         )
@@ -1005,6 +1072,9 @@ async def post_test_ssh(payload: SSHTestRequest, request: Request) -> dict[str, 
                 "ssh_ok": False,
                 "host_key_saved": host_key_saved,
                 "singbox_version": None,
+                "singbox_semver": None,
+                "singbox_tags": [],
+                "tags_known": False,
                 "latency_ms": int((time.monotonic() - t0) * 1000),
                 "active_key_source": active_key_source,
                 "error": "SSH 连接超时（12 秒），请检查网关 IP、SSH 端口及网络连通性",
@@ -1015,21 +1085,40 @@ async def post_test_ssh(payload: SSHTestRequest, request: Request) -> dict[str, 
                 "ssh_ok": False,
                 "host_key_saved": host_key_saved,
                 "singbox_version": None,
+                "singbox_semver": None,
+                "singbox_tags": [],
+                "tags_known": False,
                 "latency_ms": int((time.monotonic() - t0) * 1000),
                 "active_key_source": active_key_source,
                 "error": f"SSH 执行异常：{exc}",
             }
 
         latency_ms = int((time.monotonic() - t0) * 1000)
-        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        raw_stdout = proc.stdout or ""
+        lines = [ln.strip() for ln in raw_stdout.splitlines() if ln.strip()]
         ssh_ok = proc.returncode == 0 and any(ln == "SSH_OK" for ln in lines)
-        sb_ver = next((ln for ln in lines if ln != "SSH_OK"), None)
+        non_marker_lines = [ln for ln in lines if ln != "SSH_OK"]
+        sb_ver = non_marker_lines[0] if non_marker_lines else None
+        parsed_sb = parse_singbox_version_output("\n".join(non_marker_lines))
         if ssh_ok:
+            kc = getattr(request.app.state, "kernel_capabilities", None)
+            if kc is not None and parsed_sb.get("version"):
+                kc.record_probe(
+                    version=parsed_sb["version"],
+                    source="legacy_ssh_live",
+                    tags=parsed_sb.get("tags") or [],
+                    tags_known=bool(parsed_sb.get("tags_known", False)),
+                    driver_name="legacy_ssh",
+                    endpoint=f"{target}|{rt.gateway_api_url()}",
+                )
             return {
                 "ok": True,
                 "ssh_ok": True,
                 "host_key_saved": host_key_saved,
                 "singbox_version": sb_ver,
+                "singbox_semver": parsed_sb.get("version"),
+                "singbox_tags": parsed_sb.get("tags") or [],
+                "tags_known": bool(parsed_sb.get("tags_known", False)),
                 "latency_ms": latency_ms,
                 "active_key_source": active_key_source,
                 "error": None,
@@ -1040,6 +1129,9 @@ async def post_test_ssh(payload: SSHTestRequest, request: Request) -> dict[str, 
             "ssh_ok": False,
             "host_key_saved": host_key_saved,
             "singbox_version": None,
+            "singbox_semver": None,
+            "singbox_tags": [],
+            "tags_known": False,
             "latency_ms": latency_ms,
             "active_key_source": active_key_source,
             "error": err_text,

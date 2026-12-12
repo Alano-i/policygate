@@ -18,6 +18,7 @@ from .config import Settings, load_settings
 from .device_registry import DeviceRegistry
 from .gateway_driver import create_gateway_driver, refresh_gateway_driver
 from .iptv import IPTVService
+from .kernel_capabilities import KernelCapabilityResolver
 from .renderer import Renderer
 from .routers import (
     diagnostics,
@@ -187,6 +188,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.device_registry = device_registry
     app.state.traffic_collector = traffic_collector
     app.state.gateway_driver = gateway_driver
+    app.state.kernel_capabilities = KernelCapabilityResolver(
+        cfg,
+        runtime_settings,
+        lambda: getattr(app.state, "gateway_driver", None),
+        data_dir=cfg.data_dir,
+    )
     app.state.refresh_gateway_driver = lambda: refresh_gateway_driver(app.state)
     app.state.agh_client = agh_client
 

@@ -47,6 +47,7 @@ def _serve_live_subscription(request: Request, target_param: str | None, device_
         raise HTTPException(status_code=400, detail=f"不支持的订阅目标: {target}")
     device = (device_param or "").strip().lower()
 
+    manifest = store.load_live_manifest() or {}
     content = store.get_live_rendered(target, device=device)
     if content is None:
         # Fallback: render strictly from live/rules.json (never draft)
@@ -56,6 +57,15 @@ def _serve_live_subscription(request: Request, target_param: str | None, device_
         proxies = store.get_enabled_outbounds()
         overlay = store.load_singbox_overlay() if target == "singbox" else store.load_client_overlay()
         home_wg = None if target == "singbox" else store.load_home_wg()
+        compat = None
+        if target == "singbox":
+            manifest_compat = manifest.get("singbox_compat")
+            if isinstance(manifest_compat, dict) and manifest_compat:
+                compat = manifest_compat
+            else:
+                kc = getattr(request.app.state, "kernel_capabilities", None)
+                if kc is not None and hasattr(kc, "build_generator_compat"):
+                    compat = kc.build_generator_compat()
         content = renderer.render(
             target=target,
             rules_json=live_rules,
@@ -63,9 +73,9 @@ def _serve_live_subscription(request: Request, target_param: str | None, device_
             overlay=overlay,
             home_wg=home_wg,
             device=device,
+            compat=compat,
         )
 
-    manifest = store.load_live_manifest() or {}
     headers = {
         "Cache-Control": "no-store",
         "X-Policy-Commit": str(manifest.get("short_sha", "")),

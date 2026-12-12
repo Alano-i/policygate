@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,12 +36,20 @@ type SingBoxCapabilities struct {
 	SourceMACRule                bool   `json:"source_mac_rule"`
 }
 
+// SingBoxRuntimeHints captures lightweight, read-only runtime prerequisites on the gateway host/container.
+type SingBoxRuntimeHints struct {
+	HasLibcronet    bool   `json:"has_libcronet"`
+	KernelTLSModule bool   `json:"kernel_tls_module"`
+	OSKernel        string `json:"os_kernel"`
+}
+
 // SingBoxVersionInfo summarizes `sing-box version` output.
 type SingBoxVersionInfo struct {
-	Version      string              `json:"version"`
-	Raw          string              `json:"raw"`
-	Tags         []string            `json:"tags"`
-	Capabilities SingBoxCapabilities `json:"capabilities"`
+	Version      string               `json:"version"`
+	Raw          string               `json:"raw"`
+	Tags         []string             `json:"tags"`
+	Capabilities SingBoxCapabilities  `json:"capabilities"`
+	Runtime      *SingBoxRuntimeHints `json:"runtime,omitempty"`
 }
 
 // ConfigOverlaySummary contains ONLY non-secret runtime parameters parsed from active config.json.
@@ -62,14 +72,109 @@ func ProbeSingBoxVersion(ctx context.Context, singboxBin string) SingBoxVersionI
 	defer cancel()
 
 	out, err := exec.CommandContext(tctx, singboxBin, "version").CombinedOutput()
+	hints := ProbeSingBoxRuntimeHints(tctx, singboxBin)
 	if err != nil {
 		return SingBoxVersionInfo{
 			Version: "unknown",
 			Raw:     strings.TrimSpace(string(out)),
 			Tags:    []string{},
+			Runtime: &hints,
 		}
 	}
-	return ParseSingBoxVersionOutput(string(out))
+	info := ParseSingBoxVersionOutput(string(out))
+	info.Runtime = &hints
+	return info
+}
+
+// ProbeSingBoxRuntimeHints inspects read-only host/container runtime hints without failing.
+func ProbeSingBoxRuntimeHints(ctx context.Context, singboxBin string) SingBoxRuntimeHints {
+	stdLibDirs := []string{
+		"/usr/lib",
+		"/usr/local/lib",
+		"/lib",
+		"/usr/lib/x86_64-linux-gnu",
+		"/usr/lib/aarch64-linux-gnu",
+	}
+	return probeSingBoxRuntimeHintsWithPaths(
+		ctx,
+		singboxBin,
+		stdLibDirs,
+		"/sys/module/tls",
+		"/proc/modules",
+		"/proc/sys/kernel/osrelease",
+	)
+}
+
+func probeSingBoxRuntimeHintsWithPaths(
+	ctx context.Context,
+	singboxBin string,
+	libDirs []string,
+	tlsModuleDir string,
+	procModulesPath string,
+	osReleasePath string,
+) SingBoxRuntimeHints {
+	hints := SingBoxRuntimeHints{}
+
+	// 1. Check libcronet.so beside sing-box binary or in standard library paths.
+	candidateDirs := make([]string, 0, len(libDirs)+2)
+	if strings.TrimSpace(singboxBin) != "" {
+		binPath := singboxBin
+		if !filepath.IsAbs(binPath) {
+			if resolved, err := exec.LookPath(binPath); err == nil {
+				binPath = resolved
+			}
+		}
+		if filepath.IsAbs(binPath) {
+			candidateDirs = append(candidateDirs, filepath.Dir(binPath))
+			if realPath, err := filepath.EvalSymlinks(binPath); err == nil && realPath != binPath {
+				candidateDirs = append(candidateDirs, filepath.Dir(realPath))
+			}
+		}
+	}
+	candidateDirs = append(candidateDirs, libDirs...)
+	for _, dir := range candidateDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if st, err := os.Stat(filepath.Join(dir, "libcronet.so")); err == nil && !st.IsDir() {
+			hints.HasLibcronet = true
+			break
+		}
+	}
+
+	// 2. Check Linux kTLS kernel module via /sys/module/tls or /proc/modules.
+	if tlsModuleDir != "" {
+		if st, err := os.Stat(tlsModuleDir); err == nil && st.IsDir() {
+			hints.KernelTLSModule = true
+		}
+	}
+	if !hints.KernelTLSModule && procModulesPath != "" {
+		if raw, err := os.ReadFile(procModulesPath); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 && fields[0] == "tls" {
+					hints.KernelTLSModule = true
+					break
+				}
+			}
+		}
+	}
+
+	// 3. Read kernel release string (/proc/sys/kernel/osrelease with uname -r fallback).
+	if osReleasePath != "" {
+		if raw, err := os.ReadFile(osReleasePath); err == nil {
+			hints.OSKernel = strings.TrimSpace(string(raw))
+		}
+	}
+	if hints.OSKernel == "" && ctx != nil {
+		uCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(uCtx, "uname", "-r").Output(); err == nil {
+			hints.OSKernel = strings.TrimSpace(string(out))
+		}
+	}
+
+	return hints
 }
 
 // ParseSingBoxVersionOutput parses the stdout of `sing-box version`.
@@ -150,7 +255,7 @@ func buildCapabilities(semver string, major, minor, patch int) SingBoxCapabiliti
 		LegacyDNSOutboundRuleRemoved: ge114,
 		StoreRDRCDeprecated:          ge114,
 		KTLS:                         ge113,
-		DNSEvaluate:                  ge113,
+		DNSEvaluate:                  ge114,
 		OptimisticDNS:                ge114,
 		RulesetInitialPath:           ge114,
 		SourceMACRule:                ge114,

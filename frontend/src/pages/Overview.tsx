@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
+import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -234,6 +235,13 @@ export function Overview({
   const gatewayConfigured =
     features?.gateway_configured ?? overview?.gateway_configured ?? Boolean(overview?.momo_api_url);
   const gatewayActive = !isClientOnly && gatewayConfigured;
+  const gatewayKernel = features?.gateway_kernel ?? null;
+  const kernelHasNotice = Boolean(
+    gatewayKernel && (gatewayKernel.stale || gatewayKernel.version_mismatch_with_local)
+  );
+  const kernelSourceBadge = gatewayKernel
+    ? formatKernelSourceBadge(gatewayKernel.source, gatewayKernel.stale)
+    : null;
 
   // Connect /api/clash/traffic WebSocket for real-time speed + sparkline
   useEffect(() => {
@@ -756,12 +764,45 @@ export function Overview({
             </span>
           </div>
           <div>
-            <div className="text-base font-semibold mono truncate">
-              {isClientOnly
-                ? "仅多端订阅模式"
-                : !gatewayConfigured
-                ? "待配置代理网关"
-                : overview?.version || (loading ? "..." : "未连接")}
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-base font-semibold mono truncate">
+                {isClientOnly
+                  ? "仅多端订阅模式"
+                  : !gatewayConfigured
+                  ? "待配置代理网关"
+                  : overview?.version || (loading ? "..." : "未连接")}
+              </div>
+              {gatewayKernel && (
+                <button
+                  type="button"
+                  onClick={onGoSettings}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] mono shrink-0 cursor-pointer transition hover:opacity-85"
+                  style={{
+                    background: "var(--surface-2)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border)",
+                  }}
+                  title={`目标渲染内核：sing-box ${gatewayKernel.effective_version}（${
+                    kernelSourceBadge?.label || gatewayKernel.source
+                  }）· 已解锁 ${gatewayKernel.summary.tier_c_supported}/${
+                    gatewayKernel.summary.tier_c_total
+                  } 项高阶特性${
+                    gatewayKernel.version_mismatch_with_local
+                      ? " · 与面板本地校验版本不同"
+                      : ""
+                  }${gatewayKernel.stale ? " · 探测缓存已过期" : ""} · 点击前往系统设置`}
+                >
+                  {kernelHasNotice && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: "var(--warning)" }}
+                    />
+                  )}
+                  <span>
+                    sing-box {gatewayKernel.effective_version} · {gatewayKernel.effective_profile}
+                  </span>
+                </button>
+              )}
             </div>
             <div className="flex items-center justify-between text-xs mt-1" style={{ color: "var(--text-muted)" }}>
               <span>内存占用</span>

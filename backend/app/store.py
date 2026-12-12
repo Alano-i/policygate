@@ -427,6 +427,10 @@ class PolicyStore:
         rules_json: dict[str, Any],
         rendered: dict[str, str],
         commit_message: str,
+        *,
+        singbox_compat: dict[str, Any] | None = None,
+        target_kernel: dict[str, Any] | None = None,
+        degradations: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Backup existing live/, commit policy.yaml in DATA_DIR git, and atomically swap live/."""
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -473,7 +477,7 @@ class PolicyStore:
                 (stage_dir / "rendered" / "devices" / f"{dev_id}.{ext}").write_bytes(raw_bytes)
                 device_sizes[f"{dev_id}:{tgt}"] = len(raw_bytes)
 
-        manifest = {
+        manifest: dict[str, Any] = {
             "commit_sha": commit_sha,
             "short_sha": commit_sha[:7],
             "published_at": published_at,
@@ -483,6 +487,12 @@ class PolicyStore:
             "sizes": sizes,
             "device_sizes": device_sizes,
         }
+        if isinstance(singbox_compat, dict) and singbox_compat:
+            manifest["singbox_compat"] = singbox_compat
+        if isinstance(target_kernel, dict) and target_kernel:
+            manifest["target_kernel"] = target_kernel
+        if isinstance(degradations, list) and degradations:
+            manifest["degradations"] = degradations
         (stage_dir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )

@@ -23,6 +23,13 @@ from .config import Settings
 VALID_DEPLOYMENT_MODES = ("pbr_router", "side_router", "client_only")
 DEFAULT_DEPLOYMENT_MODE = "pbr_router"
 VALID_GATEWAY_DRIVERS = ("native_agent", "legacy_ssh")
+VALID_TARGET_SINGBOX_VERSIONS = ("auto", "1.12", "1.13", "1.14")
+DEFAULT_TARGET_SINGBOX_VERSION = "auto"
+DEFAULT_KERNEL_FEATURE_TOGGLES: dict[str, bool] = {
+    "dns_optimistic": False,
+    "dns_timeout": False,
+    "ruleset_initial_path": False,
+}
 DEFAULT_GATEWAY_CTL_SOCKET = "/run/policygate/gateway-ctl.sock"
 DEFAULT_GATEWAY_CTL_TOKEN_FILE = "/run/secrets/gateway-ctl/token"
 DEFAULT_GATEWAY_RELOAD_CMD = "/etc/init.d/momo restart"
@@ -65,6 +72,34 @@ def validate_gateway_driver(value: str) -> str:
     if text not in VALID_GATEWAY_DRIVERS:
         raise ValueError(f"网关驱动类型无效：{text!r}（仅支持 native_agent / legacy_ssh 或留空自动推断）")
     return text
+
+
+def validate_target_singbox_version(value: str) -> str:
+    text = reject_control_chars(str(value or ""), "目标 sing-box 版本策略").strip().lower()
+    if text == "":
+        return DEFAULT_TARGET_SINGBOX_VERSION
+    if text.startswith("v"):
+        text = text[1:]
+    if text not in VALID_TARGET_SINGBOX_VERSIONS:
+        raise ValueError(
+            f"目标 sing-box 版本策略无效：{text!r}（仅支持 auto / 1.12 / 1.13 / 1.14）"
+        )
+    return text
+
+
+def validate_kernel_feature_toggles(value: Any) -> dict[str, bool]:
+    if not isinstance(value, dict):
+        raise ValueError("内核特性开关配置必须是键值对对象")
+    allowed = set(DEFAULT_KERNEL_FEATURE_TOGGLES.keys())
+    cleaned: dict[str, bool] = {}
+    for k, v in value.items():
+        key = reject_control_chars(str(k or ""), "内核特性标识").strip()
+        if key not in allowed:
+            raise ValueError(f"未知的内核优化开关项：{key!r}")
+        if not isinstance(v, bool):
+            raise ValueError(f"内核特性开关 {key} 必须为布尔值")
+        cleaned[key] = v
+    return cleaned
 
 
 def validate_unix_socket_path(value: str, field_label: str = "原生网关 Unix Socket 路径") -> str:
@@ -490,6 +525,26 @@ class RuntimeSettingsStore:
             return tri
         return self.deployment_mode() == "pbr_router" and bool(self.base_settings.diag_pbr_probe_enabled)
 
+    def target_singbox_version(self) -> str:
+        panel = self.load_panel_data()
+        if "target_singbox_version" in panel:
+            val = str(panel["target_singbox_version"] or "").strip().lower()
+            if val.startswith("v"):
+                val = val[1:]
+            if val in VALID_TARGET_SINGBOX_VERSIONS:
+                return val
+        return DEFAULT_TARGET_SINGBOX_VERSION
+
+    def kernel_feature_toggles(self) -> dict[str, bool]:
+        toggles = dict(DEFAULT_KERNEL_FEATURE_TOGGLES)
+        panel = self.load_panel_data()
+        raw = panel.get("kernel_feature_toggles")
+        if isinstance(raw, dict):
+            for k in toggles:
+                if isinstance(raw.get(k), bool):
+                    toggles[k] = raw[k]
+        return toggles
+
     # ---------------- Setup Detection & Sanitized Views ----------------
 
     def get_setup_status(
@@ -629,6 +684,8 @@ class RuntimeSettingsStore:
             ),
             "diag_dns_server": _src("diag_dns_server", bool(self.base_settings.diag_dns_server)),
             "diag_pbr_probe_enabled": pbr_source,
+            "target_singbox_version": "panel" if "target_singbox_version" in panel else "default",
+            "kernel_feature_toggles": "panel" if "kernel_feature_toggles" in panel else "default",
         }
 
         gw_api_url = self.gateway_api_url()
@@ -655,6 +712,8 @@ class RuntimeSettingsStore:
             "diag_dns_server": self.diag_dns_server(),
             "diag_pbr_probe_enabled": tri_pbr,
             "effective_diag_pbr_probe_enabled": self.effective_diag_pbr_probe_enabled(),
+            "target_singbox_version": self.target_singbox_version(),
+            "kernel_feature_toggles": self.kernel_feature_toggles(),
             "sources": sources,
         }
 
@@ -747,6 +806,20 @@ class RuntimeSettingsStore:
                 panel["diag_pbr_probe_enabled"] = None
             else:
                 panel["diag_pbr_probe_enabled"] = bool(val)
+
+        if "target_singbox_version" in patch and patch["target_singbox_version"] is not None:
+            panel["target_singbox_version"] = validate_target_singbox_version(patch["target_singbox_version"])
+
+        if "kernel_feature_toggles" in patch and patch["kernel_feature_toggles"] is not None:
+            merged_toggles = dict(DEFAULT_KERNEL_FEATURE_TOGGLES)
+            existing_toggles = panel.get("kernel_feature_toggles")
+            if isinstance(existing_toggles, dict):
+                for k in merged_toggles:
+                    if isinstance(existing_toggles.get(k), bool):
+                        merged_toggles[k] = existing_toggles[k]
+            validated_toggles = validate_kernel_feature_toggles(patch["kernel_feature_toggles"])
+            merged_toggles.update(validated_toggles)
+            panel["kernel_feature_toggles"] = merged_toggles
 
         self.save_panel_data(panel)
         return self.get_sanitized_settings()

@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
 import { api, streamPublishSSE } from "../api/client";
+import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import type {
   HistoryCommit,
+  PipelineDegradation,
   PipelineLog,
   PipelineResult,
   PipelineStep,
+  PipelineTargetKernel,
   StructuredDiff,
   SystemStatus,
 } from "../types";
@@ -72,6 +75,9 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   const [previewPassed, setPreviewPassed] = useState(false);
   const [diff, setDiff] = useState<StructuredDiff | null>(null);
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
+  const [lastTargetKernel, setLastTargetKernel] = useState<PipelineTargetKernel | null>(null);
+  const [degradations, setDegradations] = useState<PipelineDegradation[]>([]);
+  const [showDegradations, setShowDegradations] = useState(false);
 
   // Validation & publish defaults: full checks ON, gateway reload ON, advanced collapsed
   const [checkRemote, setCheckRemote] = useState(true);
@@ -99,7 +105,15 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   }, [status.dirty, status.live?.commit_sha]);
 
   const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
-  const effectiveCheckRouter = status.capabilities.router_ssh_configured ? checkRouter : false;
+  const gatewayControlAvailable =
+    status.capabilities.gateway_control_available ?? status.capabilities.router_ssh_configured;
+  const isNativeAgent =
+    (status.gateway?.driver_name ?? status.features?.gateway_driver) === "native_agent";
+  const effectiveCheckRouter = gatewayControlAvailable ? checkRouter : false;
+  const displayKernel = lastTargetKernel ?? status.gateway_kernel ?? status.features?.gateway_kernel ?? null;
+  const displayKernelSource = displayKernel
+    ? formatKernelSourceBadge(displayKernel.source, displayKernel.stale)
+    : null;
   const hasChanges = diff ? diff.has_changes : status.dirty || !status.live;
   const canPublish = previewPassed && hasChanges && !running;
 
@@ -107,6 +121,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
     setRunning(true);
     setPreviewPassed(false);
     setLogs([]);
+    setDegradations([]);
     setSteps(INITIAL_STEPS);
     try {
       const res: PipelineResult | null = await streamPublishSSE(
@@ -118,6 +133,8 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           onLog: (lg) => setLogs((prev) => [...prev, lg]),
           onResult: (r) => {
             if (r.diff) setDiff(r.diff);
+            if (r.target_kernel) setLastTargetKernel(r.target_kernel);
+            setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
             setPreviewPassed(r.passed);
           },
         }
@@ -139,6 +156,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   const runPublish = async () => {
     setRunning(true);
     setLogs([]);
+    setDegradations([]);
     setSteps(INITIAL_STEPS);
     try {
       const res = await streamPublishSSE(
@@ -155,6 +173,8 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           onLog: (lg) => setLogs((prev) => [...prev, lg]),
           onResult: (r) => {
             if (r.diff) setDiff(r.diff);
+            if (r.target_kernel) setLastTargetKernel(r.target_kernel);
+            setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
           },
         }
       );
@@ -279,6 +299,41 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
 
       {/* Clean Action Controls Card */}
       <div className="pp-card p-4 space-y-3.5">
+        {displayKernel && displayKernelSource && (
+          <div
+            className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs"
+            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          >
+            <div className="flex items-center gap-2 flex-wrap">
+              <Cpu size={13} style={{ color: "var(--accent)" }} />
+              <span style={{ color: "var(--text-secondary)" }}>目标渲染内核：</span>
+              <span className="font-semibold mono" style={{ color: "var(--text-primary)" }}>
+                sing-box {displayKernel.effective_version}
+              </span>
+              <span
+                className="px-1.5 py-0.5 rounded text-[11px] mono"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                {displayKernel.effective_profile}
+              </span>
+              <span
+                className="px-1.5 py-0.5 rounded text-[11px]"
+                style={{ background: displayKernelSource.bg, color: displayKernelSource.fg }}
+              >
+                {displayKernelSource.label}
+              </span>
+            </div>
+            {degradations.length > 0 && (
+              <span
+                className="px-2 py-0.5 rounded text-[11px] font-medium"
+                style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+              >
+                {degradations.length} 项版本能力降级
+              </span>
+            )}
+          </div>
+        )}
+
         <div className="space-y-1.5">
           <label className="block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
             发布备注（可选，记入 Git 历史）
@@ -376,7 +431,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
               <label
                 className="inline-flex items-center gap-1.5 cursor-pointer"
                 style={{
-                  color: status.capabilities.router_ssh_configured
+                  color: gatewayControlAvailable
                     ? "var(--text-primary)"
                     : "var(--text-muted)",
                 }}
@@ -384,14 +439,75 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
                 <input
                   type="checkbox"
                   checked={effectiveCheckRouter}
-                  disabled={!status.capabilities.router_ssh_configured}
+                  disabled={!gatewayControlAvailable}
                   onChange={(e) => setCheckRouter(e.target.checked)}
                 />
-                <span>路由器真机 SSH 复验 sing-box（含真实证书路径）</span>
+                <span>
+                  {isNativeAgent
+                    ? "原生网关真机复验 sing-box（UDS/API /v1/validate）"
+                    : "路由器真机 SSH 复验 sing-box（含真实证书路径）"}
+                </span>
               </label>
             </div>
           )}
         </div>
+
+        {degradations.length > 0 && (
+          <div
+            className="rounded-lg p-3 space-y-2 text-xs"
+            style={{
+              background: "var(--warning-soft)",
+              color: "var(--warning-ink)",
+              border: "1px solid var(--warning)",
+            }}
+          >
+            <button
+              type="button"
+              className="w-full flex items-center justify-between gap-2 bg-transparent border-0 p-0 cursor-pointer text-left"
+              style={{ color: "var(--warning-ink)" }}
+              aria-expanded={showDegradations}
+              onClick={() => setShowDegradations((v) => !v)}
+            >
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <AlertTriangle size={14} className="shrink-0" />
+                版本能力降级提示（{degradations.length} 项 · 源配置完整保留）
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px]">
+                {showDegradations ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                {showDegradations ? "收起详情" : "查看详情"}
+              </span>
+            </button>
+            {showDegradations && (
+              <div className="space-y-1.5 pt-1.5" style={{ borderTop: "1px solid var(--warning)" }}>
+                {degradations.map((deg, idx) => (
+                  <div
+                    key={`${deg.capability_id}-${idx}`}
+                    className="rounded px-2.5 py-1.5 space-y-0.5"
+                    style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
+                  >
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="mono font-semibold text-[11px]">{deg.capability_id}</span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] mono"
+                        style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                      >
+                        {deg.action}
+                      </span>
+                      {deg.target && (
+                        <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          {deg.target}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {deg.message}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {logs.length > 0 && (
           <div

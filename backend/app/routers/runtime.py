@@ -266,6 +266,14 @@ async def get_runtime_overview(request: Request) -> dict[str, Any]:
             vdata = ver_res.json()
             if isinstance(vdata, dict):
                 version = str(vdata.get("version") or "")
+                if version:
+                    kc = getattr(request.app.state, "kernel_capabilities", None)
+                    if kc is not None and hasattr(kc, "record_probe"):
+                        kc.record_probe(
+                            version=version,
+                            source="clash_api_version",
+                            tags_known=False,
+                        )
         else:
             error_msg = f"网关 /version 返回 HTTP {ver_res.status_code}"
 

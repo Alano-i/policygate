@@ -329,6 +329,25 @@ export interface PipelineLog {
   message: string;
 }
 
+export interface PipelineDegradation {
+  capability_id: string;
+  action: "omit_safely" | "fallback" | "block_with_warning" | string;
+  target: string;
+  message: string;
+}
+
+export interface PipelineTargetKernel {
+  driver: string;
+  effective_version: string;
+  effective_profile: string;
+  detected_version: string | null;
+  version_override: TargetSingBoxVersion | string;
+  source: string;
+  stale: boolean;
+  tags_known: boolean;
+  tags: string[];
+}
+
 export interface PipelineResult {
   passed: boolean;
   applied: boolean;
@@ -337,10 +356,13 @@ export interface PipelineResult {
   short_sha?: string;
   published_at?: string;
   momo_reloaded?: boolean;
+  gateway_reloaded?: boolean;
   steps: PipelineStep[];
   errors: string[];
   warnings: string[];
   diff: StructuredDiff | null;
+  target_kernel?: PipelineTargetKernel | null;
+  degradations?: PipelineDegradation[];
 }
 
 export interface HistoryCommit {
@@ -354,6 +376,90 @@ export interface HistoryCommit {
 export type DeploymentMode = "pbr_router" | "side_router" | "client_only";
 export type GatewayDriverKind = "native_agent" | "legacy_ssh";
 export type GatewayAccessType = "native_gateway" | "openwrt_momo" | "linux_singbox";
+export type TargetSingBoxVersion = "auto" | "1.12" | "1.13" | "1.14";
+export type KernelCapabilityMode = "auto_compat" | "auto_optimize" | "user_feature";
+export type KernelCapabilityCategory =
+  | "compat"
+  | "dns"
+  | "routing"
+  | "ruleset"
+  | "protocol"
+  | "transport";
+
+export interface KernelCapabilityItem {
+  id: string;
+  category: KernelCapabilityCategory;
+  mode: KernelCapabilityMode;
+  title: string;
+  description: string;
+  min_version: string;
+  required_tags: string[];
+  required_runtime: string[];
+  supported: boolean;
+  version_supported: boolean;
+  tags_supported: boolean;
+  runtime_supported: boolean;
+  user_enabled: boolean | null;
+  effective_enabled: boolean;
+  reason_code: string;
+  reason: string;
+  requires_label: string;
+  recommended_label?: string;
+  downgrade_behavior: "omit_safely" | "fallback" | "block_with_warning" | string;
+  schema_verified: boolean;
+}
+
+export interface KernelCapabilitiesSummaryCounts {
+  tier_a_active: number;
+  tier_b_supported: number;
+  tier_b_enabled: number;
+  tier_c_supported: number;
+  tier_c_total: number;
+  locked_count: number;
+}
+
+export interface GatewayKernelSummary {
+  driver: string;
+  effective_version: string;
+  effective_profile: string;
+  detected_version: string | null;
+  version_override: TargetSingBoxVersion | string;
+  source: string;
+  stale: boolean;
+  tags_known: boolean;
+  version_mismatch_with_local: boolean;
+  unlocked_features: string[];
+  summary: KernelCapabilitiesSummaryCounts;
+}
+
+export interface GatewayCapabilitiesResponse {
+  driver: string;
+  deployment_mode: DeploymentMode;
+  network_mode: string;
+  proxy_engine: string;
+  source: string;
+  stale: boolean;
+  probed_at: string | null;
+  probe_error: string | null;
+  version_override: TargetSingBoxVersion;
+  detected_version: string | null;
+  effective_version: string;
+  effective_profile: string;
+  prerelease?: boolean;
+  tags_known: boolean;
+  tags: string[];
+  runtime_hints?: {
+    has_libcronet?: boolean;
+    kernel_tls_module?: boolean;
+    os_kernel?: string;
+    [k: string]: unknown;
+  };
+  local_panel_version: string | null;
+  version_mismatch_with_local: boolean;
+  summary: KernelCapabilitiesSummaryCounts;
+  capabilities: KernelCapabilityItem[];
+  effective_map: Record<string, boolean>;
+}
 
 export interface GatewayMetadata {
   driver_name: string;
@@ -384,6 +490,7 @@ export interface FeatureFlags {
   fetch_proxy_configured?: boolean;
   setup_completed?: boolean;
   needs_setup?: boolean;
+  gateway_kernel?: GatewayKernelSummary | null;
 }
 
 export interface SystemStatus {
@@ -394,6 +501,8 @@ export interface SystemStatus {
     short_sha: string;
     published_at: string;
     message: string;
+    target_kernel?: PipelineTargetKernel | null;
+    degradations?: PipelineDegradation[];
   } | null;
   capabilities: {
     node: boolean;
@@ -403,6 +512,7 @@ export interface SystemStatus {
     gateway_control_available?: boolean;
   };
   gateway?: GatewayMetadata | null;
+  gateway_kernel?: GatewayKernelSummary | null;
   features?: FeatureFlags;
 }
 
@@ -1086,6 +1196,8 @@ export interface RuntimeSettingsResponse {
   diag_dns_server: string;
   diag_pbr_probe_enabled: boolean | null;
   effective_diag_pbr_probe_enabled: boolean;
+  target_singbox_version?: TargetSingBoxVersion;
+  kernel_feature_toggles?: Record<string, boolean>;
   sources: Record<string, SettingSource>;
 }
 
@@ -1184,6 +1296,9 @@ export interface SSHTestResponse {
   ssh_ok: boolean;
   host_key_saved: boolean;
   singbox_version: string | null;
+  singbox_semver?: string | null;
+  singbox_tags?: string[];
+  tags_known?: boolean;
   latency_ms: number;
   active_key_source: "managed" | "legacy" | "none";
   error: string | null;

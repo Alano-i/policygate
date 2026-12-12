@@ -17,8 +17,23 @@ import yaml
 from .compiler import analyze_conflicts, compile_policy
 from .config import Settings
 from .gateway_driver import GatewayDriver, create_gateway_driver
+from .kernel_capabilities import KernelCapabilityResolver
 from .renderer import Renderer
 from .store import PolicyStore, canonicalize_policy_yaml
+
+
+_KERNEL_SOURCE_LABELS: dict[str, str] = {
+    "native_agent_live": "原生控制口实时探测",
+    "legacy_ssh_live": "SSH 实时探测",
+    "clash_api_version": "Clash API /version",
+    "manual_override": "系统设置手动指定",
+    "safe_baseline_112": "1.12 安全兼容基线",
+}
+
+
+def _format_kernel_source(source: str, stale: bool = False) -> str:
+    base = _KERNEL_SOURCE_LABELS.get(source, source or "默认基线")
+    return f"{base}（缓存已过期）" if stale else base
 
 
 def _rule_label(r: dict[str, Any]) -> str:
@@ -333,6 +348,7 @@ def _validate_singbox_detailed(
     gateway_driver: GatewayDriver | None = None,
     *,
     gateway_info: dict[str, Any] | None = None,
+    target_kernel: dict[str, Any] | None = None,
     proxies: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Target-first sing-box JSON validation. Returns (status: ok|skipped|error, detail, warnings)."""
@@ -345,21 +361,29 @@ def _validate_singbox_detailed(
         return "error", f"sing-box JSON 解析失败: {exc}", warnings
 
     driver = gateway_driver or create_gateway_driver(settings) if check_router else None
+
+    target_ver = ""
+    target_tags: list[str] = []
+    if isinstance(target_kernel, dict):
+        target_ver = str(target_kernel.get("effective_version") or "").strip()
+        raw_tk_tags = target_kernel.get("tags")
+        if isinstance(raw_tk_tags, list):
+            target_tags = [str(t).strip() for t in raw_tk_tags if str(t).strip()]
+
     if check_router and driver is not None and driver.driver_name == "native_agent" and driver.control_available:
         info = gateway_info
-        if info is None and hasattr(driver, "get_gateway_info"):
+        if info is None and not target_ver and hasattr(driver, "get_gateway_info"):
             try:
                 info = driver.get_gateway_info()
             except Exception:
                 info = None
 
-        target_ver = ""
-        target_tags: list[str] = []
         if isinstance(info, dict) and info.get("ok"):
             sb_info = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
-            target_ver = str(sb_info.get("version") or "").strip()
+            if not target_ver:
+                target_ver = str(sb_info.get("version") or "").strip()
             raw_tags = sb_info.get("tags")
-            if isinstance(raw_tags, list):
+            if not target_tags and isinstance(raw_tags, list):
                 target_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
 
         if target_tags:
@@ -389,8 +413,24 @@ def _validate_singbox_detailed(
         except Exception as exc:
             return "error", f"原生网关远端校验失败（{exc}）", warnings
 
+    # Non-native driver: check known build tags & target-first when target kernel differs from local binary
+    if target_tags:
+        check_outbounds = proxies if proxies is not None else (parsed.get("outbounds") or [])
+        warnings.extend(_check_singbox_build_tags(check_outbounds, target_tags))
+
+    skip_local_for_version_mismatch = False
+    if check_router and driver is not None and driver.control_available and target_ver:
+        local_ver = _get_local_singbox_version(settings)
+        target_mm = _parse_semver_major_minor(target_ver)
+        local_mm = _parse_semver_major_minor(local_ver)
+        if target_mm and local_mm and target_mm != local_mm:
+            skip_local_for_version_mismatch = True
+            warnings.append(
+                f"内核版本差异提示：控制面本地 sing-box ({local_ver}) 与目标网关 sing-box ({target_ver}) 主次版本不同，已优先以目标网关实跑校验结果为准"
+            )
+
     local_msg: str | None = None
-    if settings.has_singbox():
+    if settings.has_singbox() and not skip_local_for_version_mismatch:
         with tempfile.TemporaryDirectory(prefix="pp-singbox-") as td:
             td_path = Path(td)
             check_obj = json.loads(content)
@@ -650,6 +690,7 @@ async def run_validation_pipeline(
     reload_momo: bool = False,
     reload_gateway: bool | None = None,
     gateway_driver: GatewayDriver | None = None,
+    kernel_capabilities: Any = None,
 ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """Stream SSE events for the 5-step compile -> render -> validate -> diff -> (publish) pipeline."""
     should_reload_gateway = reload_gateway if reload_gateway is not None else reload_momo
@@ -728,38 +769,73 @@ async def run_validation_pipeline(
     devices = draft_policy.get("devices") or {}
 
     driver = gateway_driver or create_gateway_driver(settings, store=store)
-    gateway_info: dict[str, Any] | None = None
-    singbox_compat: dict[str, Any] | None = None
-    if check_router and driver.driver_name == "native_agent" and driver.control_available and hasattr(driver, "get_gateway_info"):
-        try:
-            info_res = await asyncio.to_thread(driver.get_gateway_info)
-            if isinstance(info_res, dict) and info_res.get("ok"):
-                gateway_info = info_res
-                sb_meta = info_res.get("singbox") if isinstance(info_res.get("singbox"), dict) else {}
-                caps = sb_meta.get("capabilities")
-                if isinstance(caps, dict) and caps:
-                    singbox_compat = caps
-                else:
-                    ver_str = str(sb_meta.get("version") or "").strip()
-                    if ver_str and ver_str.lower() != "unknown":
-                        singbox_compat = ver_str
-        except Exception:
-            gateway_info = None
-
-    try:
-        render_kwargs: dict[str, Any] = {}
-        if singbox_compat is not None:
-            render_kwargs["singbox_compat"] = singbox_compat
-        rendered = await asyncio.to_thread(
-            renderer.render_all,
-            compiled.rules_json,
-            proxies,
-            sb_overlay,
-            client_overlay,
-            home_wg,
-            devices,
-            **render_kwargs,
+    resolver = kernel_capabilities
+    if resolver is None:
+        resolver = KernelCapabilityResolver(
+            settings,
+            getattr(driver, "runtime_settings", None),
+            lambda: driver,
+            data_dir=store.data_dir,
         )
+
+    can_live_probe = bool(check_router and driver.control_available)
+    kernel_snapshot = await asyncio.to_thread(
+        resolver.resolve,
+        refresh=can_live_probe,
+        allow_probe=can_live_probe,
+    )
+    singbox_compat = resolver.build_generator_compat(kernel_snapshot)
+    target_kernel: dict[str, Any] = {
+        "driver": kernel_snapshot["driver"],
+        "effective_version": kernel_snapshot["effective_version"],
+        "effective_profile": kernel_snapshot["effective_profile"],
+        "detected_version": kernel_snapshot["detected_version"],
+        "version_override": kernel_snapshot["version_override"],
+        "source": kernel_snapshot["source"],
+        "stale": kernel_snapshot["stale"],
+        "tags_known": kernel_snapshot["tags_known"],
+        "tags": kernel_snapshot["tags"],
+    }
+    yield (
+        "log",
+        {
+            "step": 2,
+            "level": "info",
+            "message": (
+                f"目标渲染内核：sing-box {target_kernel['effective_version']} "
+                f"（{target_kernel['effective_profile']} · {_format_kernel_source(target_kernel['source'], target_kernel['stale'])}）"
+            ),
+        },
+    )
+
+    degradations: list[dict[str, Any]] = []
+    blocking_degradations: list[str] = []
+    try:
+        if hasattr(renderer, "render_all_with_meta"):
+            rendered, render_meta = await asyncio.to_thread(
+                renderer.render_all_with_meta,
+                compiled.rules_json,
+                proxies,
+                sb_overlay,
+                client_overlay,
+                home_wg,
+                devices,
+                singbox_compat=singbox_compat,
+            )
+            raw_degs = render_meta.get("degradations") if isinstance(render_meta, dict) else None
+            if isinstance(raw_degs, list):
+                degradations = [d for d in raw_degs if isinstance(d, dict)]
+        else:
+            rendered = await asyncio.to_thread(
+                renderer.render_all,
+                compiled.rules_json,
+                proxies,
+                sb_overlay,
+                client_overlay,
+                home_wg,
+                devices,
+                singbox_compat=singbox_compat,
+            )
     except Exception as exc:
         all_errors.append(f"渲染失败: {exc}")
         yield ("log", {"step": 2, "level": "error", "message": f"❌ 渲染失败: {exc}"})
@@ -773,9 +849,22 @@ async def run_validation_pipeline(
                 "errors": all_errors,
                 "warnings": all_warnings,
                 "diff": None,
+                "target_kernel": target_kernel,
+                "degradations": degradations,
             },
         )
         return
+
+    for deg in degradations:
+        deg_msg = str(deg.get("message") or deg.get("capability_id") or "特性已降级").strip()
+        deg_action = str(deg.get("action") or "omit_safely").strip()
+        if deg_action == "block_with_warning":
+            blocking_degradations.append(deg_msg)
+            all_errors.append(f"[能力降级阻断] {deg_msg}")
+            yield ("log", {"step": 2, "level": "error", "message": f"❌ [能力降级阻断] {deg_msg}"})
+        else:
+            all_warnings.append(f"[能力降级] {deg_msg}")
+            yield ("log", {"step": 2, "level": "warn", "message": f"⚠️ [能力降级] {deg_msg}"})
 
     dev_keys = [k for k in rendered if k.startswith("device:")]
     for key in ("singbox", "clash", "surge"):
@@ -791,7 +880,7 @@ async def run_validation_pipeline(
 
     # ---------------- Step 3: Validate ----------------
     yield _emit_step(2, "running", "正在校验 sing-box / Clash / Surge 及设备配置 ...")
-    val_failed = False
+    val_failed = bool(blocking_degradations)
 
     sb_status, sb_detail, sb_warns = await asyncio.to_thread(
         _validate_singbox_detailed,
@@ -799,7 +888,7 @@ async def run_validation_pipeline(
         settings,
         check_router,
         driver,
-        gateway_info=gateway_info,
+        target_kernel=target_kernel,
         proxies=proxies,
     )
     yield ("log", {"step": 3, "level": "ok" if sb_status == "ok" else ("warn" if sb_status == "skipped" else "error"), "message": f"[sing-box] {sb_detail}"})
@@ -889,6 +978,8 @@ async def run_validation_pipeline(
                 "errors": all_errors,
                 "warnings": all_warnings,
                 "diff": diff,
+                "target_kernel": target_kernel,
+                "degradations": degradations,
             },
         )
         return
@@ -910,6 +1001,8 @@ async def run_validation_pipeline(
                 "errors": all_errors,
                 "warnings": all_warnings,
                 "diff": diff,
+                "target_kernel": target_kernel,
+                "degradations": degradations,
             },
         )
         return
@@ -929,6 +1022,8 @@ async def run_validation_pipeline(
                 "errors": all_errors,
                 "warnings": all_warnings,
                 "diff": diff,
+                "target_kernel": target_kernel,
+                "degradations": degradations,
             },
         )
         return
@@ -941,6 +1036,9 @@ async def run_validation_pipeline(
         compiled.rules_json,
         rendered,
         effective_message,
+        singbox_compat=singbox_compat,
+        target_kernel=target_kernel,
+        degradations=degradations,
     )
     yield (
         "log",
@@ -966,6 +1064,8 @@ async def run_validation_pipeline(
                     "errors": all_errors,
                     "warnings": all_warnings,
                     "diff": diff,
+                    "target_kernel": target_kernel,
+                    "degradations": degradations,
                 },
             )
             return
@@ -1019,5 +1119,7 @@ async def run_validation_pipeline(
             "errors": all_errors,
             "warnings": all_warnings,
             "diff": diff,
+            "target_kernel": target_kernel,
+            "degradations": degradations,
         },
     )

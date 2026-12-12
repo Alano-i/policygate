@@ -57,7 +57,7 @@ class Renderer:
         res = self._invoke(payload)
         return str(res["content"])
 
-    def render_all(
+    def render_all_with_meta(
         self,
         rules_json: dict[str, Any],
         proxies: list[dict[str, Any]],
@@ -66,8 +66,8 @@ class Renderer:
         home_wg: dict[str, Any] | None,
         devices: dict[str, Any] | None = None,
         singbox_compat: dict[str, Any] | str | None = None,
-    ) -> dict[str, str]:
-        """Render base singbox/clash/surge plus all per-device variants in one fast Node.js call."""
+    ) -> tuple[dict[str, str], dict[str, Any]]:
+        """Render base singbox/clash/surge plus per-device variants and return `(results, meta)`."""
         singbox_job: dict[str, Any] = {
             "id": "singbox",
             "target": "singbox",
@@ -116,4 +116,29 @@ class Renderer:
                 })
 
         res = self._invoke({"batch": batch})
-        return {k: str(v) for k, v in res["results"].items()}
+        rendered = {k: str(v) for k, v in res["results"].items()}
+        raw_meta = res.get("meta")
+        meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
+        return rendered, meta_dict
+
+    def render_all(
+        self,
+        rules_json: dict[str, Any],
+        proxies: list[dict[str, Any]],
+        singbox_overlay: dict[str, Any] | None,
+        client_overlay: dict[str, Any] | None,
+        home_wg: dict[str, Any] | None,
+        devices: dict[str, Any] | None = None,
+        singbox_compat: dict[str, Any] | str | None = None,
+    ) -> dict[str, str]:
+        """Render base singbox/clash/surge plus all per-device variants in one fast Node.js call."""
+        rendered, _meta = self.render_all_with_meta(
+            rules_json=rules_json,
+            proxies=proxies,
+            singbox_overlay=singbox_overlay,
+            client_overlay=client_overlay,
+            home_wg=home_wg,
+            devices=devices,
+            singbox_compat=singbox_compat,
+        )
+        return rendered

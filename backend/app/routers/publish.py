@@ -48,6 +48,12 @@ def build_features_flags(request: Request) -> dict[str, Any]:
         if rt is not None
         else {"setup_completed": True, "needs_setup": False}
     )
+    kc = getattr(request.app.state, "kernel_capabilities", None)
+    gateway_kernel = (
+        kc.build_summary()
+        if (kc is not None and hasattr(kc, "build_summary"))
+        else None
+    )
 
     return {
         "deployment_mode": deployment_mode,
@@ -65,6 +71,7 @@ def build_features_flags(request: Request) -> dict[str, Any]:
         "fetch_proxy_configured": bool(fetch_proxy),
         "setup_completed": bool(setup_status.get("setup_completed", False)),
         "needs_setup": bool(setup_status.get("needs_setup", False)),
+        "gateway_kernel": gateway_kernel,
     }
 
 
@@ -87,6 +94,7 @@ def get_system_status(request: Request) -> dict[str, Any]:
         if gateway_driver is not None
         else (bool(router_ssh) and deployment_mode != "client_only")
     )
+    features = build_features_flags(request)
     return {
         "dirty": store.is_draft_dirty(),
         "has_live": store.has_live(),
@@ -99,7 +107,8 @@ def get_system_status(request: Request) -> dict[str, Any]:
             "gateway_control_available": gateway_control_available,
         },
         "gateway": gateway_driver.metadata() if gateway_driver else None,
-        "features": build_features_flags(request),
+        "gateway_kernel": features.get("gateway_kernel"),
+        "features": features,
     }
 
 
@@ -134,6 +143,7 @@ async def publish_preview(payload: PublishPreviewRequest, request: Request) -> S
     renderer = request.app.state.renderer
     settings = request.app.state.settings
     gateway_driver = getattr(request.app.state, "gateway_driver", None)
+    kernel_capabilities = getattr(request.app.state, "kernel_capabilities", None)
 
     async def _gen():
         async for ev, data in run_validation_pipeline(
@@ -144,6 +154,7 @@ async def publish_preview(payload: PublishPreviewRequest, request: Request) -> S
             check_remote=payload.check_remote,
             check_router=payload.check_router,
             gateway_driver=gateway_driver,
+            kernel_capabilities=kernel_capabilities,
         ):
             yield _sse_pack(ev, data)
 
@@ -160,6 +171,7 @@ async def publish_apply(payload: PublishApplyRequest, request: Request) -> Strea
     renderer = request.app.state.renderer
     settings = request.app.state.settings
     gateway_driver = getattr(request.app.state, "gateway_driver", None)
+    kernel_capabilities = getattr(request.app.state, "kernel_capabilities", None)
 
     async def _gen():
         async for ev, data in run_validation_pipeline(
@@ -172,6 +184,7 @@ async def publish_apply(payload: PublishApplyRequest, request: Request) -> Strea
             check_router=payload.check_router,
             reload_gateway=payload.effective_reload_gateway,
             gateway_driver=gateway_driver,
+            kernel_capabilities=kernel_capabilities,
         ):
             yield _sse_pack(ev, data)
 
@@ -223,6 +236,7 @@ async def rollback_history(sha: str, payload: RollbackRequest, request: Request)
     renderer = request.app.state.renderer
     settings = request.app.state.settings
     gateway_driver = getattr(request.app.state, "gateway_driver", None)
+    kernel_capabilities = getattr(request.app.state, "kernel_capabilities", None)
 
     try:
         old_yaml = store.git_show_policy(sha)
@@ -252,6 +266,7 @@ async def rollback_history(sha: str, payload: RollbackRequest, request: Request)
         check_router=True,
         reload_gateway=payload.effective_reload_gateway,
         gateway_driver=gateway_driver,
+        kernel_capabilities=kernel_capabilities,
     ):
         if ev == "result":
             final_result = data

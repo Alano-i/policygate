@@ -20,6 +20,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
 import { useToast } from "../components/ToastProvider";
@@ -27,6 +28,7 @@ import type {
   ConnAgentEntry,
   DeploymentMode,
   GatewayAccessType,
+  GatewayCapabilitiesResponse,
   GatewayDriverKind,
   GatewayOverlayDetectResponse,
   GatewayTestResponse,
@@ -35,6 +37,7 @@ import type {
   SSHSettingsResponse,
   SSHTestResponse,
   SettingSource,
+  TargetSingBoxVersion,
   UniFiTestResponse,
 } from "../types";
 import {
@@ -88,6 +91,13 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
   const [showNativeAdvanced, setShowNativeAdvanced] = useState(false);
   const [probingNative, setProbingNative] = useState(false);
   const [nativeProbe, setNativeProbe] = useState<NativeProbeSnapshot | null>(null);
+  const [kernelCaps, setKernelCaps] = useState<GatewayCapabilitiesResponse | null>(null);
+  const [loadingKernelCaps, setLoadingKernelCaps] = useState(false);
+  const [refreshingKernelCaps, setRefreshingKernelCaps] = useState(false);
+  const [targetSingboxVersion, setTargetSingboxVersion] = useState<TargetSingBoxVersion>("auto");
+  const [kernelFeatureToggles, setKernelFeatureToggles] = useState<Record<string, boolean>>({});
+  const [savingTargetVersion, setSavingTargetVersion] = useState(false);
+  const [savingToggleId, setSavingToggleId] = useState<string | null>(null);
 
   const [gatewayApiUrl, setGatewayApiUrl] = useState("");
   const [gatewaySecret, setGatewaySecret] = useState("");
@@ -200,8 +210,29 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         : "off"
     );
     setEffectivePbr(data.effective_diag_pbr_probe_enabled);
+    setTargetSingboxVersion(data.target_singbox_version || "auto");
+    setKernelFeatureToggles(data.kernel_feature_toggles || {});
     setSources(data.sources || {});
   };
+
+  const fetchKernelCapabilities = useCallback(async (refresh = false) => {
+    if (refresh) {
+      setRefreshingKernelCaps(true);
+    } else {
+      setLoadingKernelCaps(true);
+    }
+    try {
+      const caps = await api.getGatewayCapabilities(refresh);
+      setKernelCaps(caps);
+    } catch (ex) {
+      if (refresh) {
+        flash("error", `刷新内核能力矩阵失败：${ex instanceof Error ? ex.message : String(ex)}`);
+      }
+    } finally {
+      setLoadingKernelCaps(false);
+      setRefreshingKernelCaps(false);
+    }
+  }, [flash]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -215,6 +246,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       ]);
 
       applyRuntimeSettings(settings, overlay.preset);
+      void fetchKernelCapabilities(false);
 
       setOverlayPreset(overlay.preset);
       setTproxyPort(overlay.tproxy_port);
@@ -262,7 +294,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         sub_base_url: subBaseUrl.trim(),
       });
       applyRuntimeSettings(updated);
-      await onSettingsChanged();
+      await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
       flash("ok", "基础运行模式与面板访问地址已保存并即时生效");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -288,6 +320,48 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       setSshAuthTab("dropbear");
     } else if (nextAccess === "linux_singbox") {
       setSshAuthTab("openssh");
+    }
+  };
+
+  const handleRefreshKernelCapabilities = async () => {
+    await fetchKernelCapabilities(true);
+    await onSettingsChanged();
+  };
+
+  const handleChangeTargetVersion = async (nextVersion: TargetSingBoxVersion) => {
+    setSavingTargetVersion(true);
+    try {
+      const updated = await api.updateRuntimeSettings({
+        target_singbox_version: nextVersion,
+      });
+      applyRuntimeSettings(updated, overlayPreset);
+      await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
+      flash(
+        "ok",
+        nextVersion === "auto"
+          ? "已恢复为自动探测目标 sing-box 版本"
+          : `已将目标 sing-box 渲染版本锁定为 ${nextVersion}`
+      );
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingTargetVersion(false);
+    }
+  };
+
+  const handleToggleKernelFeature = async (featureId: string, enabled: boolean) => {
+    setSavingToggleId(featureId);
+    try {
+      const updated = await api.updateRuntimeSettings({
+        kernel_feature_toggles: { [featureId]: enabled },
+      });
+      applyRuntimeSettings(updated, overlayPreset);
+      await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
+      flash("ok", enabled ? `已开启 ${featureId}，下次预演/发布即时生效` : `已关闭 ${featureId}`);
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingToggleId(null);
     }
   };
 
@@ -337,6 +411,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
           res.dns_port ?? 1053
         }）`
       );
+      await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
     } catch (ex) {
       const msg = ex instanceof Error ? ex.message : String(ex);
       setNativeProbe({ ok: false, error: msg });
@@ -383,6 +458,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       setGatewayTestRes(res);
       if (res.ok) {
         flash("ok", `网关连接成功：${res.version}（${res.latency_ms} ms）`);
+        await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
       } else {
         flash("error", res.error || "网关连接测试失败");
       }
@@ -420,7 +496,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       setClearGatewaySecret(false);
       setGatewayCtlToken("");
       setClearGatewayCtlToken(false);
-      await onSettingsChanged();
+      await Promise.all([fetchKernelCapabilities(true), onSettingsChanged()]);
       flash(
         "ok",
         gatewayDriver === "native_agent"
@@ -534,6 +610,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         flash("ok", `SSH 连通正常（${res.latency_ms} ms）`);
         const refreshed = await api.getSshSettings();
         setSshInfo(refreshed);
+        await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
       } else {
         flash("error", res.error || "SSH 连接测试失败");
       }
@@ -890,6 +967,20 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
             </button>
           </div>
         </div>
+
+        {/* Unified Dual-Driver & Client-Only Kernel Capability Matrix Card */}
+        <GatewayKernelCapabilitiesCard
+          snapshot={kernelCaps}
+          loading={loadingKernelCaps}
+          refreshing={refreshingKernelCaps}
+          savingOverride={savingTargetVersion}
+          savingToggleId={savingToggleId}
+          targetVersion={targetSingboxVersion}
+          featureToggles={kernelFeatureToggles}
+          onRefresh={handleRefreshKernelCapabilities}
+          onChangeTargetVersion={handleChangeTargetVersion}
+          onToggleFeature={handleToggleKernelFeature}
+        />
 
         {/* 3-in-1 Gateway Access Mode Cards (1:1 parity with Setup Wizard Step 2) */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

@@ -61,6 +61,14 @@ def redact_secrets(value: Exception | str, *secrets: str) -> str:
 
 _DNS_CANDIDATE_PORTS = frozenset({53, 1053, 5353, 7874})
 
+_REMOTE_SINGBOX_VERSION_CMD = (
+    "SINGBOX_BIN=$(command -v sing-box 2>/dev/null || true); "
+    "if [ -z \"$SINGBOX_BIN\" ]; then "
+    "for p in /usr/bin/sing-box /usr/local/bin/sing-box /opt/bin/sing-box; do "
+    "if [ -x \"$p\" ]; then SINGBOX_BIN=\"$p\"; break; fi; done; fi; "
+    "if [ -n \"$SINGBOX_BIN\" ]; then \"$SINGBOX_BIN\" version 2>&1; else printf 'POLICYGATE_SINGBOX_MISSING\\n'; fi"
+)
+
 _REMOTE_OVERLAY_PROBE_CMD = (
     "_pg_find_cfg() { "
     "(ps w 2>/dev/null || ps aux 2>/dev/null) | while IFS= read -r ln; do "
@@ -837,6 +845,94 @@ class LegacySSHDriver(GatewayDriver):
 
         return overlay_detect_error("未能从网关读取到有效的 sing-box 配置")
 
+    def probe_singbox_version(
+        self,
+        *,
+        target_override: str | None = None,
+        timeout: int = 8,
+    ) -> dict[str, Any]:
+        """Strictly read-only SSH probe for full `sing-box version` output (preserving `Tags:` line)."""
+        from .kernel_capabilities import parse_singbox_version_output
+
+        target = (self.router_ssh if target_override is None else target_override).strip()
+        if not target:
+            return {
+                "ok": False,
+                "version": None,
+                "raw": "",
+                "tags": [],
+                "tags_known": False,
+                "error": "未配置网关 SSH 地址",
+            }
+        known_secrets = tuple(
+            s for s in (self.get_clash_secret(), extract_clash_secret_from_store(self.store)) if s
+        )
+        ssh_cmd = self.build_ssh_cmd(
+            _REMOTE_SINGBOX_VERSION_CMD,
+            connect_timeout=min(5, max(1, timeout)),
+            target_override=target,
+        )
+        try:
+            proc = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "version": None,
+                "raw": "",
+                "tags": [],
+                "tags_known": False,
+                "error": f"SSH 探测 sing-box 版本超时（{timeout} 秒）",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "version": None,
+                "raw": "",
+                "tags": [],
+                "tags_known": False,
+                "error": f"SSH 探测 sing-box 版本异常：{redact_secrets(exc, *known_secrets)}",
+            }
+
+        stdout = (proc.stdout or "").strip()
+        if "POLICYGATE_SINGBOX_MISSING" in stdout:
+            return {
+                "ok": False,
+                "version": None,
+                "raw": stdout,
+                "tags": [],
+                "tags_known": False,
+                "error": "远端网关未找到 sing-box 可执行文件",
+            }
+        if proc.returncode != 0 and not stdout:
+            err_raw = (proc.stderr or f"SSH exit code {proc.returncode}").strip()
+            return {
+                "ok": False,
+                "version": None,
+                "raw": "",
+                "tags": [],
+                "tags_known": False,
+                "error": f"SSH 探测失败：{redact_secrets(err_raw, *known_secrets)}",
+            }
+
+        parsed = parse_singbox_version_output(stdout)
+        if not parsed.get("version"):
+            return {
+                "ok": False,
+                "version": None,
+                "raw": stdout,
+                "tags": parsed.get("tags") or [],
+                "tags_known": bool(parsed.get("tags_known", False)),
+                "error": "未能从 sing-box version 输出中解析版本号",
+            }
+        return {
+            "ok": True,
+            "version": parsed["version"],
+            "raw": parsed["raw"],
+            "tags": parsed["tags"],
+            "tags_known": parsed["tags_known"],
+            "error": None,
+        }
+
 
 class NativeAgentDriver(GatewayDriver):
     """GatewayDriver talking to the containerized `gateway-ctl` daemon via UDS or HTTP + Bearer token.
@@ -1379,4 +1475,7 @@ def refresh_gateway_driver(app_state: Any) -> GatewayDriver:
     rt = getattr(app_state, "runtime_settings", None)
     driver = create_gateway_driver(cfg, store=store, runtime_settings=rt)
     app_state.gateway_driver = driver
+    kc = getattr(app_state, "kernel_capabilities", None)
+    if kc is not None and hasattr(kc, "invalidate"):
+        kc.invalidate()
     return driver
