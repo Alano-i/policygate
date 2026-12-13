@@ -554,7 +554,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
               type="button"
               className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
               style={{
-                background: sourceFilter === "ALL" ? "var(--accent)" : "var(--surface-2)",
+                background: sourceFilter === "ALL" ? "var(--primary-fill)" : "var(--surface-2)",
                 color: sourceFilter === "ALL" ? "#ffffff" : "var(--text-secondary)",
                 fontWeight: sourceFilter === "ALL" ? 600 : 400,
               }}
@@ -571,7 +571,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
                   style={{
                     background: active
-                      ? "var(--accent)"
+                      ? "var(--primary-fill)"
                       : p.isContainer
                       ? "var(--accent-soft)"
                       : "var(--surface-2)",

@@ -54,23 +54,23 @@ export const DEPLOYMENT_MODE_OPTIONS: {
   {
     id: "pbr_router",
     title: "主路由 PBR + sing-box 网关",
-    badge: "推荐架构",
+    badge: "策略路由",
     summary: "主路由策略路由（Exclude NAT）配合内置原生或外部 OpenWrt / Linux sing-box 透明代理网关，完整保留终端真实源 IP。",
     highlights: ["支持实时总览、流量归因与容器探针", "默认开启对称回程（PBR Return）体检"],
   },
   {
     id: "side_router",
     title: "传统旁路由 + sing-box 网关",
-    badge: "经典兼容",
+    badge: "旁路由",
     summary: "局域网 DHCP 网关直接指向内置原生或外部 OpenWrt / Linux sing-box 透明代理网关，无需主路由 PBR 与回程配置。",
-    highlights: ["支持实时总览、远程校验与一键生效", "默认跳过对称回程探测（可随时手动开启）"],
+    highlights: ["支持实时总览、远程校验与发布", "默认跳过对称回程探测（可随时手动开启）"],
   },
   {
     id: "client_only",
     title: "仅多端订阅与外部订阅整合",
-    badge: "轻量模式",
+    badge: "仅订阅",
     summary: "不对接透明代理网关，专注融合外部订阅与自建节点，统一编译下发 sing-box、Mihomo 与 Surge 订阅。",
-    highlights: ["零网关依赖，开箱即用", "后续随时可在「系统设置」切换为网关模式"],
+    highlights: ["无需网关", "后续随时可在「系统设置」切换为网关模式"],
   },
 ];
 
@@ -163,8 +163,8 @@ export async function copyToClipboard(text: string): Promise<void> {
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand("copy");
-    document.body.removeChild(ta);
+    try { if (!document.execCommand("copy")) throw Error("复制失败"); }
+    finally { ta.remove(); }
   }
 }
 

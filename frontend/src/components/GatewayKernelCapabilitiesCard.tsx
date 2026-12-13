@@ -1,3 +1,4 @@
+import { capabilityState } from "../utils/requestState";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -84,9 +85,12 @@ export function GatewayKernelCapabilitiesCard({
   const [expanded, setExpanded] = useState(false);
   const [showTags, setShowTags] = useState(false);
 
+  if (!snapshot) return <div role="status" className="pp-notice">
+    {loading || refreshing ? "正在读取内核能力…" : <>内核能力未知。<button type="button" className="pp-btn" onClick={onRefresh}>重试</button></>}
+  </div>;
   const isClientOnly = snapshot?.deployment_mode === "client_only";
-  const effectiveVersion = snapshot?.effective_version || "1.12.0";
-  const effectiveProfile = snapshot?.effective_profile || "v1.12";
+  const effectiveVersion = snapshot?.effective_version || "未知";
+  const effectiveProfile = snapshot?.effective_profile || "";
   const sourceMeta = formatKernelSourceBadge(
     snapshot?.source || "safe_baseline_112",
     Boolean(snapshot?.stale)
@@ -214,7 +218,7 @@ export function GatewayKernelCapabilitiesCard({
             {savingOverride && (
               <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent)" }} />
             )}
-            <select
+            <select aria-label="目标内核版本"
               className="pp-input text-xs !py-1"
               value={targetVersion}
               disabled={savingOverride}
@@ -256,7 +260,7 @@ export function GatewayKernelCapabilitiesCard({
                 {savingOverride && (
                   <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent)" }} />
                 )}
-                <select
+                <select aria-label="目标内核版本"
                   className="pp-input text-xs !py-1"
                   value={targetVersion}
                   disabled={savingOverride}
@@ -303,7 +307,9 @@ export function GatewayKernelCapabilitiesCard({
               <div className="space-y-1.5">
                 {tierBItems.map((item) => {
                   const checked = Boolean(featureToggles[item.id] ?? item.user_enabled);
-                  const disabled = !item.supported || savingToggleId !== null;
+                  const configured = checked;
+                  const state = capabilityState(item.supported, configured);
+                  const disabled = state === "locked" || state === "unknown" || refreshing || loading || savingToggleId !== null;
                   return (
                     <div
                       key={item.id}
@@ -311,7 +317,7 @@ export function GatewayKernelCapabilitiesCard({
                       style={{
                         background: "var(--surface-2)",
                         border: "1px solid var(--border)",
-                        opacity: item.supported ? 1 : 0.72,
+                        opacity: item.supported || configured ? 1 : 0.72,
                       }}
                     >
                       <div className="min-w-0 space-y-0.5">
@@ -348,6 +354,7 @@ export function GatewayKernelCapabilitiesCard({
                         </div>
                         <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                           {item.supported ? item.description : item.reason}
+                          {state === "configured" && <p className="pp-notice">已配置，本次不生效</p>}
                         </div>
                       </div>
                       <label className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer select-none">
@@ -368,7 +375,7 @@ export function GatewayKernelCapabilitiesCard({
                           className="text-[11px]"
                           style={{ color: item.supported ? "var(--text-primary)" : "var(--text-muted)" }}
                         >
-                          {checked && item.supported ? "已开启" : "关闭"}
+                          {checked ? "已开启" : "关闭"}
                         </span>
                       </label>
                     </div>

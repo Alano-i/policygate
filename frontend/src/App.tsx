@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { GuardProvider, Skeleton, useNavigation, ViewBoundary } from "./components/Guards";
+import React, { useRef, Suspense, lazy, useCallback, useEffect, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -12,19 +13,20 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { api, type AuthStatus } from "./api/client";
-import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
 import { Topbar } from "./components/Topbar";
-import { Connections } from "./pages/Connections";
-import { DnsManager } from "./pages/DnsManager";
-import { NodesManager } from "./pages/NodesManager";
 import { Overview } from "./pages/Overview";
-import { PublishHistory } from "./pages/PublishHistory";
-import { RulesWorkbench } from "./pages/RulesWorkbench";
-import { ScenesRegions } from "./pages/ScenesRegions";
-import { SystemSettings } from "./pages/SystemSettings";
-import { TrafficDashboard } from "./pages/TrafficDashboard";
 import type { NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
+
+const SetupWizard = lazy(() => import("./components/SetupWizard").then(module => ({ default: module.SetupWizard })));
+const Connections = lazy(() => import("./pages/Connections").then(module => ({ default: module.Connections })));
+const DnsManager = lazy(() => import("./pages/DnsManager").then(module => ({ default: module.DnsManager })));
+const NodesManager = lazy(() => import("./pages/NodesManager").then(module => ({ default: module.NodesManager })));
+const PublishHistory = lazy(() => import("./pages/PublishHistory").then(module => ({ default: module.PublishHistory })));
+const RulesWorkbench = lazy(() => import("./pages/RulesWorkbench").then(module => ({ default: module.RulesWorkbench })));
+const ScenesRegions = lazy(() => import("./pages/ScenesRegions").then(module => ({ default: module.ScenesRegions })));
+const SystemSettings = lazy(() => import("./pages/SystemSettings").then(module => ({ default: module.SystemSettings })));
+const TrafficDashboard = lazy(() => import("./pages/TrafficDashboard").then(module => ({ default: module.TrafficDashboard })));
 
 type TabId =
   | "overview"
@@ -55,7 +57,10 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    const lock = () => setAuth({ auth_required: true, authenticated: false });
+    const lock = () => {
+      setError("会话已过期，请重新登录");
+      setAuth({ auth_required: true, authenticated: false });
+    };
     window.addEventListener("policygate:unauthorized", lock);
     api.authStatus().then((status) => {
       if (active) setAuth(status);
@@ -102,23 +107,35 @@ export function App() {
     </main>
   );
 
-  return <Panel onLogout={auth.auth_required ? async () => {
+  return <Panel logoutBusy={busy} logoutError={error} onLogout={auth.auth_required ? async () => {
     try {
+      setBusy(true);
+      setError("");
       await api.logout();
       setAuth({ auth_required: true, authenticated: false });
     } catch {
-      window.alert("退出登录失败，请检查网络后重试");
+      setError("退出登录失败，请检查网络后重试");
+    } finally {
+      setBusy(false);
     }
   } : undefined} />;
 }
 
-function Panel({ onLogout }: { onLogout?: () => void }) {
-  const [tab, setTab] = useState<TabId>("overview");
-  const [dark, setDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem("pp-theme");
-    if (saved === "dark" || saved === "light") return saved === "dark";
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
-  });
+function Panel({ onLogout: logout, logoutBusy, logoutError }: {
+  onLogout?: () => void; logoutBusy: boolean; logoutError: string;
+}) {
+  const [tab, changeTab] = useState<TabId>("overview");
+  const { guards, allow } = useNavigation();
+  const onLogout = logout && (() => { if (!logoutBusy && allow()) logout(); });
+  const setTab = (next: TabId) => {
+    if (next !== tab && allow()) changeTab(next);
+  };
+  const [dark, setDark] = useState(document.documentElement.dataset.theme === "dark");
+  const [stale, setStale] = useState(false);
+  const [revision, bumpRevision] = React.useReducer(n => n + 1, 0);
+  const loaded = useRef(false);
+  const lastDraft = useRef<string | undefined>(undefined);
+  const sequence = useRef(0);
 
   const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
   const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
@@ -132,10 +149,11 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
-    localStorage.setItem("pp-theme", dark ? "dark" : "light");
+    try { localStorage.setItem("pp-theme", dark ? "dark" : "light"); } catch { /* session only */ }
   }, [dark]);
 
   const refreshAll = useCallback(async () => {
+    const id = ++sequence.current;
     try {
       const [p, n, s, setup] = await Promise.all([
         api.getPolicy(),
@@ -143,44 +161,64 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         api.getStatus(),
         api.getSetupStatus(),
       ]);
+      if (id !== sequence.current) return;
+      loaded.current = true;
+      setStale(false);
+      if (lastDraft.current !== p.raw_yaml) bumpRevision();
+      lastDraft.current = p.raw_yaml;
       setPolicyData(p);
       setNodesData(n);
       setStatus(s);
       setSetupStatus(setup);
       setLoadErr("");
     } catch (ex) {
+      if (id !== sequence.current) return;
+      if (loaded.current) {
+        setStale(true);
+        throw new Error("状态刷新失败");
+      }
       setLoadErr(ex instanceof Error ? ex.message : String(ex));
     } finally {
-      setLoading(false);
+      if (id === sequence.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refreshAll();
+    return () => { sequence.current++; };
   }, [refreshAll]);
 
   const refreshNodesOnly = useCallback(async () => {
+    const id = ++sequence.current;
     const [n, s] = await Promise.all([api.listNodes(), api.getStatus()]);
+    if (id !== sequence.current) return;
+    bumpRevision();
     setNodesData(n);
     setStatus(s);
   }, []);
 
   const handlePolicyUpdated = (next: PolicyResponse) => {
+    sequence.current++;
+    bumpRevision();
+    lastDraft.current = next.raw_yaml;
     setPolicyData(next);
     setStatus((prev) => (prev ? { ...prev, dirty: next.dirty, has_live: next.has_live } : prev));
   };
 
   const handleNodesUpdated = (next: NodesResponse) => {
+    const id = ++sequence.current;
+    bumpRevision();
     setNodesData(next);
     void api
       .getStatus()
-      .then(setStatus)
+      .then(s => { if (id === sequence.current) setStatus(s); })
       .catch(() => {});
   };
 
   const jumpToRuleWithDomain = (domain: string) => {
+    if (!allow()) return;
     setPrefillDomain(domain);
-    setTab("rules");
+    changeTab("rules");
   };
 
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
@@ -190,21 +228,29 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
 
   return (
+    <GuardProvider value={guards}>
     <ToastProvider>
+    {logoutError && <p role="alert" className="pp-error">{logoutError} <button className="pp-btn" disabled={logoutBusy} onClick={onLogout}>重试退出</button></p>}
+    {stale && <p role="alert" className="pp-notice">状态刷新失败，当前显示上次数据。 <button className="pp-btn" onClick={() => { if (allow()) void refreshAll().catch(() => {}); }}>重试</button></p>}
     {showWizard ? (
-      <SetupWizard
+      <ViewBoundary allowReload={allow}><Suspense fallback={<Skeleton />}><SetupWizard
         onLogout={onLogout}
         reopenMode={showWizardManual && !setupStatus?.needs_setup}
         onCompleted={async () => {
-          setShowWizardManual(false);
           await refreshAll();
+          setShowWizardManual(false);
         }}
-        onCancel={() => setShowWizardManual(false)}
-      />
+        onCancel={() => { setShowWizardManual(false); void refreshAll().catch(() => {}); }}
+        logoutBusy={logoutBusy}
+      /></Suspense></ViewBoundary>
     ) : (
     <div className="min-h-screen flex flex-col" style={{ background: "var(--bg)", color: "var(--text-primary)" }}>
       <Topbar
         onLogout={onLogout}
+        logoutBusy={logoutBusy}
+        ready={Boolean(status)}
+        outOfSync={status?.gateway_out_of_sync}
+        syncError={status?.gateway_sync?.error}
         dirty={dirty}
         hasLive={hasLive}
         liveShortSha={status?.live?.short_sha}
@@ -227,6 +273,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
             return (
               <button
                 key={item.id}
+                aria-current={active ? "page" : undefined}
                 onClick={() => setTab(item.id)}
                 className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
                 style={{
@@ -245,7 +292,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     {conflictCount}
                   </span>
                 )}
-                {item.id === "publish" && (dirty || !hasLive) && (
+                {item.id === "publish" && (dirty || !hasLive || status?.gateway_out_of_sync) && (
                   <span className="w-2 h-2 rounded-full" style={{ background: "var(--warning)" }} />
                 )}
               </button>
@@ -255,6 +302,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           <div className="mt-auto pt-3 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
             <button
               type="button"
+              aria-current={tab === "settings" ? "page" : undefined}
               onClick={() => setTab("settings")}
               className="flex items-center gap-2.5 w-full px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
               style={{
@@ -277,9 +325,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         >
           <div className="max-w-6xl mx-auto">
             {loading ? (
-              <div className="pp-card p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-                正在加载代理控制与策略数据...
-              </div>
+              <Skeleton />
             ) : loadErr ? (
               <div
                 className="pp-card p-6 space-y-3"
@@ -292,7 +338,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 </button>
               </div>
             ) : (
-              <>
+              <ViewBoundary key={tab} allowReload={allow}><Suspense fallback={<Skeleton />}>
                 {tab === "overview" && (
                   <Overview
                     features={status?.features}
@@ -302,8 +348,9 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onGoSettings={() => setTab("settings")}
                     onGoPublish={() => setTab("publish")}
                     onGoVpsConfig={(openModal) => {
-                      if (openModal) setAutoOpenVpsModal(true);
-                      setTab("nodes");
+                      if (!allow()) return;
+                      setAutoOpenVpsModal(Boolean(openModal));
+                      changeTab("nodes");
                     }}
                   />
                 )}
@@ -349,15 +396,15 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                   />
                 )}
                 {tab === "publish" && status && (
-                  <PublishHistory status={status} onRefreshAll={refreshAll} />
+                  <PublishHistory draftYaml={policyData?.raw_yaml ?? ""} revision={revision} status={status} onRefreshAll={refreshAll} />
                 )}
                 {tab === "settings" && (
                   <SystemSettings
                     onSettingsChanged={refreshAll}
-                    onOpenWizard={() => setShowWizardManual(true)}
+                    onOpenWizard={() => { if (allow()) setShowWizardManual(true); }}
                   />
                 )}
-              </>
+              </Suspense></ViewBoundary>
             )}
           </div>
         </main>
@@ -396,13 +443,14 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           return (
             <button
               key={item.id}
+              aria-current={active ? "page" : undefined}
               onClick={() => setTab(item.id)}
               className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative"
               style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
             >
               {item.icon}
               <span className="truncate max-w-full">{item.shortLabel}</span>
-              {item.id === "publish" && (dirty || !hasLive) && (
+              {item.id === "publish" && (dirty || !hasLive || status?.gateway_out_of_sync) && (
                 <span
                   className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
                   style={{ background: "var(--warning)" }}
@@ -415,6 +463,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
     </div>
     )}
     </ToastProvider>
+    </GuardProvider>
   );
 }
 

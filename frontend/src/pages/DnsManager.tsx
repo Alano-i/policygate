@@ -1,3 +1,4 @@
+import { useRequestGate, useUnsaved } from "../components/Guards";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -146,25 +147,36 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
     };
   }, []);
 
+  const statusGate = useRequestGate();
+  const logsGate = useRequestGate();
+  const [configError, setConfigError] = useState("");
+  const configGate = useRequestGate();
+  const rewriteGate = useRequestGate();
+  const inspectGate = useRequestGate();
+  useUnsaved(!configModalOpen && !status?.configured && Boolean(cfgUrl !== (dnsConfig?.url || "") ||
+    cfgUsername !== (dnsConfig?.username || "") || cfgPassword || cfgClearPassword || cfgTimeout !== (dnsConfig?.timeout_seconds ?? 5)), savingConfig);
+
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
+    const request = statusGate.begin("getDnsStatus");
     try {
-      const res = await api.getDnsStatus();
-      if (mountedRef.current) setStatus(res);
-      return res;
+      const res = await api.getDnsStatus(request.signal);
+      if (request.current()) setStatus(res);
+      return request.current() ? res : null;
     } catch (ex) {
-      if (mountedRef.current) {
+      if (request.current()) {
         flash("error", ex instanceof Error ? ex.message : String(ex));
       }
       return null;
     } finally {
-      if (mountedRef.current) setLoadingStatus(false);
+      if (request.current()) setLoadingStatus(false);
     }
   }, []);
 
   const fetchQuerylog = useCallback(
     async (opts?: { search?: string; response_status?: string; client?: string; mode?: "fast" | "deep" }) => {
       setLoadingLogs(true);
+      const request = logsGate.begin(JSON.stringify([opts, searchInput, responseStatus, clientFilter, queryMode]));
       try {
         const res = await api.getDnsQuerylog({
           search: opts?.search ?? searchInput,
@@ -172,17 +184,17 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
           client: opts?.client ?? clientFilter,
           mode: opts?.mode ?? queryMode,
           limit: 120,
-        });
-        if (mountedRef.current) {
+        }, request.signal);
+        if (request.current()) {
           setLogs(res.items || []);
           setScannedCount(res.scanned_count ?? (res.items || []).length);
         }
       } catch (ex) {
-        if (mountedRef.current) {
+        if (request.current()) {
           flash("error", `查询日志加载失败: ${ex instanceof Error ? ex.message : String(ex)}`);
         }
       } finally {
-        if (mountedRef.current) setLoadingLogs(false);
+        if (request.current()) setLoadingLogs(false);
       }
     },
     [searchInput, responseStatus, clientFilter, queryMode]
@@ -190,38 +202,42 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
   const fetchRewrites = useCallback(async () => {
     setLoadingRewrites(true);
+    const request = rewriteGate.begin("listDnsRewrites");
     try {
-      const res = await api.listDnsRewrites();
-      if (mountedRef.current) {
+      const res = await api.listDnsRewrites(request.signal);
+      if (request.current()) {
         setRewrites(res.items || []);
       }
     } catch (ex) {
-      if (mountedRef.current) {
+      if (request.current()) {
         flash("error", `域名重写列表加载失败: ${ex instanceof Error ? ex.message : String(ex)}`);
       }
     } finally {
-      if (mountedRef.current) setLoadingRewrites(false);
+      if (request.current()) setLoadingRewrites(false);
     }
   }, []);
 
   const fetchConfig = useCallback(async () => {
+    const request = configGate.begin("getDnsConfig");
     try {
-      const cfg = await api.getDnsConfig();
-      if (mountedRef.current) {
+      const cfg = await api.getDnsConfig(request.signal);
+      if (request.current()) {
         setDnsConfig(cfg);
+        setConfigError("");
       }
-      return cfg;
-    } catch {
+      return request.current() ? cfg : null;
+    } catch (err) {
+      if (request.current()) setConfigError(err instanceof Error ? err.message : "读取 DNS 配置失败");
       return null;
     }
-  }, []);
+  }, [configGate]);
 
   const populateConfigForm = (cfg: DnsConfigResponse | null) => {
     setCfgUrl(cfg?.url || "");
     setCfgUsername(cfg?.username || "");
     setCfgPassword("");
     setCfgClearPassword(false);
-    setCfgTimeout(cfg?.timeout_seconds || 5);
+    setCfgTimeout(cfg?.timeout_seconds ?? 5);
     setTestResult(null);
     setConfirmDisconnect(false);
   };
@@ -239,14 +255,16 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
   }, []);
 
   const handleRefreshAll = async () => {
-    const [st] = await Promise.all([fetchStatus(), fetchConfig()]);
+    const [st, cfg] = await Promise.all([fetchStatus(), fetchConfig()]);
+    if (cfg && !dnsConfig) populateConfigForm(cfg);
     if (st?.configured && st.reachable) {
       await Promise.all([fetchQuerylog(), fetchRewrites()]);
     }
   };
 
   const openConfigModal = async () => {
-    const latest = (await fetchConfig()) || dnsConfig;
+    const latest = await fetchConfig();
+    if (!latest) { flash("error", "无法读取 DNS 配置，请重试"); return; }
     populateConfigForm(latest);
     setConfigModalOpen(true);
   };
@@ -271,7 +289,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
         url: trimmedUrl,
         username: cfgUsername.trim(),
         password: cfgPassword || undefined,
-        timeout_seconds: Number(cfgTimeout) || 5,
+        timeout_seconds: cfgTimeout,
         use_saved_password: Boolean(!cfgPassword && dnsConfig?.password_set && !cfgClearPassword),
       });
       if (mountedRef.current) setTestResult(res);
@@ -298,6 +316,8 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
       flash("error", "AdGuard Home 地址不能为空");
       return;
     }
+    if (!dnsConfig || configError || !(cfgTimeout >= 1 && cfgTimeout <= 60)) { flash("error", "请检查配置及超时秒数"); return; }
+    configGate.cancel();
     setSavingConfig(true);
     try {
       const saved = await api.saveDnsConfig({
@@ -305,7 +325,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
         username: cfgUsername.trim(),
         password: cfgPassword || undefined,
         clear_password: cfgClearPassword,
-        timeout_seconds: Number(cfgTimeout) || 5,
+        timeout_seconds: cfgTimeout,
       });
       if (mountedRef.current) {
         setDnsConfig(saved);
@@ -388,13 +408,14 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
     setSimError("");
     setSimLoading(true);
     setSimModalOpen(true);
+    const request = inspectGate.begin(domain);
     try {
-      const res = await api.testDomain(domain);
-      if (mountedRef.current) setSimResult(res);
+      const res = await api.testDomain(domain, request.signal);
+      if (request.current()) setSimResult(res);
     } catch (ex) {
-      if (mountedRef.current) setSimError(ex instanceof Error ? ex.message : String(ex));
+      if (request.current()) setSimError(ex instanceof Error ? ex.message : String(ex));
     } finally {
-      if (mountedRef.current) setSimLoading(false);
+      if (request.current()) setSimLoading(false);
     }
   };
 
@@ -558,7 +579,10 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
       />
 
       {/* Inline Setup Card when AdGuard Home is not configured */}
-      {!loadingStatus && status && !status.configured && (
+      {configError && <div className="pp-error" role="alert">DNS 配置读取失败。{configError}
+        <button className="pp-btn" onClick={handleRefreshAll}>重试</button>
+      </div>}
+      {!loadingStatus && status && !status.configured && dnsConfig && !configError && (
         <div className="pp-card p-5 sm:p-6 space-y-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-base font-semibold">
@@ -573,18 +597,18 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
           <form onSubmit={handleSaveConfig} className="space-y-3.5 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block mb-1 font-medium">AdGuard Home 地址</label>
-                <input
+                <label htmlFor="dns-manager-cfgUrl" className="block mb-1 font-medium">AdGuard Home 地址</label>
+                <input id="dns-manager-cfgUrl"
                   className="pp-input w-full mono"
-                  placeholder="http://192.168.1.3 或 http://192.168.1.3:3000"
+                  placeholder="http://192.0.2.3:3000"
                   value={cfgUrl}
                   onChange={(e) => setCfgUrl(e.target.value)}
                   required
                 />
               </div>
               <div>
-                <label className="block mb-1 font-medium">用户名（可选）</label>
-                <input
+                <label htmlFor="dns-manager-cfgUsername" className="block mb-1 font-medium">用户名（可选）</label>
+                <input id="dns-manager-cfgUsername"
                   className="pp-input w-full"
                   placeholder="例如：admin"
                   value={cfgUsername}
@@ -592,8 +616,8 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                 />
               </div>
               <div>
-                <label className="block mb-1 font-medium">密码（可选）</label>
-                <input
+                <label htmlFor="dns-manager-cfgPassword" className="block mb-1 font-medium">密码（可选）</label>
+                <input id="dns-manager-cfgPassword"
                   type="password"
                   className="pp-input w-full mono"
                   placeholder="如实例未开启认证可留空"
@@ -602,12 +626,12 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                 />
               </div>
               <div>
-                <label className="block mb-1 font-medium">请求超时（秒）</label>
-                <input
+                <label htmlFor="dns-manager-cfgTimeout" className="block mb-1 font-medium">请求超时（秒）</label>
+                <input id="dns-manager-cfgTimeout"
                   type="number"
                   min={1}
                   max={60}
-                  step={1}
+                  step="any"
                   className="pp-input w-full mono"
                   value={cfgTimeout}
                   onChange={(e) => setCfgTimeout(Number(e.target.value))}
@@ -653,7 +677,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
               <button
                 type="submit"
                 className="pp-btn pp-btn-primary"
-                disabled={savingConfig || !cfgUrl.trim()}
+                disabled={savingConfig || !!configError || !cfgUrl.trim() || !cfgTimeout}
               >
                 <CheckCircle2 size={13} />
                 {savingConfig ? "保存中..." : "保存并启用"}
@@ -665,7 +689,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             className="text-[11px] pt-2.5 leading-relaxed"
             style={{ borderTop: "1px solid var(--grid)", color: "var(--text-muted)" }}
           >
-            🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+            凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
           </div>
         </div>
       )}
@@ -801,7 +825,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                     style={{ color: "var(--text-muted)" }}
                   />
-                  <input
+                  <input aria-label="搜索 DNS 日志"
                     type="text"
                     className="pp-input w-full !pl-8 !pr-7 text-xs"
                     placeholder="搜索域名或关键词..."
@@ -856,7 +880,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                   <option value="deep">深度检索（历史全量）</option>
                 </select>
 
-                <input
+                <input aria-label="按客户端筛选"
                   type="text"
                   className="pp-input text-xs w-44"
                   placeholder="按客户端 IP / 设备名..."
@@ -886,7 +910,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                         }}
                         className="px-2 py-0.5 rounded-full cursor-pointer transition"
                         style={{
-                          background: active ? "var(--accent)" : "var(--surface-2)",
+                          background: active ? "var(--primary-fill)" : "var(--surface-2)",
                           color: active ? "#fff" : "var(--text-secondary)",
                           border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
                         }}
@@ -1174,7 +1198,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                     style={{ color: "var(--text-muted)" }}
                   />
-                  <input
+                  <input aria-label="搜索重写规则"
                     type="text"
                     className="pp-input w-full !pl-8 text-xs"
                     placeholder="筛选域名或解析目标..."
@@ -1277,7 +1301,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
       {/* Modal: Clear Cache Confirmation */}
       <Modal
-        open={confirmClearCache}
+        busy={clearingCache} open={confirmClearCache}
         title="确认清空 DNS 缓存"
         onClose={() => setConfirmClearCache(false)}
         maxWidth="max-w-md"
@@ -1287,7 +1311,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             清空 AdGuard Home 缓存后，后续 DNS 查询将重新向上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？
           </p>
           <div className="flex justify-end gap-2">
-            <button type="button" className="pp-btn" onClick={() => setConfirmClearCache(false)}>
+            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setConfirmClearCache(false)}>
               取消
             </button>
             <button
@@ -1304,7 +1328,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
       {/* Modal: Toggle Protection Confirmation */}
       <Modal
-        open={confirmProtectionNext !== null}
+        busy={updatingProtection} open={confirmProtectionNext !== null}
         title={confirmProtectionNext ? "确认开启过滤保护" : "确认关闭过滤保护"}
         onClose={() => setConfirmProtectionNext(null)}
         maxWidth="max-w-md"
@@ -1316,7 +1340,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
               : "关闭 AdGuard Home 过滤保护后，DNS 查询仍正常解析，但广告拦截与过滤规则将暂停生效。确定继续吗？"}
           </p>
           <div className="flex justify-end gap-2">
-            <button type="button" className="pp-btn" onClick={() => setConfirmProtectionNext(null)}>
+            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setConfirmProtectionNext(null)}>
               取消
             </button>
             <button
@@ -1333,15 +1357,15 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
       {/* Modal: Add / Edit Rewrite */}
       <Modal
-        open={rewriteModalOpen}
+        busy={savingRewrite} open={rewriteModalOpen}
         title={editingTarget ? "编辑内网域名重写" : "新增内网域名重写"}
         onClose={() => setRewriteModalOpen(false)}
         maxWidth="max-w-md"
       >
         <form onSubmit={handleSaveRewrite} className="space-y-3 text-xs">
           <div className="space-y-1">
-            <label className="block font-medium">域名（支持通配符，如 *.lan.example）</label>
-            <input
+            <label htmlFor="dns-manager-formDomain" className="block font-medium">域名（支持通配符，如 *.lan.example）</label>
+            <input id="dns-manager-formDomain"
               type="text"
               className="pp-input w-full mono"
               placeholder="service.home.arpa"
@@ -1351,11 +1375,11 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             />
           </div>
           <div className="space-y-1">
-            <label className="block font-medium">目标地址（IPv4 / IPv6 / CNAME 域名）</label>
-            <input
+            <label htmlFor="dns-manager-formAnswer" className="block font-medium">目标地址（IPv4 / IPv6 / CNAME 域名）</label>
+            <input id="dns-manager-formAnswer"
               type="text"
               className="pp-input w-full mono"
-              placeholder="192.168.1.50"
+              placeholder="192.0.2.50"
               value={formAnswer}
               onChange={(e) => setFormAnswer(e.target.value)}
               required
@@ -1370,7 +1394,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             <span>保存后立即启用此重写规则</span>
           </label>
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" className="pp-btn" onClick={() => setRewriteModalOpen(false)}>
+            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setRewriteModalOpen(false)}>
               取消
             </button>
             <button type="submit" className="pp-btn pp-btn-primary" disabled={savingRewrite}>
@@ -1382,7 +1406,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
       {/* Modal: Delete Rewrite Confirmation */}
       <Modal
-        open={deleteTarget !== null}
+        busy={savingRewrite} open={deleteTarget !== null}
         title="确认删除域名重写"
         onClose={() => setDeleteTarget(null)}
         maxWidth="max-w-md"
@@ -1400,7 +1424,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             </div>
           )}
           <div className="flex justify-end gap-2">
-            <button type="button" className="pp-btn" onClick={() => setDeleteTarget(null)}>
+            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setDeleteTarget(null)}>
               取消
             </button>
             <button
@@ -1417,7 +1441,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
       {/* Modal: Domain Policy Match Simulation ("查命中") */}
       <Modal
-        open={simModalOpen}
+        dirty={false} open={simModalOpen}
         title={`策略命中模拟：${simDomain}`}
         onClose={() => setSimModalOpen(false)}
         maxWidth="max-w-lg"
@@ -1493,7 +1517,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
       {/* AdGuard Home Connection Settings Modal */}
       <Modal
-        open={configModalOpen}
+        busy={savingConfig || deletingConfig} open={configModalOpen}
         title="AdGuard Home 连接设置"
         onClose={() => {
           setConfigModalOpen(false);
@@ -1515,10 +1539,10 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
           <div className="space-y-3">
             <div>
-              <label className="block mb-1 font-medium">AdGuard Home 地址</label>
-              <input
+              <label htmlFor="dns-manager-cfgUrl-2" className="block mb-1 font-medium">AdGuard Home 地址</label>
+              <input id="dns-manager-cfgUrl-2"
                 className="pp-input w-full mono"
-                placeholder="http://192.168.1.3 或 http://192.168.1.3:3000"
+                placeholder="http://192.0.2.3:3000"
                 value={cfgUrl}
                 onChange={(e) => setCfgUrl(e.target.value)}
                 required
@@ -1527,8 +1551,8 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block mb-1 font-medium">用户名（可选）</label>
-                <input
+                <label htmlFor="dns-manager-cfgUsername-2" className="block mb-1 font-medium">用户名（可选）</label>
+                <input id="dns-manager-cfgUsername-2"
                   className="pp-input w-full"
                   placeholder="例如：admin"
                   value={cfgUsername}
@@ -1536,12 +1560,12 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                 />
               </div>
               <div>
-                <label className="block mb-1 font-medium">请求超时（秒）</label>
-                <input
+                <label htmlFor="dns-manager-cfgTimeout-2" className="block mb-1 font-medium">请求超时（秒）</label>
+                <input id="dns-manager-cfgTimeout-2"
                   type="number"
                   min={1}
                   max={60}
-                  step={1}
+                  step="any"
                   className="pp-input w-full mono"
                   value={cfgTimeout}
                   onChange={(e) => setCfgTimeout(Number(e.target.value))}
@@ -1550,8 +1574,8 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             </div>
 
             <div>
-              <label className="block mb-1 font-medium">密码</label>
-              <input
+              <label htmlFor="dns-manager-cfgPassword-2" className="block mb-1 font-medium">密码</label>
+              <input id="dns-manager-cfgPassword-2"
                 type="password"
                 className="pp-input w-full mono"
                 placeholder={
@@ -1608,7 +1632,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             className="text-[11px] leading-relaxed"
             style={{ color: "var(--text-muted)" }}
           >
-            🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+            凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
           </div>
 
           {confirmDisconnect ? (
@@ -1661,13 +1685,13 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                 </button>
               </div>
               <div className="flex items-center gap-2">
-                <button type="button" className="pp-btn" onClick={() => setConfigModalOpen(false)}>
+                <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setConfigModalOpen(false)}>
                   取消
                 </button>
                 <button
                   type="submit"
                   className="pp-btn pp-btn-primary"
-                  disabled={savingConfig || !cfgUrl.trim()}
+                  disabled={savingConfig || !!configError || !cfgUrl.trim() || !cfgTimeout}
                 >
                   {savingConfig ? "保存中..." : "保存修改"}
                 </button>

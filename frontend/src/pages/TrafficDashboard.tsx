@@ -1,3 +1,4 @@
+import { useRequestGate } from "../components/Guards";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
@@ -317,53 +318,65 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   const [aliasHasManual, setAliasHasManual] = useState(false);
   const [savingAlias, setSavingAlias] = useState(false);
 
-  const fetchSummary = useCallback(async () => {
-    const s = await api.getTrafficSummary({
-      range,
-      scope,
-      tier: tier || undefined,
-      tag: tag || undefined,
-      outbound: outbound || undefined,
-      client_key: clientKey || undefined,
-      scene: scene || undefined,
-    });
-    setSummary(s);
-  }, [range, scope, tier, tag, outbound, clientKey, scene]);
-
-  const fetchAux = useCallback(async () => {
-    const leakRange: "24h" | "7d" = range === "24h" ? "24h" : "7d";
-    const [lk, fc, ag, dev] = await Promise.all([
-      api.getTrafficLeaks(leakRange).catch(() => null),
-      api.getQuotaForecast().catch(() => null),
-      api.getConnAgents().catch(() => null),
-      api.listTrafficDevices().catch(() => null),
-    ]);
-    if (lk) setLeaks(lk);
-    if (fc) setForecast(fc.monitors || []);
-    if (ag) setAgents(ag.agents || []);
-    if (dev) setDevicesInfo(dev);
-  }, [range]);
-
-  const refreshAll = useCallback(
-    async (silent = false) => {
-      if (!silent) setRefreshing(true);
-      try {
-        await Promise.all([fetchSummary(), fetchAux()]);
-      } catch (ex) {
-        if (!silent) {
-          flash("error", `加载流量统计失败: ${ex instanceof Error ? ex.message : String(ex)}`);
-        }
-      } finally {
+  const summaryGate = useRequestGate();
+  const auxGate = useRequestGate();
+  const [summaryError, setSummaryError] = useState("");
+  const [leakError, setLeakError] = useState("");
+  const leakRange = range === "24h" ? "24h" : "7d";
+  const fetchSummary = useCallback(async (silent = false) => {
+    const params = { range, scope, tier, tag, outbound, client_key: clientKey, scene };
+    const request = summaryGate.begin(JSON.stringify(params));
+    setRefreshing(!silent);
+    try {
+      const result = await api.getTrafficSummary(params, request.signal);
+      if (!request.current()) return;
+      setSummary(result);
+      setSummaryError("");
+    } catch (ex) {
+      if (request.current()) setSummaryError(ex instanceof Error ? ex.message : "统计读取失败");
+    } finally {
+      if (request.current()) {
         setLoading(false);
         setRefreshing(false);
       }
-    },
-    [fetchSummary, fetchAux]
-  );
+    }
+  }, [range, scope, tier, tag, outbound, clientKey, scene, summaryGate]);
+
+  const fetchAux = useCallback(async () => {
+    const request = auxGate.begin(leakRange);
+    const { signal, current } = request;
+    await Promise.allSettled([
+      api.getTrafficLeaks(leakRange, signal).then(result => {
+        if (!current()) return;
+        setLeaks(result);
+        setLeakError("");
+      }).catch(() => {
+        if (current()) setLeakError("兜底流量读取失败");
+      }),
+      api.getQuotaForecast(signal).then(res => { if (current()) setForecast(res.monitors || []); }),
+      api.getConnAgents(signal).then(res => { if (current()) setAgents(res.agents || []); }),
+      api.listTrafficDevices(signal).then(res => { if (current()) setDevicesInfo(res); }),
+    ]);
+  }, [auxGate, leakRange]);
+
+  const refreshAll = useCallback(async (silent = false) => {
+    await Promise.all([fetchSummary(silent), fetchAux()]);
+  }, [fetchSummary, fetchAux]);
 
   useEffect(() => {
-    void refreshAll(false);
-  }, [refreshAll]);
+    setLoading(true);
+    setSummary(null);
+    setSummaryError("");
+    void fetchSummary();
+    return summaryGate.cancel;
+  }, [fetchSummary, summaryGate]);
+
+  useEffect(() => {
+    setLeaks(null);
+    setLeakError("");
+    void fetchAux();
+    return auxGate.cancel;
+  }, [fetchAux, auxGate]);
 
   // Light auto-refresh every 30s to align with SQLite flush cadence
   useEffect(() => {
@@ -390,6 +403,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
     try {
       const nextDev = await api.setDeviceAlias(aliasModalIp, aliasValue.trim(), aliasNote.trim());
       setDevicesInfo(nextDev);
+      if (clientKey === summary?.clients.find(c => c.source_ip === aliasModalIp)?.client_key) setClientLabel(nextDev.devices.find(d => d.ip === aliasModalIp)?.display_name || aliasModalIp);
       setAliasModalIp(null);
       flash("ok", `已保存 ${aliasModalIp} 的自定义设备名「${aliasValue.trim()}」`);
       await fetchSummary();
@@ -406,6 +420,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
     try {
       const nextDev = await api.deleteDeviceAlias(aliasModalIp);
       setDevicesInfo(nextDev);
+      if (clientKey === summary?.clients.find(c => c.source_ip === aliasModalIp)?.client_key) setClientLabel(nextDev.devices.find(d => d.ip === aliasModalIp)?.display_name || aliasModalIp);
       setAliasModalIp(null);
       flash("ok", `已清除 ${aliasModalIp} 的手动别名`);
       await fetchSummary();
@@ -531,7 +546,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     background: active
                       ? opt.value === "metered"
                         ? "var(--warning)"
-                        : "var(--accent)"
+                        : "var(--primary-fill)"
                       : "var(--surface-2)",
                     color: active
                       ? opt.value === "metered"
@@ -593,7 +608,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     onClick={() => setTag(active ? "" : t)}
                     className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
                     style={{
-                      background: active ? "var(--accent)" : "var(--chip)",
+                      background: active ? "var(--primary-fill)" : "var(--chip)",
                       color: active ? "#ffffff" : "var(--text-secondary)",
                     }}
                   >
@@ -702,6 +717,8 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         )}
       </div>
 
+      {summaryError && <div role="alert" className="pp-error">{summaryError} {summary && "· 上次数据"}
+        <button className="pp-btn ml-2" onClick={() => void fetchSummary()}>重试</button></div>}
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* KPI 1: Total Traffic */}
@@ -710,7 +727,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             <span>总流量（{RANGE_OPTIONS.find((r) => r.value === range)?.label}）</span>
             <span className="mono">{kpis?.conn_count ?? 0} 连接</span>
           </div>
-          <div className="text-xl font-bold mono">{loading ? "..." : formatBytes(kpis?.total_bytes)}</div>
+          <div className="text-xl font-bold mono">{loading || !summary ? "—" : formatBytes(kpis?.total_bytes)}</div>
           <div className="flex items-center justify-between text-[11px] mono" style={{ color: "var(--text-muted)" }}>
             <span>↓ {formatBytes(kpis?.download_bytes)} · ↑ {formatBytes(kpis?.upload_bytes)}</span>
             <span style={{ color: "var(--accent)" }}>代理 {kpis?.proxy_ratio_pct ?? 0}%</span>
@@ -739,7 +756,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             </span>
           </div>
           <div className="text-xl font-bold mono" style={{ color: "var(--warning-ink)" }}>
-            {loading ? "..." : formatBytes(kpis?.metered_bytes)}
+            {loading || !summary ? "—" : formatBytes(kpis?.metered_bytes)}
           </div>
           <div className="text-[11px] flex items-center justify-between" style={{ color: "var(--text-muted)" }}>
             <span>占当前视图 {kpis?.metered_ratio_pct ?? 0}%</span>
@@ -952,7 +969,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                           className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
                           style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
                         >
-                          🐠 兜底
+                          兜底
                         </span>
                       )}
                     </div>
@@ -1141,11 +1158,11 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
 
       {/* Bottom Diagnostics: Leak Audit & VPS Quota Exhaustion Forecast */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* 🐠 兜底流量分析 */}
+        {/* 兜底流量分析（{leakRange === "7d" ? "近 7 天" : "近 24 小时"}） */}
         <div className="pp-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
-              <ShieldAlert size={15} style={{ color: "var(--warning-ink)" }} /> 🐠 兜底流量分析
+              <ShieldAlert size={15} style={{ color: "var(--warning-ink)" }} /> 兜底流量分析（{leakRange === "7d" ? "近 7 天" : "近 24 小时"}）
             </h3>
             {leaks && (
               <span
@@ -1216,19 +1233,22 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                 )}
               </div>
             ))}
-            {(!leaks || leaks.items.length === 0) && (
+            {leakError && <div role="alert" className="pp-error">{leakError} {leaks && "· 上次数据"}
+              <button className="pp-btn ml-2" onClick={() => void fetchAux()}>重试</button></div>}
+            {!leaks && !leakError && <p role="status">正在读取兜底统计…</p>}
+            {!leakError && leaks && leaks.items.length === 0 && (
               <div className="py-8 text-center text-xs" style={{ color: "var(--good-ink)" }}>
-                ✅ 当前周期内没有显著的兜底流量
+                当前周期内没有显著的兜底流量
               </div>
             )}
           </div>
         </div>
 
-        {/* 📉 VPS 配额预测 */}
+        {/* VPS 配额预测 */}
         <div className="pp-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
-              <Gauge size={15} style={{ color: "var(--accent)" }} /> 📉 VPS 配额预测
+              <Gauge size={15} style={{ color: "var(--accent)" }} /> VPS 配额预测
             </h3>
             <button
               type="button"
@@ -1435,26 +1455,25 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
 
       {/* Manual IP Alias Modal */}
       <Modal
-        open={aliasModalIp !== null}
+        busy={savingAlias} open={aliasModalIp !== null}
         title={`设置设备别名 (${aliasModalIp || ""})`}
         onClose={() => setAliasModalIp(null)}
         maxWidth="max-w-md"
       >
         <form onSubmit={handleSaveAlias} className="space-y-3 text-xs">
           <div>
-            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / WireGuard）</label>
-            <input
+            <label htmlFor="traffic-dashboard-aliasValue" className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / WireGuard）</label>
+            <input id="traffic-dashboard-aliasValue"
               className="pp-input w-full"
               placeholder="例如：客厅 Apple TV / 主控 Mac mini"
               value={aliasValue}
               onChange={(e) => setAliasValue(e.target.value)}
               required
-              autoFocus
             />
           </div>
           <div>
-            <label className="block mb-1 font-medium">备注（可选）</label>
-            <input
+            <label htmlFor="traffic-dashboard-aliasNote" className="block mb-1 font-medium">备注（可选）</label>
+            <input id="traffic-dashboard-aliasNote"
               className="pp-input w-full"
               placeholder="房间位置或用途"
               value={aliasNote}
@@ -1475,7 +1494,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <span />
             )}
             <div className="flex items-center gap-2">
-              <button type="button" className="pp-btn" onClick={() => setAliasModalIp(null)}>
+              <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setAliasModalIp(null)}>
                 取消
               </button>
               <button type="submit" className="pp-btn pp-btn-primary" disabled={savingAlias || !aliasValue.trim()}>

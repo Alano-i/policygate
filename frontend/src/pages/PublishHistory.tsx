@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
-import { api, streamPublishSSE } from "../api/client";
+import { previewKey } from "../utils/requestState";
+import { useUnsaved } from "../components/Guards";
+import { api, HttpError, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
@@ -17,6 +19,8 @@ import type {
 } from "../types";
 
 interface PublishHistoryProps {
+  draftYaml: string;
+  revision: number;
   status: SystemStatus;
   onRefreshAll: () => Promise<void>;
 }
@@ -68,11 +72,14 @@ function summarizeDiffMessage(diff: StructuredDiff | null): string {
   return parts.length > 0 ? parts.join("；") : "更新路由策略";
 }
 
-export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
+export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: PublishHistoryProps) {
   const [steps, setSteps] = useState<PipelineStep[]>(INITIAL_STEPS);
   const [logs, setLogs] = useState<PipelineLog[]>([]);
   const [running, setRunning] = useState(false);
-  const [previewPassed, setPreviewPassed] = useState(false);
+  const [validated, setValidated] = useState("");
+  const [notice, setNotice] = useState("");
+  const [diffError, setDiffError] = useState("");
+  const [historyError, setHistoryError] = useState("");
   const [diff, setDiff] = useState<StructuredDiff | null>(null);
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
   const [lastTargetKernel, setLastTargetKernel] = useState<PipelineTargetKernel | null>(null);
@@ -95,21 +102,39 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   const loadDiffAndHistory = async () => {
     const generation = ++requestGeneration.current;
     const historyRequest = ++historyGeneration.current;
-    try {
-      const [d, h] = await Promise.all([api.getPublishDiff(), api.listHistory()]);
-      if (historyRequest === historyGeneration.current) setCommits(h.commits);
-      if (generation !== requestGeneration.current) return;
-      setDiff(d.diff);
-    } catch {
-      // ignore
-    }
+    await Promise.all([
+      api.getPublishDiff().then(d => {
+        if (generation !== requestGeneration.current) return;
+        setDiff(d.diff);
+        setDiffError(d.compile_ok === false ? d.compile_errors.join("，") || "草稿编译失败" : "");
+      }).catch(() => {
+        if (generation === requestGeneration.current) setDiffError("差异读取失败");
+      }),
+      api.listHistory().then(h => {
+        if (historyRequest !== historyGeneration.current) return;
+        setCommits(h.commits);
+        setHistoryError("");
+      }).catch(() => {
+        if (historyRequest === historyGeneration.current) setHistoryError("历史读取失败");
+      }),
+    ]);
   };
 
   useEffect(() => {
-    setPreviewPassed(false);
+    setValidated("");
+    setDiff(null);
+    setLastTargetKernel(null);
+    setDegradations([]);
     void loadDiffAndHistory();
     return () => { ++requestGeneration.current; ++historyGeneration.current; };
-  }, [status.dirty, status.live?.commit_sha, status.gateway_out_of_sync, status.settings_generation]);
+  }, [revision, status.dirty, status.live?.commit_sha, status.gateway_out_of_sync, status.settings_generation]);
+
+  useUnsaved(Boolean(commitMessage.trim()), running);
+  const refresh = async () => {
+    try { await onRefreshAll(); }
+    catch { setNotice("状态刷新失败，请重新核对线上版本与草稿"); }
+    await loadDiffAndHistory();
+  };
 
   const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
   const gatewayControlAvailable =
@@ -122,18 +147,21 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
     ? formatKernelSourceBadge(displayKernel.source, displayKernel.stale)
     : null;
   const hasChanges = diff ? diff.has_changes : status.dirty || !status.live;
+  const key = previewKey(revision, status.live?.commit_sha, status.settings_generation, checkRemote, effectiveCheckRouter);
+  const previewPassed = validated === key;
   const canPublish = previewPassed && hasChanges && !running;
 
-  const needsSync = gatewayControlAvailable && (diff?.gateway_out_of_sync ?? status.gateway_out_of_sync);
+  const needsSync = diff?.gateway_out_of_sync || status.gateway_out_of_sync;
   const reapplyLive = async () => {
     if (!status.live) return;
     ++requestGeneration.current;
+    setValidated("");
+    setNotice("");
     setRunning(true);
     try {
       const sync = await api.reapplyLive(status.live.commit_sha);
       flash(sync.ok ? "ok" : "error", sync.ok ? "网关已同步线上版本" : sync.error || "同步失败");
-      await onRefreshAll();
-      await loadDiffAndHistory();
+      await refresh();
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -143,8 +171,9 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
 
   const runPreview = async () => {
     ++requestGeneration.current;
+    setValidated("");
+    setNotice("");
     setRunning(true);
-    setPreviewPassed(false);
     setLogs([]);
     setDegradations([]);
     setSteps(INITIAL_STEPS);
@@ -161,11 +190,12 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
             if (r.diff) setDiff(r.diff);
             if (r.target_kernel) setLastTargetKernel(r.target_kernel);
             setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
-            setPreviewPassed(r.passed);
+            setDiffError("");
+            setValidated(r.passed && r.diff ? key : "");
           },
         }
       );
-      if (res?.passed && res.diff?.gateway_out_of_sync && !res.diff.has_changes) {
+      if (res?.passed && (res.diff?.gateway_out_of_sync || status.gateway_out_of_sync) && !res.diff?.has_changes) {
         flash("warn", "网关尚未同步，可重新下发线上版本。");
       } else if (res?.passed && res?.diff && !res.diff.has_changes) {
         flash("ok", "预演校验全部通过，策略与全部产物均与当前线上版本一致，无需发布。");
@@ -182,19 +212,31 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   const runPublish = async () => {
+    if (!canPublish) return;
     ++requestGeneration.current;
+    setValidated("");
+    setNotice("");
     setRunning(true);
     setLogs([]);
     setDegradations([]);
     setSteps(INITIAL_STEPS);
     try {
+      // Detect changes from another tab even when the local draft was already dirty.
+      const [draft, remote] = await Promise.all([api.getPolicy(), api.getStatus()]);
+      const remoteChecks = remote.capabilities.gateway_control_available ?? remote.capabilities.router_ssh_configured;
+      if (draft.raw_yaml !== draftYaml || key !== previewKey(revision, remote.live?.commit_sha,
+        remote.settings_generation, checkRemote, remoteChecks && checkRouter)) {
+        await refresh();
+        setNotice("草稿、线上版本或运行设置已变化，请重新预演");
+        return;
+      }
       const res = await streamPublishSSE(
         "/api/publish/apply",
         {
           message: commitMessage.trim(),
           check_remote: checkRemote,
           check_router: effectiveCheckRouter,
-          reload_momo: reloadMomo,
+          reload_momo: gatewayControlAvailable && reloadMomo,
         },
         {
           onStep: (st) =>
@@ -209,17 +251,18 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
         }
       );
       if (res?.applied) {
-        setPreviewPassed(false);
+        setValidated("");
         setCommitMessage("");
-        flash(
-          "ok",
-          `已发布版本 ${res.short_sha}，线上订阅已切换至最新版本${res.momo_reloaded ? "，代理网关已重载" : ""}。`
-        );
-        await onRefreshAll();
-        await loadDiffAndHistory();
+        const pending = res.diff?.gateway_out_of_sync || (reloadMomo && gatewayControlAvailable && !res.gateway_reloaded && !res.momo_reloaded);
+        const warning = res.warnings?.join("，");
+        const msg = `已发布 ${res.short_sha}${pending ? "，网关未同步" : res.gateway_reloaded || res.momo_reloaded ? "，网关已同步" : ""}`;
+        if (pending || warning) setNotice([msg, warning].filter(Boolean).join(" · "));
+        flash(pending || warning ? "warn" : "ok", msg);
+        await refresh();
       } else if (res?.no_changes) {
-        setPreviewPassed(false);
-        flash("ok", "策略与全部产物均与当前线上版本一致，已跳过发布与代理网关重载。");
+        setValidated("");
+        if (res.diff?.gateway_out_of_sync || needsSync) flash("warn", "草稿无变化，网关尚未同步");
+        else flash("ok", "草稿无变化，已跳过发布");
       } else {
         flash("error", `发布中止：${res?.errors?.[0] || "校验未通过"}`);
       }
@@ -232,14 +275,16 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
 
   const handleResetDraft = async () => {
     if (!window.confirm("放弃当前所有未发布草稿改动，恢复为当前线上版本？")) return;
+    setRunning(true);
+    setValidated("");
     try {
       await api.resetDraft();
-      setPreviewPassed(false);
-      await onRefreshAll();
-      await loadDiffAndHistory();
+      await refresh();
       flash("ok", "草稿已重置为当前线上版本");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRunning(false);
     }
   };
 
@@ -256,13 +301,13 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
     const promptText = autoPublish
       ? `确定将版本 ${sha.slice(0, 7)} 立即校验并回滚发布到线上吗？`
       : `将版本 ${sha.slice(0, 7)} 恢复到草稿区（不会立即改动线上）？`;
-    if (!window.confirm(promptText)) return;
+    if (!window.confirm("此操作将覆盖当前草稿。" + promptText)) return;
+    setValidated("");
+    setNotice("");
     setRunning(true);
     try {
       const res = await api.rollbackHistory(sha, autoPublish, reloadMomo);
-      await onRefreshAll();
-      await loadDiffAndHistory();
-      setPreviewPassed(false);
+      await refresh();
       flash(
         "ok",
         res.published
@@ -270,7 +315,11 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           : res.message || `已将 ${sha.slice(0, 7)} 恢复到草稿区`
       );
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (ex instanceof HttpError && ex.status === 422) {
+        await refresh();
+        setNotice("已恢复草稿，校验未通过，线上版本未变");
+        flash("warn", "已恢复草稿，校验未通过，线上版本未变");
+      } else flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setRunning(false);
     }
@@ -288,6 +337,15 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
       <div>
         <h2 className="text-xl font-semibold m-0">预演与发布</h2>
       </div>
+
+      <div className="flex flex-wrap gap-2 text-xs">
+        <span className="pp-chip">{diffError ? "差异待确认" : hasChanges ? "草稿有变更" : "无变更"}</span>
+        <span className="pp-chip">线上 {status.live?.short_sha || "尚未发布"}</span>
+        {needsSync && <span className="pp-notice">网关未同步 · {status.gateway_sync?.error || (gatewayControlAvailable ? "可重新下发线上版本" : "请检查网关控制口配置")}</span>}
+      </div>
+      {notice && <p className="pp-notice" role="status">{notice}</p>}
+      {(diffError || historyError) && <div className="pp-error" role="alert">{[diffError, historyError].filter(Boolean).join(" · ")}
+        <button className="pp-btn ml-2" disabled={running} onClick={loadDiffAndHistory}>重试</button></div>}
 
       {/* 5-step Visual Pipeline */}
       <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
@@ -365,17 +423,17 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
         )}
 
         <div className="space-y-1.5">
-          <label className="block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+          <label htmlFor="publish-history-commitMessage" className="block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
             发布备注（可选，记入 Git 历史）
           </label>
-          <input
+          <input id="publish-history-commitMessage"
             className="pp-input w-full text-xs"
             placeholder={
               autoSummary
                 ? `留空将自动记录：${autoSummary}`
                 : "留空将自动按本次改动生成提交说明"
             }
-            value={commitMessage}
+            disabled={running} value={commitMessage}
             onChange={(e) => setCommitMessage(e.target.value)}
           />
         </div>
@@ -384,17 +442,18 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           <label className="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
             <input
               type="checkbox"
-              checked={reloadMomo}
+              disabled={running || !gatewayControlAvailable}
+              checked={gatewayControlAvailable && reloadMomo}
               onChange={(e) => setReloadMomo(e.target.checked)}
             />
             <span>发布后立即重载代理网关（断网约 1 秒）</span>
           </label>
 
           <div className="flex flex-wrap items-center gap-2">
-            {needsSync && status.live && (
-              <button className="pp-btn" disabled={running} onClick={reapplyLive}
+            {needsSync && gatewayControlAvailable && status.live && (
+              <button className={hasChanges ? "pp-btn" : "pp-btn pp-btn-primary"} disabled={running} onClick={reapplyLive}
                 title={status.gateway_sync?.error || "只校验并下发已发布制品，保留草稿"}>
-                <RotateCcw size={14} /> 网关未同步 · 重新下发 {status.live.short_sha}
+                <RotateCcw size={14} /> 重新下发线上版本 {status.live.short_sha}（保留草稿）
               </button>
             )}
             {status.has_live && status.dirty && (
@@ -406,12 +465,12 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
               <Play size={14} /> {running ? "执行中..." : "1. 运行预演校验"}
             </button>
             <button
-              className="pp-btn pp-btn-primary"
+              className={needsSync && !hasChanges ? "pp-btn" : "pp-btn pp-btn-primary"}
               onClick={runPublish}
               disabled={!canPublish}
               title={
                 !hasChanges
-                  ? "与线上一致，无需发布"
+                  ? "草稿无变化，无需发布"
                   : !previewPassed
                   ? "需先通过预演校验"
                   : "原子发布到线上"
@@ -446,7 +505,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
             </button>
             {!showAdvanced && (
               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                默认全套校验
+                {checkRemote ? "联网校验" : "跳过联网校验"} · {effectiveCheckRouter ? "网关复验" : "跳过网关复验"}
               </span>
             )}
           </div>
@@ -459,8 +518,9 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={running}
                   checked={checkRemote}
-                  onChange={(e) => setCheckRemote(e.target.checked)}
+                  onChange={(e) => { setValidated(""); setCheckRemote(e.target.checked); }}
                 />
                 <span>联网检查远端规则集 URL (HTTP 200)</span>
               </label>
@@ -475,8 +535,8 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
                 <input
                   type="checkbox"
                   checked={effectiveCheckRouter}
-                  disabled={!gatewayControlAvailable}
-                  onChange={(e) => setCheckRouter(e.target.checked)}
+                  disabled={running || !gatewayControlAvailable}
+                  onChange={(e) => { setValidated(""); setCheckRouter(e.target.checked); }}
                 />
                 <span>
                   {isNativeAgent

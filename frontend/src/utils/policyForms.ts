@@ -1,4 +1,4 @@
-import type { PolicyDnsConfig, PolicyResponse } from "../types";
+import type { DomainTestResponse, PolicyDnsConfig, PolicyResponse, RouteRule } from "../types";
 
 export type OptimisticMode = "inherit" | "on" | "off";
 
@@ -44,8 +44,14 @@ export function saveDnsForm(dns: PolicyDnsConfig, form: ReturnType<typeof readDn
     if (form.fallback) evaluation.fallback_server = form.fallback;
     else delete evaluation.fallback_server;
     next.evaluate_cn_fallback = evaluation;
-  } else if (!form.evalEnabled && saved.evalEnabled) {
-    next.evaluate_cn_fallback = { ...dns.evaluate_cn_fallback, enabled: false };
+  } else if (!form.evalEnabled && dns.evaluate_cn_fallback) {
+    const evaluation = { ...dns.evaluate_cn_fallback, enabled: false };
+    if (form.server !== saved.server) evaluation.server = form.server;
+    if (form.fallback !== saved.fallback) {
+      if (form.fallback) evaluation.fallback_server = form.fallback;
+      else delete evaluation.fallback_server;
+    }
+    next.evaluate_cn_fallback = evaluation;
   }
   return next;
 }
@@ -64,5 +70,41 @@ export function clientTargets(targets: string[]) {
 export const draftWarning = "草稿已保存但存在编译错误，修正后方可发布";
 
 export function compileError(res: PolicyResponse) {
-  return res.compile?.ok === false ? res.compile.errors.join("；") || draftWarning : "";
+  return res.compile?.ok === false ? res.compile.errors?.join("；") || draftWarning : "";
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+const strings = (value: unknown) => Array.isArray(value) && value.every(v => typeof v === "string");
+const optionalList = (value: unknown) => value === undefined || strings(value);
+
+// The API deliberately returns persisted invalid YAML alongside compilation errors.
+export function visualPolicyReady(policy: unknown) {
+  if (!record(policy) || !record(policy.regions)) return false;
+  const { scenes, regions, routes, client_routes: clients } = policy;
+  return Array.isArray(regions.list) && regions.list.every(r => record(r) && typeof r.name === "string" &&
+    typeof r.filter === "string" && (r.prefer === undefined || typeof r.prefer === "string")) &&
+    Array.isArray(scenes) && scenes.every(s => record(s) && typeof s.name === "string" && strings(s.options) &&
+      (s.note === undefined || typeof s.note === "string")) &&
+    Array.isArray(routes) && routes.every(r => record(r) && typeof r.to === "string" &&
+      ["domain", "domain_suffix", "domain_keyword"].every(key => optionalList(r[key])) &&
+      (r.surge === undefined || (record(r.surge) && (typeof r.surge.list === "string" || optionalList(r.surge.list)))) &&
+      ["why", "tag", "geosite", "geoip", "geoip-lite"].every(key => r[key] === undefined || typeof r[key] === "string")) &&
+    (clients === undefined || (Array.isArray(clients) && clients.every(r => record(r) && typeof r.tag === "string" &&
+      typeof r.to === "string" && record(r.match) && optionalList(r.match.source_mac_address) &&
+      optionalList(r.match.source_hostname) && optionalList(r.match.source_ip_cidr))));
+}
+
+export function canMoveRule(filter: string, search: string, saving: boolean) {
+  return filter === "all" && !search.trim() && !saving;
+}
+
+/** Recheck the server match against the displayed row before using its index. */
+export function matchesTestedRoute(routes: RouteRule[], match: DomainTestResponse["matched_rule"]) {
+  if (!match) return true;
+  const row = routes[match.index];
+  if (!row || match.to !== row.to) return false;
+  if (match.kind === "geosite") return !!row.geosite && match.ident === "geosite:" + row.geosite;
+  return match.ident === (row.tag || row.geosite || row.geoip || row["geoip-lite"] || "routes[" + match.index + "]");
 }

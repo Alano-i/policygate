@@ -626,7 +626,7 @@ export function Overview({
                 onClick={() => void handleSelectMember(g, member)}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition"
                 style={{
-                  background: active ? "var(--accent)" : "var(--surface-1)",
+                  background: active ? "var(--primary-fill)" : "var(--surface-1)",
                   color: active ? "#ffffff" : "var(--text-primary)",
                   border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
                   fontWeight: active ? 600 : 400,
@@ -706,7 +706,7 @@ export function Overview({
             onClick={() => void handleRunDiagnostics()}
           >
             <Stethoscope size={13} className={diagRunning ? "animate-pulse" : ""} />
-            {diagRunning ? "体检中..." : "一键链路体检"}
+            {diagRunning ? "体检中..." : "链路体检"}
           </button>
           <button
             className="pp-btn text-xs"
@@ -722,6 +722,77 @@ export function Overview({
         <RuntimeLogsPanel />
       ) : (
         <>
+
+      {/* Client-Only Mode / Unconfigured Gateway Guidance OR Offline Banner */}
+      {!loading && isClientOnly ? (
+        <div
+          className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+          style={{ borderColor: "var(--accent)", background: "var(--accent-soft)" }}
+        >
+          <div className="space-y-1 min-w-0 flex-1">
+            <div className="font-semibold text-sm" style={{ color: "var(--accent)" }}>
+              仅订阅模式
+            </div>
+            <div style={{ color: "var(--text-secondary)" }}>
+              网关监控和策略组切换已停用。可继续管理节点、预演和发布订阅。
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            {onGoPublish && (
+              <button className="pp-btn text-xs" onClick={onGoPublish}>
+                预演与发布
+              </button>
+            )}
+            {onGoSettings && (
+              <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
+                配置网关
+              </button>
+            )}
+          </div>
+        </div>
+      ) : !loading && !gatewayConfigured ? (
+        <div
+          className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+          style={{ borderColor: "var(--warning)", background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold">尚未配置代理网关 Clash API 地址</div>
+            <div className="opacity-90">
+              填写网关地址后可查看实时连接和测速结果。
+            </div>
+          </div>
+          {onGoSettings && (
+            <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
+              前往系统设置
+            </button>
+          )}
+        </div>
+      ) : (
+        !loading && overview && !overview.online && (
+          <div
+            className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+            style={{ borderColor: "var(--critical)", background: "var(--critical-soft)", color: "var(--critical-ink)" }}
+          >
+            <div className="flex items-center gap-2">
+              <WifiOff size={16} />
+              <div>
+                <div className="font-semibold">无法连接到网关 Clash API ({overview.momo_api_url})</div>
+                {overview.error && <div className="mono break-all mt-0.5">{overview.error}</div>}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {onGoSettings && (
+                <button className="pp-btn text-xs" onClick={onGoSettings}>
+                  修改网关设置
+                </button>
+              )}
+              <button className="pp-btn text-xs" onClick={() => void fetchOverview(false)}>
+                重新连接
+              </button>
+            </div>
+          </div>
+        )
+      )}
 
       {/* Top 4 Status Tiles */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1087,77 +1158,6 @@ export function Overview({
         </span>
       </div>
 
-      {/* Client-Only Mode / Unconfigured Gateway Guidance OR Offline Banner */}
-      {!loading && isClientOnly ? (
-        <div
-          className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-          style={{ borderColor: "var(--accent)", background: "var(--accent-soft)" }}
-        >
-          <div className="space-y-1 min-w-0 flex-1">
-            <div className="font-semibold text-sm" style={{ color: "var(--accent)" }}>
-              当前运行在「仅多端订阅与外部订阅整合」模式
-            </div>
-            <div style={{ color: "var(--text-secondary)" }}>
-              透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式（热生效无需重启容器）。
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {onGoPublish && (
-              <button className="pp-btn text-xs" onClick={onGoPublish}>
-                前往预演与发布
-              </button>
-            )}
-            {onGoSettings && (
-              <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
-                前往系统设置启用网关
-              </button>
-            )}
-          </div>
-        </div>
-      ) : !loading && !gatewayConfigured ? (
-        <div
-          className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-          style={{ borderColor: "var(--warning)", background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-        >
-          <div className="space-y-0.5">
-            <div className="font-semibold">尚未配置代理网关 Clash API 地址</div>
-            <div className="opacity-90">
-              前往「系统设置」填写网关地址即可启用实时监控、延迟测速与流量归因，或切换为纯客户端订阅模式。
-            </div>
-          </div>
-          {onGoSettings && (
-            <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
-              前往系统设置
-            </button>
-          )}
-        </div>
-      ) : (
-        !loading && overview && !overview.online && (
-          <div
-            className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-            style={{ borderColor: "var(--critical)", background: "var(--critical-soft)", color: "var(--critical-ink)" }}
-          >
-            <div className="flex items-center gap-2">
-              <WifiOff size={16} />
-              <div>
-                <div className="font-semibold">无法连接到网关 Clash API ({overview.momo_api_url})</div>
-                {overview.error && <div className="mono opacity-85 mt-0.5">{overview.error}</div>}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              {onGoSettings && (
-                <button className="pp-btn text-xs" onClick={onGoSettings}>
-                  修改网关设置
-                </button>
-              )}
-              <button className="pp-btn text-xs" onClick={() => void fetchOverview(false)}>
-                重新连接
-              </button>
-            </div>
-          </div>
-        )
-      )}
-
       {/* Scene & Region Quick Switch Section */}
       <div className="pp-card p-3.5 sm:p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1165,7 +1165,7 @@ export function Overview({
             <h3 className="text-sm font-semibold m-0">策略组实时切换</h3>
             <p className="text-xs mt-0.5 m-0 inline-flex flex-wrap items-center gap-1" style={{ color: "var(--text-secondary)" }}>
               <Info size={12} style={{ color: "var(--accent)" }} />
-              临时生效 · 改永久默认 →
+              修改默认策略
               <button
                 type="button"
                 className="underline font-medium cursor-pointer"
@@ -1193,7 +1193,7 @@ export function Overview({
               onClick={() => void handleTestAllNodes()}
             >
               {testingAll ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
-              {testingAll ? "测速中..." : "一键测速"}
+              {testingAll ? "测速中..." : "批量测速"}
             </button>
           </div>
         </div>
@@ -1378,7 +1378,7 @@ export function Overview({
 
                     {u && m.last_error && (
                       <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
-                        ⚠️ 最近刷新失败（保留上次缓存）: {m.last_error}
+                        刷新失败，保留上次数据。 {m.last_error}
                       </div>
                     )}
                   </div>

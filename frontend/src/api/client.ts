@@ -90,22 +90,42 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail || err);
-    } catch {
-      msg = await res.text();
-    }
-    throw new Error(msg);
-  }
-  if (res.status === 204) {
-    return undefined as T;
-  }
   const text = await res.text();
-  if (!text) return undefined as T;
-  return JSON.parse(text) as T;
+  if (!res.ok) throw new HttpError(res.status, text);
+  return text ? JSON.parse(text) as T : undefined as T;
+}
+
+function errorDetail(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(errorDetail).filter(Boolean).join("，");
+  if (!value || typeof value !== "object") return "";
+  const obj = value as Record<string, unknown>;
+  return errorDetail(obj.detail ?? obj.message ?? obj.msg ?? obj.error ?? obj.errors);
+}
+
+export class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, body: string) {
+    let message = body;
+    try { message = errorDetail(JSON.parse(body)); } catch { /* plain text */ }
+    if (/^\s*</.test(message)) message = "";
+    message = message.replace(/\s+/g, " ").trim().slice(0, 240);
+    super(`HTTP ${status}${message ? " · " + message : ""}`);
+    this.status = status;
+  }
+}
+
+// All policy endpoints mutate the same document. A second stale whole-document
+// write must never wait in a queue and overwrite the first result.
+let savingPolicy = false;
+async function writeDraft(path: string, method: "POST" | "PUT", body?: unknown) {
+  if (savingPolicy) throw new Error("草稿正在保存，请稍后重试");
+  savingPolicy = true;
+  try {
+    return await req<PolicyResponse>(path, { method, body: JSON.stringify(body) });
+  } finally {
+    savingPolicy = false;
+  }
 }
 
 export const api = {
@@ -114,51 +134,39 @@ export const api = {
   logout: () => req("/api/auth/logout", { method: "POST" }),
   getStatus: () => req<SystemStatus>("/api/status"),
   getFeatures: () => req<FeatureFlags>("/api/features"),
-  getGatewayCapabilities: (refresh = false) =>
+  getGatewayCapabilities: (refresh = false, signal?: AbortSignal) =>
     req<GatewayCapabilitiesResponse>(
-      refresh ? "/api/gateway/capabilities?refresh=1" : "/api/gateway/capabilities"
-    ),
+      refresh ? "/api/gateway/capabilities?refresh=1" : "/api/gateway/capabilities", { signal }),
 
   // Policy
   getPolicy: () => req<PolicyResponse>("/api/policy"),
-  savePolicy: (policy: PolicyDocument) =>
-    req<PolicyResponse>("/api/policy", {
-      method: "PUT",
-      body: JSON.stringify({ policy }),
-    }),
-  saveRawYaml: (raw_yaml: string) =>
-    req<PolicyResponse>("/api/policy", {
-      method: "PUT",
-      body: JSON.stringify({ raw_yaml }),
-    }),
-  resetDraft: () => req<PolicyResponse>("/api/policy/reset-draft", { method: "POST" }),
-  testDomain: (query: string) =>
+  savePolicy: (policy: PolicyDocument) => writeDraft("/api/policy", "PUT", { policy }),
+  saveRawYaml: (raw_yaml: string) => writeDraft("/api/policy", "PUT", { raw_yaml }),
+  resetDraft: () => writeDraft("/api/policy/reset-draft", "POST"),
+  testDomain: (query: string, signal?: AbortSignal) =>
     req<DomainTestResponse>("/api/policy/test-domain", {
-      method: "POST",
+      signal, method: "POST",
       body: JSON.stringify({ query }),
     }),
-  quickAdd: (payload: Record<string, unknown>) =>
-    req<PolicyResponse>("/api/policy/quick-add", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  probeRuleset: (payload: { kind: string; category: string; surge_list?: string | string[] }) =>
+  quickAdd: (payload: Record<string, unknown>) => writeDraft("/api/policy/quick-add", "POST", payload),
+  probeRuleset: (payload: { kind: string; category: string; surge_list?: string | string[] }, signal?: AbortSignal) =>
     req<ProbeRulesetResponse>("/api/policy/probe-ruleset", {
+      signal,
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   // Ruleset Index
-  getRulesetsStatus: () => req<RulesetIndexStatus>("/api/rulesets/status"),
+  getRulesetsStatus: (signal?: AbortSignal) => req<RulesetIndexStatus>("/api/rulesets/status", { signal }),
   refreshRulesets: () => req<RulesetIndexStatus>("/api/rulesets/refresh", { method: "POST" }),
-  searchRulesets: (q: string, limit = 20) =>
-    req<RulesetSearchResponse>(`/api/rulesets/search?q=${encodeURIComponent(q)}&limit=${limit}`),
-  previewGeosite: (category: string, q = "", limit = 60) =>
+  searchRulesets: (q: string, limit = 20, signal?: AbortSignal) =>
+    req<RulesetSearchResponse>(`/api/rulesets/search?q=${encodeURIComponent(q)}&limit=${limit}`, { signal }),
+  previewGeosite: (category: string, q = "", limit = 60, signal?: AbortSignal) =>
     req<GeositePreviewResponse>(
-      `/api/rulesets/geosite/${encodeURIComponent(category)}?q=${encodeURIComponent(q)}&limit=${limit}`
-    ),
-  verifySurgeList: (surge_list: string, domain?: string) =>
+      `/api/rulesets/geosite/${encodeURIComponent(category)}?q=${encodeURIComponent(q)}&limit=${limit}`, { signal }),
+  verifySurgeList: (surge_list: string, domain?: string, signal?: AbortSignal) =>
     req<SurgeVerifyResponse>("/api/rulesets/verify-surge", {
+      signal,
       method: "POST",
       body: JSON.stringify({ surge_list, domain: domain || undefined }),
     }),
@@ -192,11 +200,11 @@ export const api = {
     }),
   deleteNode: (id: string) =>
     req<NodesResponse>(`/api/nodes/${id}`, { method: "DELETE" }),
-  getSubscriptionLinks: (reveal = false) =>
-    req<SubscriptionLinksResponse>(`/api/nodes/subscription-links?reveal=${reveal ? "true" : "false"}`),
+  getSubscriptionLinks: (reveal = false, signal?: AbortSignal) =>
+    req<SubscriptionLinksResponse>(`/api/nodes/subscription-links?reveal=${reveal ? "true" : "false"}`, { signal }),
 
   // External Subscriptions
-  listSubscriptions: () => req<ExternalSubscriptionsResponse>("/api/subscriptions"),
+  listSubscriptions: (signal?: AbortSignal) => req<ExternalSubscriptionsResponse>("/api/subscriptions", { signal }),
   createSubscription: (payload: Record<string, unknown>) =>
     req<ExternalSubscriptionsResponse>("/api/subscriptions", {
       method: "POST",
@@ -218,11 +226,11 @@ export const api = {
     ),
   syncAllSubscriptions: () =>
     req<ExternalSubscriptionsResponse>("/api/subscriptions/sync-all", { method: "POST" }),
-  previewSubscriptionNodes: (subId: string) =>
-    req<SubscriptionNodesPreviewResponse>(`/api/subscriptions/${encodeURIComponent(subId)}/nodes`),
+  previewSubscriptionNodes: (subId: string, signal?: AbortSignal) =>
+    req<SubscriptionNodesPreviewResponse>(`/api/subscriptions/${encodeURIComponent(subId)}/nodes`, { signal }),
 
   // IPTV
-  getIptvStatus: () => req<IPTVStatus>("/api/iptv/status"),
+  getIptvStatus: (signal?: AbortSignal) => req<IPTVStatus>("/api/iptv/status", { signal }),
   refreshIptv: () => req<IPTVStatus>("/api/iptv/refresh", { method: "POST" }),
 
   // Live Runtime & Clash Same-Origin Proxy
@@ -248,7 +256,7 @@ export const api = {
     req<void>("/api/clash/connections", { method: "DELETE" }),
 
   // VPS Traffic Quota Monitor (KiwiVM / SolusVM)
-  listVpsMonitors: () => req<VPSMonitorsResponse>("/api/vps/monitors"),
+  listVpsMonitors: (signal?: AbortSignal) => req<VPSMonitorsResponse>("/api/vps/monitors", { signal }),
   createVpsMonitor: (payload: Record<string, unknown>) =>
     req<VPSMonitorsResponse>("/api/vps/monitors", {
       method: "POST",
@@ -283,7 +291,7 @@ export const api = {
     outbound?: string;
     client_key?: string;
     scene?: string;
-  }) => {
+  }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     qs.set("range", params.range);
     qs.set("scope", params.scope);
@@ -292,12 +300,12 @@ export const api = {
     if (params.outbound) qs.set("outbound", params.outbound);
     if (params.client_key) qs.set("client_key", params.client_key);
     if (params.scene) qs.set("scene", params.scene);
-    return req<TrafficSummaryResponse>(`/api/traffic/summary?${qs.toString()}`);
+    return req<TrafficSummaryResponse>(`/api/traffic/summary?${qs.toString()}`, { signal });
   },
-  getTrafficLeaks: (range: "24h" | "7d" = "24h") =>
-    req<TrafficLeaksResponse>(`/api/traffic/leaks?range=${encodeURIComponent(range)}`),
-  getQuotaForecast: () => req<QuotaForecastResponse>("/api/traffic/quota-forecast"),
-  listTrafficDevices: () => req<TrafficDevicesResponse>("/api/traffic/devices"),
+  getTrafficLeaks: (range: "24h" | "7d" = "24h", signal?: AbortSignal) =>
+    req<TrafficLeaksResponse>(`/api/traffic/leaks?range=${encodeURIComponent(range)}`, { signal }),
+  getQuotaForecast: (signal?: AbortSignal) => req<QuotaForecastResponse>("/api/traffic/quota-forecast", { signal }),
+  listTrafficDevices: (signal?: AbortSignal) => req<TrafficDevicesResponse>("/api/traffic/devices", { signal }),
   setDeviceAlias: (ip: string, alias: string, note = "") =>
     req<TrafficDevicesResponse>(`/api/traffic/devices/${encodeURIComponent(ip)}`, {
       method: "PUT",
@@ -308,7 +316,7 @@ export const api = {
       method: "DELETE",
     }),
   syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
-  getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
+  getConnAgents: (signal?: AbortSignal) => req<ConnAgentsResponse>("/api/traffic/agents", { signal }),
   enrichConnections: (
     connections: {
       id: string;
@@ -349,7 +357,7 @@ export const api = {
     ),
 
   // AdGuard Home DNS Management
-  getDnsConfig: () => req<DnsConfigResponse>("/api/dns/config"),
+  getDnsConfig: (signal?: AbortSignal) => req<DnsConfigResponse>("/api/dns/config", { signal }),
   testDnsConfig: (payload: {
     url: string;
     username?: string;
@@ -373,7 +381,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteDnsConfig: () => req<DnsConfigDeleteResponse>("/api/dns/config", { method: "DELETE" }),
-  getDnsStatus: () => req<DnsStatusResponse>("/api/dns/status"),
+  getDnsStatus: (signal?: AbortSignal) => req<DnsStatusResponse>("/api/dns/status", { signal }),
   getDnsQuerylog: (params?: {
     search?: string;
     response_status?: string;
@@ -381,7 +389,7 @@ export const api = {
     older_than?: string;
     client?: string;
     mode?: "fast" | "deep";
-  }) => {
+  }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params?.search) qs.set("search", params.search);
     if (params?.response_status) qs.set("response_status", params.response_status);
@@ -390,9 +398,9 @@ export const api = {
     if (params?.client) qs.set("client", params.client);
     if (params?.mode) qs.set("mode", params.mode);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return req<DnsQuerylogResponse>(`/api/dns/querylog${suffix}`);
+    return req<DnsQuerylogResponse>(`/api/dns/querylog${suffix}`, { signal });
   },
-  listDnsRewrites: () => req<DnsRewritesResponse>("/api/dns/rewrites"),
+  listDnsRewrites: (signal?: AbortSignal) => req<DnsRewritesResponse>("/api/dns/rewrites", { signal }),
   addDnsRewrite: (payload: DnsRewriteItem) =>
     req<DnsActionResponse>("/api/dns/rewrites", {
       method: "POST",
