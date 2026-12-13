@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,22 +23,22 @@ type LogEntry struct {
 
 // LogBuffer is a thread-safe fixed-capacity ring buffer with secret redaction and SSE pub/sub.
 type LogBuffer struct {
-	mu       sync.RWMutex
-	cap      int
-	entries  []LogEntry
-	head     int
-	count    int
-	secrets  []string
-	nextSub  int
-	subs     map[int]chan LogEntry
-	redactRe []*regexp.Regexp
+	mu           sync.RWMutex
+	cap          int
+	entries      []LogEntry
+	head         int
+	count        int
+	secrets      []string
+	nextSub      int
+	subs         map[int]chan LogEntry
+	fixedSecrets int
 }
 
 var (
-	bearerPattern    = regexp.MustCompile(`(?i)(Bearer\s+)([^\s"',;]+)`)
-	jsonSecretRe     = regexp.MustCompile(`(?i)("(?:secret|password|token|authorization|private_key)"\s*:\s*")([^"]+)(")`)
-	kvSecretRe       = regexp.MustCompile(`(?i)(\b(?:secret|password|token)=)([^\s,&]+)`)
-	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	bearerPattern = regexp.MustCompile(`(?i)(Bearer\s+)([^\s"',;]+)`)
+	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:secret|password|token|authorization|private_key)"\s*:\s*")([^"]+)(")`)
+	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:secret|password|token)=)([^\s,&]+)`)
+	ansiEscapeRe  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
 func NewLogBuffer(capacity int, secrets ...string) *LogBuffer {
@@ -52,27 +53,19 @@ func NewLogBuffer(capacity int, secrets ...string) *LogBuffer {
 		}
 	}
 	return &LogBuffer{
-		cap:     capacity,
-		entries: make([]LogEntry, capacity),
-		secrets: cleanSecrets,
-		subs:    make(map[int]chan LogEntry),
+		cap:          capacity,
+		entries:      make([]LogEntry, capacity),
+		secrets:      cleanSecrets,
+		fixedSecrets: len(cleanSecrets),
+		subs:         make(map[int]chan LogEntry),
 	}
 }
 
-// AddSecret registers an additional sensitive string to redact from future log lines.
-func (b *LogBuffer) AddSecret(secret string) {
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
-		return
-	}
+// rotateSecrets retains control tokens and only the active and preceding child secrets.
+func (b *LogBuffer) rotateSecrets(active, previous string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, existing := range b.secrets {
-		if existing == secret {
-			return
-		}
-	}
-	b.secrets = append(b.secrets, secret)
+	b.secrets = append(b.secrets[:b.fixedSecrets:b.fixedSecrets], active, previous)
 }
 
 // Redact removes ANSI codes and masks configured secrets plus generic Bearer/token patterns.
@@ -81,6 +74,25 @@ func (b *LogBuffer) Redact(msg string) string {
 	secrets := append([]string(nil), b.secrets...)
 	b.mu.RUnlock()
 	return redactText(msg, secrets)
+}
+
+// Build one matcher per validation request. Prefer longer credentials when
+// two share a prefix, including credentials shared with the active child.
+func (b *LogBuffer) scopedRedactor(scoped []string) func(string) string {
+	b.mu.RLock()
+	scoped = append(scoped, b.secrets...)
+	b.mu.RUnlock()
+	sort.Slice(scoped, func(i, j int) bool { return len(scoped[i]) > len(scoped[j]) })
+	pairs := make([]string, 0, 2*len(scoped))
+	for _, sec := range scoped {
+		if sec != "" {
+			pairs = append(pairs, sec, "***")
+		}
+	}
+	matcher := strings.NewReplacer(pairs...)
+	return func(msg string) string {
+		return redactText(matcher.Replace(ansiEscapeRe.ReplaceAllString(msg, "")), nil)
+	}
 }
 
 func redactText(msg string, secrets []string) string {

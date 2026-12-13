@@ -303,7 +303,7 @@ export function GatewayKernelCapabilitiesCard({
               <div className="space-y-1.5">
                 {tierBItems.map((item) => {
                   const checked = Boolean(featureToggles[item.id] ?? item.user_enabled);
-                  const disabled = !item.supported || savingToggleId === item.id;
+                  const disabled = !item.supported || savingToggleId !== null;
                   return (
                     <div
                       key={item.id}

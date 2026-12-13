@@ -16,7 +16,7 @@ const (
 )
 
 // AuthMiddleware enforces constant-time Bearer token authentication on control API endpoints.
-// Only GET /v1/healthz (and /v1/health) over UDS or loopback TCP may bypass authentication.
+// Only GET /v1/healthz (and /v1/health, /v1/readyz) over UDS or loopback TCP may bypass authentication.
 type AuthMiddleware struct {
 	tokens []string
 }
@@ -79,7 +79,7 @@ func isPublicHealthRequest(kind transportKind, r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
-	if r.URL.Path != "/v1/healthz" && r.URL.Path != "/v1/health" {
+	if r.URL.Path != "/v1/healthz" && r.URL.Path != "/v1/health" && r.URL.Path != "/v1/readyz" {
 		return false
 	}
 	if kind == transportUDS {

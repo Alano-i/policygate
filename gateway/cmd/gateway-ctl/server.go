@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,7 @@ func (s *Server) Handler(kind transportKind) http.Handler {
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/v1/readyz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)
 	s.mux.HandleFunc("/v1/info", s.handleInfo)
@@ -63,6 +65,9 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := s.supervisor.HealthSnapshot(r.Context())
+	if r.URL.Path == "/v1/readyz" {
+		payload["ok"] = payload["status"] == "ready"
+	}
 	status := http.StatusOK
 	if ok, _ := payload["ok"].(bool); !ok {
 		status = http.StatusServiceUnavailable
@@ -197,7 +202,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	streamMode := strings.ToLower(strings.TrimSpace(q.Get("stream")))
 	if streamMode == "sse" || streamMode == "true" {
-		s.serveLogsSSE(w, r, source, level, tail)
+		s.serveLogsSSE(s.supervisor.lifecycle, w, r, source, level, tail)
 		return
 	}
 
@@ -211,7 +216,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) serveLogsSSE(w http.ResponseWriter, r *http.Request, source, level string, tail int) {
+func (s *Server) serveLogsSSE(shutdown context.Context, w http.ResponseWriter, r *http.Request, source, level string, tail int) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "streaming unsupported"})
@@ -229,6 +234,9 @@ func (s *Server) serveLogsSSE(w http.ResponseWriter, r *http.Request, source, le
 	defer cancel()
 
 	for _, e := range s.logs.Query(source, level, tail) {
+		if shutdown.Err() != nil {
+			return
+		}
 		if err := writeSSEEvent(w, "log", e); err != nil {
 			return
 		}
@@ -240,6 +248,8 @@ func (s *Server) serveLogsSSE(w http.ResponseWriter, r *http.Request, source, le
 
 	for {
 		select {
+		case <-shutdown.Done():
+			return
 		case <-r.Context().Done():
 			return
 		case entry, open := <-ch:

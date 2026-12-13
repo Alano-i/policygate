@@ -13,6 +13,12 @@ class RenderError(RuntimeError):
     """Raised when Node.js render_bridge.js fails."""
 
 
+def _check_blocking(meta: dict[str, Any]) -> None:
+    for item in meta.get("degradations") or []:
+        if item.get("action") == "block_with_warning":
+            raise RenderError(item.get("message") or "能力降级阻断")
+
+
 class Renderer:
     def __init__(self, engine_dir: Path, node_bin: str = "node") -> None:
         self.engine_dir = Path(engine_dir)
@@ -57,6 +63,7 @@ class Renderer:
         if compat is not None:
             payload["compat"] = compat
         res = self._invoke(payload)
+        _check_blocking(res.get("meta") or {})
         return str(res["content"])
 
     def render_all_with_meta(
@@ -144,4 +151,5 @@ class Renderer:
             devices=devices,
             singbox_compat=singbox_compat,
         )
+        _check_blocking(_meta)
         return rendered

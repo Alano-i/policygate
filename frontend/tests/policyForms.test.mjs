@@ -1,7 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { clientTarget, clientTargets, compileError, draftWarning, needsEvaluationRepair, readDnsForm, saveDnsForm } from "../src/utils/policyForms.ts";
-import { gatewayStepAction, mixedLoopbackPatch, requiresControllerSecret } from "../src/utils/settingsMeta.ts";
+import { controlTransport, gatewayStepAction, mixedLoopbackPatch, requiresControllerSecret } from "../src/utils/settingsMeta.ts";
+
+test("HTTP probes and writes explicitly clear UDS and reject incomplete endpoints", () => {
+  const url = "https://gateway.example.test";
+  const socket = "/run/test.sock";
+  assert.deepEqual(controlTransport(true, socket, url), { gateway_ctl_socket: "", gateway_ctl_url: url });
+  assert.deepEqual(controlTransport(false, socket, url), { gateway_ctl_socket: socket, gateway_ctl_url: "" });
+  assert.throws(() => controlTransport(true, socket, ""));
+  assert.throws(() => controlTransport(false, "", url));
+});
 
 test("optimistic inheritance and explicit overrides survive timeout-only edits", () => {
   for (const dns of [{}, { optimistic: false }, { optimistic: true }, { optimistic: { enabled: false, timeout: "3d" } }]) {

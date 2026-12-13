@@ -84,6 +84,9 @@ func startTestEnv(t *testing.T, clashReady bool) (*Server, *Supervisor, *http.Cl
 	dir := t.TempDir()
 	fakeBin := writeFakeSingBox(t, dir)
 
+	// This fixture simulates a side router without touching the host routing table.
+	installFakeIP(t, dir, "lo")
+
 	// Mock Clash API /version server
 	var clashMu sync.Mutex
 	ready := clashReady

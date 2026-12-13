@@ -253,22 +253,20 @@ def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict
     default_preset = OVERLAY_PRESETS[default_preset_key]
     tproxy_port = default_preset["tproxy_port"]
     dns_port = default_preset["dns_port"]
-    # Match the first Mixed listener, as _upsert_inbound does on save.
     mixed_port = None
 
     for ib in inbounds:
         if not isinstance(ib, dict):
             continue
-        itype = str(ib.get("type") or "").strip().lower()
-        itag = str(ib.get("tag") or "").strip().lower()
+        itag = ib.get("tag")
         lport = ib.get("listen_port")
         if not isinstance(lport, int):
             continue
-        if itype == "tproxy" or itag == "tproxy-in":
+        if itag == "tproxy-in":
             tproxy_port = lport
-        elif itype == "direct" or itag == "dns-in":
+        elif itag == "dns-in":
             dns_port = lport
-        elif mixed_port is None and (itype == "mixed" or itag == "mixed-in"):
+        elif itag == "mixed-in":
             mixed_port = lport
 
     if mixed_port is None:
@@ -339,10 +337,17 @@ def _build_native_probe_driver(
     else:
         eff_url = rt.gateway_ctl_url()
 
-    if ctl_token is not None and ctl_token != "":
+    if ctl_socket is None and ctl_url:
+        eff_socket = ""
+    if not eff_socket and not eff_url:
+        raise ValueError("跨机 HTTP 模式需要控制口地址")
+    same_target = (eff_socket or eff_url) == (rt.gateway_ctl_socket() or rt.gateway_ctl_url())
+    if ctl_token:
         eff_token = reject_control_chars(ctl_token, "原生网关控制口密钥")
+    elif not same_target:
+        raise ValueError("探测新控制口需显式输入密钥")
     elif use_saved_ctl_token:
-        eff_token = rt.gateway_ctl_token()
+        eff_token = rt.effective_gateway_ctl_token() if eff_socket else rt.gateway_ctl_token()
     else:
         eff_token = ""
 
@@ -351,8 +356,8 @@ def _build_native_probe_driver(
         control_socket=eff_socket,
         control_url=eff_url,
         control_token=eff_token,
-        control_token_file=request.app.state.settings.gateway_ctl_token_file,
-        store=request.app.state.store,
+        control_token_file="",
+        store=None,
         runtime_settings=None,
     )
 
@@ -620,7 +625,7 @@ async def get_gateway_capabilities(
 
 @router.post("/api/settings/gateway/test")
 async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> dict[str, Any]:
-    rt = _get_rt(request)
+    rt = _get_rt(request).snapshot()
     try:
         req_driver = (
             validate_gateway_driver(payload.gateway_driver)
@@ -635,6 +640,9 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         rt.effective_gateway_driver() if not explicit_url else "legacy_ssh"
     )
 
+    if (explicit_url and explicit_url.rstrip("/") != rt.gateway_api_url() and not payload.secret
+            and payload.use_saved_secret and rt.gateway_api_secret()):
+        raise HTTPException(400, "探测新 Clash API 地址需显式输入密钥")
     if active_driver == "native_agent":
         try:
             native_drv = _build_native_probe_driver(
@@ -682,6 +690,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         kc = getattr(request.app.state, "kernel_capabilities", None)
         if kc is not None and sb_ver:
             kc.record_probe(
+                settings_generation=rt.generation,
                 version=sb_ver,
                 source="native_agent_live",
                 tags=sb_tags,
@@ -713,6 +722,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         return {
             "ok": True,
             "driver": "native_agent",
+            "endpoint": native_drv.control_endpoint,
             "version": f"sing-box {sb_ver}" if sb_ver else "sing-box 在线",
             "latency_ms": latency_ms,
             "status_code": 200,
@@ -757,6 +767,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
             singbox_version = parse_clash_api_singbox_version(data)
             if kc is not None and singbox_version:
                 kc.record_probe(
+                    settings_generation=rt.generation,
                     version=singbox_version,
                     source="clash_api_version",
                     tags_known=False,
@@ -842,21 +853,31 @@ def put_gateway_overlay(payload: GatewayOverlayUpdateRequest, request: Request) 
         copy.deepcopy(ib) for ib in (raw_inbounds if isinstance(raw_inbounds, list) else []) if isinstance(ib, dict)
     ]
 
-    def _upsert_inbound(kind: str, tag: str, listen: str, port: int) -> None:
-        for ib in inbounds:
-            itype = str(ib.get("type") or "").strip().lower()
-            itag = str(ib.get("tag") or "").strip().lower()
-            if itype == kind or itag == tag:
-                ib["listen_port"] = port
-                return
-        inbounds.append({"type": kind, "tag": tag, "listen": listen, "listen_port": port})
+    canonical = {"tproxy-in": "tproxy", "dns-in": "direct", "mixed-in": "mixed", "tun-in": "tun"}
+    by_tag = {}
+    for inbound in inbounds:
+        tag = inbound.get("tag")
+        if isinstance(tag, str) and tag in canonical:
+            if inbound.get("type") != canonical[tag]:
+                raise HTTPException(422, f"入站 {tag} 类型冲突，应为 {canonical[tag]}")
+            if tag in by_tag:
+                raise HTTPException(422, f"入站标签重复：{tag}")
+            by_tag[tag] = inbound
 
-    _upsert_inbound("tproxy", "tproxy-in", "::", payload.tproxy_port)
-    _upsert_inbound("direct", "dns-in", "::", payload.dns_port)
-    _upsert_inbound("mixed", "mixed-in", payload.mixed_listen or "127.0.0.1", payload.mixed_port)
+    def _upsert_inbound(tag: str, listen: str, port: int) -> None:
+        if tag in by_tag:
+            by_tag[tag]["listen_port"] = port
+        else:
+            inbounds.append({"type": canonical[tag], "tag": tag, "listen": listen, "listen_port": port})
+
+    _upsert_inbound("tproxy-in", "::", payload.tproxy_port)
+    _upsert_inbound("dns-in", "::", payload.dns_port)
+    _upsert_inbound("mixed-in", payload.mixed_listen or "127.0.0.1", payload.mixed_port)
     for inbound in inbounds:
         if not _unsafe_mixed(inbound):
             continue
+        if inbound.get("tag") != "mixed-in":
+            raise HTTPException(422, "请为自定义非回环 Mixed 入站配置认证")
         if payload.mixed_listen is None:
             raise HTTPException(422, "非回环 Mixed 代理必须配置 users 用户名和密码，或勾选仅限本机访问")
         # Only repair unauthenticated listeners. Preserve custom authenticated proxies.
@@ -928,7 +949,7 @@ async def post_detect_gateway_overlay(
     request: Request,
     payload: GatewayOverlayDetectRequest = Body(default_factory=GatewayOverlayDetectRequest),
 ) -> dict[str, Any]:
-    rt = _get_rt(request)
+    rt = _get_rt(request).snapshot()
     try:
         req_driver = (
             validate_gateway_driver(payload.gateway_driver)
@@ -962,6 +983,7 @@ async def post_detect_gateway_overlay(
             kc = getattr(request.app.state, "kernel_capabilities", None)
             if kc is not None:
                 kc.record_probe(
+                    settings_generation=rt.generation,
                     version=res.get("singbox_version"),
                     source="native_agent_live",
                     tags=res.get("singbox_tags") or [],
@@ -971,7 +993,7 @@ async def post_detect_gateway_overlay(
                     driver_name="native_agent",
                     endpoint=native_drv.control_endpoint,
                 )
-        return res
+        return {**res, "endpoint": native_drv.control_endpoint}
 
     raw_target = (
         payload.router_ssh
@@ -1040,7 +1062,7 @@ def post_generate_ssh_key(payload: SSHGenerateRequest, request: Request) -> dict
 
 @router.post("/api/settings/ssh/test")
 async def post_test_ssh(payload: SSHTestRequest, request: Request) -> dict[str, Any]:
-    rt = _get_rt(request)
+    rt = _get_rt(request).snapshot()
     raw_target = payload.router_ssh if (payload.router_ssh is not None and payload.router_ssh.strip() != "") else rt.router_ssh()
     try:
         target = validate_router_ssh(raw_target)
@@ -1137,6 +1159,7 @@ async def post_test_ssh(payload: SSHTestRequest, request: Request) -> dict[str, 
             kc = getattr(request.app.state, "kernel_capabilities", None)
             if kc is not None and parsed_sb.get("version"):
                 kc.record_probe(
+                    settings_generation=rt.generation,
                     version=parsed_sb["version"],
                     source="legacy_ssh_live",
                     tags=parsed_sb.get("tags") or [],

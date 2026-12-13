@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -665,9 +666,12 @@ class KernelCapabilityResolver:
                 self._local_ver_checked = True
             return self._local_ver_cache
 
-    def _current_context(self) -> dict[str, Any]:
-        rt = self.runtime_settings
-        driver = self._get_driver()
+    def _current_context(self, driver: Any = None, *, freeze: bool = True) -> dict[str, Any]:
+        if driver is None:
+            driver = self._get_driver()
+            if freeze and hasattr(driver, "frozen"):
+                driver = driver.frozen()
+        rt = getattr(driver, "runtime_settings", None) or self.runtime_settings
         deployment_mode = rt.deployment_mode() if rt is not None else "pbr_router"
         driver_name = getattr(driver, "driver_name", None) or (
             rt.effective_gateway_driver() if rt is not None else "legacy_ssh"
@@ -686,6 +690,7 @@ class KernelCapabilityResolver:
 
         return {
             "driver": driver,
+            "generation": getattr(rt, "generation", 0),
             "driver_name": driver_name,
             "deployment_mode": deployment_mode,
             "endpoint": endpoint,
@@ -729,31 +734,22 @@ class KernelCapabilityResolver:
         runtime_hints: dict[str, Any] | None = None,
         driver_name: str | None = None,
         endpoint: str | None = None,
+        settings_generation: int | None = None,
     ) -> None:
         """Record an externally acquired live probe result (e.g. from settings test or runtime overview)."""
         parsed = parse_semver(version)
         if parsed is None:
             return
-        ctx = self._current_context()
-        eff_driver = driver_name or ctx["driver_name"]
-        eff_endpoint = endpoint if endpoint is not None else ctx["endpoint"]
-        cache_key = f"{eff_driver}::{eff_endpoint}"
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
 
-        with self._lock:
-            # Never downgrade a fresh tag-rich probe (native_agent_live / legacy_ssh_live)
-            # with a tagless clash_api_version observation of the same version.
-            if (
-                source == "clash_api_version"
-                and not tags_known
-                and self._mem_probe is not None
-                and self._mem_probe.get("cache_key") == cache_key
-                and self._mem_probe.get("tags_known") is True
-                and self._mem_probe.get("detected_version") == parsed.normalized
-                and (time.monotonic() - self._mem_mono) < ctx["ttl"]
-            ):
+        with getattr(self.runtime_settings, "lock", nullcontext()), self._lock:
+            current = self._current_context(freeze=False)
+            eff_driver = driver_name or current["driver_name"]
+            eff_endpoint = endpoint if endpoint is not None else current["endpoint"]
+            cache_key = f"{eff_driver}::{eff_endpoint}"
+            if (cache_key != current["cache_key"] or
+                    (settings_generation is not None and settings_generation != current["generation"])):
                 return
-
             probe = {
                 "cache_key": cache_key,
                 "driver": eff_driver,
@@ -768,10 +764,20 @@ class KernelCapabilityResolver:
                 "probed_at": _utc_now_iso(),
                 "probed_epoch": time.time(),
             }
+            previous = self._mem_probe
+            if not previous or previous["cache_key"] != cache_key:
+                previous = self._load_disk_probe(cache_key)
+            if previous and previous.get("detected_version") == parsed.normalized:
+                if not clean_tags and previous.get("tags_known"):
+                    probe["tags"] = previous.get("tags", [])
+                    probe["tags_known"] = True
+                    probe["source"] = previous["source"]
+                for key in ("network_mode", "proxy_engine"):
+                    probe[key] = probe[key] or previous.get(key)
+                probe["runtime_hints"] = {**(previous.get("runtime_hints") or {}), **probe["runtime_hints"]}
             self._mem_probe = probe
             self._mem_mono = time.monotonic()
-
-        self._save_disk_probe(probe)
+            self._save_disk_probe(probe)
 
     def _probe_clash_api_version(self, driver: Any) -> tuple[str | None, str | None]:
         base_url = str(getattr(driver, "base_url", "") or "").strip()
@@ -906,6 +912,7 @@ class KernelCapabilityResolver:
         self,
         deployment_mode: str,
         probe: dict[str, Any] | None,
+        overlay: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         net_mode = str((probe or {}).get("network_mode") or "").strip().lower()
         if not net_mode:
@@ -921,8 +928,8 @@ class KernelCapabilityResolver:
             # Check singbox-overlay.json proxy_engine hint if available
             try:
                 store = getattr(self.runtime_settings, "store", None)
-                if store is not None:
-                    ov = store.load_singbox_overlay() or {}
+                if overlay is not None or store is not None:
+                    ov = overlay if overlay is not None else store.load_singbox_overlay() or {}
                     if isinstance(ov, dict):
                         ov_engine = str(ov.get("proxy_engine") or "").strip().lower()
                         if ov_engine in {"tproxy", "tun"}:
@@ -943,9 +950,11 @@ class KernelCapabilityResolver:
         *,
         refresh: bool = False,
         allow_probe: bool = True,
+        driver: Any = None,
+        overlay: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Resolve complete unified capability matrix snapshot."""
-        ctx = self._current_context()
+        ctx = self._current_context(driver)
         driver_name = ctx["driver_name"]
         deployment_mode = ctx["deployment_mode"]
         cache_key = ctx["cache_key"]
@@ -974,10 +983,13 @@ class KernelCapabilityResolver:
                 live_probe, probe_error = self._do_live_probe(ctx)
                 if live_probe is not None:
                     probe = live_probe
-                    with self._lock:
-                        self._mem_probe = dict(live_probe)
-                        self._mem_mono = time.monotonic()
-                    self._save_disk_probe(live_probe)
+                    self.record_probe(
+                        version=probe["detected_version"], source=probe["source"],
+                        tags=probe["tags"], tags_known=probe["tags_known"],
+                        network_mode=probe.get("network_mode"), proxy_engine=probe.get("proxy_engine"),
+                        runtime_hints=probe.get("runtime_hints"), driver_name=driver_name,
+                        endpoint=ctx["endpoint"], settings_generation=ctx["generation"],
+                    )
 
             # 3. Fallback to matching disk snapshot (marked stale if expired or live probe failed)
             if probe is None:
@@ -1018,7 +1030,7 @@ class KernelCapabilityResolver:
         parsed_eff = parse_semver(effective_version) or parse_semver(SAFE_BASELINE_VERSION)
         assert parsed_eff is not None
         effective_profile = version_to_profile(parsed_eff)
-        network_mode, proxy_engine = self._infer_topology(deployment_mode, probe)
+        network_mode, proxy_engine = self._infer_topology(deployment_mode, probe, overlay)
 
         capabilities, effective_map, summary = evaluate_capabilities(
             effective_version=parsed_eff.normalized,

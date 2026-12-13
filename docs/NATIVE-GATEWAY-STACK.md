@@ -49,7 +49,7 @@ flowchart TB
 
 | 容器 | 镜像 | 网络模式 | Capabilities / 权限 | 持久化与运行时卷 | 安全边界 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`gateway`** | `policygate-gateway:singbox-<ver>`（`gateway/Dockerfile` 构建，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；仅挂载单一控制令牌文件 |
+| **`gateway`** | `policygate-gateway:singbox-<ver>`（`gateway/Dockerfile` 构建，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；轮换期间可同时读取新旧令牌 |
 | **`dns`** | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW` |
 | **`panel`** | `policygate-panel:<ver>`（根目录 `Dockerfile`） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 零网络特权、无 `host` 网络、无 Docker Socket |
 | **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
@@ -192,7 +192,7 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 **旁路由关键防坑项**：
 - 必须在宿主机关闭 `send_redirects`（`net.ipv4.conf.all.send_redirects=0` 及对应网卡 `send_redirects=0`），否则同网段转发会触发 ICMP Redirect 把客户端流量弹回主路由；`gateway-ctl` 体检会自动检查该项。
-- 若宿主机精简内核缺少 `nft_tproxy` 模块，可在 `side_router` 模式下将 `GATEWAY_PROXY_ENGINE=tun`，取消 `docker-compose.stack.yml` 中 `/dev/net/tun` 设备映射注释（或写在未追踪的 `docker-compose.override.yml` 中）并在 `singbox-overlay.json` 配置 `tun` 入站（`auto_route: false`）。
+- 若宿主机精简内核缺少 `nft_tproxy` 模块，可在 `side_router` 模式下将 `GATEWAY_PROXY_ENGINE=tun`，取消 `docker-compose.stack.yml` 中 `/dev/net/tun` 设备映射注释（或写在未追踪的 `docker-compose.override.yml` 中）并在 `singbox-overlay.json` 配置 `tun` 入站（`auto_route: false`）。首次启动会为引导配置生成 TUN 入站，接口名取自 `GATEWAY_TUN_IFACE`，默认 `tun0`。发布的入站也须使用同名接口。每次子进程启动后，网关最多等待 8 秒，安装并核对表 101 中指向该接口的默认路由。
 
 ---
 
@@ -204,17 +204,52 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 1. **同机 3+1 标准栈（默认，零暴露端口）**：
    - 通道：共享卷内 Unix Domain Socket `/run/policygate/gateway-ctl.sock`（`0660`）。
-   - 鉴权：除文件系统权限隔离外，仍强制校验 `Authorization: Bearer <token>`（`subtle.ConstantTimeCompare` 常量时间比对），令牌存放于 `./secrets/gateway-ctl.token`（`0600`），只读挂载至 `gateway` 的 `/run/secrets/gateway-ctl/token`。
+   - 鉴权：除文件系统权限隔离外，仍强制校验 `Authorization: Bearer <token>`（`subtle.ConstantTimeCompare` 常量时间比对），令牌存放于 `./secrets/gateway-ctl.token`（`0600`），可用 `GATEWAY_CTL_TOKEN_HOST_PATH` 指定其他宿主路径。`gateway` 和 `panel` 只读挂载同一文件至 `/run/secrets/gateway-ctl/token`。
 2. **跨机独立网关与远端 `panel`**：
    - 在网关侧配置 `GATEWAY_CTL_LISTEN=192.168.1.2:9099`（建议仅监听内网管理段或经 TLS/WireGuard 隧道访问），在 `panel` 侧「系统设置」填写 `GATEWAY_CTL_URL=http://192.168.1.2:9099` 与同一 Bearer Token。
    - **Fail-Closed 护栏**：若 `GATEWAY_CTL_LISTEN` 绑定非回环地址且未提供令牌，`gateway-ctl` 拒绝启动。
-   - **无感轮换**：支持在网关侧临时配置 `GATEWAY_CTL_TOKEN_PREV` 同时接受新旧令牌，完成 `panel` 切换后再移除旧令牌。
+
+### 轮换与撤销控制令牌
+
+网关只在启动时读取令牌。重建网关会短暂中断转发。以下示例在项目根目录执行，使用默认文件和同机 UDS。先确认面板没有单独保存的令牌覆盖文件设置，清空内联变量 `GATEWAY_CTL_TOKEN` 和 `GATEWAY_CTL_TOKEN_PREV`。若使用内联值，它们分别优先于对应文件。标准栈的 `GATEWAY_CTL_TOKEN_PREV_FILE` 填宿主文件路径，Compose 将其只读映射到网关容器内的 `/run/secrets/gateway-ctl/previous`。单独运行程序时该变量指向进程可读的路径。
+
+1. 保留旧文件，用新文件生成令牌。在 `.env.stack` 设置 `GATEWAY_CTL_TOKEN_HOST_PATH=./secrets/gateway-ctl.next` 和 `GATEWAY_CTL_TOKEN_PREV_FILE=./secrets/gateway-ctl.token`。下面的命令假设新文件尚不存在。
+
+```bash
+(umask 077; set -C; openssl rand -hex 32 > ./secrets/gateway-ctl.next)
+stack() { docker compose -f docker-compose.stack.yml --env-file .env.stack "$@"; }
+check_info() {
+  { printf 'Authorization: Bearer '; cat "$1"; } |
+    stack exec -T panel curl -sS --unix-socket /run/policygate/gateway-ctl.sock \
+      -H @- -o /dev/null -w '%{http_code}\n' http://localhost/v1/info
+}
+stack up -d --no-deps --force-recreate --wait gateway
+check_info ./secrets/gateway-ctl.next   # 200
+check_info ./secrets/gateway-ctl.token  # 200
+```
+
+2. 两次均返回 200 后重建面板，从容器实际挂载的文件验证受保护的接口。
+
+```bash
+stack up -d --no-deps --force-recreate panel
+stack exec -T panel sh -c '{ printf "Authorization: Bearer "; cat "$GATEWAY_CTL_TOKEN_FILE"; } |
+  curl -fsS --unix-socket /run/policygate/gateway-ctl.sock -H @- http://localhost/v1/info'
+```
+
+3. 确认返回网关信息后，在 `.env.stack` 清空 `GATEWAY_CTL_TOKEN_PREV_FILE` 和 `GATEWAY_CTL_TOKEN_PREV`，保留新文件路径。重新创建网关并核对响应码。仅在新令牌返回 200、旧令牌返回 401 后删除旧文件，清理包含旧凭据的升级快照。
+
+```bash
+stack up -d --no-deps --force-recreate --wait gateway
+check_info ./secrets/gateway-ctl.next   # 200
+check_info ./secrets/gateway-ctl.token  # 401
+```
 
 ### 控制面核心端点
 
 | 端点 | 方法 | 作用 |
 | :--- | :--- | :--- |
-| `/v1/healthz` | `GET` | 容器健康探针与 `sing-box` 进程/Clash API 状态、最近一次发布及 LKG 状态 |
+| `/v1/healthz` | `GET` | 进程存活探针。子进程仍在运行时，即使状态为 `degraded` 也可返回 200 |
+| `/v1/readyz` | `GET` | 容器和升级脚本的就绪探针。检查进程稳定时间、已配置的 Clash API 和所需策略路由。未就绪返回 503。`none` 模式跳过数据面 |
 | `/v1/info` | `GET` | `sing-box` 版本、编译标签（`with_quic`/`with_utls` 等）、能力矩阵与当前端口/缓存路径（替代 SSH 探测） |
 | `/v1/validate` | `POST` | 在 `0700` 临时目录执行目标容器真实 `sing-box check`（不触碰线上进程） |
 | `/v1/apply` | `POST` | 互斥原子生效（并发返回 `409`）：校验（失败返回 `422`）→ 备份 LKG → `fsync` 落盘 → 重启探活 → 失败自动回滚 LKG（返回 `rolled_back: true`） |
@@ -224,14 +259,16 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 ---
 
-## 4. 自主升级 `sing-box` 内核与 3 秒回滚
+## 4. 自主升级 `sing-box` 内核与镜像回滚
 
 `policygate-gateway` 与 `policygate-panel` 镜像完全解耦，摆脱第三方插件发版滞后，并通过 4 道护栏防翻车：
 
 1. **构建期强制官方 SHA256 校验与双轨兼容**：原生栈默认构建 `sing-box 1.14.9`（`gateway/Dockerfile`、`docker-compose.stack.yml`、`.env.stack.example` 默认值均为 `1.14.9`），同时在 `gateway/singbox-checksums.txt` 完整保留 `1.12.25` 与 `1.14.9` 官方 SHA256 校验和，支持按 `SINGBOX_VERSION=1.12.25` 构建或双轨回滚（也支持自定义 `--build-arg SINGBOX_SHA256=<hex>`），从官方 `SagerNet/sing-box` Release 下载后强制校验，不匹配立即终止构建。
 2. **目标内核优先校验 + 能力协商**：`panel` 在预演与发布时优先以目标 `gateway` 的 `/v1/validate` 为权威结果，并根据 `/v1/info` 上报的 `capabilities` 与编译标签给出版本差异或缺失标签告警。
 3. **升级前零影响只读预检**：使用 `scripts/upgrade-gateway.sh` 在不停止运行中 `gateway` 的前提下，以 `--network none` + 只读挂载 `gateway-state` 对当前生产 `config.json` 实跑新版本 `sing-box check`。
-4. **双层回滚**：配置异常由 `gateway-ctl` 自动回滚至 `config.json.lkg`；内核升级后若 15 秒内未进入 `healthy`，脚本自动切回旧镜像 Tag，约 3 秒恢复上线。
+4. **双层回滚**：配置回滚同时恢复 `config.json.lkg` 和对应提交号。升级脚本校验 Compose 合并后的镜像引用，以本地镜像 ID 预检，禁止重建和重新拉取镜像。切换后若镜像 ID 不符或默认 45 秒内未通过 Docker 健康检查和即时就绪检查，自动恢复旧镜像并再次验收。回滚本身失败时返回 2。
+
+请沿用部署时的全部 `-f` 文件和顺序。脚本把运行中容器的完整镜像引用、ID、项目名、环境文件和有序 Compose 文件备份到 `${XDG_STATE_HOME:-$HOME/.local/state}/policygate` 下的私有目录，`.gateway-upgrade.prev` 指向最近一次快照。保留本地 `policygate-rollback` 标签和快照以备恢复。手动回滚会覆盖这些文件后续的修改，也可能恢复旧凭据设置，执行前请检查并另存改动。不要提交或分享快照。
 
 ### 常用升级与回滚命令
 
@@ -249,7 +286,7 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
   --env-file .env.stack \
   --target-tag singbox-1.12.26
 
-# 3. 如需手动秒级回退到上一内核版本
+# 3. 手动回退使用快照中记录的路径和顺序
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \

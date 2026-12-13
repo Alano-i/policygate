@@ -579,7 +579,59 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
     )
     validated_dns = _validate_dns_config(policy.get("dns"), errors, warnings)
     route = policy.get("route") or {}
-    leases = route.get("dhcp_lease_files") if isinstance(route, dict) else None
+    route = route if isinstance(route, dict) else {}
+    resolver = route.get("default_domain_resolver", validated_dns.get("default_domain_resolver"))
+    if resolver is not None:
+        name = resolver.get("server") if isinstance(resolver, dict) else resolver
+        if not isinstance(name, str) or name not in (validated_dns.get("servers") or {}):
+            errors.append(f"default_domain_resolver 指向不存在的 DNS 服务器：{name}")
+
+    definitions: dict[str, Any] = {}
+
+    def register(tag: Any, definition: Any) -> None:
+        if not isinstance(tag, str) or not tag.strip() or definition is None:
+            errors.append(f"rule_set 缺少有效定义：{tag}")
+        elif tag in definitions and definitions[tag] != definition:
+            errors.append(f"rule_set 定义冲突：{tag}")
+        else:
+            definitions[tag] = definition
+
+    for rule in rules:
+        tag = rule.get("tag") or f"{rule.get('type')}-{rule.get('category')}"
+        definition = {k: v for k, v in rule.items() if k not in ("outbound", "surge")}
+        if rule.get("type") == "inline":
+            payload = {k: v for k, v in definition.items() if k not in ("tag", "type") and v}
+            definition = {"tag": tag, "type": "inline", "rules": [payload]}
+        if rule.get("type") == "custom":
+            urls = rule.get("urls")
+            if not isinstance(urls, dict) or not urls.get("singbox"):
+                register(tag, None)
+                continue
+        register(tag, definition)
+    for section in (route, validated_dns):
+        items = section.get("rule_set") or []
+        if not isinstance(items, list):
+            errors.append("rule_set 定义必须是列表")
+            continue
+        for item in items:
+            register(item.get("tag") if isinstance(item, dict) else None, item)
+
+    def check_refs(entries: list[Any]) -> None:
+        if not isinstance(entries, list):
+            errors.append("rules 必须是列表")
+            return
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            refs = entry.get("rule_set", [])
+            for ref in refs if isinstance(refs, list) else [refs]:
+                if not isinstance(ref, str) or ref not in definitions:
+                    errors.append(f"未定义的 rule_set：{ref}")
+            check_refs(entry.get("rules") or [])
+
+    check_refs(validated_dns.get("rules") or [])
+    check_refs(route.get("rules") or [])
+    leases = route.get("dhcp_lease_files")
     if leases is not None and (not isinstance(leases, list) or any(
         not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
         or any(part in ("", ".", "..") for part in path.split("/")[1:]) for path in leases
@@ -597,7 +649,8 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
     rules_json = {
         "settings": policy.get("settings", {}),
         "dns": validated_dns,
-        **({"route": {"dhcp_lease_files": leases}} if leases is not None else {}),
+        **({"route": {k: route[k] for k in ("dhcp_lease_files", "default_domain_resolver", "rule_set", "rules")
+                       if k in route}} if route else {}),
         "regions": out_regions,
         "groups": groups,
         "rules": rules,

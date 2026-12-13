@@ -70,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         secrets_dir=cfg.secrets_dir,
         store=store,
         fetch_proxy=cfg.sub_fetch_proxy,
+        allow_private_cidrs=cfg.subscription_allow_private_cidrs,
         runtime_settings=runtime_settings,
     )
     traffic_collector = TrafficCollector(

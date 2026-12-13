@@ -36,6 +36,7 @@ type Config struct {
 	Token            string
 	TokenFile        string
 	PrevToken        string
+	PrevTokenFile    string
 	ConfigPath       string
 	BootstrapConfig  string
 	SingBoxBin       string
@@ -70,6 +71,12 @@ func LoadConfig() Config {
 	}
 
 	prevToken := strings.TrimSpace(os.Getenv("GATEWAY_CTL_TOKEN_PREV"))
+	prevFile := strings.TrimSpace(os.Getenv("GATEWAY_CTL_TOKEN_PREV_FILE"))
+	if prevToken == "" && prevFile != "" {
+		if raw, err := os.ReadFile(prevFile); err == nil {
+			prevToken = strings.TrimSpace(string(raw))
+		}
+	}
 
 	stabilityWindow := defaultStabilityWindow
 	if raw := strings.TrimSpace(os.Getenv("GATEWAY_CTL_STABILITY_MS")); raw != "" {
@@ -98,6 +105,7 @@ func LoadConfig() Config {
 		Token:            token,
 		TokenFile:        tokenFile,
 		PrevToken:        prevToken,
+		PrevTokenFile:    prevFile,
 		ConfigPath:       envOrDefault("GATEWAY_CONFIG_PATH", defaultConfigPath),
 		BootstrapConfig:  envOrDefault("GATEWAY_BOOTSTRAP_CONFIG", defaultBootstrapConfig),
 		SingBoxBin:       envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
@@ -119,6 +127,9 @@ func LoadConfig() Config {
 
 // Validate enforces Fail-Closed startup invariants.
 func (c Config) Validate() error {
+	if c.PrevTokenFile != "" && c.PrevToken == "" {
+		return errors.New("GATEWAY_CTL_TOKEN_PREV_FILE is unreadable or empty")
+	}
 	if c.SocketPath == "" && c.HTTPListen == "" {
 		return errors.New("at least one of GATEWAY_CTL_SOCKET or GATEWAY_CTL_LISTEN must be configured")
 	}

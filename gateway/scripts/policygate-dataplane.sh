@@ -3,7 +3,7 @@
 # Idempotent dual-mode transparent proxy dataplane setup & atomic cleanup
 # for PolicyGate Native Gateway (TProxy + nftables primary engine, TUN side-router fallback).
 #
-# Subcommands: apply | clear | status
+# Subcommands: apply | tun-route | clear | status
 #
 # Orthogonal fwmark & routing table allocation (zero bit overlap):
 #   0x0001 / table 100 / pref 1000 : TProxy local delivery to sing-box
@@ -11,12 +11,13 @@
 #   0x0200 (dec 512)               : sing-box outbound anti-loop mark (route.default_mark)
 #   0x1000 / table 90  / pref 2000 : PBR symmetric return routing (pbr_return only)
 set -eu
+export LC_ALL=C
 
 MODE="${GATEWAY_NETWORK_MODE:-pbr_return}"         # pbr_return | side_router | none
 ENGINE="${GATEWAY_PROXY_ENGINE:-tproxy}"           # tproxy | tun
 LAN_IFACE="${GATEWAY_LAN_IFACE:-}"
 TRANSIT_IFACE="${GATEWAY_TRANSIT_IFACE:-}"
-PBR_GW="${GATEWAY_PBR_GW:-}"
+PBR_GW="$(printf '%s' "${GATEWAY_PBR_GW:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 LAN_SUBNET="${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
 LAN_IP="${GATEWAY_LAN_IP:-}"
 DNS_PORT="${GATEWAY_DNS_PORT:-1053}"
@@ -95,6 +96,32 @@ infer_default_iface() {
   ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev" && i < NF) { print $(i+1); exit }}'
 }
 
+resolve_transit_iface() {
+  [ "$MODE" = pbr_return ] && [ "$TRANSIT_IFACE" = auto ] || return 0
+  # A default route via another router does not identify an on-link transit peer.
+  route="$(ip -4 route get "$PBR_GW")" || return 1
+  TRANSIT_IFACE="$(printf '%s\n' "$route" | awk '
+    NR == 1 {
+      for (i=1; i<=NF; i++) {
+        if ($i == "via") exit
+        if ($i == "dev") dev=$(i+1)
+      }
+      if (dev != "lo") print dev
+    }')"
+  [ -n "$TRANSIT_IFACE" ] || { log_err "no on-link transit interface for $PBR_GW"; return 1; }
+}
+
+resolve_lan_iface() {
+  [ "$LAN_IFACE" = auto ] || return 0
+  LAN_IFACE="$(ip -4 -o addr show | awk -v transit="$TRANSIT_IFACE" -v lan="$LAN_IP" '
+    $3 == "inet" {
+      sub(/@.*/, "", $2)
+      split($4, addr, "/")
+      if ($2 != "lo" && $2 != transit && (!lan || addr[1] == lan)) { print $2; exit }
+    }')"
+  [ -n "$LAN_IFACE" ] || { log_err "no matching IPv4 LAN interface"; return 1; }
+}
+
 format_bypass_cidrs() {
   raw="$1"
   out=""
@@ -141,14 +168,33 @@ replace_ip_rule() {
   ip "$family" rule add pref "$pref" fwmark "${mark}/${mark}" lookup "$table"
 }
 
+# Missing rules and routes are expected on repeated cleanup, especially
+# after a nonpersistent TUN disappears. Report other failures after trying
+# all scoped deletions.
+cleanup_failed=0
+cleanup_error() {
+  case "$1" in
+    *"No such file or directory"*|*"No such process"*|*"Cannot find device"*|*"can't find device"*|*"FIB table does not exist"*) return 0 ;;
+  esac
+  log_err "cleanup failed: $1"
+  cleanup_failed=1
+}
+
+delete_optional() {
+  if ! detail="$("$@" 2>&1)"; then
+    cleanup_error "$detail"
+  fi
+}
+
 clear_ip_rule() {
   family="$1"
   pref="$2"
   mark="$3"
   table="$4"
-  while ip "$family" rule del pref "$pref" fwmark "${mark}/${mark}" table "$table" 2>/dev/null; do
+  while detail="$(ip "$family" rule del pref "$pref" fwmark "${mark}/${mark}" table "$table" 2>&1)"; do
     :
   done
+  cleanup_error "$detail"
 }
 
 # Accept canonical decimal IDs only, including for clear (no octal aliases).
@@ -169,25 +215,27 @@ clear_rules() {
   case "$MODE:$ENGINE" in
     none:*) return 0 ;;
     side_router:tun)
-      nft delete table inet policygate_tun 2>/dev/null || true
+      delete_optional nft delete table inet policygate_tun
       clear_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
-      ip -4 route del default dev "$TUN_IFACE" table "$TUN_TABLE" 2>/dev/null || true
+      delete_optional ip -4 route del default dev "$TUN_IFACE" table "$TUN_TABLE"
       return 0 ;;
     side_router:tproxy|pbr_return:tproxy) ;;
     *) log_err "invalid network mode or engine"; exit 1 ;;
   esac
-  nft delete table inet policygate_tproxy 2>/dev/null || true
+  delete_optional nft delete table inet policygate_tproxy
   clear_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
-  ip -4 route del local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+  delete_optional ip -4 route del local default dev lo table "$TPROXY_TABLE"
   if is_truthy "$ENABLE_IPV6"; then
     clear_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
-    ip -6 route del local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+    delete_optional ip -6 route del local default dev lo table "$TPROXY_TABLE"
   fi
   if [ "$MODE" = "pbr_return" ]; then
-    nft delete table inet policygate_pbr 2>/dev/null || true
+    delete_optional nft delete table inet policygate_pbr
     clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
-    if [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
-      ip -4 route del default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE" 2>/dev/null || true
+    if ! resolve_transit_iface; then
+      cleanup_failed=1
+    elif [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
+      delete_optional ip -4 route del default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
     fi
   fi
 }
@@ -229,11 +277,14 @@ validate_inputs() {
       log_err "GATEWAY_PBR_GW is required in pbr_return mode"
       exit 1
     fi
+    resolve_transit_iface
+    resolve_lan_iface
     if ! ip link show "$TRANSIT_IFACE" >/dev/null 2>&1; then
       log_err "transit interface '${TRANSIT_IFACE}' not found"
       exit 1
     fi
   else
+    resolve_lan_iface
     if [ -z "$LAN_IFACE" ]; then
       LAN_IFACE="$(infer_default_iface)"
     fi
@@ -411,15 +462,21 @@ case "${1:-apply}" in
       apply_tun_routes
     fi
     ;;
+  tun-route)
+    [ "$MODE:$ENGINE" = side_router:tun ] || { log_err "tun-route requires side_router:tun"; exit 1; }
+    ip link show dev "$TUN_IFACE" >/dev/null
+    ip -4 route replace default dev "$TUN_IFACE" table "$TUN_TABLE"
+    ;;
   clear)
     clear_rules
+    [ "$cleanup_failed" = 0 ] || exit 1
     log_info "cleared PolicyGate dataplane rules"
     ;;
   status)
     show_status
     ;;
   *)
-    log_err "usage: $0 {apply|clear|status}"
+    log_err "usage: $0 {apply|tun-route|clear|status}"
     exit 1
     ;;
 esac

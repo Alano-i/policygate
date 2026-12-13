@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
@@ -16,7 +17,7 @@ import yaml
 
 from .compiler import analyze_conflicts, compile_policy
 from .config import Settings
-from .gateway_driver import GatewayDriver, create_gateway_driver
+from .gateway_driver import GatewayDriver, NativeAgentDriver, create_gateway_driver, redact_secrets
 from .kernel_capabilities import KernelCapabilityResolver, parse_singbox_version_output
 from .renderer import Renderer
 from .store import PolicyStore, canonicalize_policy_yaml
@@ -685,6 +686,65 @@ def _validate_surge(content: str, expect_wg_ip: str | None = None) -> tuple[str,
     return "ok", f"Surge 规则来源齐全{wg_info}", warnings
 
 
+def _gateway_endpoint(driver: GatewayDriver) -> str:
+    if driver.driver_name == "native_agent":
+        return getattr(driver, "control_endpoint", "")
+    return getattr(driver, "router_ssh", "")
+
+
+def gateway_status(manifest: dict[str, Any] | None, driver: GatewayDriver) -> dict[str, Any]:
+    sync = (manifest or {}).get("gateway_sync") or {}
+    endpoint = _gateway_endpoint(driver)
+    matches = (sync.get("ok") and sync.get("sha") == (manifest or {}).get("commit_sha")
+               and sync.get("driver") == driver.driver_name and sync.get("endpoint") == endpoint)
+    return {"gateway_sync": sync or None, "gateway_out_of_sync": bool(
+        manifest and driver.control_available and not matches
+    )}
+
+
+def _check_generation(driver: GatewayDriver, runtime: Any) -> None:
+    if runtime is not None and (runtime.generation != driver.runtime_settings.generation
+                                or driver.driver_name != driver.runtime_settings.effective_gateway_driver()):
+        raise ValueError("网关设置已更改，已中止下发，请重新预演")
+
+
+def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: GatewayDriver,
+                      runtime: Any, *, preflight: bool = False) -> dict[str, Any]:
+    """Caller holds publish_lock across verification, apply and recording the acknowledgement."""
+    config = store.verified_artifact("singbox")
+    if not config or (store.load_live_manifest() or {}).get("commit_sha") != manifest["commit_sha"]:
+        raise ValueError("线上网关制品缺失、已变更或摘要校验失败")
+    if not driver.control_available:
+        raise ValueError("未配置网关控制通道")
+    try:
+        if preflight:
+            _check_generation(driver, runtime)
+            status, detail = driver.validate_remote_config(config)
+            if status != "ok":
+                raise ValueError(detail)
+        _check_generation(driver, runtime)
+        if hasattr(driver, "apply_config"):
+            ok, detail = driver.apply_config(config, commit_sha=manifest["commit_sha"])
+        else:
+            ok, detail = driver.reload_gateway()
+    except ValueError:
+        raise
+    except Exception as exc:
+        ok, detail = False, f"网关下发失败：{exc}"
+    if not ok and isinstance(driver, GatewayDriver):
+        token = driver._resolve_control_token() if isinstance(driver, NativeAgentDriver) else ""
+        detail = redact_secrets(detail, token, driver.get_clash_secret())
+    sync = {
+        "endpoint": _gateway_endpoint(driver),
+        "driver": driver.driver_name, "sha": manifest["commit_sha"], "ok": ok,
+        "applied_at": datetime.now(timezone.utc).isoformat() if ok else None,
+        "error": None if ok else detail,
+    }
+    store.record_gateway_sync(sync)
+    manifest["gateway_sync"] = sync
+    return sync
+
+
 async def run_validation_pipeline(
     store: PolicyStore,
     renderer: Renderer,
@@ -716,10 +776,28 @@ async def run_validation_pipeline(
         steps_state[idx]["detail"] = detail
         return ("step", dict(steps_state[idx]))
 
+    # Capture every input before yielding control to the SSE client.
+    snapshot = store.snapshot()
+    draft_yaml, draft_policy = snapshot.raw, snapshot.policy
+    proxies, nodes_fingerprint = snapshot.proxies, snapshot.fingerprint
+    sb_overlay, client_overlay = snapshot.singbox_overlay, snapshot.client_overlay
+    home_wg = snapshot.home_wg
+    driver = gateway_driver or create_gateway_driver(settings, store=store)
+    runtime = getattr(driver, "runtime_settings", None)
+    if isinstance(driver, GatewayDriver):
+        driver = driver.frozen(sb_overlay)
+    resolver = kernel_capabilities or KernelCapabilityResolver(
+        settings, runtime, lambda: gateway_driver or driver, data_dir=store.data_dir,
+    )
+    can_live_probe = bool(check_router and driver.control_available)
+    kernel_snapshot = await asyncio.to_thread(
+        resolver.resolve, refresh=can_live_probe, allow_probe=can_live_probe,
+        **({"driver": driver, "overlay": sb_overlay} if isinstance(resolver, KernelCapabilityResolver) else {}),
+    )
+    singbox_compat = resolver.build_generator_compat(kernel_snapshot)
+
     # ---------------- Step 1: Compile ----------------
     yield _emit_step(0, "running", "正在编译 policy.yaml ...")
-    draft_yaml = store.read_draft_yaml()
-    draft_policy = store.read_draft_policy()
     compiled = compile_policy(draft_policy)
     conflicts = analyze_conflicts(draft_policy)
 
@@ -729,7 +807,7 @@ async def run_validation_pipeline(
     for c in conflicts:
         lvl = "error" if c["severity"] == "error" else "warn"
         if c["severity"] == "error":
-            all_warnings.append(c["message"]) if c["code"] == "missing_surge_source" else all_errors.append(c["message"])
+            all_errors.append(c["message"])
         else:
             all_warnings.append(c["message"])
         yield ("log", {"step": 1, "level": lvl, "message": f"[冲突检测] {c['message']}"})
@@ -744,11 +822,11 @@ async def run_validation_pipeline(
                 yield ("log", {"step": 1, "level": "error", "message": f"❌ {msg}"})
         yield ("log", {"step": 1, "level": "info", "message": f"远程规则集检查完成（{len(url_results)} 项）"})
 
-    if compiled.errors:
+    if compiled.errors or all_errors:
         all_errors.extend(compiled.errors)
         for e in compiled.errors:
             yield ("log", {"step": 1, "level": "error", "message": f"❌ {e}"})
-        yield _emit_step(0, "error", f"编译失败（{len(compiled.errors)} 个错误）")
+        yield _emit_step(0, "error", f"编译失败（{len(all_errors)} 个错误）")
         yield (
             "result",
             {
@@ -773,29 +851,7 @@ async def run_validation_pipeline(
 
     # ---------------- Step 2: Render ----------------
     yield _emit_step(1, "running", "正在通过 generator.js 渲染三端配置 ...")
-    proxies = store.get_enabled_outbounds()
-    sb_overlay = store.load_singbox_overlay()
-    client_overlay = store.load_client_overlay()
-    home_wg = store.load_home_wg()
     devices = draft_policy.get("devices") or {}
-
-    driver = gateway_driver or create_gateway_driver(settings, store=store)
-    resolver = kernel_capabilities
-    if resolver is None:
-        resolver = KernelCapabilityResolver(
-            settings,
-            getattr(driver, "runtime_settings", None),
-            lambda: driver,
-            data_dir=store.data_dir,
-        )
-
-    can_live_probe = bool(check_router and driver.control_available)
-    kernel_snapshot = await asyncio.to_thread(
-        resolver.resolve,
-        refresh=can_live_probe,
-        allow_probe=can_live_probe,
-    )
-    singbox_compat = resolver.build_generator_compat(kernel_snapshot)
     target_kernel: dict[str, Any] = {
         "driver": kernel_snapshot["driver"],
         "effective_version": kernel_snapshot["effective_version"],
@@ -1006,6 +1062,7 @@ async def run_validation_pipeline(
 
     # ---------------- Step 4: Diff ----------------
     yield _emit_step(3, "running", "正在比对草稿与线上版本差异 ...")
+    live_manifest = store.load_live_manifest()
     live_rendered_map = store.get_all_live_rendered(list(rendered.keys())) if store.has_live() else None
     diff = compute_structured_diff(
         draft_rules=compiled.rules_json,
@@ -1013,10 +1070,11 @@ async def run_validation_pipeline(
         live_rules=store.read_live_rules(),
         live_yaml=store.read_live_yaml(),
         rendered_draft=rendered,
-        live_manifest=store.load_live_manifest(),
+        live_manifest=live_manifest,
         live_rendered=live_rendered_map,
-        nodes_changed=store.is_nodes_dirty(),
+        nodes_changed=bool(live_manifest and live_manifest.get("nodes_fingerprint", nodes_fingerprint) != nodes_fingerprint),
     )
+    diff.update(gateway_status(live_manifest, driver))
     if not diff["has_changes"]:
         diff_summary = "与线上一致"
     elif diff["rules"]["added"] or diff["rules"]["removed"] or diff["rules"]["order_changed"]:
@@ -1060,7 +1118,7 @@ async def run_validation_pipeline(
             {
                 "passed": True,
                 "applied": False,
-                "no_changes": not diff["has_changes"],
+                "no_changes": not (diff["has_changes"] or diff["gateway_out_of_sync"]),
                 "steps": steps_state,
                 "errors": all_errors,
                 "warnings": all_warnings,
@@ -1071,7 +1129,7 @@ async def run_validation_pipeline(
         )
         return
 
-    if not diff["has_changes"]:
+    if not diff["has_changes"] and not (should_reload_gateway and diff["gateway_out_of_sync"]):
         yield ("log", {"step": 5, "level": "info", "message": "ℹ️ 策略与全部渲染产物均与当前线上版本一致，已跳过发布与代理网关重载"})
         yield _emit_step(4, "ok", "与线上完全一致，无需发布")
         yield (
@@ -1082,6 +1140,7 @@ async def run_validation_pipeline(
                 "no_changes": True,
                 "momo_reloaded": False,
                 "gateway_reloaded": False,
+                **gateway_status(live_manifest, driver),
                 "steps": steps_state,
                 "errors": all_errors,
                 "warnings": all_warnings,
@@ -1092,77 +1151,50 @@ async def run_validation_pipeline(
         )
         return
 
-    yield _emit_step(4, "running", "正在备份、提交 Git 并原子切换 live/ ...")
-    effective_message = (message or "").strip() or summarize_diff_commit_message(diff)
-    manifest = await asyncio.to_thread(
-        store.publish_live_atomic,
-        draft_yaml,
-        compiled.rules_json,
-        rendered,
-        effective_message,
-        singbox_compat=singbox_compat,
-        target_kernel=target_kernel,
-        degradations=degradations,
-    )
-    yield (
-        "log",
-        {
-            "step": 5,
-            "level": "ok",
-            "message": f"✅ 已发布版本 {manifest['short_sha']}（备份: {manifest['backup'] or '首次发布'}）",
-        },
-    )
+    yield _emit_step(4, "running", "正在发布与同步网关 ..." if diff["has_changes"] else "正在重新同步线上版本 ...")
 
-    # Verify live rendered bytes match validated output
-    for tgt in ("singbox", "clash", "surge"):
-        live_content = store.get_live_rendered(tgt)
-        if live_content != rendered[tgt]:
-            all_errors.append(f"线上 {tgt} 文件与已校验版本不一致")
-            yield _emit_step(4, "error", f"线上 {tgt} 校验失败")
-            yield (
-                "result",
-                {
-                    "passed": False,
-                    "applied": False,
-                    "steps": steps_state,
-                    "errors": all_errors,
-                    "warnings": all_warnings,
-                    "diff": diff,
-                    "target_kernel": target_kernel,
-                    "degradations": degradations,
-                },
-            )
-            return
+    def publish_and_sync() -> tuple[dict[str, Any], dict[str, Any] | None]:
+        with store.publish_lock:
+            _check_generation(driver, runtime)
+            manifest = store.load_live_manifest()
+            if (manifest or {}).get("commit_sha") != (live_manifest or {}).get("commit_sha"):
+                raise ValueError("线上版本已变更，请重新预演")
+            if diff["has_changes"]:
+                manifest = store.publish_live_atomic(
+                    draft_yaml, compiled.rules_json, rendered,
+                    (message or "").strip() or summarize_diff_commit_message(diff),
+                    nodes_fingerprint=nodes_fingerprint, singbox_compat=singbox_compat,
+                    target_kernel=target_kernel, degradations=degradations,
+                )
+            if not manifest or store.get_all_live_rendered(list(rendered)) != rendered:
+                raise ValueError("线上文件与已校验版本不一致，请重新预演")
+            sync = None
+            if should_reload_gateway and driver.control_available:
+                try:
+                    sync = sync_live_gateway(store, manifest, driver, runtime)
+                except ValueError as exc:
+                    if not diff["has_changes"]:
+                        raise
+                    # Live already switched. Warn without acknowledging the stale endpoint.
+                    sync = {"ok": False, "error": str(exc)}
+            return manifest, sync
 
-    yield ("log", {"step": 5, "level": "ok", "message": "✅ 线上 singbox / clash / surge 已验证与预演版本逐字节一致"})
+    try:
+        manifest, sync = await asyncio.to_thread(publish_and_sync)
+    except ValueError as exc:
+        all_errors.append(str(exc))
+        yield _emit_step(4, "error", str(exc))
+        yield ("result", {"passed": False, "applied": False, "steps": steps_state, "diff": diff,
+                          "errors": all_errors, "warnings": all_warnings})
+        return
 
-    gateway_reloaded = False
-    if should_reload_gateway:
-        if driver.control_available:
-            if driver.driver_name == "native_agent":
-                yield ("log", {"step": 5, "level": "info", "message": "正在通过 native_agent 驱动原子推送配置并探活 ..."})
-            else:
-                yield ("log", {"step": 5, "level": "info", "message": f"正在通过 {driver.driver_name} 驱动通知网关重载 ..."})
-            try:
-                if hasattr(driver, "apply_config"):
-                    ok, detail = await asyncio.to_thread(
-                        driver.apply_config,
-                        rendered["singbox"],
-                        commit_sha=manifest["commit_sha"],
-                    )
-                else:
-                    ok, detail = await asyncio.to_thread(driver.reload_gateway)
-                if ok:
-                    gateway_reloaded = True
-                    yield ("log", {"step": 5, "level": "ok", "message": f"✅ {detail}"})
-                else:
-                    all_warnings.append(detail)
-                    yield ("log", {"step": 5, "level": "warn", "message": f"⚠️ {detail}"})
-            except Exception as exc:
-                all_warnings.append(f"网关重载异常: {exc}")
-                yield ("log", {"step": 5, "level": "warn", "message": f"⚠️ 网关重载异常: {exc}"})
-        else:
-            yield ("log", {"step": 5, "level": "info", "message": "未配置网关控制通道，跳过网关下发/重载"})
+    gateway_reloaded = bool(sync and sync["ok"])
+    diff.update(gateway_status(manifest, driver))
+    if sync and not gateway_reloaded:
+        all_warnings.append(sync["error"])
+        yield ("log", {"step": 5, "level": "warn", "message": sync["error"]})
+    elif gateway_reloaded:
+        yield ("log", {"step": 5, "level": "ok", "message": "网关已同步验证版本"})
 
     yield _emit_step(
         4,
@@ -1179,6 +1211,7 @@ async def run_validation_pipeline(
             "published_at": manifest["published_at"],
             "momo_reloaded": gateway_reloaded,
             "gateway_reloaded": gateway_reloaded,
+            **gateway_status(manifest, driver),
             "steps": steps_state,
             "errors": all_errors,
             "warnings": all_warnings,

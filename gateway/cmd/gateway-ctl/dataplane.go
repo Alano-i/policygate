@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,13 +60,30 @@ func (d *DataplaneHook) Run(ctx context.Context, action string) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(tctx, d.ScriptPath, action)
-	out, err := cmd.CombinedOutput()
+	// Cancel ip/nft children with their shell so no delayed mutation races clear.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// Bound pipe draining even if a hook subprocess outlives its shell.
+	cmd.WaitDelay = 250 * time.Millisecond
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	trimmed := strings.TrimSpace(string(out))
 	if err != nil {
+		detail := strings.TrimSpace(stderr.String())
 		if d.Logs != nil {
-			d.Logs.Append("agent", "error", fmt.Sprintf("dataplane hook %q failed: %v (%s)", action, err, trimmed))
+			detail = d.Logs.Redact(detail)
+		} else {
+			detail = redactText(detail, nil)
 		}
-		return fmt.Errorf("dataplane hook %s failed: %w", action, err)
+		failure := fmt.Errorf("dataplane hook %s failed: %w", action, err)
+		if detail != "" {
+			failure = fmt.Errorf("%w: %s", failure, detail)
+		}
+		if d.Logs != nil {
+			d.Logs.Append("agent", "error", failure.Error())
+		}
+		return failure
 	}
 	if d.Logs != nil {
 		msg := fmt.Sprintf("dataplane hook %q completed", action)

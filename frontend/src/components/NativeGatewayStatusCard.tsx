@@ -2,6 +2,7 @@ import { CheckCircle2, Cpu, ShieldCheck, AlertTriangle } from "lucide-react";
 import type { NativeGatewayHealthSummary } from "../types";
 
 export interface NativeProbeSnapshot {
+  endpoint?: string;
   ok: boolean;
   singboxVersion?: string | null;
   singboxTags?: string[];
@@ -70,6 +71,7 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
         border: "1px solid var(--good)",
       }}
     >
+      {snapshot.endpoint && <div className="mono break-all">已连接端点 {snapshot.endpoint}</div>}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="font-semibold flex items-center gap-1.5">
           <CheckCircle2 size={14} className="shrink-0" />

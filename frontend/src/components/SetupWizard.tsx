@@ -36,6 +36,7 @@ import type {
   UniFiTestResponse,
 } from "../types";
 import {
+  controlTransport,
   DEFAULT_GATEWAY_CTL_SOCKET,
   DEPLOYMENT_MODE_OPTIONS,
   GATEWAY_ACCESS_OPTIONS,
@@ -141,6 +142,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
 
   // Step 2: Gateway Type-First Fast Path, Native Control Plane, Clash API, Overlay & SSH
   const [gatewayType, setGatewayType] = useState<GatewayType>("native_gateway");
+  const [httpControl, setHttpControl] = useState(false);
   const [gatewayCtlSocket, setGatewayCtlSocket] = useState(DEFAULT_GATEWAY_CTL_SOCKET);
   const [gatewayCtlUrl, setGatewayCtlUrl] = useState("");
   const [gatewayCtlToken, setGatewayCtlToken] = useState("");
@@ -233,7 +235,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
       setSubFetchProxy(settings.sub_fetch_proxy || "");
       setConnAgents(settings.conn_agents || []);
 
-      setGatewayCtlSocket(settings.gateway_ctl_socket || DEFAULT_GATEWAY_CTL_SOCKET);
+      setHttpControl(settings.gateway_ctl_socket === "");
+      setGatewayCtlSocket(settings.gateway_ctl_socket ?? DEFAULT_GATEWAY_CTL_SOCKET);
       setGatewayCtlUrl(settings.gateway_ctl_url || "");
       setGatewayCtlTokenSet(Boolean(settings.gateway_ctl_token_set));
       setGatewayCtlTokenFileAvail(Boolean(settings.gateway_ctl_token_file_available));
@@ -396,8 +399,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
       const t0 = Date.now();
       const detectRes = await api.detectGatewayOverlay({
         gateway_driver: "native_agent",
-        gateway_ctl_socket: gatewayCtlSocket.trim() || undefined,
-        gateway_ctl_url: gatewayCtlUrl.trim() || undefined,
+        ...controlTransport(httpControl, gatewayCtlSocket, gatewayCtlUrl),
         gateway_ctl_token: gatewayCtlToken || undefined,
         use_saved_ctl_token: !clearGatewayCtlToken && !gatewayCtlToken,
       });
@@ -445,6 +447,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
 
       setNativeProbe({
         ok: true,
+        endpoint: detectRes.endpoint,
         singboxVersion: detectRes.singbox_version,
         singboxTags: detectRes.singbox_tags || [],
         capabilities: detectRes.capabilities || {},
@@ -720,8 +723,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
       try {
         const payload: Record<string, unknown> = {
           gateway_driver: "native_agent",
-          gateway_ctl_socket: gatewayCtlSocket.trim(),
-          gateway_ctl_url: gatewayCtlUrl.trim(),
+          ...controlTransport(httpControl, gatewayCtlSocket, gatewayCtlUrl),
           gateway_api_url: gatewayApiUrl.trim(),
         };
         if (clearGatewayCtlToken) {
@@ -1289,7 +1291,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
                               className="pp-chip text-[11px]"
                               style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
                             >
-                              {gatewayCtlUrl.trim()
+                              {httpControl
                                 ? `跨机控制口：${gatewayCtlUrl.trim()}`
                                 : `同机 UDS：${gatewayCtlSocket || DEFAULT_GATEWAY_CTL_SOCKET}`}
                             </span>
@@ -1308,13 +1310,28 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
                               {nativeProbing ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
                               一键探测原生网关
                             </button>
-                            {gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
+                            {!httpControl && gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
                               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                                 已检测到同机控制口密钥文件，自动启用 Bearer 鉴权
                               </span>
                             )}
                           </div>
 
+                          <label className="flex items-center gap-2 text-xs">
+                            控制口连接方式
+                            <select className="pp-input" value={httpControl ? "http" : "uds"}
+                              onChange={(event) => {
+                                const http = event.target.value === "http";
+                                setHttpControl(http);
+                                setNativeProbe(null);
+                                setGatewayCtlToken("");
+                                if (!http && !gatewayCtlSocket) setGatewayCtlSocket(DEFAULT_GATEWAY_CTL_SOCKET);
+                                setShowAdvancedStep2(true);
+                              }}>
+                              <option value="uds">同机 UDS</option>
+                              <option value="http">跨机 HTTP</option>
+                            </select>
+                          </label>
                           {nativeProbe && <NativeGatewayStatusCard snapshot={nativeProbe} />}
                         </div>
 
@@ -1348,19 +1365,19 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
                                     type="text"
                                     className="pp-input w-full mono"
                                     placeholder={DEFAULT_GATEWAY_CTL_SOCKET}
-                                    value={gatewayCtlSocket}
+                                    disabled={httpControl} value={gatewayCtlSocket}
                                     onChange={(e) => setGatewayCtlSocket(e.target.value)}
                                   />
                                 </div>
                                 <div className="space-y-1">
                                   <label className="block text-xs font-medium">
-                                    跨机独立网关控制口 URL（可选）
+                                    跨机独立网关控制口 URL
                                   </label>
                                   <input
                                     type="text"
                                     className="pp-input w-full mono"
-                                    placeholder="留空优先使用同机 UDS；例如 http://192.168.1.2:9099"
-                                    value={gatewayCtlUrl}
+                                    placeholder="https://gateway.example.test"
+                                    disabled={!httpControl} value={gatewayCtlUrl}
                                     onChange={(e) => setGatewayCtlUrl(e.target.value)}
                                   />
                                 </div>

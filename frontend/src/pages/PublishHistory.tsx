@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
 import { api, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
@@ -90,19 +90,26 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   // Inspect commit modal
   const [inspectCommit, setInspectCommit] = useState<{ sha: string; yaml: string } | null>(null);
 
+  const requestGeneration = useRef(0);
+  const historyGeneration = useRef(0);
   const loadDiffAndHistory = async () => {
+    const generation = ++requestGeneration.current;
+    const historyRequest = ++historyGeneration.current;
     try {
       const [d, h] = await Promise.all([api.getPublishDiff(), api.listHistory()]);
+      if (historyRequest === historyGeneration.current) setCommits(h.commits);
+      if (generation !== requestGeneration.current) return;
       setDiff(d.diff);
-      setCommits(h.commits);
     } catch {
       // ignore
     }
   };
 
   useEffect(() => {
+    setPreviewPassed(false);
     void loadDiffAndHistory();
-  }, [status.dirty, status.live?.commit_sha]);
+    return () => { ++requestGeneration.current; ++historyGeneration.current; };
+  }, [status.dirty, status.live?.commit_sha, status.gateway_out_of_sync, status.settings_generation]);
 
   const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
   const gatewayControlAvailable =
@@ -117,7 +124,25 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   const hasChanges = diff ? diff.has_changes : status.dirty || !status.live;
   const canPublish = previewPassed && hasChanges && !running;
 
+  const needsSync = gatewayControlAvailable && (diff?.gateway_out_of_sync ?? status.gateway_out_of_sync);
+  const reapplyLive = async () => {
+    if (!status.live) return;
+    ++requestGeneration.current;
+    setRunning(true);
+    try {
+      const sync = await api.reapplyLive(status.live.commit_sha);
+      flash(sync.ok ? "ok" : "error", sync.ok ? "网关已同步线上版本" : sync.error || "同步失败");
+      await onRefreshAll();
+      await loadDiffAndHistory();
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRunning(false);
+    }
+  };
+
   const runPreview = async () => {
+    ++requestGeneration.current;
     setRunning(true);
     setPreviewPassed(false);
     setLogs([]);
@@ -132,6 +157,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
             setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
           onLog: (lg) => setLogs((prev) => [...prev, lg]),
           onResult: (r) => {
+            ++requestGeneration.current;
             if (r.diff) setDiff(r.diff);
             if (r.target_kernel) setLastTargetKernel(r.target_kernel);
             setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
@@ -139,7 +165,9 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           },
         }
       );
-      if (res?.passed && res?.diff && !res.diff.has_changes) {
+      if (res?.passed && res.diff?.gateway_out_of_sync && !res.diff.has_changes) {
+        flash("warn", "网关尚未同步，可重新下发线上版本。");
+      } else if (res?.passed && res?.diff && !res.diff.has_changes) {
         flash("ok", "预演校验全部通过，策略与全部产物均与当前线上版本一致，无需发布。");
       } else if (res?.passed) {
         flash("ok", "预演校验全部通过！现在可以点击「2. 发布到线上」。");
@@ -154,6 +182,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   const runPublish = async () => {
+    ++requestGeneration.current;
     setRunning(true);
     setLogs([]);
     setDegradations([]);
@@ -172,6 +201,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
             setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
           onLog: (lg) => setLogs((prev) => [...prev, lg]),
           onResult: (r) => {
+            ++requestGeneration.current;
             if (r.diff) setDiff(r.diff);
             if (r.target_kernel) setLastTargetKernel(r.target_kernel);
             setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
@@ -361,6 +391,12 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           </label>
 
           <div className="flex flex-wrap items-center gap-2">
+            {needsSync && status.live && (
+              <button className="pp-btn" disabled={running} onClick={reapplyLive}
+                title={status.gateway_sync?.error || "只校验并下发已发布制品，保留草稿"}>
+                <RotateCcw size={14} /> 网关未同步 · 重新下发 {status.live.short_sha}
+              </button>
+            )}
             {status.has_live && status.dirty && (
               <button className="pp-btn" onClick={handleResetDraft} disabled={running}>
                 <Undo2 size={14} /> 放弃草稿
@@ -383,7 +419,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
             >
               <Rocket size={14} /> 2. 发布到线上
             </button>
-            {!running && !hasChanges && (
+            {!running && !needsSync && !hasChanges && (
               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 与线上一致，无需发布
               </span>

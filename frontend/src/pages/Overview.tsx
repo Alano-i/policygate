@@ -166,11 +166,14 @@ export function Overview({
     };
   }, []);
 
+  const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
+  const overviewGeneration = useRef(0);
   const fetchOverview = useCallback(async (silent = false) => {
+    const generation = ++overviewGeneration.current;
     if (!silent) setRefreshingOverview(true);
     try {
       const ov = await api.getRuntimeOverview();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== overviewGeneration.current) return;
       setOverview(ov);
       if (ov.memory_bytes > 0) {
         setMemoryBytes((prev) => (prev > 0 ? prev : ov.memory_bytes));
@@ -180,7 +183,16 @@ export function Overview({
         flash("error", ex instanceof Error ? ex.message : String(ex));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && generation === overviewGeneration.current) {
+        void api.getFeatures().then((latest) => {
+          if (mountedRef.current && generation === overviewGeneration.current) {
+            setGatewayKernel(latest.gateway_kernel ?? null);
+          }
+        }).catch(() => {
+          if (mountedRef.current && generation === overviewGeneration.current) {
+            setGatewayKernel((prev) => prev && { ...prev, stale: true });
+          }
+        });
         setRefreshingOverview(false);
         setLoading(false);
       }
@@ -235,7 +247,6 @@ export function Overview({
   const gatewayConfigured =
     features?.gateway_configured ?? overview?.gateway_configured ?? Boolean(overview?.momo_api_url);
   const gatewayActive = !isClientOnly && gatewayConfigured;
-  const gatewayKernel = features?.gateway_kernel ?? null;
   const kernelHasNotice = Boolean(
     gatewayKernel && (gatewayKernel.stale || gatewayKernel.version_mismatch_with_local)
   );

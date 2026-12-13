@@ -1,6 +1,7 @@
 """Environment-based runtime configuration for PolicyGate."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ class Settings:
     vps_auto_refresh: bool = True
     sub_auto_refresh: bool = True
     sub_fetch_proxy: str = ""
+    subscription_allow_private_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     github_proxy_prefix: str = ""
     conn_agents: tuple[tuple[str, str], ...] = ()
     traffic_collector_enabled: bool = True
@@ -110,6 +112,12 @@ def load_settings() -> Settings:
         or os.environ.get("GATEWAY_PROXY_URL", "").strip()
     )
 
+    allowlist = os.environ.get("SUBSCRIPTION_ALLOW_PRIVATE_CIDRS", "").strip()
+    try:
+        private_cidrs = tuple(ipaddress.ip_network(item.strip()) for item in allowlist.split(",")) if allowlist else ()
+    except ValueError as exc:
+        raise ValueError("Invalid SUBSCRIPTION_ALLOW_PRIVATE_CIDRS") from exc
+
     env_overrides = frozenset(
         k
         for k in (
@@ -157,6 +165,7 @@ def load_settings() -> Settings:
         vps_auto_refresh=os.environ.get("VPS_AUTO_REFRESH", "1").strip().lower() not in {"0", "false", "no"},
         sub_auto_refresh=os.environ.get("SUB_AUTO_REFRESH", "1").strip().lower() not in {"0", "false", "no"},
         sub_fetch_proxy=sub_fetch_proxy,
+        subscription_allow_private_cidrs=private_cidrs,
         github_proxy_prefix=os.environ.get("GITHUB_PROXY_PREFIX", "").strip(),
         conn_agents=parse_conn_agents(os.environ.get("CONN_AGENTS", "")),
         traffic_collector_enabled=os.environ.get("TRAFFIC_COLLECTOR_ENABLED", "1").strip().lower()

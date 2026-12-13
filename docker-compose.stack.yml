@@ -46,12 +46,14 @@ services:
     # Only uncomment when switching GATEWAY_PROXY_ENGINE=tun (side_router fallback):
     # devices:
     #   - /dev/net/tun:/dev/net/tun
-    stop_grace_period: 15s
+    stop_grace_period: 30s
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       GATEWAY_CTL_SOCKET: /run/policygate/gateway-ctl.sock
       GATEWAY_CTL_TOKEN_FILE: /run/secrets/gateway-ctl/token
       GATEWAY_CTL_TOKEN: "${GATEWAY_CTL_TOKEN:-}"
+      GATEWAY_CTL_TOKEN_PREV: "${GATEWAY_CTL_TOKEN_PREV:-}"
+      GATEWAY_CTL_TOKEN_PREV_FILE: "${GATEWAY_CTL_TOKEN_PREV_FILE:+/run/secrets/gateway-ctl/previous}"
       GATEWAY_CTL_LISTEN: "${GATEWAY_CTL_LISTEN:-}"
       GATEWAY_DATAPLANE_SCRIPT: /usr/local/libexec/policygate-dataplane.sh
       GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-pbr_return}"
@@ -72,6 +74,8 @@ services:
       - gateway-state:/var/lib/policygate-gateway
       - gateway-ctl-run:/run/policygate
       - "${GATEWAY_CTL_TOKEN_HOST_PATH:-./secrets/gateway-ctl.token}:/run/secrets/gateway-ctl/token:ro"
+      # When rotation is disabled, reuse the current file as an unread placeholder.
+      - "${GATEWAY_CTL_TOKEN_PREV_FILE:-${GATEWAY_CTL_TOKEN_HOST_PATH:-./secrets/gateway-ctl.token}}:/run/secrets/gateway-ctl/previous:ro"
     healthcheck:
       test: ["CMD", "/usr/local/bin/gateway-ctl", "-healthcheck"]
       interval: 15s
@@ -121,7 +125,7 @@ services:
       GATEWAY_CTL_SOCKET: "${GATEWAY_CTL_SOCKET:-/run/policygate/gateway-ctl.sock}"
       GATEWAY_CTL_URL: "${GATEWAY_CTL_URL:-}"
       GATEWAY_CTL_TOKEN: "${GATEWAY_CTL_TOKEN:-}"
-      GATEWAY_CTL_TOKEN_FILE: /secrets/gateway-ctl.token
+      GATEWAY_CTL_TOKEN_FILE: /run/secrets/gateway-ctl/token
       GATEWAY_API_URL: "${GATEWAY_API_URL:-http://host.docker.internal:9095}"
       AGH_URL: "${AGH_URL:-http://host.docker.internal:3000}"
       AGH_TIMEOUT_SECONDS: "${AGH_TIMEOUT_SECONDS:-5}"
@@ -145,6 +149,7 @@ services:
     volumes:
       - ./data:/data
       - ./secrets:/secrets
+      - "${GATEWAY_CTL_TOKEN_HOST_PATH:-./secrets/gateway-ctl.token}:/run/secrets/gateway-ctl/token:ro"
       - gateway-ctl-run:/run/policygate
 
   conn-agent:

@@ -129,8 +129,8 @@ export function GatewayOverlayPanel({
       const res: GatewayOverlayDetectResponse = isNative
         ? await api.detectGatewayOverlay({
             gateway_driver: "native_agent",
-            gateway_ctl_socket: gatewayCtlSocket.trim() || undefined,
-            gateway_ctl_url: gatewayCtlUrl.trim() || undefined,
+            gateway_ctl_socket: gatewayCtlSocket.trim(),
+            gateway_ctl_url: gatewayCtlUrl.trim(),
             gateway_ctl_token: gatewayCtlToken || undefined,
             use_saved_ctl_token: !clearGatewayCtlToken && !gatewayCtlToken,
           })

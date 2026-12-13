@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -81,11 +82,13 @@ func TestEvaluateDiagnosticsPBRReturnHealthy(t *testing.T) {
 			"rp_filter_all":      intPtr(0),
 			"send_redirects_all": intPtr(0),
 		},
+		TProxyRoute:  true,
 		NFTTablesRaw: "table inet policygate_pbr\ntable inet policygate_tproxy\n",
 		IPRulesRaw: "0:\tfrom all lookup local\n" +
 			"1000:\tfrom all fwmark 0x1/0x1 lookup 100\n" +
 			"2000:\tfrom all fwmark 0x1000/0x1000 lookup 90\n" +
 			"32766:\tfrom all lookup main\n",
+		PBRRoute:     true,
 		PBRTableName: "policygate_pbr",
 		PBRTableRaw: `table inet policygate_pbr {
 	chain prerouting {
@@ -128,6 +131,7 @@ func TestEvaluateDiagnosticsPBRReturnMissingTable90RuleWarns(t *testing.T) {
 		Platform:      "linux/amd64",
 		HookInstalled: true,
 		Sysctls:       map[string]*int{"send_redirects_all": intPtr(0)},
+		TProxyRoute:   true,
 		NFTTablesRaw:  "table inet policygate_pbr\ntable inet policygate_tproxy\n",
 		// Only table 100 rule present; table 90 rule missing!
 		IPRulesRaw:   "1000:\tfrom all fwmark 0x1/0x1 lookup 100\n",
@@ -147,11 +151,12 @@ func TestEvaluateDiagnosticsPBRReturnMissingTable90RuleWarns(t *testing.T) {
 func TestEvaluateDiagnosticsSideRouterTProxyAndSendRedirects(t *testing.T) {
 	cfg := Config{NetworkMode: "side_router", ProxyEngine: "tproxy", LANIface: "eth0"}
 	baseSnap := diagProbeSnapshot{
-		IsLinux:       true,
-		Platform:      "linux/amd64",
-		HookInstalled: true,
-		NFTTablesRaw:  "table inet policygate_tproxy\n",
-		IPRulesRaw:    "1000:\tfrom all fwmark 0x1/0x1 lookup 100\n",
+		IsLinux:        true,
+		Platform:       "linux/amd64",
+		HookInstalled:  true,
+		TProxyRoute:    true,
+		NFTTablesRaw:   "table inet policygate_tproxy\n",
+		IPRulesRaw:     "1000:\tfrom all fwmark 0x1/0x1 lookup 100\n",
 		TProxyTableRaw: "table inet policygate_tproxy { chain prerouting { counter packets 12 bytes 900 } }",
 		Sysctls: map[string]*int{
 			"ip_forward":         intPtr(1),
@@ -191,6 +196,7 @@ func TestEvaluateDiagnosticsSideRouterTunAndNone(t *testing.T) {
 		Platform:      "linux/arm64",
 		HookInstalled: true,
 		TunIfaceUp:    true,
+		TunRoute:      true,
 		NFTTablesRaw:  "table inet policygate_tun\n",
 		IPRulesRaw:    "1100:\tfrom all fwmark 0x2/0x2 lookup 101\n",
 		Sysctls:       map[string]*int{"send_redirects_all": intPtr(0)},
@@ -282,3 +288,45 @@ func containsSubstr(s, sub string) bool {
 	return false
 }
 
+func TestAutoInterfaceSelection(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("GATEWAY_PBR_GW", " 192.0.2.1 ")
+	t.Setenv("GATEWAY_LAN_IP", "")
+	stub := `#!/bin/sh
+case "$*" in
+  "-4 route get 192.0.2.1") echo "$ROUTE" ;;
+  "-4 -o addr show")
+    echo "1: lo inet 127.0.0.1/8"
+    echo "2: eth0@if5 inet 192.0.2.2/24"
+    echo "3: eth1@if6 inet 198.51.100.2/24" ;;
+  "-4 route show table 90") echo "default via 192.0.2.1 dev eth0" ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	t.Setenv("ROUTE", "192.0.2.1 dev eth0 src 192.0.2.2")
+	cfg := Config{LANIface: "auto", TransitIface: resolveTransitIface(ctx, "auto")}
+	if cfg.TransitIface != "eth0" || resolveLANIface(ctx, cfg) != "eth1" || !pbrPolicy(cfg).routePresent(ctx) {
+		t.Fatal("unexpected LAN or transit selection")
+	}
+	t.Setenv("ROUTE", "192.0.2.1 via 192.0.2.3 dev eth1")
+	if resolveTransitIface(ctx, "auto") != "" {
+		t.Fatal("accepted an off-link gateway")
+	}
+}
+
+func TestHookFailureIncludesRedactedStderr(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho unrelated\necho '  invalid route example-value  ' >&2\nexit 2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	hook := NewDataplaneHook(path, NewLogBuffer(4, "example-value"))
+	err := hook.Run(context.Background(), "apply")
+	if err == nil || !strings.HasSuffix(err.Error(), "exit status 2: invalid route ***") || strings.Contains(err.Error(), "unrelated") {
+		t.Fatalf("unexpected hook error: %v", err)
+	}
+}

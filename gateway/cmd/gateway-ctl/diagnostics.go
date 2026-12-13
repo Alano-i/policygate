@@ -26,6 +26,7 @@ type DiagnosticsResponse struct {
 type PBRDiagnostics struct {
 	Status         string         `json:"status"`
 	Summary        string         `json:"summary"`
+	RoutePresent   bool           `json:"route_present"`
 	TablePresent   bool           `json:"table_present"`
 	RulePresent    bool           `json:"rule_present"`
 	PolicyIPRules  []string       `json:"policy_ip_rules"`
@@ -38,6 +39,8 @@ type DataplaneDiagnostics struct {
 	Summary               string `json:"summary"`
 	TProxyTablePresent    bool   `json:"tproxy_table_present"`
 	TProxyRulePresent     bool   `json:"tproxy_rule_present"`
+	TProxyRoutePresent    bool   `json:"tproxy_route_present"`
+	TunRoutePresent       bool   `json:"tun_route_present"`
 	TProxyPackets         int    `json:"tproxy_packets"`
 	TunTablePresent       bool   `json:"tun_table_present"`
 	TunRulePresent        bool   `json:"tun_rule_present"`
@@ -52,32 +55,83 @@ type DNSInboundDiagnostics struct {
 }
 
 type diagProbeSnapshot struct {
-	IsLinux        bool
-	Platform       string
-	Sysctls        map[string]*int
-	DNSPort        int
-	DNSListening   bool
-	HookInstalled  bool
-	TunIfaceUp     bool
-	NFTTablesRaw   string
-	NFTErr         error
-	IPRulesRaw     string
-	IPErr          error
-	PBRTableName   string
-	PBRTableRaw    string
-	TProxyTableRaw string
-	TunTableRaw    string
+	IsLinux                         bool
+	Platform                        string
+	Sysctls                         map[string]*int
+	DNSPort                         int
+	DNSListening                    bool
+	HookInstalled                   bool
+	TunIfaceUp                      bool
+	NFTTablesRaw                    string
+	NFTErr                          error
+	IPRulesRaw                      string
+	IPErr                           error
+	PBRTableName                    string
+	PBRTableRaw                     string
+	TProxyTableRaw                  string
+	TunTableRaw                     string
+	TProxyRoute, TunRoute, PBRRoute bool
 }
 
 var (
 	counterPacketsRe = regexp.MustCompile(`packets\s+(\d+)`)
-	tproxyRuleRe     = regexp.MustCompile(`(?i)(fwmark\s+0x0*1(/0x0*1)?|lookup\s+100\b)`)
-	tunRuleRe        = regexp.MustCompile(`(?i)(fwmark\s+0x0*2(/0x0*2)?|lookup\s+101\b)`)
-	pbrRuleRe        = regexp.MustCompile(`(?i)(fwmark\s+0x0*1000(/0x0*1000)?|lookup\s+90\b)`)
 )
+
+// Mirror the hook's interface selection on each probe: Docker may renumber
+// interfaces on restart. A route via another hop is not a transit attachment.
+func resolveTransitIface(ctx context.Context, iface string) string {
+	if iface != "auto" {
+		return iface
+	}
+	gw := strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW"))
+	if net.ParseIP(gw).To4() == nil {
+		return ""
+	}
+	raw, err := runReadOnlyCmd(ctx, "ip", "-4", "route", "get", gw)
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(raw, "\n")
+	fields := strings.Fields(line)
+	dev := ""
+	for i, field := range fields {
+		if field == "via" {
+			return ""
+		}
+		if field == "dev" && i+1 < len(fields) && fields[i+1] != "lo" {
+			dev = fields[i+1]
+		}
+	}
+	return dev
+}
+
+func resolveLANIface(ctx context.Context, cfg Config) string {
+	if cfg.LANIface != "auto" {
+		return cfg.LANIface
+	}
+	raw, err := runReadOnlyCmd(ctx, "ip", "-4", "-o", "addr", "show")
+	if err != nil {
+		return ""
+	}
+	lan := strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP"))
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[2] != "inet" {
+			continue
+		}
+		dev, _, _ := strings.Cut(fields[1], "@")
+		addr, _, _ := strings.Cut(fields[3], "/")
+		if dev != "lo" && dev != cfg.TransitIface && (lan == "" || addr == lan) {
+			return dev
+		}
+	}
+	return ""
+}
 
 // CollectDiagnostics performs a strictly read-only inspection of sysctls, nftables, ip rules, TUN, and DNS port.
 func CollectDiagnostics(ctx context.Context, cfg Config, overlay ConfigOverlaySummary, hook *DataplaneHook) DiagnosticsResponse {
+	cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
+	cfg.LANIface = resolveLANIface(ctx, cfg)
 	sysctls := map[string]*int{
 		"ip_forward":             readSysctlInt("/proc/sys/net/ipv4/ip_forward"),
 		"rp_filter_all":          readSysctlInt("/proc/sys/net/ipv4/conf/all/rp_filter"),
@@ -111,7 +165,17 @@ func CollectDiagnostics(ctx context.Context, cfg Config, overlay ConfigOverlaySu
 
 	if snap.IsLinux {
 		snap.NFTTablesRaw, snap.NFTErr = runReadOnlyCmd(ctx, "nft", "list", "tables")
-		snap.IPRulesRaw, snap.IPErr = runReadOnlyCmd(ctx, "ip", "rule", "show")
+		snap.IPRulesRaw, snap.IPErr = runReadOnlyCmd(ctx, "ip", "-4", "-N", "rule", "show")
+		if cfg.NetworkMode != "none" {
+			if cfg.ProxyEngine == "tun" {
+				snap.TunRoute = tunPolicy(cfg).routePresent(ctx)
+			} else {
+				snap.TProxyRoute = tproxyPolicy().routePresent(ctx)
+			}
+			if cfg.NetworkMode == "pbr_return" {
+				snap.PBRRoute = pbrPolicy(cfg).routePresent(ctx)
+			}
+		}
 		if snap.NFTErr == nil {
 			if strings.Contains(snap.NFTTablesRaw, "policygate_tproxy") {
 				snap.TProxyTableRaw, _ = runReadOnlyCmd(ctx, "nft", "list", "table", "inet", "policygate_tproxy")
@@ -168,9 +232,12 @@ func evaluateDiagnostics(cfg Config, snap diagProbeSnapshot) DiagnosticsResponse
 	}
 
 	policyRules := extractPolicyIPRules(snap.IPRulesRaw)
-	hasTProxyRule := anyRuleMatches(policyRules, tproxyRuleRe)
-	hasTunRule := anyRuleMatches(policyRules, tunRuleRe)
-	hasPBRRule := anyRuleMatches(policyRules, pbrRuleRe)
+	hasTProxyRule := snap.IPErr == nil && tproxyPolicy().matches(policyRules)
+	hasTunRule := snap.IPErr == nil && tunPolicy(cfg).matches(policyRules)
+	hasPBRRule := snap.IPErr == nil && pbrPolicy(cfg).matches(policyRules)
+	resp.Dataplane.TunRoutePresent = snap.TunRoute
+	resp.Dataplane.TProxyRoutePresent = snap.TProxyRoute
+	resp.PBRReturn.RoutePresent = snap.PBRRoute
 
 	if cfg.NetworkMode == "none" {
 		resp.Dataplane.Status = "skipped"
@@ -190,6 +257,9 @@ func evaluateDiagnostics(cfg Config, snap diagProbeSnapshot) DiagnosticsResponse
 		case !snap.TunIfaceUp:
 			resp.Dataplane.Status = "warn"
 			resp.Dataplane.Summary = fmt.Sprintf("TUN interface (%s) is not up", cfg.TunIface)
+		case !snap.TunRoute:
+			resp.Dataplane.Status = "warn"
+			resp.Dataplane.Summary = fmt.Sprintf("missing default route via %s in table %s", cfg.TunIface, tunPolicy(cfg).table)
 		case !tunTablePresent || !hasTunRule:
 			resp.Dataplane.Status = "warn"
 			resp.Dataplane.Summary = "TUN interface is up, but policygate_tun table or policy routing rule (table 101) is missing"
@@ -212,6 +282,9 @@ func evaluateDiagnostics(cfg Config, snap diagProbeSnapshot) DiagnosticsResponse
 				resp.Dataplane.TProxyPackets = sumCounterPackets(snap.TProxyTableRaw)
 			}
 			switch {
+			case !snap.TProxyRoute:
+				resp.Dataplane.Status = "warn"
+				resp.Dataplane.Summary = fmt.Sprintf("missing local default route via lo in table %s", tproxyPolicy().table)
 			case tproxyPresent && hasTProxyRule && cfg.NetworkMode == "side_router" && sendRedirDisabled != nil && !*sendRedirDisabled:
 				resp.Dataplane.Status = "warn"
 				resp.Dataplane.Summary = "TProxy table/rule active, but send_redirects is not 0 in side_router mode"
@@ -261,6 +334,9 @@ func evaluateDiagnostics(cfg Config, snap diagProbeSnapshot) DiagnosticsResponse
 	}
 
 	switch {
+	case resp.PBRReturn.TablePresent && hasPBRRule && !snap.PBRRoute:
+		resp.PBRReturn.Status = "warn"
+		resp.PBRReturn.Summary = fmt.Sprintf("missing PBR default route in table %s", pbrPolicy(cfg).table)
 	case resp.PBRReturn.TablePresent && hasPBRRule:
 		resp.PBRReturn.Status = "ok"
 		resp.PBRReturn.Summary = fmt.Sprintf("detected nftables %s table and symmetric PBR routing rule (table 90)", snap.PBRTableName)
@@ -315,13 +391,75 @@ func extractPolicyIPRules(ipRulesRaw string) []string {
 	return policyRules
 }
 
-func anyRuleMatches(rules []string, re *regexp.Regexp) bool {
-	for _, r := range rules {
-		if re.MatchString(r) {
+// policyRoute mirrors the mark/mask, priority and destination installed by the hook.
+type policyRoute struct {
+	pref, table string
+	mark        uint64
+	route       string
+}
+
+func tunPolicy(cfg Config) policyRoute {
+	return policyRoute{envOrDefault("TUN_PREF", "1100"), envOrDefault("TUN_TABLE", "101"), 2, "default dev " + cfg.TunIface}
+}
+
+func tproxyPolicy() policyRoute {
+	return policyRoute{envOrDefault("TPROXY_PREF", "1000"), envOrDefault("TPROXY_TABLE", "100"), 1, "local default dev lo"}
+}
+
+func pbrPolicy(cfg Config) policyRoute {
+	return policyRoute{envOrDefault("PBR_PREF", "2000"), envOrDefault("PBR_RETURN_TABLE", envOrDefault("PBR_TABLE", "90")), 0x1000, "default via " + strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW")) + " dev " + cfg.TransitIface}
+}
+
+func (p policyRoute) matches(rules []string) bool {
+	for _, line := range rules {
+		f := strings.Fields(line)
+		if len(f) != 7 || f[0] != p.pref+":" || f[1] != "from" || f[2] != "all" || f[3] != "fwmark" || f[5] != "lookup" || f[6] != p.table {
+			continue
+		}
+		value, mask, ok := strings.Cut(f[4], "/")
+		v, e1 := strconv.ParseUint(value, 0, 32)
+		m, e2 := strconv.ParseUint(mask, 0, 32)
+		if ok && e1 == nil && e2 == nil && v == p.mark && m == p.mark {
 			return true
 		}
 	}
 	return false
+}
+
+func (p policyRoute) routePresent(ctx context.Context) bool {
+	raw, err := runReadOnlyCmd(ctx, "ip", "-4", "route", "show", "table", p.table)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		normalized := strings.Join(strings.Fields(line), " ") + " "
+		if strings.HasPrefix(normalized, p.route+" ") && !strings.Contains(normalized, " linkdown ") {
+			return true
+		}
+	}
+	return false
+}
+
+func dataplaneReady(ctx context.Context, cfg Config) bool {
+	if cfg.NetworkMode == "" || cfg.NetworkMode == "none" {
+		return true
+	}
+	raw, err := runReadOnlyCmd(ctx, "ip", "-4", "-N", "rule", "show")
+	if err != nil {
+		return false
+	}
+	rules := extractPolicyIPRules(raw)
+	check := func(p policyRoute) bool { return p.matches(rules) && p.routePresent(ctx) }
+	if cfg.ProxyEngine == "tun" {
+		return probeTunInterfaceUp(cfg.TunIface) && check(tunPolicy(cfg))
+	}
+	if cfg.NetworkMode == "pbr_return" {
+		cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
+		if cfg.TransitIface == "" || !check(pbrPolicy(cfg)) {
+			return false
+		}
+	}
+	return check(tproxyPolicy())
 }
 
 func parsePBRTableOutput(out string) ([]string, map[string]int) {
@@ -393,21 +531,8 @@ func sumCounterPackets(output string) int {
 }
 
 func probeTunInterfaceUp(expectedIface string) bool {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return false
-	}
-	want := strings.ToLower(strings.TrimSpace(expectedIface))
-	for _, iface := range ifaces {
-		lower := strings.ToLower(iface.Name)
-		if want != "" && lower == want && iface.Flags&net.FlagUp != 0 {
-			return true
-		}
-		if strings.HasPrefix(lower, "tun") && iface.Flags&net.FlagUp != 0 {
-			return true
-		}
-	}
-	return false
+	iface, err := net.InterfaceByName(expectedIface)
+	return err == nil && iface.Flags&net.FlagUp != 0
 }
 
 func probeLocalPortListening(port int) bool {

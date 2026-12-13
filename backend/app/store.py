@@ -13,8 +13,11 @@ import os
 import secrets
 import shutil
 import subprocess
+import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -165,8 +168,29 @@ def _private_tree(root: Path, destination: Path | None = None) -> None:
                 _atomic_write_bytes(destination / path.name, path.read_bytes())
 
 
+@dataclass(frozen=True)
+class PublishSnapshot:
+    raw: str
+    policy: dict[str, Any]
+    proxies: list[dict[str, Any]]
+    fingerprint: str
+    singbox_overlay: dict[str, Any]
+    client_overlay: dict[str, Any]
+    home_wg: dict[str, Any]
+
+
+def _locked(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self.live_lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class PolicyStore:
     def __init__(self, data_dir: Path, secrets_dir: Path, legacy_sub_prefix: str = "") -> None:
+        self.live_lock = threading.RLock()
+        self.publish_lock = threading.Lock()
         self.data_dir = Path(data_dir).resolve()
         self.secrets_dir = Path(secrets_dir).resolve()
         self.env_legacy_prefix = legacy_sub_prefix.strip().strip("/")
@@ -293,9 +317,14 @@ class PolicyStore:
             self._git("add", "policy.yaml", ".gitignore")
             self._git("commit", "-m", "Initial policy.yaml")
 
-    def git_commit_policy(self, message: str) -> str:
+    def git_commit_policy(self, message: str, policy_yaml: str) -> str:
         self.ensure_git()
-        self._git("add", "policy.yaml")
+        # Stage the validated blob without reading or overwriting a newer working draft.
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"], input=policy_yaml.encode(),
+            cwd=self.data_dir, env=self._git_env(), capture_output=True, check=True,
+        ).stdout.decode().strip()
+        self._git("update-index", "--add", "--cacheinfo", "100644", blob, "policy.yaml")
         self._git("commit", "--allow-empty", "-m", message.strip() or "Publish routing policy")
         return self._git("rev-parse", "HEAD").stdout.strip()
 
@@ -337,7 +366,7 @@ class PolicyStore:
     # ---------------- Draft Policy ----------------
 
     def read_draft_yaml(self) -> str:
-        return self.policy_path.read_text(encoding="utf-8")
+        return self.policy_path.read_bytes().decode("utf-8")
 
     def read_draft_policy(self) -> dict[str, Any]:
         data = yaml.safe_load(self.read_draft_yaml())
@@ -382,16 +411,25 @@ class PolicyStore:
         p = self.live_dir / "rules.json"
         return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
-    def compute_nodes_fingerprint(self) -> str:
+    def snapshot(self) -> PublishSnapshot:
+        raw = self.read_draft_yaml()
+        proxies = self.get_enabled_outbounds()
+        return PublishSnapshot(
+            raw, yaml.safe_load(raw) or {}, proxies, self.compute_nodes_fingerprint(proxies),
+            self.load_singbox_overlay(), self.load_client_overlay(), self.load_home_wg(),
+        )
+
+    def compute_nodes_fingerprint(self, proxies: list[dict[str, Any]] | None = None) -> str:
         """SHA-256 fingerprint of enabled outbounds (one-way hash, never exposes secrets)."""
         canonical = json.dumps(
-            self.get_enabled_outbounds(),
+            self.get_enabled_outbounds() if proxies is None else proxies,
             sort_keys=True,
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
+    @_locked
     def ensure_live_nodes_fingerprint(self) -> None:
         """Backfill nodes_fingerprint into legacy live/manifest.json before first node edit."""
         p = self.live_dir / "manifest.json"
@@ -458,17 +496,44 @@ class PolicyStore:
                 dev_file = _device_file(rendered_dir / "devices", device, tgt)
             except ValueError:
                 return None
-            return dev_file.read_text(encoding="utf-8") if dev_file.is_file() else None
+            return dev_file.read_bytes().decode("utf-8") if dev_file.is_file() else None
         base_map = {
             "singbox": rendered_dir / "singbox.json",
             "clash": rendered_dir / "clash.yaml",
             "surge": rendered_dir / "surge.conf",
         }
         p = base_map.get(tgt)
-        if p and p.is_file():
-            return p.read_text(encoding="utf-8")
+        if p and p.is_file() and not p.is_symlink() and not rendered_dir.is_symlink():
+            return p.read_bytes().decode("utf-8")
         return None
 
+    @_locked
+    def verified_artifact(self, target: str, device: str = "") -> str | None:
+        manifest = self.load_live_manifest() or {}
+        content = self.get_live_rendered(target, device)
+        key = f"device:{device}:{target}" if device and target != "singbox" else target
+        digest = (manifest.get("digests") or {}).get(key)
+        if not digest:
+            return content if "digests" not in manifest else None
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None
+        if content is None:
+            # A private, content-addressed copy avoids rebuilding from mutable secret files.
+            path = self.live_dir / "artifacts" / digest
+            if path.is_file() and not path.is_symlink() and not path.parent.is_symlink():
+                content = path.read_bytes().decode("utf-8")
+        if content is None or hashlib.sha256(content.encode()).hexdigest() != digest:
+            return None
+        return content
+
+    @_locked
+    def record_gateway_sync(self, sync: dict[str, Any]) -> None:
+        manifest = self.load_live_manifest()
+        if manifest and manifest["commit_sha"] == sync["sha"]:
+            manifest["gateway_sync"] = sync
+            _atomic_write_json(self.live_dir / "manifest.json", manifest, 0o600)
+
+    @_locked
     def publish_live_atomic(
         self,
         policy_yaml: str,
@@ -476,6 +541,7 @@ class PolicyStore:
         rendered: dict[str, str],
         commit_message: str,
         *,
+        nodes_fingerprint: str | None = None,
         singbox_compat: dict[str, Any] | None = None,
         target_kernel: dict[str, Any] | None = None,
         degradations: list[dict[str, Any]] | None = None,
@@ -504,10 +570,7 @@ class PolicyStore:
             for old in backups[:-20]:
                 shutil.rmtree(old, ignore_errors=True)
 
-        # 2. Git commit draft policy.yaml inside DATA_DIR
-        commit_sha = self.git_commit_policy(commit_message)
-
-        # 3. Stage complete new live directory
+        # 2. Stage complete new live directory
         stage_dir = self.data_dir / f"live.tmp-{ts}-{uuid.uuid4().hex[:6]}"
         devices_dir = stage_dir / "rendered" / "devices"
         for directory in (stage_dir, stage_dir / "rendered", devices_dir):
@@ -518,7 +581,13 @@ class PolicyStore:
         sizes: dict[str, int] = {}
         device_sizes: dict[str, int] = {}
         filenames = {"singbox": "singbox.json", "clash": "clash.yaml", "surge": "surge.conf"}
+        archive = stage_dir / "artifacts"
+        archive.mkdir(mode=0o700)
+        digests = {}
         for key, content in rendered.items():
+            digest = hashlib.sha256(content.encode()).hexdigest()
+            digests[key] = digest
+            _atomic_write_text(archive / digest, content, 0o600)
             size = len(content.encode("utf-8"))
             if key in filenames:
                 _atomic_write_text(stage_dir / "rendered" / filenames[key], content, 0o600)
@@ -529,13 +598,16 @@ class PolicyStore:
                 _atomic_write_text(_device_file(devices_dir, dev_id, tgt), content, 0o600)
                 device_sizes[f"{dev_id}:{tgt}"] = size
 
+        # 3. Commit the validated policy after all artifacts are staged.
+        commit_sha = self.git_commit_policy(commit_message, policy_yaml)
         manifest: dict[str, Any] = {
             "commit_sha": commit_sha,
             "short_sha": commit_sha[:7],
             "published_at": published_at,
             "message": commit_message,
             "backup": backup_name,
-            "nodes_fingerprint": self.compute_nodes_fingerprint(),
+            "digests": digests,
+            "nodes_fingerprint": nodes_fingerprint or self.compute_nodes_fingerprint(),
             "sizes": sizes,
             "device_sizes": device_sizes,
         }

@@ -16,9 +16,10 @@ import shlex
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from copy import copy
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 import websockets
@@ -285,12 +286,11 @@ def parse_failover_log_line(raw_line: str) -> dict[str, Any] | None:
     }
 
 
-def extract_clash_secret_from_store(store: Any) -> str:
+def extract_clash_secret_from_store(store: Any, overlay: dict[str, Any] | None = None) -> str:
     """Read optional experimental.clash_api.secret from sing-box overlay in SECRETS_DIR."""
-    if store is None:
-        return ""
     try:
-        overlay = store.load_singbox_overlay() or {}
+        if overlay is None:
+            overlay = store.load_singbox_overlay() or {}
         if isinstance(overlay, dict):
             exp = overlay.get("experimental") or {}
             if isinstance(exp, dict):
@@ -311,6 +311,18 @@ class GatewayDriver(ABC):
         self._base_url = (base_url or "").strip().rstrip("/")
         self.store = store
         self.runtime_settings = runtime_settings
+
+    def frozen(self, overlay: dict[str, Any] | None = None) -> GatewayDriver:
+        """Bind credentials and connection parameters for a single operation."""
+        driver = copy(self)
+        if self.runtime_settings is not None:
+            driver.runtime_settings = self.runtime_settings.snapshot(overlay)
+        else:
+            driver._clash_secret = extract_clash_secret_from_store(self.store, overlay)
+        if isinstance(driver, NativeAgentDriver):
+            driver.last_validate_warnings = []
+            driver._frozen_token = driver._resolve_control_token()
+        return driver
 
     @property
     def base_url(self) -> str:
@@ -354,6 +366,8 @@ class GatewayDriver(ABC):
     def get_clash_secret(self) -> str:
         if self.runtime_settings is not None:
             return self.runtime_settings.gateway_api_secret()
+        if hasattr(self, "_clash_secret"):
+            return self._clash_secret
         return extract_clash_secret_from_store(self.store)
 
     def get_clash_headers(self, secret: str | None = None) -> dict[str, str]:
@@ -600,7 +614,9 @@ class LegacySSHDriver(GatewayDriver):
         try:
             proc = subprocess.run(
                 self.build_ssh_cmd(
-                    "umask 077; cat > /tmp/pp-singbox-check.json; sing-box check -c /tmp/pp-singbox-check.json; rc=$?; rm -f /tmp/pp-singbox-check.json; exit $rc",
+                    'umask 077; tmp=$(mktemp) || exit 1; '
+                    "trap 'rm -f \"$tmp\"' EXIT; "
+                    'cat > "$tmp" || exit 1; sing-box check -c "$tmp"',
                     connect_timeout=5,
                     target_override=target,
                 ),
@@ -625,19 +641,35 @@ class LegacySSHDriver(GatewayDriver):
             reload_cmd = shlex.join(validate_gateway_reload_cmd(self.reload_cmd).split())
             health_url = validate_url_field(self.local_check_url, "健康检查 URL", allow_empty=False,
                                             strip_trailing_slash=False)
+            # Authenticate only the gateway's own loopback Clash /version endpoint.
+            # A custom health URL must never receive the saved API secret. Pass the
+            # header through SSH and curl stdin so it stays out of both argv lists.
+            api_port = urlsplit(self.base_url).port
+            secret = ""
+            if api_port and health_url == f"http://127.0.0.1:{api_port}/version":
+                secret = self.get_clash_secret()
+            if "\r" in secret or "\n" in secret:
+                raise ValueError("网关 Clash API 密钥包含非法换行符")
+            read_header = "IFS= read -r header || exit 1; " if secret else ""
+            curl = ("""printf '%s\\n' "$header" | curl -fsS --noproxy '*' -H @-"""
+                    if secret else "curl -fsS")
             remote_cmd = (
-                f"{reload_cmd} >/dev/null 2>&1; "
-                f"for i in $(seq 1 40); do curl -s -m2 -- {shlex.quote(health_url)} >/dev/null && break; sleep 1; done; echo ok"
+                f"{read_header}{reload_cmd} >/dev/null 2>&1 || exit 1; "
+                "for i in $(seq 1 40); do "
+                f"code=$({curl} -m2 -o /dev/null -w '%{{http_code}}' -- {shlex.quote(health_url)}) "
+                '&& case "$code" in 2??) exit 0;; esac; sleep 1; done; exit 1'
             )
             proc = subprocess.run(
                 self.build_ssh_cmd(remote_cmd, connect_timeout=5, target_override=target),
+                input=f"Authorization: Bearer {secret}\n" if secret else None,
                 capture_output=True,
                 text=True,
                 timeout=50,
             )
             if proc.returncode == 0:
                 return True, "网关服务已重载生效"
-            return False, f"网关重载失败: {(proc.stderr or proc.stdout).strip()}"
+            detail = sanitize_secret((proc.stderr or proc.stdout).strip(), secret)
+            return False, f"网关重载失败: {detail}"
         except Exception as exc:
             return False, f"网关重载异常: {exc}"
 
@@ -1009,17 +1041,7 @@ class NativeAgentDriver(GatewayDriver):
         self._control_token = (value or "").strip()
 
     def _use_http_control(self) -> bool:
-        sock = self.control_socket
-        url = self.control_url
-        if url:
-            if not sock:
-                return True
-            try:
-                if not Path(sock).exists():
-                    return True
-            except OSError:
-                return True
-        return not bool(sock)
+        return not bool(self.control_socket)
 
     @property
     def control_available(self) -> bool:
@@ -1036,9 +1058,13 @@ class NativeAgentDriver(GatewayDriver):
         return f"unix://{DEFAULT_GATEWAY_CTL_SOCKET}"
 
     def _resolve_control_token(self) -> str:
+        if hasattr(self, "_frozen_token"):
+            return self._frozen_token
         tok = self.control_token
         if tok:
             return tok
+        if self._use_http_control():
+            return ""
         if self.runtime_settings is not None:
             file_tok = self.runtime_settings.gateway_ctl_token_from_file()
             if file_tok:
@@ -1214,7 +1240,7 @@ class NativeAgentDriver(GatewayDriver):
         status, data, err = self._request_control(
             "POST",
             "/v1/validate",
-            json_body={"config_json": singbox_json, "substitute_missing_certs": True},
+            json_body={"config_json": singbox_json, "substitute_missing_certs": False},
             timeout=max(20.0, self.request_timeout),
         )
         if status in (401, 403):

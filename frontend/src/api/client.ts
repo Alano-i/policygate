@@ -20,6 +20,7 @@ import type {
   GatewayCapabilitiesResponse,
   GatewayDriverKind,
   GatewayOverlayDetectResponse,
+  GatewaySync,
   GatewayOverlayResponse,
   GatewayTestResponse,
   GeositePreviewResponse,
@@ -324,6 +325,7 @@ export const api = {
     }),
 
   // Publish & History
+  reapplyLive: (sha: string) => req<GatewaySync>(`/api/publish/reapply?sha=${encodeURIComponent(sha)}`, { method: "POST" }),
   getPublishDiff: () =>
     req<{
       dirty: boolean;

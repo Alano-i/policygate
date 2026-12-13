@@ -179,7 +179,12 @@ def test_overlay_enforces_safe_listeners(tmp_path):
 def test_scoped_route_cleanup_and_dash_status(tmp_path):
     for tool in ("ip", "nft"):
         stub = tmp_path / tool
-        stub.write_text('#!/bin/sh\necho "$@" >> "$TRACE"\nexit 1\n')
+        missing = "RTNETLINK answers: No such process" if tool == "ip" else "Error: No such file or directory"
+        stub.write_text(
+            '#!/bin/sh\necho "$@" >> "$TRACE"\n'
+            'if [ "$*" = "-4 route get 192.0.2.1" ]; then echo "$ROUTE"; exit 0; fi\n'
+            f'echo "${{STUB_ERROR:-{missing}}}" >&2\nexit 1\n'
+        )
         stub.chmod(0o700)
     trace = tmp_path / "trace"
 
@@ -204,6 +209,15 @@ def test_scoped_route_cleanup_and_dash_status(tmp_path):
         assert excluded not in calls and "table 90" not in calls and "flush" not in calls
     assert run(SCRIPT, "clear", GATEWAY_TRANSIT_IFACE="eth1", GATEWAY_PBR_GW="192.0.2.1").returncode == 0
     assert "route del default via 192.0.2.1 dev eth1 table 90" in trace.read_text()
+    assert run(SCRIPT, "clear", GATEWAY_NETWORK_MODE="side_router",
+               STUB_ERROR="ip: can't find device 'tun0'").returncode == 0
+    denied = run(SCRIPT, "clear", GATEWAY_NETWORK_MODE="side_router", STUB_ERROR="Operation not permitted")
+    assert denied.returncode != 0 and "Operation not permitted" in denied.stderr
+    discovery = dict(GATEWAY_TRANSIT_IFACE="auto", GATEWAY_PBR_GW=" 192.0.2.1 ")
+    assert run(SCRIPT, "clear", **discovery, ROUTE="192.0.2.1 dev eth0 src 192.0.2.2").returncode == 0
+    assert "route del default via 192.0.2.1 dev eth0 table 90" in trace.read_text()
+    assert run(SCRIPT, "clear", **discovery, ROUTE="192.0.2.1 via 192.0.2.3 dev eth1").returncode != 0
+    assert "route del default via" not in trace.read_text()
     assert run(EXTRA, "stop").returncode == 0
     assert "route del default via" in trace.read_text() and "flush" not in trace.read_text()
     status = run(SCRIPT, "status")

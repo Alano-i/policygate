@@ -6,6 +6,12 @@ import type {
   SettingSource,
 } from "../types";
 
+export function controlTransport(http: boolean, socket: string, url: string) {
+  if (http && !url.trim()) throw new Error("请填写跨机 HTTP 控制口地址");
+  if (!http && !socket.trim()) throw new Error("请填写同机 UDS 路径");
+  return { gateway_ctl_socket: http ? "" : socket.trim(), gateway_ctl_url: http ? url.trim() : "" };
+}
+
 export const DEFAULT_GATEWAY_CTL_SOCKET = "/run/policygate/gateway-ctl.sock";
 
 export const GATEWAY_ACCESS_OPTIONS: {

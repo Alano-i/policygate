@@ -13,16 +13,20 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
+import ssl
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import certifi
 import httpx
 import yaml
 
@@ -81,6 +85,40 @@ def validate_subscription_url(url: str) -> str:
     if not parsed.hostname:
         raise ValueError("订阅 URL 缺少有效主机名")
     return cleaned
+
+
+class _OriginTLSContext(ssl.SSLContext):
+    """CONNECT uses the pinned IP, but certificate verification must use the URL hostname."""
+    hostname: str
+
+    def wrap_bio(self, incoming, outgoing, server_side=False, server_hostname=None, session=None):
+        return super().wrap_bio(incoming, outgoing, server_side=server_side,
+                                server_hostname=self.hostname, session=session)
+
+
+async def _public_subscription_target(
+    url: str, allow_private_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> tuple[httpx.URL, str, str]:
+    """Pin the validated address for direct, CONNECT and SOCKS connections."""
+    parsed = httpx.URL(validate_subscription_url(url))
+    if not parsed.host or parsed.userinfo or "%" in parsed.host:
+        raise ValueError("订阅目标主机无效")
+    host = parsed.raw_host.decode("ascii")
+    addresses = await asyncio.get_running_loop().getaddrinfo(
+        host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM,
+    )
+    ips = []
+    for record in addresses:
+        addr = ipaddress.ip_address(record[4][0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        public = addr.is_global and not addr.is_multicast and not addr.is_reserved
+        if not public and not any(addr in network for network in allow_private_cidrs):
+            raise ValueError("订阅目标必须使用公网地址或已允许的网段")
+        ips.append(addr)
+    if not ips:
+        raise ValueError("订阅目标无法解析")
+    return parsed.copy_with(host=str(ips[0])), parsed.netloc.decode("ascii"), host
 
 
 def mask_subscription_url(url: str) -> str:
@@ -430,6 +468,7 @@ class SubscriptionService:
         *,
         store: Any = None,
         fetch_proxy: str = "",
+        allow_private_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
         fetch_timeout_sec: float = DEFAULT_FETCH_TIMEOUT_SEC,
         runtime_settings: Any = None,
     ) -> None:
@@ -438,6 +477,7 @@ class SubscriptionService:
         self.store = store
         self.runtime_settings = runtime_settings
         self._fetch_proxy = (fetch_proxy or "").strip()
+        self.allow_private_cidrs = allow_private_cidrs
         self.fetch_timeout_sec = float(fetch_timeout_sec)
 
         self.subs_path = self.secrets_dir / "subscriptions.json"
@@ -740,25 +780,47 @@ class SubscriptionService:
             "Accept": "*/*",
         }
         client_kwargs: dict[str, Any] = {
-            "follow_redirects": True,
+            "follow_redirects": False,
             "timeout": httpx.Timeout(self.fetch_timeout_sec),
             "trust_env": False,
         }
         if proxy_arg:
             client_kwargs["proxy"] = proxy_arg
 
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            async with client.stream("GET", url, headers=headers) as resp:
-                if resp.status_code != 200:
-                    raise RuntimeError(f"订阅源返回 HTTP {resp.status_code}")
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > MAX_RESPONSE_BYTES:
-                        raise RuntimeError(f"订阅响应超过上限（{MAX_RESPONSE_BYTES // (1024 * 1024)} MiB）")
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                text = buf.decode("utf-8", errors="replace")
-                return text, resp_headers
+        # Separate clients prevent TLS session and cookie reuse across hosts sharing an IP.
+        for hop in range(6):
+            target, authority, hostname = await asyncio.wait_for(
+                _public_subscription_target(url, self.allow_private_cidrs), timeout=self.fetch_timeout_sec,
+            )
+            hop_kwargs = dict(client_kwargs)
+            http_proxy = proxy_arg and urlparse(proxy_arg).scheme in ("http", "https")
+            if http_proxy and target.scheme == "https":
+                # CONNECT dials a pinned IP. Bind origin SNI only inside the tunnel,
+                # leaving the proxy's own TLS handshake on its original hostname.
+                context = _OriginTLSContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.load_verify_locations(cafile=os.environ.get("SSL_CERT_FILE") or certifi.where())
+                context.hostname = hostname
+                hop_kwargs["verify"] = context
+            async with httpx.AsyncClient(**hop_kwargs) as client:
+                async with client.stream(
+                    "GET", target, headers={**headers, "Host": authority},
+                    extensions=None if http_proxy else {"sni_hostname": hostname},
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location")
+                        if not location or hop == 5:
+                            raise RuntimeError("订阅重定向缺少地址或超过 5 次")
+                        url = str(httpx.URL(url).join(location))
+                        continue
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"订阅源返回 HTTP {resp.status_code}")
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > MAX_RESPONSE_BYTES:
+                            raise RuntimeError(f"订阅响应超过上限（{MAX_RESPONSE_BYTES // (1024 * 1024)} MiB）")
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    return buf.decode("utf-8", errors="replace"), resp_headers
 
     async def sync_subscription(
         self,

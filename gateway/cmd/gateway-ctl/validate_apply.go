@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -55,6 +56,33 @@ type ApplyResponse struct {
 	Error        *string `json:"error"`
 }
 
+// validationSecrets also covers unstructured checker output that echoes a
+// credential without its key. Never publish the candidate to the log ring.
+func validationSecrets(doc map[string]any) []string {
+	var values []string
+	var visit func(any)
+	visit = func(node any) {
+		switch v := node.(type) {
+		case []any:
+			for _, item := range v {
+				visit(item)
+			}
+		case map[string]any:
+			for key, item := range v {
+				switch strings.ToLower(key) {
+				case "secret", "password", "token", "authorization", "private_key", "uuid":
+					if str, ok := item.(string); ok && str != "" {
+						values = append(values, str)
+					}
+				}
+				visit(item)
+			}
+		}
+	}
+	visit(doc)
+	return values
+}
+
 // ValidateConfig writes candidate sing-box JSON into a 0700 temp directory and runs `sing-box check`.
 func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substituteMissingCerts bool) ValidateResponse {
 	start := time.Now()
@@ -83,11 +111,8 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 		return resp
 	}
 
-	// Register candidate Clash API secret for log redaction if present.
-	_, candClash := ParseConfigOverlay([]byte(rawJSON))
-	if candClash.Secret != "" {
-		s.logs.AddSecret(candClash.Secret)
-	}
+	// Candidate credentials live only for this check, including diagnostic output.
+	redact := s.logs.scopedRedactor(validationSecrets(parsed))
 
 	tmpDir, err := os.MkdirTemp("", "pg-check-")
 	if err != nil {
@@ -103,7 +128,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 	if substituteMissingCerts {
 		subCount, updatedBytes, subErr := substituteMissingInboundCerts(parsed, tmpDir)
 		if subErr != nil {
-			resp.Warnings = append(resp.Warnings, fmt.Sprintf("ephemeral cert substitution warning: %v", subErr))
+			resp.Warnings = append(resp.Warnings, redact(fmt.Sprintf("ephemeral cert substitution warning: %v", subErr)))
 		} else if subCount > 0 {
 			payloadBytes = updatedBytes
 			resp.Warnings = append(resp.Warnings, fmt.Sprintf("substituted %d missing inbound TLS certificate path(s) with ephemeral cert for check", subCount))
@@ -126,6 +151,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 	defer cancel()
 
 	cmd := exec.CommandContext(tctx, s.cfg.SingBoxBin, "check", "-c", tmpCfg)
+	cmd.WaitDelay = 250 * time.Millisecond
 	out, runErr := cmd.CombinedOutput()
 	resp.DurationMS = time.Since(start).Milliseconds()
 	if runErr != nil {
@@ -136,7 +162,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 		if tctx.Err() == context.DeadlineExceeded {
 			detail = fmt.Sprintf("sing-box check timed out after %s", timeout)
 		}
-		redacted := s.logs.Redact(detail)
+		redacted := redact(detail)
 		resp.Error = &redacted
 		return resp
 	}
@@ -149,7 +175,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 			}
 			upper := strings.ToUpper(ln)
 			if strings.Contains(upper, "WARN") || strings.Contains(upper, "DEPRECATED") {
-				resp.Warnings = append(resp.Warnings, s.logs.Redact(ln))
+				resp.Warnings = append(resp.Warnings, redact(ln))
 			}
 		}
 	}
@@ -197,59 +223,25 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 		}, 422
 	}
 
-	// Step 2: Atomic backup of current active config to config.json.lkg (0600 + fsync).
-	lkgCreated := false
-	currentSource := s.currentActivePath()
-	if currentSource == "" {
-		if _, err := os.Stat(s.cfg.ConfigPath); err == nil {
-			currentSource = s.cfg.ConfigPath
-		} else if s.cfg.BootstrapConfig != "" {
-			if _, err := os.Stat(s.cfg.BootstrapConfig); err == nil {
-				currentSource = s.cfg.BootstrapConfig
-			}
-		}
-	}
-	if currentSource != "" {
-		if curBytes, err := os.ReadFile(currentSource); err == nil && len(curBytes) > 0 {
-			if err := atomicWriteFile(s.cfg.LKGPath(), curBytes, 0o600); err != nil {
-				errText := fmt.Sprintf("failed to write LKG backup: %v", err)
-				s.logs.Append("agent", "error", errText)
-				return ApplyResponse{
-					OK:           false,
-					Applied:      false,
-					RolledBack:   false,
-					ActiveSHA256: s.currentActiveSHA256(),
-					PID:          s.CurrentPID(),
-					DurationMS:   time.Since(start).Milliseconds(),
-					Error:        &errText,
-				}, 500
-			}
-			lkgCreated = true
-		}
-	}
-
-	// Step 3: Atomic write of candidate config to config.json (0600 + fsync + os.Rename).
-	if err := atomicWriteFile(s.cfg.ConfigPath, []byte(rawJSON), 0o600); err != nil {
-		errText := fmt.Sprintf("failed to write candidate config: %v", err)
-		s.logs.Append("agent", "error", errText)
-		return ApplyResponse{
-			OK:           false,
-			Applied:      false,
-			RolledBack:   false,
-			ActiveSHA256: s.currentActiveSHA256(),
-			PID:          s.CurrentPID(),
-			DurationMS:   time.Since(start).Milliseconds(),
-			Error:        &errText,
-		}, 500
-	}
-
-	// Step 4 & 5: Pause supervisor auto-restart, gracefully restart sing-box, and probe health.
+	// Steps 2–3: verify a recoverable snapshot before replacing any active bytes.
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
+	backup, err := s.backupActive(ctx)
+	if err != nil || ctx.Err() != nil {
+		if err == nil {
+			err = ctx.Err()
+		}
+		msg := fmt.Sprintf("failed to secure LKG backup: %v", err)
+		s.logs.Append("agent", "error", msg)
+		return ApplyResponse{ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, 500
+	}
 
-	probeErr := s.restartAndProbe(ctx, s.cfg.ConfigPath, verifyTimeout)
+	// Steps 4–5: publish the candidate, then restart and verify.
+	probeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{[]byte(rawJSON), commitSHA})
 	if probeErr == nil {
-		s.persistCommitSHA(commitSHA)
+		probeErr = s.restartAndProbe(ctx, s.cfg.ConfigPath, verifyTimeout)
+	}
+	if probeErr == nil {
 		s.recordLastApply(true, commitSHA, false, "")
 		s.logs.Append("agent", "info", fmt.Sprintf("applied config successfully (commit=%s, pid=%d)", commitSHA, s.CurrentPID()))
 		return ApplyResponse{
@@ -268,24 +260,18 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 	rolledBack := false
 	rollbackNote := ""
 
-	if lkgCreated {
-		if lkgBytes, err := os.ReadFile(s.cfg.LKGPath()); err == nil {
-			if err := atomicWriteFile(s.cfg.ConfigPath, lkgBytes, 0o600); err == nil {
-				if rbErr := s.restartAndProbe(ctx, s.cfg.ConfigPath, verifyTimeout); rbErr == nil {
-					rolledBack = true
-					s.logs.Append("agent", "warn", fmt.Sprintf("automatic rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
-				} else {
-					rollbackNote = fmt.Sprintf("; LKG restart probe also failed: %v", rbErr)
-					s.logs.Append("agent", "error", fmt.Sprintf("automatic rollback restart probe failed: %v", rbErr))
-				}
-			} else {
-				rollbackNote = fmt.Sprintf("; LKG restore write failed: %v", err)
-			}
+	if backup != nil {
+		// A disconnected HTTP client must not interrupt recovery.
+		if err := s.restoreSnapshot(*backup, s.cfg.VerifyTimeout); err != nil {
+			rollbackNote = fmt.Sprintf("; LKG recovery failed: %v", err)
+			s.logs.Append("agent", "error", rollbackNote)
 		} else {
-			rollbackNote = fmt.Sprintf("; LKG read failed: %v", err)
+			rolledBack = true
+			s.logs.Append("agent", "warn", fmt.Sprintf("automatic rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
 		}
 	} else {
 		rollbackNote = "; no LKG backup existed"
+		s.logs.Append("agent", "error", rollbackNote)
 	}
 
 	errText := s.logs.Redact(fmt.Sprintf("new config failed runtime verification: %v%s", probeErr, rollbackNote))
@@ -377,63 +363,28 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 	if verifyTimeout <= 0 {
 		verifyTimeout = s.cfg.VerifyTimeout
 	}
-	lkgBytes, err := os.ReadFile(s.cfg.LKGPath())
+	backup, err := s.verifiedLKG(ctx)
 	if err != nil {
-		msg := ErrLKGNotFound.Error()
-		return ApplyResponse{
-			OK:           false,
-			ActiveSHA256: s.currentActiveSHA256(),
-			PID:          s.CurrentPID(),
-			DurationMS:   time.Since(start).Milliseconds(),
-			Error:        &msg,
-		}, 404
-	}
-
-	valRes := s.ValidateConfig(ctx, string(lkgBytes), false)
-	if !valRes.OK {
-		msg := "LKG backup failed validation"
-		if valRes.Error != nil {
-			msg = *valRes.Error
+		status := 500
+		if errors.Is(err, os.ErrNotExist) {
+			status = 404
+		} else if errors.Is(err, ErrValidationFail) {
+			status = 422
 		}
-		return ApplyResponse{
-			OK:           false,
-			ActiveSHA256: s.currentActiveSHA256(),
-			PID:          s.CurrentPID(),
-			DurationMS:   time.Since(start).Milliseconds(),
-			Error:        &msg,
-		}, 422
+		msg := s.logs.Redact(fmt.Sprintf("cannot restore LKG: %v", err))
+		return ApplyResponse{ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, status
 	}
-
-	if err := atomicWriteFile(s.cfg.ConfigPath, lkgBytes, 0o600); err != nil {
-		msg := fmt.Sprintf("failed to restore LKG backup: %v", err)
-		return ApplyResponse{
-			OK:           false,
-			ActiveSHA256: s.currentActiveSHA256(),
-			PID:          s.CurrentPID(),
-			DurationMS:   time.Since(start).Milliseconds(),
-			Error:        &msg,
-		}, 500
-	}
-
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
-
-	if err := s.restartAndProbe(ctx, s.cfg.ConfigPath, verifyTimeout); err != nil {
-		msg := s.logs.Redact(fmt.Sprintf("rollback restart failed: %v", err))
-		s.recordLastApply(false, "", true, msg)
-		return ApplyResponse{
-			OK:           false,
-			Applied:      false,
-			RolledBack:   true,
-			ActiveSHA256: s.currentActiveSHA256(),
-			PID:          s.CurrentPID(),
-			DurationMS:   time.Since(start).Milliseconds(),
-			Error:        &msg,
-		}, 500
+	if err := s.restoreSnapshot(*backup, verifyTimeout); err != nil {
+		msg := s.logs.Redact(fmt.Sprintf("rollback failed: %v", err))
+		s.logs.Append("agent", "error", msg)
+		s.recordLastApply(false, backup.commit, false, msg)
+		return ApplyResponse{ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, 500
 	}
 
 	s.logs.Append("agent", "warn", fmt.Sprintf("manual rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
-	s.recordLastApply(true, "", true, "")
+	s.recordLastApply(true, backup.commit, true, "")
 	return ApplyResponse{
 		OK:           true,
 		Applied:      true,
@@ -446,15 +397,28 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 }
 
 func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, verifyTimeout time.Duration) error {
-	s.StopCurrent(s.cfg.StopGraceTimeout)
+	s.stopCurrent(s.cfg.StopGraceTimeout)
+	if verifyTimeout <= 0 {
+		verifyTimeout = defaultVerifyTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
+	defer cancel()
+	stop := context.AfterFunc(s.lifecycle, cancel)
+	defer stop()
 
 	if err := s.loadConfigMetadata(configPath); err != nil {
 		return err
 	}
-	if err := s.spawnLockedStart(configPath); err != nil {
+	if err := s.spawnLockedStart(ctx, configPath); err != nil {
 		return err
 	}
 
+	verified := false
+	defer func() {
+		if !verified {
+			s.stopCurrent(s.cfg.StopGraceTimeout)
+		}
+	}()
 	s.mu.Lock()
 	doneCh := s.doneCh
 	startedAt := s.startedAt
@@ -464,10 +428,8 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 	if interval <= 0 {
 		interval = defaultProbeInterval
 	}
-	deadline := time.Now().Add(verifyTimeout)
 	stability := s.cfg.StabilityWindow
 
-	var clashReady bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -477,27 +439,19 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 		default:
 		}
 
-		if !clashReady {
-			if s.ProbeClashAPI(ctx) {
-				clashReady = true
+		clashReady := s.ProbeClashAPI(ctx)
+		if clashReady && time.Since(startedAt) >= stability && ctx.Err() == nil {
+			if !dataplaneReady(ctx, s.cfg) {
+				return errors.New("required dataplane rule or route missing")
 			}
-		}
-
-		if clashReady && time.Since(startedAt) >= stability {
 			// Final liveness double-check after stability window.
 			select {
 			case <-doneCh:
 				return errors.New("sing-box process exited during stability window")
 			default:
+				verified = true
 				return nil
 			}
-		}
-
-		if time.Now().After(deadline) {
-			if !clashReady {
-				return fmt.Errorf("clash API readiness probe timed out after %s", verifyTimeout)
-			}
-			return fmt.Errorf("process stability window timed out after %s", verifyTimeout)
 		}
 
 		timer := time.NewTimer(interval)
@@ -516,6 +470,11 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 func (s *Supervisor) setManagedPause(paused bool) {
 	s.mu.Lock()
 	s.managedPause = paused
+	if paused {
+		s.cancelRestartLocked()
+	} else {
+		s.scheduleRestartLocked()
+	}
 	s.mu.Unlock()
 }
 
@@ -531,13 +490,124 @@ func (s *Supervisor) currentActiveSHA256() string {
 	return s.activeSHA256
 }
 
-func (s *Supervisor) persistCommitSHA(commitSHA string) {
+type configSnapshot struct {
+	raw    []byte
+	commit string
+}
+
+func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) {
 	s.mu.Lock()
-	s.commitSHA = commitSHA
+	path, digest, commit := s.activePath, s.activeSHA256, s.commitSHA
+	running := s.running
 	s.mu.Unlock()
-	if commitSHA != "" {
-		_ = atomicWriteFile(s.cfg.CommitMetaPath(), []byte(commitSHA+"\n"), 0o600)
+	if path == "" && !running && !fileExists(s.cfg.ConfigPath) {
+		return nil, nil
 	}
+	if path == "" {
+		path = s.cfg.ConfigPath
+	}
+	raw, err := os.ReadFile(path)
+	// A crashed, statically valid generation must not evict a working backup.
+	if !running {
+		if backup, checkErr := s.verifiedLKG(ctx); checkErr == nil {
+			return backup, nil
+		}
+	}
+	if err == nil && len(raw) > 0 && fmt.Sprintf("%x", sha256.Sum256(raw)) == digest && s.ValidateConfig(ctx, string(raw), false).OK {
+		snap := configSnapshot{raw, commit}
+		if err := writeSnapshot(s.cfg.LKGPath(), s.cfg.LKGPath()+".commit", snap); err != nil {
+			return nil, err
+		}
+		return &snap, nil
+	}
+	// Missing, edited or invalid active bytes cannot replace an older good backup.
+	if err == nil {
+		err = errors.New("active config empty, changed or invalid")
+	}
+	backup, lkgErr := s.verifiedLKG(ctx)
+	if lkgErr != nil {
+		return nil, fmt.Errorf("active snapshot: %v; existing LKG: %w", err, lkgErr)
+	}
+	s.logs.Append("agent", "warn", "active snapshot unavailable; retaining validated LKG")
+	return backup, nil
+}
+
+func (s *Supervisor) verifiedLKG(ctx context.Context) (*configSnapshot, error) {
+	path := s.cfg.LKGPath()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if val := s.ValidateConfig(ctx, string(raw), false); !val.OK {
+		return nil, fmt.Errorf("%w: %s", ErrValidationFail, *val.Error)
+	}
+	commit, err := readCommit(path+".commit", raw)
+	if err != nil {
+		return nil, err
+	}
+	return &configSnapshot{raw, commit}, nil
+}
+
+func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(s.lifecycle, 30*time.Second)
+	defer cancel()
+	if err := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), snap); err != nil {
+		return fmt.Errorf("restore files: %w", err)
+	}
+	return s.restartAndProbe(ctx, s.cfg.ConfigPath, timeout)
+}
+
+// A rename of the config is the commit point. Persist a digest-bound intent first
+// so a crash between the two renames can never attach an old SHA to new bytes.
+// Reads and writes of the pair are serialized by applyMu (or during Initialize).
+type commitIntent struct {
+	Digest string
+	Commit string
+}
+
+func writeSnapshot(path, meta string, snap configSnapshot) error {
+	intent, _ := json.Marshal(commitIntent{fmt.Sprintf("%x", sha256.Sum256(snap.raw)), strings.TrimSpace(snap.commit)})
+	if err := atomicWriteFile(meta+".pending", intent, 0600); err != nil {
+		return err
+	}
+	if err := atomicWriteFile(path, snap.raw, 0600); err != nil {
+		return errors.Join(err, os.Remove(meta+".pending"))
+	}
+	return finishCommit(meta, strings.TrimSpace(snap.commit))
+}
+
+func finishCommit(meta, commit string) error {
+	if commit == "" {
+		if err := os.Remove(meta); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if err := atomicWriteFile(meta, []byte(commit+"\n"), 0600); err != nil {
+		return err
+	}
+	return os.Remove(meta + ".pending")
+}
+
+func readCommit(meta string, raw []byte) (string, error) {
+	pending, err := os.ReadFile(meta + ".pending")
+	if err == nil {
+		var intent commitIntent
+		if err := json.Unmarshal(pending, &intent); err != nil {
+			return "", err
+		}
+		if intent.Digest == fmt.Sprintf("%x", sha256.Sum256(raw)) {
+			return intent.Commit, finishCommit(meta, intent.Commit)
+		}
+		if err := os.Remove(meta + ".pending"); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	data, err := os.ReadFile(meta)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(data)), err
 }
 
 func (s *Supervisor) recordLastApply(ok bool, commitSHA string, rolledBack bool, errText string) {

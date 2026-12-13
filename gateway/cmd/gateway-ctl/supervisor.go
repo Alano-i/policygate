@@ -54,7 +54,13 @@ type Supervisor struct {
 	dataplane  *DataplaneHook
 	httpClient *http.Client
 
-	applyMu sync.Mutex
+	// applyMu serializes every start and stop, including timer callbacks.
+	// The waiter uses only mu so a stop can wait for it while holding applyMu.
+	applyMu      sync.Mutex
+	lifecycle    context.Context
+	cancel       context.CancelFunc
+	generation   uint64
+	restartTimer *time.Timer
 
 	mu                 sync.Mutex
 	cmd                *exec.Cmd
@@ -78,7 +84,10 @@ type Supervisor struct {
 }
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {
+	life, cancel := context.WithCancel(context.Background())
 	return &Supervisor{
+		lifecycle: life,
+		cancel:    cancel,
 		cfg:       cfg,
 		logs:      logs,
 		dataplane: dataplane,
@@ -94,12 +103,6 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 
 	if err := os.MkdirAll(filepath.Dir(s.cfg.ConfigPath), 0o750); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
-	}
-
-	if raw, err := os.ReadFile(s.cfg.CommitMetaPath()); err == nil {
-		s.mu.Lock()
-		s.commitSHA = strings.TrimSpace(string(raw))
-		s.mu.Unlock()
 	}
 
 	targetPath, err := s.resolveStartupConfigPath()
@@ -119,10 +122,8 @@ func (s *Supervisor) resolveStartupConfigPath() (string, error) {
 	if s.cfg.BootstrapConfig != "" {
 		if st, err := os.Stat(s.cfg.BootstrapConfig); err == nil && !st.IsDir() {
 			s.logs.Append("agent", "info", fmt.Sprintf("config %s missing; falling back to bootstrap config %s", s.cfg.ConfigPath, s.cfg.BootstrapConfig))
-			if s.cfg.NetworkMode == "none" {
-				if sanitizedPath, sanErr := s.prepareUnprivilegedBootstrap(s.cfg.BootstrapConfig); sanErr == nil {
-					return sanitizedPath, nil
-				}
+			if s.cfg.NetworkMode == "none" || s.cfg.ProxyEngine == "tun" {
+				return s.prepareBootstrap(s.cfg.BootstrapConfig)
 			}
 			return s.cfg.BootstrapConfig, nil
 		}
@@ -130,10 +131,8 @@ func (s *Supervisor) resolveStartupConfigPath() (string, error) {
 	return "", fmt.Errorf("neither config %q nor bootstrap config %q exists", s.cfg.ConfigPath, s.cfg.BootstrapConfig)
 }
 
-// prepareUnprivilegedBootstrap removes CAP_NET_ADMIN-requiring fields (tproxy/tun inbounds
-// and route.default_mark) from the fallback bootstrap config when network_mode=none,
-// allowing unprivileged containers to boot cleanly and pass healthchecks.
-func (s *Supervisor) prepareUnprivilegedBootstrap(srcPath string) (string, error) {
+// prepareBootstrap adapts the bundled TProxy bootstrap without changing the source.
+func (s *Supervisor) prepareBootstrap(srcPath string) (string, error) {
 	raw, err := os.ReadFile(srcPath)
 	if err != nil {
 		return "", err
@@ -157,15 +156,23 @@ func (s *Supervisor) prepareUnprivilegedBootstrap(srcPath string) (string, error
 		}
 		doc["inbounds"] = kept
 	}
-	if routeObj, ok := doc["route"].(map[string]any); ok {
+	mode := "none"
+	if s.cfg.NetworkMode != "none" {
+		mode = "tun"
+		kept, _ := doc["inbounds"].([]any)
+		doc["inbounds"] = append(kept, map[string]any{
+			"type": "tun", "tag": "tun-in", "interface_name": s.cfg.TunIface,
+			"address": []string{"198.18.0.1/30"}, "auto_route": false, "stack": "mixed",
+		})
+	} else if routeObj, ok := doc["route"].(map[string]any); ok {
 		delete(routeObj, "default_mark")
 	}
 	encoded, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	dst := filepath.Join(filepath.Dir(s.cfg.ConfigPath), ".bootstrap-none.json")
-	if err := os.WriteFile(dst, encoded, 0o600); err != nil {
+	dst := filepath.Join(filepath.Dir(s.cfg.ConfigPath), ".bootstrap-"+mode+".json")
+	if err := atomicWriteFile(dst, encoded, 0o600); err != nil {
 		return "", err
 	}
 	return dst, nil
@@ -178,11 +185,16 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 	}
 	sum := sha256.Sum256(raw)
 	overlay, clashInfo := ParseConfigOverlay(raw)
-	if clashInfo.Secret != "" {
-		s.logs.AddSecret(clashInfo.Secret)
+	commit := ""
+	if path == s.cfg.ConfigPath {
+		commit, err = readCommit(s.cfg.CommitMetaPath(), raw)
+		if err != nil {
+			return err
+		}
 	}
-
 	s.mu.Lock()
+	s.logs.rotateSecrets(clashInfo.Secret, s.clashInfo.Secret)
+	s.commitSHA = commit
 	s.activePath = path
 	s.activeSHA256 = hex.EncodeToString(sum[:])
 	s.overlay = overlay
@@ -193,6 +205,8 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 
 // Start launches the managed sing-box child process.
 func (s *Supervisor) Start() error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -216,10 +230,16 @@ func (s *Supervisor) Start() error {
 		}
 	}
 
-	return s.spawnLockedStart(cfgPath)
+	return s.spawnLockedStart(s.lifecycle, cfgPath)
 }
 
-func (s *Supervisor) spawnLockedStart(cfgPath string) error {
+func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.lifecycle.Err() != nil {
+		return ErrShuttingDown
+	}
 	cmd := exec.Command(s.cfg.SingBoxBin, "run", "-c", cfgPath)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -230,14 +250,21 @@ func (s *Supervisor) spawnLockedStart(cfgPath string) error {
 		return fmt.Errorf("stderr pipe: %w", err)
 	}
 
+	s.mu.Lock()
+	if s.stopped || s.running {
+		s.mu.Unlock()
+		return errors.New("cannot start a stopped supervisor or duplicate child")
+	}
+	s.cancelRestartLocked()
+	s.generation++
+	generation := s.generation
 	if err := cmd.Start(); err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("start sing-box: %w", err)
 	}
 
 	doneCh := make(chan struct{})
 	pid := cmd.Process.Pid
-
-	s.mu.Lock()
 	s.cmd = cmd
 	s.doneCh = doneCh
 	s.pid = pid
@@ -249,7 +276,13 @@ func (s *Supervisor) spawnLockedStart(cfgPath string) error {
 
 	go s.streamOutput(stdout, "singbox", "info")
 	go s.streamOutput(stderr, "singbox", "warn")
-	go s.watchChild(cmd, doneCh, pid, cfgPath)
+	go s.watchChild(cmd, doneCh, pid, generation)
+	if s.cfg.ProxyEngine == "tun" && s.cfg.NetworkMode == "side_router" {
+		if err := s.ensureTunRoute(ctx, doneCh); err != nil {
+			s.stopCurrent(s.cfg.StopGraceTimeout)
+			return err
+		}
+	}
 	return nil
 }
 
@@ -266,69 +299,104 @@ func (s *Supervisor) streamOutput(r io.Reader, source, defaultLevel string) {
 	}
 }
 
-func (s *Supervisor) watchChild(cmd *exec.Cmd, doneCh chan struct{}, pid int, cfgPath string) {
-	waitErr := cmd.Wait()
-	close(doneCh)
+func (s *Supervisor) ensureTunRoute(ctx context.Context, done <-chan struct{}) error {
+	if !s.dataplane.Available() {
+		return errors.New("TUN requires the dataplane hook")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(s.lifecycle, cancel)
+	defer stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for !probeTunInterfaceUp(s.cfg.TunIface) {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for TUN interface %s: %w", s.cfg.TunIface, ctx.Err())
+		case <-done:
+			return errors.New("child exited before creating TUN interface")
+		case <-ticker.C:
+		}
+	}
+	if err := s.dataplane.Run(ctx, "tun-route"); err != nil {
+		return err
+	}
+	if !dataplaneReady(ctx, s.cfg) {
+		return fmt.Errorf("TUN rule or default route via %s missing in table %s", s.cfg.TunIface, tunPolicy(s.cfg).table)
+	}
+	select {
+	case <-done:
+		return errors.New("child exited during TUN setup")
+	default:
+		return ctx.Err()
+	}
+}
 
+func (s *Supervisor) watchChild(cmd *exec.Cmd, doneCh chan struct{}, pid int, generation uint64) {
+	waitErr := cmd.Wait()
 	s.mu.Lock()
-	isCurrent := s.cmd == cmd
-	if isCurrent {
+	if s.generation == generation && s.cmd == cmd {
 		s.running = false
 		s.pid = 0
-	}
-	shouldRestart := isCurrent && !s.stopped && !s.managedPause
-	var backoff time.Duration
-	if shouldRestart {
-		s.restarts++
 		if time.Since(s.startedAt) > 15*time.Second {
-			s.consecutiveCrashes = 1
-		} else {
-			s.consecutiveCrashes++
+			s.consecutiveCrashes = 0
 		}
-		shift := s.consecutiveCrashes - 1
-		if shift > 4 {
-			shift = 4
-		}
-		backoff = (500 * time.Millisecond) << shift
-		if backoff > 5*time.Second {
-			backoff = 5 * time.Second
-		}
+		s.scheduleRestartLocked()
 	}
+	close(doneCh)
 	s.mu.Unlock()
-
 	if waitErr != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("sing-box (pid=%d) exited with error: %v", pid, waitErr))
 	} else {
 		s.logs.Append("agent", "info", fmt.Sprintf("sing-box (pid=%d) exited cleanly", pid))
 	}
+}
 
-	if shouldRestart {
-		s.logs.Append("agent", "warn", fmt.Sprintf("scheduling sing-box restart in %s (config=%s)", backoff, cfgPath))
-		go func() {
-			timer := time.NewTimer(backoff)
-			defer timer.Stop()
-			<-timer.C
-
-			s.mu.Lock()
-			if s.stopped || s.managedPause || s.running {
-				s.mu.Unlock()
-				return
-			}
-			activePath := s.activePath
-			s.mu.Unlock()
-
-			if activePath == "" {
-				activePath = cfgPath
-			}
-			if err := s.spawnLockedStart(activePath); err != nil {
-				s.logs.Append("agent", "error", fmt.Sprintf("failed to restart sing-box: %v", err))
-			}
-		}()
+func (s *Supervisor) cancelRestartLocked() {
+	if s.restartTimer != nil {
+		s.restartTimer.Stop()
+		s.restartTimer = nil
+		// A callback may already be waiting for applyMu. Invalidate its ticket.
+		s.generation++
 	}
 }
 
-// StopCurrent gracefully terminates the currently running sing-box process.
-func (s *Supervisor) StopCurrent(grace time.Duration) {
+func (s *Supervisor) scheduleRestartLocked() {
+	if s.stopped || s.running || s.managedPause || s.restartTimer != nil {
+		return
+	}
+	s.restarts++
+	backoff := min(5*time.Second, 500*time.Millisecond<<min(s.consecutiveCrashes, 4))
+	s.consecutiveCrashes++
+	generation := s.generation
+	s.logs.Append("agent", "warn", fmt.Sprintf("scheduling sing-box restart in %s", backoff))
+	s.restartTimer = time.AfterFunc(backoff, func() { s.restartGeneration(generation) })
+}
+
+func (s *Supervisor) restartGeneration(generation uint64) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.mu.Lock()
+	if s.stopped || s.managedPause || s.running || s.generation != generation || s.restartTimer == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.cancelRestartLocked()
+	path := s.activePath
+	s.mu.Unlock()
+	s.setManagedPause(true)
+	defer s.setManagedPause(false)
+	if err := s.loadConfigMetadata(path); err != nil {
+		s.logs.Append("agent", "error", fmt.Sprintf("failed to reload restart config: %v", err))
+		return
+	}
+	if err := s.spawnLockedStart(s.lifecycle, path); err != nil {
+		s.logs.Append("agent", "error", fmt.Sprintf("failed to restart sing-box: %v", err))
+	}
+}
+
+// stopCurrent requires applyMu. watchChild publishes the exit before closing doneCh.
+func (s *Supervisor) stopCurrent(grace time.Duration) {
 	if grace <= 0 {
 		grace = defaultStopGraceTimeout
 	}
@@ -360,17 +428,29 @@ func (s *Supervisor) StopCurrent(grace time.Duration) {
 	}
 }
 
-// Shutdown stops accepting new apply operations, terminates sing-box, and invokes dataplane clear.
-func (s *Supervisor) Shutdown(ctx context.Context) {
+// BeginShutdown cancels streams, route work and queued retries before HTTP drain.
+func (s *Supervisor) BeginShutdown() {
+	s.cancel()
 	s.mu.Lock()
 	s.shuttingDown = true
 	s.stopped = true
-	s.managedPause = true
+	s.cancelRestartLocked()
 	s.mu.Unlock()
+}
 
-	s.StopCurrent(s.cfg.StopGraceTimeout)
+func (s *Supervisor) Shutdown(_ context.Context) {
+	s.BeginShutdown()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.stopCurrent(s.cfg.StopGraceTimeout)
 	if s.dataplane != nil {
-		_ = s.dataplane.Run(ctx, "clear")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.dataplane.Run(ctx, "clear"); err != nil {
+			msg := fmt.Sprintf("gateway-ctl dataplane cleanup failed: %v", err)
+			s.logs.Append("agent", "error", msg)
+			fmt.Fprintln(os.Stderr, msg)
+		}
 	}
 }
 
@@ -436,6 +516,7 @@ func normalizeClashProbeURL(listen string) string {
 func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 	s.mu.Lock()
 	running := s.running
+	generation := s.generation
 	pid := s.pid
 	var uptime int64
 	if running && !s.startedAt.IsZero() {
@@ -450,22 +531,19 @@ func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 	s.mu.Unlock()
 
 	clashReady := running && s.ProbeClashAPI(ctx)
-	status := "starting"
-	ok := false
-	if running && clashReady {
+	routeReady := running && dataplaneReady(ctx, s.cfg)
+	status := "degraded"
+	s.mu.Lock()
+	running = running && s.running && generation == s.generation && !s.stopped
+	if running && clashReady && routeReady && !s.managedPause && time.Since(s.startedAt) >= s.cfg.StabilityWindow {
 		status = "ready"
-		ok = true
-	} else if running {
-		status = "degraded"
-		ok = true
-	} else {
-		status = "degraded"
-		ok = false
 	}
+	s.mu.Unlock()
 
 	return map[string]any{
-		"ok":     ok,
-		"status": status,
+		"ok":              running,
+		"dataplane_ready": routeReady,
+		"status":          status,
 		"singbox": SingBoxProcessStatus{
 			Running:       running,
 			PID:           pid,
@@ -495,7 +573,7 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 	verInfo.Runtime = &hints
 
 	lkgAvailable := false
-	if st, err := os.Stat(s.cfg.LKGPath()); err == nil && !st.IsDir() {
+	if st, err := os.Stat(s.cfg.LKGPath()); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
 		lkgAvailable = true
 	}
 

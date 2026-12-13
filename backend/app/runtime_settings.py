@@ -13,7 +13,9 @@ import ipaddress
 import json
 import os
 import re
+import threading
 import uuid
+from copy import copy
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -286,11 +288,10 @@ def _atomic_write_json_secret(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _extract_overlay_clash_secret(store: Any) -> str:
-    if store is None:
-        return ""
+def _extract_overlay_clash_secret(store: Any, overlay: dict[str, Any] | None = None) -> str:
     try:
-        overlay = store.load_singbox_overlay() or {}
+        if overlay is None:
+            overlay = store.load_singbox_overlay() or {}
         if isinstance(overlay, dict):
             exp = overlay.get("experimental") or {}
             if isinstance(exp, dict):
@@ -306,12 +307,33 @@ class RuntimeSettingsStore:
     """Dynamic hot-reloadable runtime settings store with env fallback & explicit-clear semantics."""
 
     def __init__(self, base_settings: Settings, store: Any = None) -> None:
+        self.lock = threading.RLock()
+        self._generation = 0
+        self._snapshot: dict[str, Any] | None = None
         self.base_settings = base_settings
         self.store = store
         self.secrets_dir = Path(base_settings.secrets_dir).resolve()
         self.path = self.secrets_dir / "runtime_settings.json"
 
+    @property
+    def generation(self) -> int:
+        with self.lock:
+            return self._generation
+
+    def snapshot(self, overlay: dict[str, Any] | None = None) -> RuntimeSettingsStore:
+        """Read-only driver view. Resolve mounted secrets once before any network I/O."""
+        with self.lock:
+            frozen = copy(self)
+            frozen._snapshot = self.load_panel_data()
+            if "gateway_api_secret" not in frozen._snapshot:
+                frozen._snapshot["gateway_api_secret"] = _extract_overlay_clash_secret(self.store, overlay)
+            frozen._snapshot["gateway_driver"] = frozen.effective_gateway_driver()
+            frozen._snapshot["gateway_ctl_token"] = frozen.gateway_ctl_token()
+            return frozen
+
     def load_panel_data(self) -> dict[str, Any]:
+        if self._snapshot is not None:
+            return self._snapshot.copy()
         if not self.path.is_file():
             return {}
         try:
@@ -321,7 +343,11 @@ class RuntimeSettingsStore:
             return {}
 
     def save_panel_data(self, data: dict[str, Any]) -> None:
-        _atomic_write_json_secret(self.path, data)
+        with self.lock:
+            if self._snapshot is not None:
+                raise RuntimeError("设置快照只读")
+            _atomic_write_json_secret(self.path, data)
+            self._generation += 1
 
     def _has_env_override(self, env_key: str) -> bool:
         return env_key in self.base_settings.env_overrides
@@ -349,7 +375,7 @@ class RuntimeSettingsStore:
         env_val = (self.base_settings.gateway_ctl_socket or "").strip()
         if env_val:
             return env_val
-        return DEFAULT_GATEWAY_CTL_SOCKET
+        return "" if self.gateway_ctl_url() else DEFAULT_GATEWAY_CTL_SOCKET
 
     def _has_explicit_ctl_socket(self, panel: dict[str, Any]) -> bool:
         if "gateway_ctl_socket" in panel:
@@ -718,6 +744,10 @@ class RuntimeSettingsStore:
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         """Validate and atomically merge a partial settings update into runtime_settings.json."""
+        with self.lock:
+            return self._update_locked(patch)
+
+    def _update_locked(self, patch: dict[str, Any]) -> dict[str, Any]:
         panel = self.load_panel_data()
 
         if "setup_completed" in patch and patch["setup_completed"] is not None:
@@ -729,6 +759,7 @@ class RuntimeSettingsStore:
         if "gateway_driver" in patch and patch["gateway_driver"] is not None:
             panel["gateway_driver"] = validate_gateway_driver(patch["gateway_driver"])
 
+        prior_socket, prior_url = self.gateway_ctl_socket(), self.gateway_ctl_url()
         if "gateway_ctl_socket" in patch and patch["gateway_ctl_socket"] is not None:
             panel["gateway_ctl_socket"] = validate_unix_socket_path(patch["gateway_ctl_socket"])
 
@@ -738,6 +769,11 @@ class RuntimeSettingsStore:
                 "原生网关控制口地址 (GATEWAY_CTL_URL)",
             )
 
+        next_url = panel.get("gateway_ctl_url", prior_url)
+        next_socket = panel.get("gateway_ctl_socket", self.base_settings.gateway_ctl_socket or
+                                ("" if next_url else DEFAULT_GATEWAY_CTL_SOCKET))
+        if (next_socket or next_url) != (prior_socket or prior_url):
+            panel["gateway_ctl_token"] = ""
         if patch.get("clear_gateway_ctl_token"):
             panel["gateway_ctl_token"] = ""
         elif "gateway_ctl_token" in patch and patch["gateway_ctl_token"] is not None:
@@ -755,6 +791,8 @@ class RuntimeSettingsStore:
         )
         if raw_gw_api is not None:
             panel["gateway_api_url"] = validate_url_field(raw_gw_api, "网关 Clash API 地址")
+            if panel["gateway_api_url"] != self.gateway_api_url():
+                panel["gateway_api_secret"] = ""
 
         if patch.get("clear_gateway_api_secret"):
             panel["gateway_api_secret"] = ""
@@ -826,6 +864,7 @@ class RuntimeSettingsStore:
     def set_gateway_api_secret_direct(self, secret: str) -> None:
         """Directly persist gateway_api_secret (including explicit empty string '') when syncing from overlay."""
         sec = reject_control_chars(str(secret or ""), "网关 Clash API 密钥")
-        panel = self.load_panel_data()
-        panel["gateway_api_secret"] = sec
-        self.save_panel_data(panel)
+        with self.lock:
+            panel = self.load_panel_data()
+            panel["gateway_api_secret"] = sec
+            self.save_panel_data(panel)

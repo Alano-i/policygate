@@ -41,6 +41,7 @@ import type {
   UniFiTestResponse,
 } from "../types";
 import {
+  controlTransport,
   DEFAULT_GATEWAY_CTL_SOCKET,
   DEPLOYMENT_MODE_OPTIONS,
   GATEWAY_ACCESS_OPTIONS,
@@ -84,6 +85,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
   // Section 2: Gateway Access Mode, Native Control Plane, Clash API & Overlay
   const [gatewayDriver, setGatewayDriver] = useState<GatewayDriverKind>("native_agent");
   const [gatewayAccessType, setGatewayAccessType] = useState<GatewayAccessType>("native_gateway");
+  const [httpControl, setHttpControl] = useState(false);
   const [gatewayCtlSocket, setGatewayCtlSocket] = useState(DEFAULT_GATEWAY_CTL_SOCKET);
   const [gatewayCtlUrl, setGatewayCtlUrl] = useState("");
   const [gatewayCtlToken, setGatewayCtlToken] = useState("");
@@ -174,7 +176,8 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
     setSubBaseUrl(data.sub_base_url || "");
     const nextDriver: GatewayDriverKind = data.gateway_driver === "native_agent" ? "native_agent" : "legacy_ssh";
     setGatewayDriver(nextDriver);
-    setGatewayCtlSocket(data.gateway_ctl_socket || DEFAULT_GATEWAY_CTL_SOCKET);
+    setHttpControl(data.gateway_ctl_socket === "");
+    setGatewayCtlSocket(data.gateway_ctl_socket ?? DEFAULT_GATEWAY_CTL_SOCKET);
     setGatewayCtlUrl(data.gateway_ctl_url || "");
     setGatewayCtlTokenSet(Boolean(data.gateway_ctl_token_set));
     setGatewayCtlTokenFileAvail(Boolean(data.gateway_ctl_token_file_available));
@@ -338,7 +341,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       const updated = await api.updateRuntimeSettings({
         target_singbox_version: nextVersion,
       });
-      applyRuntimeSettings(updated, overlayPreset);
+      setTargetSingboxVersion(updated.target_singbox_version || nextVersion);
       await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
       flash(
         "ok",
@@ -354,12 +357,15 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
   };
 
   const handleToggleKernelFeature = async (featureId: string, enabled: boolean) => {
+    if (savingToggleId) return;
     setSavingToggleId(featureId);
     try {
       const updated = await api.updateRuntimeSettings({
         kernel_feature_toggles: { [featureId]: enabled },
       });
-      applyRuntimeSettings(updated, overlayPreset);
+      setKernelFeatureToggles((prev) => ({
+        ...prev, [featureId]: updated.kernel_feature_toggles?.[featureId] ?? enabled,
+      }));
       await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
       flash("ok", enabled ? `已开启 ${featureId}，下次预演/发布即时生效` : `已关闭 ${featureId}`);
     } catch (ex) {
@@ -376,8 +382,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       const t0 = Date.now();
       const res: GatewayOverlayDetectResponse = await api.detectGatewayOverlay({
         gateway_driver: "native_agent",
-        gateway_ctl_socket: gatewayCtlSocket.trim() || undefined,
-        gateway_ctl_url: gatewayCtlUrl.trim() || undefined,
+        ...controlTransport(httpControl, gatewayCtlSocket, gatewayCtlUrl),
         gateway_ctl_token: gatewayCtlToken || undefined,
         use_saved_ctl_token: !clearGatewayCtlToken && !gatewayCtlToken,
       });
@@ -397,6 +402,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
 
       setNativeProbe({
         ok: true,
+        endpoint: res.endpoint,
         singboxVersion: res.singbox_version,
         singboxTags: res.singbox_tags || [],
         capabilities: res.capabilities || {},
@@ -429,6 +435,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
     if (!res.ok) return;
     setNativeProbe({
       ok: true,
+      endpoint: res.endpoint,
       singboxVersion: res.singbox_version,
       singboxTags: res.singbox_tags || [],
       capabilities: res.capabilities || {},
@@ -481,8 +488,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         gateway_api_url: gatewayApiUrl.trim(),
       };
       if (gatewayDriver === "native_agent") {
-        payload.gateway_ctl_socket = gatewayCtlSocket.trim();
-        payload.gateway_ctl_url = gatewayCtlUrl.trim();
+        Object.assign(payload, controlTransport(httpControl, gatewayCtlSocket, gatewayCtlUrl));
         if (clearGatewayCtlToken) {
           payload.clear_gateway_ctl_token = true;
         } else if (gatewayCtlToken) {
@@ -1048,11 +1054,11 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
               </div>
               <div className="flex items-center gap-2 text-[11px] mono" style={{ color: "var(--text-muted)" }}>
                 <span>
-                  {gatewayCtlUrl.trim()
+                  {httpControl
                     ? `跨机 HTTP：${gatewayCtlUrl.trim()}`
                     : `同机 UDS：${gatewayCtlSocket || DEFAULT_GATEWAY_CTL_SOCKET}`}
                 </span>
-                {gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
+                {!httpControl && gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
                   <span className="pp-chip text-[10px]" style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}>
                     已挂载密钥文件
                   </span>
@@ -1060,6 +1066,21 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
               </div>
             </div>
 
+            <label className="flex items-center gap-2 text-xs">
+              控制口连接方式
+              <select className="pp-input" value={httpControl ? "http" : "uds"}
+                onChange={(event) => {
+                  const http = event.target.value === "http";
+                  setHttpControl(http);
+                  setNativeProbe(null);
+                  setGatewayCtlToken("");
+                  if (!http && !gatewayCtlSocket) setGatewayCtlSocket(DEFAULT_GATEWAY_CTL_SOCKET);
+                  setShowNativeAdvanced(true);
+                }}>
+                <option value="uds">同机 UDS</option>
+                <option value="http">跨机 HTTP</option>
+              </select>
+            </label>
             {nativeProbe && <NativeGatewayStatusCard snapshot={nativeProbe} />}
 
             <div>
@@ -1086,7 +1107,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
                         type="text"
                         className="pp-input w-full mono"
                         placeholder={DEFAULT_GATEWAY_CTL_SOCKET}
-                        value={gatewayCtlSocket}
+                        disabled={httpControl} value={gatewayCtlSocket}
                         onChange={(e) => setGatewayCtlSocket(e.target.value)}
                       />
                     </div>
@@ -1098,8 +1119,8 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
                       <input
                         type="text"
                         className="pp-input w-full mono"
-                        placeholder="留空优先使用同机 UDS；例如 http://192.168.1.2:9099"
-                        value={gatewayCtlUrl}
+                        placeholder="https://gateway.example.test"
+                        disabled={!httpControl} value={gatewayCtlUrl}
                         onChange={(e) => setGatewayCtlUrl(e.target.value)}
                       />
                     </div>
@@ -1224,8 +1245,8 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         <GatewayOverlayPanel
           title="sing-box 网关模板参数"
           gatewayDriver={gatewayDriver}
-          gatewayCtlSocket={gatewayCtlSocket}
-          gatewayCtlUrl={gatewayCtlUrl}
+          gatewayCtlSocket={httpControl ? "" : gatewayCtlSocket}
+          gatewayCtlUrl={httpControl ? gatewayCtlUrl : ""}
           gatewayCtlToken={gatewayCtlToken}
           clearGatewayCtlToken={clearGatewayCtlToken}
           overlayPreset={overlayPreset}

@@ -570,6 +570,38 @@ function parseSurgeGroupLineMeta(line) {
   };
 }
 
+// Iterative Kosaraju traversal keeps long subscription detour chains off the call stack.
+function dependencyComponents(edges) {
+  var reverse = Object.create(null), seen = new Set(), order = [];
+  Object.keys(edges).forEach(function (name) {
+    edges[name].forEach(function (child) {
+      (reverse[child] || (reverse[child] = [])).push(name);
+    });
+  });
+  Object.keys(edges).forEach(function (root) {
+    var stack = [[root, false]];
+    while (stack.length) {
+      var frame = stack.pop(), name = frame[0];
+      if (frame[1]) { order.push(name); continue; }
+      if (seen.has(name)) continue;
+      seen.add(name);
+      stack.push([name, true]);
+      (edges[name] || []).forEach(function (child) { stack.push([child, false]); });
+    }
+  });
+  var component = Object.create(null);
+  order.reverse().forEach(function (root) {
+    var stack = [root];
+    while (stack.length) {
+      var name = stack.pop();
+      if (component[name] !== undefined) continue;
+      component[name] = root;
+      (reverse[name] || []).forEach(function (parent) { stack.push(parent); });
+    }
+  });
+  return component;
+}
+
 function prunePolicyGroups(candidateGroups, baseKnown) {
   function cloneGroupEntry(g, children) {
     return {
@@ -595,6 +627,18 @@ function prunePolicyGroups(candidateGroups, baseKnown) {
     if (children.length > 0 || g.hasDynamicSelector) {
       current.push(cloneGroupEntry(g, children));
     }
+  });
+
+  // Discard intra-component group edges, including cycles with usable exits.
+  var edges = Object.create(null);
+  // This generated helper points back to the default service on all clients.
+  edges["🍃 延迟辅助"] = ["🚀 默认代理"];
+  current.forEach(function (g) { edges[g.id] = g.children; });
+  var component = dependencyComponents(edges);
+  current.forEach(function (g) {
+    g.children = g.children.filter(function (child) {
+      return component[g.id] !== component[child];
+    });
   });
 
   // 1. Fixed-point membership pruning: keep only children present in baseKnown or surviving groups
@@ -724,9 +768,9 @@ function buildClientPolicyGraph(target, config, activeNodes, overlay) {
 
   normalRegions.forEach(function (region) {
     var regex = compileFilterRegExp(region.filter || ".*", /.*/);
-    var matched = activeProxyNames.filter(function (name) {
-      return regex.test(name);
-    });
+    var matched = activeNodes.filter(function (node) {
+      return node.detour !== region.id && regex.test(node.tag);
+    }).map(function (node) { return node.tag; });
     if (matched.length === 0) {
       return;
     }
@@ -964,15 +1008,39 @@ function resolveClientProxies(target, config, candidateNodes, overlay) {
       });
     }
 
+    var edges = Object.assign(Object.create(null), state.groupMembers);
+    activeNodes.forEach(function (node) { if (node.detour) edges[node.tag] = [node.detour]; });
+    state.overlayNodeDetours.forEach(function (node) { edges[node.name] = [node.detour]; });
+    var component = dependencyComponents(edges);
+    // Drop a cyclic node altogether: deleting just its detour would bypass the upstream.
     var nextActive = activeNodes.filter(function (node) {
       if (!node.detour) return true;
       return (
-        node.detour !== node.tag &&
+        component[node.tag] !== component[node.detour] &&
         !!state.validTargets[node.detour] &&
         !!state.grounded[node.tag]
       );
     });
-    if (nextActive.length === activeNodes.length) {
+    // Overlay proxies are also upstream dependencies. Remove invalid entries from
+    // the per-render overlay, then recompute members and any dependent detours.
+    var invalid = new Set(state.overlayNodeDetours.filter(function (entry) {
+      return component[entry.name] === component[entry.detour] || !state.grounded[entry.name];
+    }).map(function (entry) { return entry.name; }));
+    if (invalid.size) {
+      function validLine(line) {
+        var meta = parseSurgeProxyLineMeta(line);
+        return !meta || !invalid.has(meta.name);
+      }
+      if (overlay.nodes && Array.isArray(overlay.nodes[target])) {
+        overlay.nodes[target] = overlay.nodes[target].filter(function (item) {
+          return target === "clash" ? !invalid.has(item.name) : validLine(item.line);
+        });
+      }
+      if (target === "surge" && overlay.surge && Array.isArray(overlay.surge.extra_proxies)) {
+        overlay.surge.extra_proxies = overlay.surge.extra_proxies.filter(validLine);
+      }
+    }
+    if (!invalid.size && nextActive.length === activeNodes.length) {
       return activeNodes;
     }
     activeNodes = nextActive;
@@ -1003,7 +1071,7 @@ function buildOutbounds(config, proxies) {
     var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = proxyList
       .filter(function (node) {
-        return regex.test(node.tag || "");
+        return node.detour !== region.id && regex.test(node.tag || "");
       })
       .map(function (node) {
         return node.tag;
@@ -1813,13 +1881,28 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
     : [];
 
   var configRules = Array.isArray(config.rules) ? config.rules : [];
-  var routeRuleSet = configRules
-    .map(function (rule) {
-      return buildSingBoxRuleSet(rule, ghProxy);
-    })
-    .filter(function (item) {
-      return !!item;
+  var definitions = new Map();
+  function canonicalRuleSet(item) {
+    return JSON.stringify(item, function (key, value) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      var sorted = Object.create(null);
+      Object.keys(value).sort().forEach(function (k) { sorted[k] = value[k]; });
+      return sorted;
     });
+  }
+  function addRuleSet(item) {
+    if (!item || !item.tag) throw new Error("rule_set 缺少有效定义");
+    var existing = definitions.get(item.tag);
+    if (existing && canonicalRuleSet(existing) !== canonicalRuleSet(item)) {
+      throw new Error("rule_set 定义冲突: " + item.tag);
+    }
+    definitions.set(item.tag, deepMerge({}, item));
+  }
+  configRules.forEach(function (rule) { addRuleSet(buildSingBoxRuleSet(rule, ghProxy)); });
+  [config.route, dns].forEach(function (section) {
+    if (section && Array.isArray(section.rule_set)) section.rule_set.forEach(addRuleSet);
+  });
+  var routeRuleSet = Array.from(definitions.values());
 
   var ge114 = isSingBoxGe114(resolvedCompat);
 
@@ -1903,7 +1986,8 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
     overlay && Array.isArray(overlay.route_prepend_rules)
       ? overlay.route_prepend_rules
       : [];
-  overlayPrepend.forEach(function (rule) {
+  var policyRouteRules = config.route && Array.isArray(config.route.rules) ? config.route.rules : [];
+  overlayPrepend.concat(policyRouteRules).forEach(function (rule) {
     var cloned = deepMerge({}, rule);
     if (cloned.outbound && !validOutboundTags[cloned.outbound]) {
       return;
@@ -2075,6 +2159,44 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
     });
   });
 
+  var defined = new Set(routeRuleSet.map(function (rs) { return rs.tag; }));
+  function checkReferences(rules) {
+    rules.forEach(function (rule) {
+      if (rule.rule_set !== undefined) [].concat(rule.rule_set).forEach(function (tag) {
+        if (!defined.has(tag)) throw new Error("未定义的 rule_set: " + tag);
+      });
+      if (Array.isArray(rule.rules)) checkReferences(rule.rules);
+    });
+  }
+  checkReferences(routeRules);
+  checkReferences(dnsRules);
+
+  function resolverTag(value) { return typeof value === "string" ? value : value && value.server; }
+  function domainHost(host) {
+    return host && !/^\d+\.\d+\.\d+\.\d+$/.test(host) && host.indexOf(":") < 0;
+  }
+  function bootstrap(tag, path) {
+    if (!tag || !Object.prototype.hasOwnProperty.call(dnsServersMap, tag)) return false;
+    var server = dnsServersMap[tag];
+    if (!server || path.includes(tag) || (server.detour && server.detour !== "🎯 全球直连") ||
+        ["fakeip", "rcode"].includes(server.type)) return false;
+    if (server.domain_resolver) return bootstrap(resolverTag(server.domain_resolver), path.concat(tag));
+    return !domainHost(server.server);
+  }
+  var resolver = (config.route && config.route.default_domain_resolver) || dns.default_domain_resolver;
+  if (resolver && !bootstrap(resolverTag(resolver), [])) {
+    throw new Error("default_domain_resolver 无效或无法直接启动: " + resolverTag(resolver));
+  }
+  var inferred = ["public", "local"].concat(Object.keys(dnsServersMap)).find(function (tag) {
+    return bootstrap(tag, []);
+  });
+  if (!resolver && inferred) resolver = { server: inferred };
+  outbounds.forEach(function (node) {
+    if (domainHost(node.server) && !bootstrap(resolverTag(node.domain_resolver || resolver), [])) {
+      throw new Error(node.tag + " 域名节点缺少可用的 default_domain_resolver");
+    }
+  });
+
   var rawFinal = config.final || "🐠 漏网之鱼";
   var resolvedFinal = validOutboundTags[rawFinal]
     ? rawFinal
@@ -2091,7 +2213,7 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
       servers: dnsServers,
       rules: dnsRules,
       strategy: dns.strategy || "ipv4_only",
-      final: dns.final || "public",
+      final: dns.final || resolverTag(resolver) || Object.keys(dnsServersMap)[0],
       independent_cache:
         typeof dns.independent_cache === "boolean"
           ? dns.independent_cache
@@ -2106,9 +2228,7 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
       rule_set: routeRuleSet,
       rules: routeRules,
       final: resolvedFinal,
-      default_domain_resolver: dnsServersMap.public
-        ? { server: "public" }
-        : undefined,
+      default_domain_resolver: resolver,
     },
     experimental: {
       cache_file: {
@@ -2654,19 +2774,16 @@ function generateClash(config, proxies, clientOverlay) {
   var ghProxy = settings.gh_proxy || "";
   var rawProxyList = Array.isArray(proxies) ? proxies : [];
   var overlay =
-    clientOverlay && typeof clientOverlay === "object" ? clientOverlay : {};
+    clientOverlay && typeof clientOverlay === "object" ? deepMerge({}, clientOverlay) : {};
   var overlayGroups = Array.isArray(overlay.groups) ? overlay.groups : [];
   var overlayRulesPrepend = Array.isArray(overlay.rules_prepend)
     ? overlay.rules_prepend
     : [];
-  var overlayNodes =
-    overlay.nodes && Array.isArray(overlay.nodes.clash)
-      ? overlay.nodes.clash
-      : [];
   var candidateNodes = rawProxyList.filter(function (n) {
     return !!singNodeToClashProxy(n);
   });
   var proxyList = resolveClientProxies("clash", config, candidateNodes, overlay);
+  var overlayNodes = overlay.nodes && Array.isArray(overlay.nodes.clash) ? overlay.nodes.clash : [];
   var clashProxies = [];
   var proxyNames = [];
   proxyList.forEach(function (n) {
@@ -2691,9 +2808,9 @@ function generateClash(config, proxies, clientOverlay) {
   normalRegions.forEach(function (region) {
     var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = orderByPrefer(
-      proxyNames.filter(function (name) {
-        return regex.test(name);
-      }),
+      proxyList.filter(function (node) {
+        return node.detour !== region.id && regex.test(node.tag);
+      }).map(function (node) { return node.tag; }),
       region,
     );
     if (matched.length === 0) {
@@ -3179,7 +3296,7 @@ function generateSurge(config, proxies, clientOverlay) {
   var settings = (config && config.settings) || {};
   var ghProxy = settings.gh_proxy || "";
   var overlay =
-    clientOverlay && typeof clientOverlay === "object" ? clientOverlay : {};
+    clientOverlay && typeof clientOverlay === "object" ? deepMerge({}, clientOverlay) : {};
   var candidateNodes = (Array.isArray(proxies) ? proxies : []).filter(isSurgeCompatible);
   var proxyList = resolveClientProxies("surge", config, candidateNodes, overlay);
   var surgeExtra =
@@ -3249,9 +3366,9 @@ function generateSurge(config, proxies, clientOverlay) {
   normalRegions.forEach(function (region) {
     var regex = compileFilterRegExp(region.filter || ".*", /.*/);
     var matched = orderByPrefer(
-      proxyNames.filter(function (name) {
-        return regex.test(name);
-      }),
+      proxyList.filter(function (node) {
+        return node.detour !== region.id && regex.test(node.tag);
+      }).map(function (node) { return node.tag; }),
       region,
     );
     if (matched.length === 0) {

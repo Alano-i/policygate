@@ -335,6 +335,7 @@ export interface SubscriptionLinksResponse {
 }
 
 export interface StructuredDiff {
+  gateway_out_of_sync?: boolean;
   has_changes: boolean;
   has_live: boolean;
   nodes_changed?: boolean;
@@ -536,7 +537,19 @@ export interface FeatureFlags {
   gateway_kernel?: GatewayKernelSummary | null;
 }
 
+export interface GatewaySync {
+  driver: string;
+  endpoint: string;
+  sha: string;
+  ok: boolean;
+  applied_at: string | null;
+  error: string | null;
+}
+
 export interface SystemStatus {
+  settings_generation?: number;
+  gateway_out_of_sync?: boolean;
+  gateway_sync?: GatewaySync | null;
   dirty: boolean;
   has_live: boolean;
   live: {
@@ -1298,6 +1311,7 @@ export interface GatewayOverlayResponse {
 }
 
 export interface GatewayOverlayDetectResponse {
+  endpoint?: string;
   ok: boolean;
   driver?: GatewayDriverKind;
   config_path: string | null;

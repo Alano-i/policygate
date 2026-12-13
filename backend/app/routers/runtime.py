@@ -213,6 +213,11 @@ def _build_groups_and_proxies(
 async def get_runtime_overview(request: Request) -> dict[str, Any]:
     store = request.app.state.store
     driver = _get_driver(request.app.state)
+    if hasattr(driver, "frozen"):
+        driver = driver.frozen()
+    generation = getattr(getattr(driver, "runtime_settings", None), "generation", 0)
+    endpoint = (driver.control_endpoint if driver.driver_name == "native_agent"
+                else f"{getattr(driver, 'router_ssh', '')}|{driver.base_url}")
     deployment_mode = driver.deployment_mode
     base_url = driver.base_url
     secret = driver.get_clash_secret()
@@ -272,6 +277,7 @@ async def get_runtime_overview(request: Request) -> dict[str, Any]:
                 if singbox_version and kc is not None and hasattr(kc, "record_probe"):
                     kc.record_probe(
                         version=singbox_version,
+                        driver_name=driver.driver_name, endpoint=endpoint, settings_generation=generation,
                         source="clash_api_version",
                         tags_known=False,
                     )

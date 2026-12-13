@@ -39,10 +39,6 @@ def detect_target(target_param: str | None, user_agent: str | None) -> str:
 
 def _serve_live_subscription(request: Request, target_param: str | None, device_param: str | None) -> Response:
     store = request.app.state.store
-    renderer = request.app.state.renderer
-
-    if not store.has_live():
-        raise HTTPException(status_code=503, detail="尚无已发布配置，请先在面板中完成首次发布")
 
     target = detect_target(target_param, request.headers.get("user-agent"))
     if target not in MEDIA_TYPES:
@@ -52,36 +48,18 @@ def _serve_live_subscription(request: Request, target_param: str | None, device_
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    manifest = store.load_live_manifest() or {}
-    if device and not device_published(manifest, device, target):
-        raise HTTPException(404, "未发布该设备的订阅")
-    content = store.get_live_rendered(target, device=device)
-    if content is None:
-        # Fallback: render strictly from live/rules.json (never draft)
-        live_rules = store.read_live_rules()
-        if not live_rules:
-            raise HTTPException(status_code=503, detail="live/rules.json 不可用")
-        proxies = store.get_enabled_outbounds()
-        overlay = store.load_singbox_overlay() if target == "singbox" else store.load_client_overlay()
-        home_wg = None if target == "singbox" else store.load_home_wg()
-        compat = None
-        if target == "singbox":
-            manifest_compat = manifest.get("singbox_compat")
-            if isinstance(manifest_compat, dict) and manifest_compat:
-                compat = manifest_compat
-            else:
-                kc = getattr(request.app.state, "kernel_capabilities", None)
-                if kc is not None and hasattr(kc, "build_generator_compat"):
-                    compat = kc.build_generator_compat()
-        content = renderer.render(
-            target=target,
-            rules_json=live_rules,
-            proxies=proxies,
-            overlay=overlay,
-            home_wg=home_wg,
-            device=device,
-            compat=compat,
-        )
+    with store.live_lock:
+        if not store.has_live():
+            raise HTTPException(status_code=503, detail="尚无已发布配置，请先在面板中完成首次发布")
+        manifest = store.load_live_manifest() or {}
+        if device and not device_published(manifest, device, target):
+            raise HTTPException(404, "未发布该设备的订阅")
+        try:
+            content = store.verified_artifact(target, device)
+        except (OSError, UnicodeError):
+            content = None
+        if content is None:
+            raise HTTPException(503, "已发布订阅制品缺失或摘要不符，已停止下发，请重新发布")
 
     headers = {
         "Cache-Control": "no-store",

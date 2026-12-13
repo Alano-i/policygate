@@ -318,11 +318,11 @@ start_with_compose() {
   if [[ "$driver" == "native_agent" ]]; then
     compose_args+=(-f "$SANDBOX_DIR/docker-compose.native.yml")
     export GATEWAY_PROXY_ENGINE="tproxy"
-    export GATEWAY_LAN_IFACE="eth0"
+    export GATEWAY_LAN_IFACE="auto"
     export DIAG_PBR_PROBE_ENABLED="1"
     if [[ "$mode" == "full" ]]; then
       export GATEWAY_NETWORK_MODE="pbr_return"
-      export GATEWAY_TRANSIT_IFACE="eth1"
+      export GATEWAY_TRANSIT_IFACE="auto"
       export GATEWAY_PBR_GW="172.28.90.254"
       compose_args+=(-f "$SANDBOX_DIR/docker-compose.full.yml")
       profile_args+=(--profile full)
@@ -403,7 +403,7 @@ start_with_native_docker() {
     local gw_extra_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_RAW)
     if [[ "$mode" == "full" ]]; then
       gw_net_mode="pbr_return"
-      gw_transit_if="eth1"
+      gw_transit_if="auto"
       gw_pbr_gw="172.28.90.254"
       gw_extra_args+=(
         --cap-add NET_ADMIN
@@ -436,7 +436,7 @@ start_with_native_docker() {
       -e GATEWAY_DATAPLANE_SCRIPT="/usr/local/libexec/policygate-dataplane.sh" \
       -e GATEWAY_NETWORK_MODE="$gw_net_mode" \
       -e GATEWAY_PROXY_ENGINE="tproxy" \
-      -e GATEWAY_LAN_IFACE="eth0" \
+      -e GATEWAY_LAN_IFACE="auto" \
       -e GATEWAY_TRANSIT_IFACE="$gw_transit_if" \
       -e GATEWAY_PBR_GW="$gw_pbr_gw" \
       -e GATEWAY_LAN_SUBNET="172.28.10.0/24" \
@@ -508,6 +508,7 @@ start_with_native_docker() {
       -e GATEWAY_API_URL="http://172.28.10.2:9095" \
       -e ROUTER_SSH="" \
       -e GATEWAY_RELOAD_CMD="" \
+      -e SUBSCRIPTION_ALLOW_PRIVATE_CIDRS="172.28.10.60/32" \
       -e SUB_FETCH_PROXY="http://172.28.10.2:7890" \
       -e CONN_AGENTS="172.28.10.50=http://172.28.10.60:9105" \
       -e DIAG_DOMESTIC_DOMAIN="domestic.sandbox.test" \
@@ -539,6 +540,7 @@ start_with_native_docker() {
       -e ROUTER_SSH="root@172.28.10.2" \
       -e GATEWAY_RELOAD_CMD="/usr/local/bin/gateway-reload" \
       -e GATEWAY_LOCAL_CHECK_URL="http://127.0.0.1:9095/version" \
+      -e SUBSCRIPTION_ALLOW_PRIVATE_CIDRS="172.28.10.60/32" \
       -e SUB_FETCH_PROXY="http://172.28.10.2:7890" \
       -e CONN_AGENTS="172.28.10.50=http://172.28.10.60:9105" \
       -e DIAG_DOMESTIC_DOMAIN="domestic.sandbox.test" \

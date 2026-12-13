@@ -82,6 +82,7 @@ services:
       ROUTER_SSH: "root@172.28.10.2"
       GATEWAY_RELOAD_CMD: "/usr/local/bin/gateway-reload"
       GATEWAY_LOCAL_CHECK_URL: "http://127.0.0.1:9095/version"
+      SUBSCRIPTION_ALLOW_PRIVATE_CIDRS: "172.28.10.60/32"
       SUB_FETCH_PROXY: "http://172.28.10.2:7890"
       CONN_AGENTS: "172.28.10.50=http://172.28.10.60:9105"
       DIAG_DOMESTIC_DOMAIN: "domestic.sandbox.test"

@@ -21,7 +21,7 @@ var version = "0.2.0"
 
 func main() {
 	showVersion := flag.Bool("version", false, "print gateway-ctl version and exit")
-	runHealthcheck := flag.Bool("healthcheck", false, "probe local /v1/healthz over UDS or HTTP and exit 0/1")
+	runHealthcheck := flag.Bool("healthcheck", false, "probe local /v1/readyz over UDS or HTTP and exit 0/1")
 	flag.Parse()
 
 	if *showVersion {
@@ -30,7 +30,7 @@ func main() {
 	}
 
 	cfg := LoadConfig()
-	if *runHealthcheck {
+	if *runHealthcheck || flag.Arg(0) == "healthcheck" {
 		os.Exit(executeHealthcheck(cfg))
 	}
 
@@ -44,7 +44,10 @@ func main() {
 	dataplane.NetworkMode = cfg.NetworkMode
 	sup := NewSupervisor(cfg, logs, dataplane)
 
-	initCtx, initCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	signals, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+	context.AfterFunc(signals, sup.BeginShutdown)
+	initCtx, initCancel := context.WithTimeout(sup.lifecycle, 20*time.Second)
 	if err := sup.Initialize(initCtx); err != nil {
 		initCancel()
 		fmt.Fprintf(os.Stderr, "gateway-ctl initialization error: %v\n", err)
@@ -52,37 +55,9 @@ func main() {
 	}
 	initCancel()
 
-	// Apply optional dataplane hook before launching sing-box (M2 wires policygate-dataplane.sh).
-	dpCtx, dpCancel := context.WithTimeout(context.Background(), 20*time.Second)
-	if err := dataplane.Run(dpCtx, "apply"); err != nil {
-		dpCancel()
-		fmt.Fprintf(os.Stderr, "gateway-ctl dataplane apply error: %v\n", err)
+	if err := sup.startGateway(); err != nil {
+		fmt.Fprintf(os.Stderr, "gateway-ctl startup failed: %v\n", err)
 		os.Exit(1)
-	}
-	dpCancel()
-
-	if err := sup.Start(); err != nil {
-		_ = dataplane.Run(context.Background(), "clear")
-		fmt.Fprintf(os.Stderr, "gateway-ctl failed to start sing-box: %v\n", err)
-		os.Exit(1)
-	}
-
-	// In TUN fallback mode, sing-box creates the TUN interface asynchronously after startup;
-	// re-apply the idempotent dataplane script briefly once the interface appears so the
-	// policy route in table 101 binds to it automatically.
-	if cfg.NetworkMode == "side_router" && cfg.ProxyEngine == "tun" {
-		go func(iface string) {
-			deadline := time.Now().Add(8 * time.Second)
-			for time.Now().Before(deadline) {
-				if probeTunInterfaceUp(iface) {
-					rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
-					_ = dataplane.Run(rctx, "apply")
-					rcancel()
-					return
-				}
-				time.Sleep(250 * time.Millisecond)
-			}
-		}(cfg.TunIface)
 	}
 
 	srv := NewServer(cfg, sup, logs, dataplane, version)
@@ -98,6 +73,7 @@ func main() {
 			os.Exit(1)
 		}
 		udsSrv := &http.Server{
+			BaseContext:       func(net.Listener) context.Context { return sup.lifecycle },
 			Handler:           srv.Handler(transportUDS),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -113,12 +89,14 @@ func main() {
 	if cfg.HTTPListen != "" {
 		tcpLn, err := net.Listen("tcp", cfg.HTTPListen)
 		if err != nil {
+			sup.BeginShutdown()
 			cleanupListeners(httpServers, cfg.SocketPath)
 			sup.Shutdown(context.Background())
 			fmt.Fprintf(os.Stderr, "gateway-ctl HTTP listen error (%s): %v\n", cfg.HTTPListen, err)
 			os.Exit(1)
 		}
 		tcpSrv := &http.Server{
+			BaseContext:       func(net.Listener) context.Context { return sup.lifecycle },
 			Handler:           srv.Handler(transportHTTP),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -131,17 +109,15 @@ func main() {
 		}()
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-
 	select {
-	case sig := <-sigCh:
-		logs.Append("agent", "info", fmt.Sprintf("received signal %s; shutting down gracefully", sig))
+	case <-signals.Done():
+		logs.Append("agent", "info", "shutting down gracefully")
 	case srvErr := <-errCh:
 		logs.Append("agent", "error", fmt.Sprintf("control server error: %v", srvErr))
 		fmt.Fprintf(os.Stderr, "gateway-ctl control server error: %v\n", srvErr)
 	}
 
+	sup.BeginShutdown()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer shutdownCancel()
 
@@ -154,6 +130,21 @@ func main() {
 		_ = os.Remove(cfg.SocketPath)
 	}
 	os.Exit(0)
+}
+
+// A failed apply may already have installed rules. Always unwind on startup failure.
+func (s *Supervisor) startGateway() error {
+	ctx, cancel := context.WithTimeout(s.lifecycle, 20*time.Second)
+	defer cancel()
+	if err := s.dataplane.Run(ctx, "apply"); err != nil {
+		s.Shutdown(ctx)
+		return err
+	}
+	if err := s.Start(); err != nil {
+		s.Shutdown(ctx)
+		return err
+	}
+	return nil
 }
 
 func listenUnixSocket(socketPath string) (net.Listener, error) {
@@ -210,7 +201,7 @@ func executeHealthcheck(cfg Config) int {
 				},
 			},
 		}
-		url = "http://gateway-ctl.local/v1/healthz"
+		url = "http://gateway-ctl.local/v1/readyz"
 	} else if cfg.HTTPListen != "" {
 		client = &http.Client{Timeout: 3 * time.Second}
 		host, port, err := net.SplitHostPort(cfg.HTTPListen)
@@ -220,7 +211,7 @@ func executeHealthcheck(cfg Config) int {
 		if host == "" || host == "0.0.0.0" || host == "::" {
 			host = "127.0.0.1"
 		}
-		url = "http://" + net.JoinHostPort(host, port) + "/v1/healthz"
+		url = "http://" + net.JoinHostPort(host, port) + "/v1/readyz"
 	} else {
 		return 1
 	}
