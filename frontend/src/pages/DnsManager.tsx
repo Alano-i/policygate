@@ -309,6 +309,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
       });
       if (mountedRef.current) {
         setDnsConfig(saved);
+        setStatus(null);
         setCfgPassword("");
         setCfgClearPassword(false);
         setConfigModalOpen(false);
@@ -329,7 +330,18 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
   const handleDeleteConfig = async () => {
     setDeletingConfig(true);
     try {
-      await api.deleteDnsConfig();
+      const deleted = await api.deleteDnsConfig();
+      if (mountedRef.current) {
+        setStatus(null);
+        setDnsConfig({
+          configured: deleted.configured,
+          source: deleted.source,
+          url: "",
+          username: "",
+          password_set: false,
+          timeout_seconds: 5,
+        });
+      }
       const latestCfg = await fetchConfig();
       if (mountedRef.current) {
         populateConfigForm(latestCfg);
@@ -478,31 +490,44 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
     );
   }, [rewrites, rewriteSearch]);
 
-  const isConfigured = Boolean(status?.configured);
+  const aghConfigured: boolean | undefined =
+    typeof dnsConfig?.configured === "boolean"
+      ? dnsConfig.configured
+      : typeof status?.configured === "boolean"
+      ? status.configured
+      : undefined;
+  const isConfigured = Boolean(aghConfigured);
   const isReachable = Boolean(status?.reachable);
 
   return (
     <div className="space-y-4 sm:space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 flex-wrap">
-          <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
-          {status?.configured && (
-            <span
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
-              style={{
-                background: isReachable && status.running ? "var(--good-soft)" : "var(--critical-soft)",
-                color: isReachable && status.running ? "var(--good-ink)" : "var(--critical-ink)",
-              }}
-            >
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
+            {status?.configured && (
               <span
-                className="w-1.5 h-1.5 rounded-full"
-                style={{ background: isReachable && status.running ? "var(--good)" : "var(--critical)" }}
-              />
-              {isReachable
-                ? `AdGuard Home ${status.version || ""}`
-                : "AdGuard Home 不可达"}
-            </span>
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                style={{
+                  background: isReachable && status.running ? "var(--good-soft)" : "var(--critical-soft)",
+                  color: isReachable && status.running ? "var(--good-ink)" : "var(--critical-ink)",
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: isReachable && status.running ? "var(--good)" : "var(--critical)" }}
+                />
+                {isReachable
+                  ? `AdGuard Home ${status.version || ""}`
+                  : "AdGuard Home 不可达"}
+              </span>
+            )}
+          </div>
+          {isConfigured && (
+            <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              DNS 入口层 · 面向局域网设备提供去广告、查询日志与一级缓存，上游转发至网关解析
+            </p>
           )}
         </div>
 
@@ -555,6 +580,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
       <DnsSingboxEnhancementsCard
         policyData={policyData}
         onPolicyUpdated={onPolicyUpdated}
+        aghConfigured={aghConfigured}
       />
 
       {/* Inline Setup Card when AdGuard Home is not configured */}

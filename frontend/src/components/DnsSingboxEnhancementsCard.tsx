@@ -20,6 +20,8 @@ import type {
 export interface DnsSingboxEnhancementsCardProps {
   policyData: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
+  aghConfigured?: boolean;
+  aghTimeoutSeconds?: number | null;
 }
 
 const POSITIVE_DURATION_RE = /^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d))+$/;
@@ -34,12 +36,15 @@ function isValidPositiveDuration(raw: string): boolean {
 export function DnsSingboxEnhancementsCard({
   policyData,
   onPolicyUpdated,
+  aghConfigured,
+  aghTimeoutSeconds = null,
 }: DnsSingboxEnhancementsCardProps) {
   const { flash } = useToast();
   const [caps, setCaps] = useState<GatewayCapabilitiesResponse | null>(null);
   const [loadingCaps, setLoadingCaps] = useState(true);
   const [saving, setSaving] = useState(false);
   const [evalDetailsOpen, setEvalDetailsOpen] = useState(false);
+  const [advancedOpenOverride, setAdvancedOpenOverride] = useState<boolean | null>(null);
 
   const policy = policyData?.policy;
   const dns = policy?.dns || {};
@@ -116,8 +121,42 @@ export function DnsSingboxEnhancementsCard({
     || needsEvaluationRepair(dns, evalEnabled, evalServer)
     || (evalEnabled && (evalServer !== saved.server || evalFallbackServer !== saved.fallback));
 
+  const errors = policyData ? compileError(policyData) : "";
+  const optInheritedEnabled = mode === "inherit" && tierBOptToggleOn && optSupported;
+  const optActiveOrConfigured = optConfiguredInPolicy || mode !== "inherit" || optInheritedEnabled;
+  const timeoutActiveOrConfigured = timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim());
+  const optDowngraded = !loadingCaps && !optSupported && (optConfiguredInPolicy || optEnabled);
+  const timeoutDowngraded =
+    !loadingCaps && !timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim()));
+  const optConflictActive = optEnabled && hasCacheConflict;
+  const hasAdvancedWarning = optDowngraded || timeoutDowngraded || optConflictActive;
+  const hasAdvancedAlert = Boolean(errors) || hasAdvancedWarning;
+  const defaultAdvancedOpen =
+    aghConfigured === false || optActiveOrConfigured || timeoutActiveOrConfigured || hasAdvancedAlert;
+  const advancedOpen = advancedOpenOverride ?? defaultAdvancedOpen;
+
+  const collapsedSummaryPill = useMemo(() => {
+    const activeParts: string[] = [];
+    if (mode === "on") {
+      activeParts.push(`乐观缓存已开${optTimeout.trim() ? ` (${optTimeout.trim()})` : ""}`);
+    } else if (mode === "off") {
+      activeParts.push("乐观缓存已关");
+    } else if (optInheritedEnabled) {
+      activeParts.push("乐观缓存继承开启");
+    }
+    if (dnsTimeout.trim()) {
+      activeParts.push(`超时 ${dnsTimeout.trim()}`);
+    }
+    if (activeParts.length > 0) return activeParts.join(" · ");
+    if (aghConfigured === true) return "已接入 AdGuard Home · 保持默认即可";
+    if (aghConfigured === undefined) return "正在检测 AdGuard Home 状态...";
+    return "默认配置（按需展开）";
+  }, [aghConfigured, dnsTimeout, mode, optInheritedEnabled, optTimeout]);
+
+  const hasKnownAghTimeout =
+    typeof aghTimeoutSeconds === "number" && Number.isFinite(aghTimeoutSeconds) && aghTimeoutSeconds > 0;
+
   if (!policy) return null;
-  const errors = policyData && compileError(policyData);
 
   const handleSave = async () => {
     const cleanOptTimeout = optTimeout.trim();
@@ -150,6 +189,7 @@ export function DnsSingboxEnhancementsCard({
       const res = await api.savePolicy(nextPolicy);
       onPolicyUpdated?.(res);
       if (compileError(res)) {
+        setAdvancedOpenOverride(null);
         flash("warn", draftWarning);
         return;
       }
@@ -205,230 +245,11 @@ export function DnsSingboxEnhancementsCard({
       </div>
 
       <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-        仅作用于网关 <span className="mono">sing-box</span> DNS 渲染，不影响 Clash / Surge 订阅配置。若目标内核低于 1.14.0，已配置项将在发布时安全跳过或回退，源策略完整保留。
+        后端分流解析层（<span className="mono">sing-box 1.14+</span>）· 负责国内外上游路由，承接 AdGuard Home 转发与强制劫持流量；仅作用于网关渲染，不影响 Clash / Surge，低于 1.14.0 时自动安全跳过或回退。
       </p>
 
       <div className="space-y-2.5">
-        {/* 1. DNS Optimistic Cache */}
-        <div
-          className={`rounded-xl p-3 space-y-2 transition ${optLockedAndUnconfigured ? "opacity-60" : ""}`}
-          style={{
-            background: "var(--surface-2)",
-            border: `1px solid ${
-              !optSupported && (optConfiguredInPolicy || optEnabled)
-                ? "var(--warning)"
-                : "var(--border)"
-            }`,
-          }}
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-0.5 min-w-0">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  DNS 乐观缓存
-                </span>
-                <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  dns.optimistic
-                </span>
-                {optSupported ? (
-                  <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                  >
-                    1.14+ 推荐开启
-                  </span>
-                ) : (
-                  <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                    title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
-                  >
-                    需 &gt;= 1.14.0
-                  </span>
-                )}
-              </div>
-              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                缓存过期但在宽限期内立即返回旧记录并后台异步刷新，降低节点域名解析尾延迟。
-              </div>
-            </div>
-
-            <select aria-label="乐观缓存策略" className="pp-input text-xs" value={mode}
-              disabled={optLockedAndUnconfigured}
-              onChange={(e) => setMode(e.target.value as OptimisticMode)}>
-              <option value="inherit">跟随系统设置（继承）</option>
-              <option value="on">显式开启</option>
-              <option value="off">显式关闭</option>
-            </select>
-          </div>
-
-          {!optSupported && (optConfiguredInPolicy || optEnabled) && (
-            <div
-              className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
-              style={{
-                background: "var(--warning-soft)",
-                color: "var(--warning-ink)",
-                border: "1px solid var(--warning)",
-              }}
-            >
-              <AlertTriangle size={12} className="shrink-0" />
-              <span>
-                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
-              </span>
-            </div>
-          )}
-
-          {optEnabled && hasCacheConflict && (
-            <div
-              className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
-              style={{
-                background: "var(--warning-soft)",
-                color: "var(--warning-ink)",
-                border: "1px solid var(--warning)",
-              }}
-            >
-              <AlertTriangle size={12} className="shrink-0" />
-              <span>
-                当前策略已开启 dns.disable_cache 或 dns.disable_expire，与乐观缓存冲突，发布时将自动安全省略 dns.optimistic。
-              </span>
-            </div>
-          )}
-
-          {mode === "inherit" && tierBOptToggleOn && optSupported && (
-            <div className="text-[11px]" style={{ color: "var(--good-ink)" }}>
-              系统设置中的 Tier B 乐观缓存优化已开启，当前策略未显式覆盖，发布时将自动启用。
-            </div>
-          )}
-
-          {optEnabled && (
-            <div className="flex items-center gap-2 flex-wrap pt-1">
-              <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                宽限时长（可选）：
-              </label>
-              <input
-                type="text"
-                className="pp-input mono text-xs w-28 !py-1"
-                placeholder="默认 3d"
-                value={optTimeout}
-                onChange={(e) => setOptTimeout(e.target.value)}
-              />
-              <div className="flex items-center gap-1">
-                {["1d", "3d", "7d"].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    className="px-1.5 py-0.5 rounded text-[10px] mono cursor-pointer"
-                    style={{
-                      background: optTimeout.trim() === preset ? "var(--accent-soft)" : "var(--chip)",
-                      color: optTimeout.trim() === preset ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                    onClick={() => setOptTimeout(preset)}
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* 2. DNS Query Timeout */}
-        <div
-          className={`rounded-xl p-3 space-y-2 transition ${timeoutLockedAndUnconfigured ? "opacity-60" : ""}`}
-          style={{
-            background: "var(--surface-2)",
-            border: `1px solid ${
-              !timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim()))
-                ? "var(--warning)"
-                : "var(--border)"
-            }`,
-          }}
-        >
-          <div className="flex items-start justify-between gap-3 flex-wrap">
-            <div className="space-y-0.5 min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  DNS 查询超时
-                </span>
-                <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  dns.timeout
-                </span>
-                {timeoutSupported ? (
-                  <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
-                  >
-                    1.14+
-                  </span>
-                ) : (
-                  <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                    title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
-                  >
-                    需 &gt;= 1.14.0
-                  </span>
-                )}
-              </div>
-              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                全局 DNS 查询超时上限（留空则沿用内核默认 10s，避免过短导致海外 DoH 冷启动偶发超时）。
-              </div>
-            </div>
-
-            {!timeoutLockedAndUnconfigured && (
-              <div className="flex items-center gap-1.5 shrink-0">
-                <input
-                  type="text"
-                  className="pp-input mono text-xs w-24 !py-1"
-                  placeholder="默认 10s"
-                  value={dnsTimeout}
-                  onChange={(e) => setDnsTimeout(e.target.value)}
-                />
-                {["3s", "5s", "10s"].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    className="px-1.5 py-0.5 rounded text-[10px] mono cursor-pointer"
-                    style={{
-                      background: dnsTimeout.trim() === preset ? "var(--accent-soft)" : "var(--chip)",
-                      color: dnsTimeout.trim() === preset ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                    onClick={() => setDnsTimeout(preset)}
-                  >
-                    {preset}
-                  </button>
-                ))}
-                {dnsTimeout.trim() && (
-                  <button
-                    type="button"
-                    className="px-1.5 py-0.5 rounded text-[10px] cursor-pointer"
-                    style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                    onClick={() => setDnsTimeout("")}
-                  >
-                    清空
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          {!timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim())) && (
-            <div
-              className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
-              style={{
-                background: "var(--warning-soft)",
-                color: "var(--warning-ink)",
-                border: "1px solid var(--warning)",
-              }}
-            >
-              <AlertTriangle size={12} className="shrink-0" />
-              <span>
-                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* 3. RealIP CN Response Evaluation Template */}
+        {/* 1. Primary: RealIP CN Priority Anti-Pollution (dns.evaluate_cn_fallback) */}
         <div
           className={`rounded-xl p-3 space-y-2 transition ${evalLockedAndUnconfigured ? "opacity-60" : ""}`}
           style={{
@@ -444,15 +265,15 @@ export function DnsSingboxEnhancementsCard({
             <div className="space-y-0.5 min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  RealIP 国内响应评估模板
+                  RealIP 国内优先防污染
                 </span>
                 <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  evaluate + match_response + geoip-cn
+                  dns.evaluate_cn_fallback
                 </span>
                 {evalSupported ? (
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                    style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                   >
                     1.14+
                   </span>
@@ -466,8 +287,9 @@ export function DnsSingboxEnhancementsCard({
                   </span>
                 )}
               </div>
-              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                先评估国内 DNS 响应，命中 geoip-cn 即直接返回，否则回退海外上游。
+              <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                未命中 geosite-cn 的域名先试查国内 DNS，返回境内 IP 直接就近直连，否则自动回退海外上游，保持纯 RealIP 无 FakeIP
+                {aghConfigured === true ? "；AdGuard Home 无法替代" : ""}。
               </div>
             </div>
 
@@ -557,9 +379,290 @@ export function DnsSingboxEnhancementsCard({
                       ))}
                     </select>
                   </div>
-
                 </div>
               )}
+            </div>
+          )}
+        </div>
+
+        {/* 2. Secondary Collapsible Section: Optimistic Cache & Query Timeout */}
+        <div
+          className="rounded-xl transition"
+          style={{
+            background: "var(--surface-1)",
+            border: `1px solid ${hasAdvancedWarning ? "var(--warning)" : "var(--border)"}`,
+          }}
+        >
+          <button
+            type="button"
+            className="w-full flex items-center justify-between gap-2 flex-wrap px-3 py-2.5 text-left cursor-pointer bg-transparent border-0"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpenOverride(!advancedOpen)}
+          >
+            <span
+              className="inline-flex items-center gap-1.5 font-medium text-xs"
+              style={{ color: "var(--text-primary)" }}
+            >
+              {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>高级解析调优：乐观缓存与查询超时</span>
+            </span>
+
+            {!advancedOpen && (
+              <span
+                className="px-2 py-0.5 rounded-md text-[10px] font-medium"
+                style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+              >
+                {collapsedSummaryPill}
+              </span>
+            )}
+          </button>
+
+          {advancedOpen && (
+            <div
+              className="px-3 pb-3 pt-2.5 space-y-2.5"
+              style={{ borderTop: "1px solid var(--grid)" }}
+            >
+              {/* 2a. DNS Optimistic Cache */}
+              <div
+                className={`rounded-xl p-3 space-y-2 transition ${optLockedAndUnconfigured ? "opacity-60" : ""}`}
+                style={{
+                  background: "var(--surface-2)",
+                  border: `1px solid ${
+                    !optSupported && (optConfiguredInPolicy || optEnabled)
+                      ? "var(--warning)"
+                      : "var(--border)"
+                  }`,
+                }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                        DNS 乐观缓存
+                      </span>
+                      <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        dns.optimistic
+                      </span>
+                      {optSupported ? (
+                        aghConfigured === false ? (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            1.14+ 推荐开启
+                          </span>
+                        ) : (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                            style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                          >
+                            1.14+
+                          </span>
+                        )
+                      ) : (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                          style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                          title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
+                        >
+                          需 &gt;= 1.14.0
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      {aghConfigured === true
+                        ? "已接入 AdGuard Home 一级缓存；此处仅对绕过 AGH 的强制劫持流量与节点域名解析生效，通常保持关闭以避免双层缓存增加排查难度。"
+                        : aghConfigured === false
+                        ? "未部署 AdGuard Home 时推荐开启，缓存过期宽限期内可零延迟返回并后台刷新。"
+                        : "缓存过期宽限期内可零延迟返回并后台刷新；若已接入 AdGuard Home 一级缓存，通常保持关闭以避免双层缓存。"}
+                    </div>
+                  </div>
+
+                  <select
+                    aria-label="乐观缓存策略"
+                    className="pp-input text-xs"
+                    value={mode}
+                    disabled={optLockedAndUnconfigured}
+                    onChange={(e) => setMode(e.target.value as OptimisticMode)}
+                  >
+                    <option value="inherit">跟随系统设置（继承）</option>
+                    <option value="on">显式开启</option>
+                    <option value="off">显式关闭</option>
+                  </select>
+                </div>
+
+                {!optSupported && (optConfiguredInPolicy || optEnabled) && (
+                  <div
+                    className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
+                    style={{
+                      background: "var(--warning-soft)",
+                      color: "var(--warning-ink)",
+                      border: "1px solid var(--warning)",
+                    }}
+                  >
+                    <AlertTriangle size={12} className="shrink-0" />
+                    <span>
+                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
+                    </span>
+                  </div>
+                )}
+
+                {optEnabled && hasCacheConflict && (
+                  <div
+                    className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
+                    style={{
+                      background: "var(--warning-soft)",
+                      color: "var(--warning-ink)",
+                      border: "1px solid var(--warning)",
+                    }}
+                  >
+                    <AlertTriangle size={12} className="shrink-0" />
+                    <span>
+                      当前策略已开启 dns.disable_cache 或 dns.disable_expire，与乐观缓存冲突，发布时将自动安全省略 dns.optimistic。
+                    </span>
+                  </div>
+                )}
+
+                {mode === "inherit" && tierBOptToggleOn && optSupported && (
+                  <div className="text-[11px]" style={{ color: "var(--good-ink)" }}>
+                    系统设置中的 Tier B 乐观缓存优化已开启，当前策略未显式覆盖，发布时将自动启用。
+                  </div>
+                )}
+
+                {optEnabled && (
+                  <div className="flex items-center gap-2 flex-wrap pt-1">
+                    <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      宽限时长（可选）：
+                    </label>
+                    <input
+                      type="text"
+                      className="pp-input mono text-xs w-28 !py-1"
+                      placeholder="默认 3d"
+                      value={optTimeout}
+                      onChange={(e) => setOptTimeout(e.target.value)}
+                    />
+                    <div className="flex items-center gap-1">
+                      {["1d", "3d", "7d"].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          className="px-1.5 py-0.5 rounded text-[10px] mono cursor-pointer"
+                          style={{
+                            background: optTimeout.trim() === preset ? "var(--accent-soft)" : "var(--chip)",
+                            color: optTimeout.trim() === preset ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                          onClick={() => setOptTimeout(preset)}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 2b. DNS Query Timeout */}
+              <div
+                className={`rounded-xl p-3 space-y-2 transition ${timeoutLockedAndUnconfigured ? "opacity-60" : ""}`}
+                style={{
+                  background: "var(--surface-2)",
+                  border: `1px solid ${
+                    !timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim()))
+                      ? "var(--warning)"
+                      : "var(--border)"
+                  }`,
+                }}
+              >
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                        DNS 查询超时
+                      </span>
+                      <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        dns.timeout
+                      </span>
+                      {timeoutSupported ? (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                          style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                        >
+                          1.14+
+                        </span>
+                      ) : (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                          style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                          title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
+                        >
+                          需 &gt;= 1.14.0
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      {aghConfigured === true
+                        ? hasKnownAghTimeout
+                          ? `建议略小于 AdGuard Home 上游超时（当前 AGH ${aghTimeoutSeconds}s），避免海外 DoH 慢查询拖超时前级。`
+                          : "建议略小于 AdGuard Home 上游超时（如 3s–4s，AGH 默认 5s），避免海外 DoH 慢查询拖超时前级。"
+                        : aghConfigured === false
+                        ? "留空采用内核默认 10s；弱网环境可设为 5s 防解析卡死。"
+                        : "全局 DNS 查询超时上限，留空采用内核默认 10s。"}
+                    </div>
+                  </div>
+
+                  {!timeoutLockedAndUnconfigured && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <input
+                        type="text"
+                        className="pp-input mono text-xs w-24 !py-1"
+                        placeholder="默认 10s"
+                        value={dnsTimeout}
+                        onChange={(e) => setDnsTimeout(e.target.value)}
+                      />
+                      {["3s", "5s", "10s"].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          className="px-1.5 py-0.5 rounded text-[10px] mono cursor-pointer"
+                          style={{
+                            background: dnsTimeout.trim() === preset ? "var(--accent-soft)" : "var(--chip)",
+                            color: dnsTimeout.trim() === preset ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                          onClick={() => setDnsTimeout(preset)}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                      {dnsTimeout.trim() && (
+                        <button
+                          type="button"
+                          className="px-1.5 py-0.5 rounded text-[10px] cursor-pointer"
+                          style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                          onClick={() => setDnsTimeout("")}
+                        >
+                          清空
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {!timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim())) && (
+                  <div
+                    className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
+                    style={{
+                      background: "var(--warning-soft)",
+                      color: "var(--warning-ink)",
+                      border: "1px solid var(--warning)",
+                    }}
+                  >
+                    <AlertTriangle size={12} className="shrink-0" />
+                    <span>
+                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
