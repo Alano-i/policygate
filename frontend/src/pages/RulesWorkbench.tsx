@@ -1,3 +1,4 @@
+import { pageOf, pageSlice } from "../utils/viewState";
 import { PolicyRepair } from "../components/PolicyRepair";
 import { canMoveRule, compileError, draftWarning, matchesTestedRoute, visualPolicyReady } from "../utils/policyForms";
 import { confirmDiscard, useRequestGate, useUnsaved } from "../components/Guards";
@@ -56,6 +57,7 @@ interface RulesWorkbenchProps {
   data: PolicyResponse;
   onUpdated: (next: PolicyResponse) => void;
   initialDomain?: string;
+  initialYaml?: boolean;
   prefillDomain?: string;
   onClearPrefill?: () => void;
 }
@@ -261,10 +263,11 @@ function VisualWorkbench({
   data,
   onUpdated,
   initialDomain,
+  initialYaml,
   prefillDomain,
   onClearPrefill,
 }: RulesWorkbenchProps) {
-  const [viewMode, setViewMode] = useState<"visual" | "devices" | "yaml">("visual");
+  const [viewMode, setViewMode] = useState<"visual" | "devices" | "yaml">(initialYaml ? "yaml" : "visual");
   const [yamlText, setYamlText] = useState(data.raw_yaml);
   const [saving, setSaving] = useState(false);
   const { flash } = useToast();
@@ -331,7 +334,11 @@ function VisualWorkbench({
   const [filterKind, setFilterKind] = useState<"all" | "inline" | "geosite" | "geoip" | "constraint" | "conflict">("all");
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [highlightedTarget, setHighlightedTarget] = useState<number | "final" | null>(null);
-  const scrollTimerRef = useRef<number | null>(null);
+  const deferredSearch = React.useDeferredValue(search);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const tableRef = useRef<HTMLDivElement>(null);
+  const [jump, setJump] = useState<{ target: number | "final" } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const rowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
   const finalRowRef = useRef<HTMLDivElement | null>(null);
@@ -374,7 +381,7 @@ function VisualWorkbench({
   const [overrideDirty, setOverrideDirty] = useState(false);
   const [addDirty, setAddDirty] = useState(false);
   const yamlDirty = yamlText !== data.raw_yaml;
-  const canReorder = canMoveRule(filterKind, search, saving);
+  const canReorder = search === deferredSearch && canMoveRule(filterKind, search, saving);
   useEffect(() => { if (!canReorder) setDragIdx(null); }, [canReorder]);
   useUnsaved(yamlDirty || addDirty || overrideDirty, saving);
 
@@ -485,7 +492,6 @@ function VisualWorkbench({
 
   useEffect(() => {
     return () => {
-      if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
@@ -631,44 +637,52 @@ function VisualWorkbench({
     return map;
   }, [data.conflicts]);
 
+  const indexed = useMemo(() => policy.routes.map((rule, index) => ({
+    rule, index, kind: getRuleKind(rule), conflicts: conflictsByRule.get(index) || [],
+    searchText: [getRuleLabel(rule), getRuleDetail(rule), rule.to, rule.why].join(" ").toLowerCase(),
+  })), [policy.routes, conflictsByRule]);
+  const conflictIndices = useMemo(() => indexed.filter(row => row.conflicts.length).map(row => row.index), [indexed]);
   const filteredRoutes = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return (policy.routes || [])
-      .map((rule, index) => ({ rule, index, kind: getRuleKind(rule), conflicts: conflictsByRule.get(index) || [] }))
-      .filter(({ rule, kind, conflicts }) => {
-        if (filterKind === "inline" && kind !== "inline") return false;
-        if (filterKind === "geosite" && kind !== "geosite") return false;
-        if (filterKind === "geoip" && kind !== "geoip" && kind !== "geoip-lite" && kind !== "custom") return false;
-        if (filterKind === "constraint" && !regionNames.has(rule.to)) return false;
-        if (filterKind === "conflict" && conflicts.length === 0) return false;
-        if (!q) return true;
-        const hay = `${getRuleLabel(rule)} ${getRuleDetail(rule)} ${rule.to} ${rule.why || ""}`.toLowerCase();
-        return hay.includes(q);
-      });
-  }, [policy.routes, search, filterKind, conflictsByRule, regionNames]);
-
+    const q = deferredSearch.trim().toLowerCase();
+    return indexed.filter(({ rule, kind, conflicts, searchText }) => {
+      if (filterKind === "inline" && kind !== "inline") return false;
+      if (filterKind === "geosite" && kind !== "geosite") return false;
+      if (filterKind === "geoip" && !["geoip", "geoip-lite", "custom"].includes(kind)) return false;
+      if (filterKind === "constraint" && !regionNames.has(rule.to)) return false;
+      if (filterKind === "conflict" && !conflicts.length) return false;
+      return searchText.includes(q);
+    });
+  }, [indexed, deferredSearch, filterKind, regionNames]);
+  const visible = pageSlice(filteredRoutes, page, pageSize);
+  const clearFilters = () => {
+    setSearch("");
+    setFilterKind("all");
+    setPage(1);
+  };
   const jumpToRuleRow = (target: number | "final") => {
     setViewMode("visual");
+    const position = filteredRoutes.findIndex(row => row.index === target);
     if (typeof target === "number") {
-      const visible = filteredRoutes.some((r) => r.index === target);
-      if (!visible) {
-        setSearch("");
-        setFilterKind("all");
-      }
+      if (position < 0 || search !== deferredSearch) {
+        clearFilters();
+        setPage(pageOf(target, pageSize));
+      } else setPage(pageOf(position, pageSize));
     }
-    setHighlightedTarget(target);
-    if (highlightTimerRef.current !== null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
-    scrollTimerRef.current = window.setTimeout(() => {
-      const el = target === "final" ? finalRowRef.current : rowRefs.current.get(target);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 50);
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedTarget(null);
-    }, 2400);
+    setJump({ target });
   };
+  React.useLayoutEffect(() => {
+    if (tableRef.current) tableRef.current.scrollTop = 0;
+  }, [visible.page, pageSize, deferredSearch, filterKind]);
+  React.useLayoutEffect(() => {
+    if (!jump || search !== deferredSearch) return;
+    const { target } = jump;
+    const el = target === "final" ? finalRowRef.current : rowRefs.current.get(target);
+    el?.scrollIntoView({ block: "center", inline: "nearest" });
+    setHighlightedTarget(target);
+    setJump(null);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedTarget(null), 2400);
+  }, [jump, search, deferredSearch]);
 
   const openGeositePreview = async (cat: string, filter = "") => {
     const targetCat = cat.trim();
@@ -1170,7 +1184,9 @@ function VisualWorkbench({
     const arr = [...policy.routes];
     const [item] = arr.splice(from, 1);
     arr.splice(to, 0, item);
-    void commitRoutes(arr);
+    void commitRoutes(arr).then(ok => {
+      if (ok && pageOf(from, pageSize) !== pageOf(to, pageSize)) jumpToRuleRow(to);
+    });
   };
 
   const deleteRoute = (idx: number) => {
@@ -1413,7 +1429,7 @@ function VisualWorkbench({
           {viewMode === "visual" && (
             <button
               type="button"
-              className="pp-btn pp-btn-primary text-xs"
+              className="pp-btn pp-btn-sm pp-btn-primary"
               aria-expanded={standaloneOpen}
               onClick={standaloneOpen ? closeStandalone : () => setStandaloneOpen(true)}
             >
@@ -1431,7 +1447,7 @@ function VisualWorkbench({
               }}
               onClick={() => changeView("visual")}
             >
-              <Layers size={13} /> 可视化视图
+              <Layers size={13} /> 域名规则
             </button>
             <button
               type="button"
@@ -1469,7 +1485,7 @@ function VisualWorkbench({
               }}
               onClick={() => changeView("yaml")}
             >
-              <Code2 size={13} /> policy.yaml 原文
+              <Code2 size={13} /> YAML 原文
             </button>
           </div>
         </div>
@@ -1488,10 +1504,10 @@ function VisualWorkbench({
       )}
 
       {/* Standalone "+ 新增规则" Panel */}
-      {standaloneOpen && (
+      {viewMode === "visual" && standaloneOpen && (
         <div
           className="pp-card p-3.5 sm:p-4 space-y-3"
-          style={{ borderColor: "var(--accent)", boxShadow: "0 0 0 1px rgba(51, 140, 237, 0.12)" }}
+          style={{ borderColor: "var(--accent)" }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -1567,7 +1583,7 @@ function VisualWorkbench({
 
               <button
                 type="button"
-                className="pp-btn !py-1 !px-2 text-xs"
+                className="pp-btn pp-btn-sm"
                 onClick={closeStandalone}
               >
                 <X size={13} /> 关闭
@@ -1598,7 +1614,7 @@ function VisualWorkbench({
                       />
                       <button
                         type="button"
-                        className="pp-btn !px-2"
+                        className="pp-btn pp-btn-sm"
                         onClick={() => void openGeositePreview(saGeosite)}
                         disabled={!saGeosite.trim() || !indexStatus?.geosite_ready}
                         title="预览该合集包含的真实域名"
@@ -1607,7 +1623,7 @@ function VisualWorkbench({
                       </button>
                       <button
                         type="button"
-                        className="pp-btn !px-2"
+                        className="pp-btn pp-btn-sm"
                         onClick={() =>
                           void handleProbeGeosite(
                             saGeosite,
@@ -1746,7 +1762,7 @@ function VisualWorkbench({
                       />
                       <button
                         type="button"
-                        className="pp-btn !px-2 text-xs"
+                        className="pp-btn pp-btn-sm"
                         disabled={saVerifyingSurge || !saSurgeList.trim()}
                         onClick={() =>
                           void handleVerifySurgeList(
@@ -1854,7 +1870,7 @@ function VisualWorkbench({
                   </span>
                   <button
                     type="submit"
-                    className="pp-btn pp-btn-primary text-xs"
+                    className="pp-btn pp-btn-sm pp-btn-primary"
                     disabled={saving || !saGeosite.trim()}
                   >
                     <Plus size={13} /> 加入草稿
@@ -1918,6 +1934,7 @@ function VisualWorkbench({
                             key={c.domain}
                             type="button"
                             onClick={() => {
+                              if (!c.isOriginal && !window.confirm("扩大匹配范围至 " + c.domain + " 及全部子域名？")) return;
                               setAddDirty(true);
                               setSaDomainInput(c.domain);
                               if (!c.isOriginal && saMatchType === "domain") {
@@ -2054,7 +2071,7 @@ function VisualWorkbench({
                   </span>
                   <button
                     type="submit"
-                    className="pp-btn pp-btn-primary text-xs"
+                    className="pp-btn pp-btn-sm pp-btn-primary"
                     disabled={saving || !saDomainInput.trim()}
                   >
                     <Plus size={13} /> 加入草稿
@@ -2066,7 +2083,7 @@ function VisualWorkbench({
         </div>
       )}
 
-      {/* Primary Card: Focused Route Diagnostics (domain rules & YAML views) */}
+      {/* Primary Card: Focused Route Diagnostics (domain rules only) */}
       {viewMode === "visual" && (
       <div className="pp-card p-3 sm:p-4 space-y-3">
         <form
@@ -2197,7 +2214,7 @@ function VisualWorkbench({
               {/* Single action toggle button */}
               <button
                 type="button"
-                className="pp-btn text-xs shrink-0"
+                className="pp-btn pp-btn-sm shrink-0"
                 style={
                   overrideOpen
                     ? {
@@ -2482,7 +2499,6 @@ function VisualWorkbench({
             style={{
               background: "var(--surface-1)",
               border: "1px solid var(--accent)",
-              boxShadow: "0 0 0 1px rgba(51, 140, 237, 0.12)",
             }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -2805,6 +2821,7 @@ function VisualWorkbench({
                           key={c.domain}
                           type="button"
                           onClick={() => {
+                            if (!c.isOriginal && !window.confirm("扩大匹配范围至 " + c.domain + " 及全部子域名？")) return;
                             setOverrideDirty(true);
                             setOverrideDomain(c.domain);
                             if (!c.isOriginal && overrideMatchType === "domain") {
@@ -2976,7 +2993,7 @@ function VisualWorkbench({
                           />
                           <button
                             type="button"
-                            className="pp-btn !px-2 text-xs"
+                            className="pp-btn pp-btn-sm"
                             disabled={overrideVerifyingSurge || !(overrideSurgeList.trim() || selectedAppMeta?.surge_list)}
                             onClick={() =>
                               void handleVerifySurgeList(
@@ -2992,7 +3009,7 @@ function VisualWorkbench({
                           </button>
                           <button
                             type="button"
-                            className="pp-btn !px-2 text-xs"
+                            className="pp-btn pp-btn-sm"
                             disabled={overrideProbing || !overrideAppCat.trim()}
                             onClick={() =>
                               void handleProbeGeosite(
@@ -3104,7 +3121,7 @@ function VisualWorkbench({
               </div>
               <button
                 type="button"
-                className="pp-btn pp-btn-primary text-xs shrink-0"
+                className="pp-btn pp-btn-sm pp-btn-primary shrink-0"
                 disabled={!canSaveOverride}
                 onClick={() => void handleSaveOverride()}
               >
@@ -3147,10 +3164,10 @@ function VisualWorkbench({
           />
         </div>
       ) : (
-        <div className="pp-card overflow-hidden">
+        <div className="pp-card">
           <div
-            className="p-3 sm:p-3.5 flex flex-wrap items-center gap-2 justify-between"
-            style={{ borderBottom: "1px solid var(--border)" }}
+            className="sticky top-14 z-10 rounded-t-xl p-3 pp-toolbar justify-between"
+            style={{ borderBottom: "1px solid var(--border)", background: "var(--surface-1)" }}
           >
             <div className="relative flex-1 min-w-[180px] max-w-sm">
               <Search size={14} className="absolute left-2.5 top-2.5" style={{ color: "var(--text-muted)" }} />
@@ -3158,7 +3175,7 @@ function VisualWorkbench({
                 className="pp-input w-full !pl-8 text-xs"
                 placeholder="筛选规则名、域名、出口或备注..."
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => { setPage(1); setSearch(e.target.value); }}
               />
             </div>
 
@@ -3182,17 +3199,35 @@ function VisualWorkbench({
                     color: filterKind === k ? "var(--accent)" : "var(--text-secondary)",
                     fontWeight: filterKind === k ? 600 : 400,
                   }}
-                  onClick={() => setFilterKind(k)}
+                  aria-pressed={filterKind === k} onClick={() => { setFilterKind(k); setPage(1); }}
                 >
                   {label}
                 </button>
               ))}
             </div>
+            <div className="pp-toolbar w-full pp-subtle">
+              <span aria-live="polite">匹配 {filteredRoutes.length} / {indexed.length} 条</span>
+              <button className="pp-btn pp-btn-sm" disabled={!search && filterKind === "all"} onClick={clearFilters}>清空筛选</button>
+              {conflictIndices.length > 0 && <select className="pp-input" aria-label="定位冲突" value=""
+                onChange={e => jumpToRuleRow(Number(e.target.value))}>
+                <option value="" disabled>定位冲突</option>
+                {conflictIndices.map(i => <option key={i} value={i}>#{i + 1} {getRuleLabel(policy.routes[i])}</option>)}
+              </select>}
+              <span>{canReorder ? "按全局顺序编号，上下移可跨页" : "筛选或保存期间不可调整顺序"}</span>
+              <div className="pp-toolbar sm:ml-auto">
+                <select aria-label="每页规则数" className="pp-input" value={pageSize}
+                  onChange={e => { setPage(pageOf(visible.start, +e.target.value)); setPageSize(+e.target.value); }}>
+                  {[50, 100].map(size => <option key={size} value={size}>{size} 条/页</option>)}
+                </select>
+                <button className="pp-btn pp-btn-sm" disabled={visible.page <= 1} onClick={() => setPage(visible.page - 1)}>上一页</button>
+                <span>{visible.page} / {visible.pages}</span>
+                <button className="pp-btn pp-btn-sm" disabled={visible.page >= visible.pages} onClick={() => setPage(visible.page + 1)}>下一页</button>
+              </div>
+            </div>
           </div>
-
-          <div className="overflow-x-auto">
+          <div ref={tableRef} className="overflow-auto max-h-[62dvh]">
             <table className="w-full text-left border-collapse text-[13px]">
-              <thead>
+              <thead className="pp-list-head">
                 <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
                   <th className="py-2.5 px-3 text-xs font-semibold w-14">顺序</th>
                   <th className="py-2.5 px-3 text-xs font-semibold">规则 / 匹配内容</th>
@@ -3203,14 +3238,15 @@ function VisualWorkbench({
                 </tr>
               </thead>
               <tbody>
-                {filteredRoutes.map(({ rule, index, kind, conflicts }) => {
+                {visible.rows.map(({ rule, index, kind, conflicts }) => {
                   const isConstraint = regionNames.has(rule.to);
                   const meta = data.route_meta?.[index];
 
                   const isHighlighted = highlightedTarget === index;
                   return (
                     <tr
-                      key={`${index}-${getRuleLabel(rule)}`}
+                      data-rule-index={index}
+                      key={index}
                       ref={(el) => {
                         if (el) rowRefs.current.set(index, el);
                         else rowRefs.current.delete(index);
@@ -3237,7 +3273,7 @@ function VisualWorkbench({
                           : conflicts.length > 0
                           ? "var(--warning-soft)"
                           : undefined,
-                        boxShadow: isHighlighted ? "inset 3px 0 0 var(--accent)" : undefined,
+                        borderLeft: isHighlighted ? "3px solid var(--accent)" : undefined,
                       }}
                     >
                       <td className="py-2.5 px-3 whitespace-nowrap">
@@ -3300,7 +3336,7 @@ function VisualWorkbench({
                           {kind === "geosite" && rule.geosite && indexStatus?.geosite_ready && (
                             <button
                               type="button"
-                              className="pp-btn !p-1"
+                              className="pp-btn pp-btn-icon"
                               title={`预览 ${rule.geosite} 内容`}
                               onClick={() => void openGeositePreview(rule.geosite as string)}
                             >
@@ -3309,7 +3345,7 @@ function VisualWorkbench({
                           )}
                           <button
                             type="button"
-                            className="pp-btn !p-1"
+                            className="pp-btn pp-btn-icon"
                             title="上移"
                             disabled={index === 0 || !canReorder}
                             onClick={() => moveRoute(index, index - 1)}
@@ -3318,7 +3354,7 @@ function VisualWorkbench({
                           </button>
                           <button
                             type="button"
-                            className="pp-btn !p-1"
+                            className="pp-btn pp-btn-icon"
                             title="下移"
                             disabled={index === policy.routes.length - 1 || !canReorder}
                             onClick={() => moveRoute(index, index + 1)}
@@ -3327,7 +3363,7 @@ function VisualWorkbench({
                           </button>
                           <button
                             type="button"
-                            className="pp-btn !p-1"
+                            className="pp-btn pp-btn-icon"
                             title="编辑" disabled={saving}
                             onClick={() => openEditModal(index)}
                           >
@@ -3335,7 +3371,7 @@ function VisualWorkbench({
                           </button>
                           <button
                             type="button"
-                            className="pp-btn !p-1 pp-btn-danger"
+                            className="pp-btn pp-btn-icon pp-btn-danger"
                             title="删除"
                             disabled={saving}
                             onClick={() => deleteRoute(index)}
@@ -3350,7 +3386,7 @@ function VisualWorkbench({
                 {filteredRoutes.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                      没有匹配的路由规则
+                      {indexed.length ? "没有匹配的路由规则，请调整筛选条件" : "草稿尚无域名规则，请新增规则"}
                     </td>
                   </tr>
                 )}
@@ -3363,7 +3399,7 @@ function VisualWorkbench({
             style={{
               background: highlightedTarget === "final" ? "var(--warning-soft)" : "var(--surface-2)",
               borderTop: "1px solid var(--border)",
-              boxShadow: highlightedTarget === "final" ? "inset 3px 0 0 var(--warning)" : undefined,
+              borderLeft: highlightedTarget === "final" ? "3px solid var(--warning)" : undefined,
             }}
           >
             <span style={{ color: "var(--text-secondary)" }}>兜底规则（FINAL）</span>

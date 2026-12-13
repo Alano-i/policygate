@@ -1,3 +1,4 @@
+import { copyToClipboard } from "../utils/settingsMeta";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { ExternalSubscription, SubscriptionLinksResponse } from "../types";
@@ -42,7 +43,7 @@ export function SubscriptionLinks() {
       const url = copy === "legacy" ? data.legacy_url :
         data.links.find(item => item.target === copy.target && item.device === copy.device)?.url;
       if (!url || !validLink(url, copy === "legacy")) throw Error();
-      await navigator.clipboard.writeText(url);
+      await copyToClipboard(url);
       if (ticket.current()) flash("ok", "已复制完整链接");
     } catch {
       if (ticket.current()) flash("error", copy ? "复制失败，请检查令牌和剪贴板权限" : "无法显示完整链接，请检查令牌");
@@ -114,6 +115,7 @@ export function SubscriptionEditor({ onState, refresh }: {
         const result = await api.syncSubscription(item.id);
         setRows(result.subscriptions);
         if (!result.ok) failed = result.error || "同步失败";
+        else if (result.auto_publish_error) failed = "自动发布失败 · " + result.auto_publish_error;
       } else {
         const result = await persistSubscription(item?.id ?? null, action === "toggle" ?
           { enabled: !item!.enabled, sync_now: false } : {
@@ -121,6 +123,7 @@ export function SubscriptionEditor({ onState, refresh }: {
           });
         setRows(result.subscriptions);
         if (result.sync_result && !result.sync_result.ok) failed = result.sync_result.error || "同步失败";
+        else if (result.sync_result?.auto_publish_error) failed = "自动发布失败 · " + result.sync_result.auto_publish_error;
         edit(failed ? result.subscription : undefined);
       }
       setSaved(true);

@@ -1,3 +1,5 @@
+import { useCopyFeedback } from "../components/useView";
+import { syncOutcome } from "../utils/viewState";
 import { SubscriptionLinks, persistSubscription } from "../components/Subscriptions";
 import { useRequestGate } from "../components/Guards";
 import React, { useEffect, useMemo, useState } from "react";
@@ -22,7 +24,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { Modal } from "../components/Modal";
-import { StatusBadge } from "../components/StatusBadge";
+import { ClientSupport, StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import type {
   ExternalSubscription,
@@ -31,6 +33,7 @@ import type {
   MaskedNode,
   NodesResponse,
   SubscriptionNodePreview,
+  SubscriptionSyncResult,
   VPSMonitor,
   VPSTestResponse,
 } from "../types";
@@ -194,7 +197,11 @@ export function NodesManager({
   const [subscriptions, setSubscriptions] = useState<ExternalSubscription[]>([]);
   const [fetchProxyConfigured, setFetchProxyConfigured] = useState(false);
   const [syncingAllSubs, setSyncingAllSubs] = useState(false);
-  const [syncingSubId, setSyncingSubId] = useState<string | null>(null);
+  const [syncingIds, setSyncingIds] = useState<string[]>([]);
+  const [syncResults, setSyncResults] = useState<Record<string, ReturnType<typeof syncOutcome>>>({});
+  const [subscriptionsError, setSubscriptionsError] = useState("");
+  const [loadingSubs, setLoadingSubs] = useState(true);
+  const subsBusy = syncingAllSubs || syncingIds.length > 0 || busy || loadingSubs;
   const [showSubModal, setShowSubModal] = useState(false);
   const [editingSubId, setEditingSubId] = useState<string | null>(null);
   const [subForm, setSubForm] = useState<SubFormState>(EMPTY_SUB_FORM);
@@ -203,6 +210,7 @@ export function NodesManager({
   // Subscription nodes preview modal
   const [previewSub, setPreviewSub] = useState<ExternalSubscription | null>(null);
   const [previewNodes, setPreviewNodes] = useState<SubscriptionNodePreview[]>([]);
+  const [previewError, setPreviewError] = useState(false);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [previewQuery, setPreviewQuery] = useState("");
 
@@ -220,7 +228,14 @@ export function NodesManager({
   const previewGate = useRequestGate();
   const vpsGate = useRequestGate();
   const iptvGate = useRequestGate();
-  const [copiedUrl, setCopiedUrl] = useState("");
+  const { copied: copiedUrl, copy } = useCopyFeedback();
+  const [formError, setFormError] = useState("");
+  const needsUuid = ["vless", "vmess", "tuic"].includes(form.type);
+  const advanced = [
+    form.tls_enabled && form.type !== "shadowsocks" && "TLS", form.sni && "SNI", form.alpn && "ALPN",
+    form.flow && "Flow", form.insecure && "证书校验已关闭", form.reality_enabled && "Reality", form.transport_type,
+    form.fingerprint && "uTLS",
+  ].filter(Boolean);
 
   // Optional IPTV module
   const [iptvStatus, setIptvStatus] = useState<IPTVStatus | null>(null);
@@ -239,13 +254,18 @@ export function NodesManager({
 
   const loadSubscriptions = async () => {
     const ticket = subscriptionsGate.begin("subscriptions");
+    setLoadingSubs(true);
     try {
       const res = await api.listSubscriptions(ticket.signal);
       if (!ticket.current()) return;
-      setSubscriptions(res.subscriptions || []);
+      if (!Array.isArray(res.subscriptions)) throw Error("订阅列表格式无效");
+      setSubscriptions(res.subscriptions);
       setFetchProxyConfigured(Boolean(res.fetch_proxy_configured));
-    } catch {
-      // ignore
+      setSubscriptionsError("");
+    } catch (err) {
+      if (ticket.current()) setSubscriptionsError(err instanceof Error ? err.message : "读取失败");
+    } finally {
+      if (ticket.current()) setLoadingSubs(false);
     }
   };
 
@@ -287,9 +307,9 @@ export function NodesManager({
 
   useEffect(() => {
     void loadSubscriptions();
-    void loadIptv();
     void loadVpsMonitors();
-  }, [data.devices, features?.iptv_enabled]);
+  }, []);
+  useEffect(() => { void loadIptv(); }, [features?.iptv_enabled]);
 
   useEffect(() => {
     if (autoOpenVpsModal) {
@@ -365,21 +385,16 @@ export function NodesManager({
       setSubscriptions(res.subscriptions || []);
       setFetchProxyConfigured(Boolean(res.fetch_proxy_configured));
       setShowSubModal(false);
-      if (onRefreshNodes) await onRefreshNodes();
-
-      if (res.sync_result) {
-        if (res.sync_result.ok) {
-          flash(
-            "ok",
-            `订阅「${res.subscription?.name || subForm.name}」已保存并同步 ${res.subscription?.enabled_count ?? 0} 个有效节点` +
-              (res.sync_result.auto_published ? "（已自动发布）" : "")
-          );
-        } else {
-          flash("error", `订阅已保存，但首次同步失败：${res.sync_result.error || "未知错误"}`);
-        }
-      } else {
+      if (res.sync_result) recordSync(res.sync_result);
+      else {
+        if (editingSubId) setSyncResults(prev => {
+          const next = { ...prev };
+          delete next[editingSubId];
+          return next;
+        });
         flash("ok", editingSubId ? "订阅配置已更新" : "订阅已添加");
       }
+      await refreshAfterSync();
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -417,47 +432,50 @@ export function NodesManager({
     }
   };
 
-  const handleSyncSub = async (s: ExternalSubscription) => {
-    setSyncingSubId(s.id);
+  async function refreshAfterSync() {
+    try { await onRefreshNodes?.(); }
+    catch { flash("warn", "操作完成，但节点状态刷新失败"); }
+  }
+
+  function recordSync(result: SubscriptionSyncResult) {
+    const item = result.subscription;
+    const outcome = syncOutcome(result);
+    setSyncResults(prev => ({ ...prev, [item.id]: outcome }));
+    flash(outcome.error ? "error" : "ok", item.name + " · " + outcome.label);
+  }
+
+  const handleSyncSub = async (sub: ExternalSubscription) => {
+    if (syncingAllSubs || syncingIds.includes(sub.id) || busy) return;
+    setSyncingIds(ids => [...ids, sub.id]);
     try {
-      const res = await api.syncSubscription(s.id);
-      subscriptionsGate.cancel();
-      setSubscriptions(res.subscriptions || []);
-      if (onRefreshNodes) await onRefreshNodes();
-      if (res.ok) {
-        flash(
-          "ok",
-          `同步「${s.name}」成功：有效 ${res.subscription.enabled_count} 个节点` +
-            (res.changed ? "（检测到节点变更，请前往「预演与发布」生效）" : "（节点无变化）") +
-            (res.auto_published ? " · 已自动发布" : "")
-        );
-      } else {
-        flash("error", `同步「${s.name}」失败：${res.error || "未知错误"}`);
-      }
-    } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      const result = await api.syncSubscription(sub.id);
+      // Other rows may have completed since this request began.
+      setSubscriptions(rows => rows.map(row => row.id === sub.id ? result.subscription : row));
+      recordSync(result);
+      await refreshAfterSync();
+    } catch (err) {
+      const error = err instanceof Error ? err.message : "同步失败";
+      setSyncResults(prev => ({ ...prev, [sub.id]: { label: "拉取失败", error } }));
+      flash("error", sub.name + " · " + error);
     } finally {
-      setSyncingSubId(null);
+      setSyncingIds(ids => ids.filter(id => id !== sub.id));
     }
   };
 
   const handleSyncAllSubs = async () => {
+    if (subsBusy) return;
     setSyncingAllSubs(true);
     try {
       const res = await api.syncAllSubscriptions();
-      subscriptionsGate.cancel();
-      setSubscriptions(res.subscriptions || []);
-      if (onRefreshNodes) await onRefreshNodes();
+      setSubscriptions(res.subscriptions);
       const results = res.results || [];
-      const okCount = results.filter((r) => r.ok).length;
-      const failCount = results.length - okCount;
-      if (failCount === 0) {
-        flash("ok", `全部订阅同步完成（成功 ${okCount} 个）`);
-      } else {
-        flash("error", `同步完成：成功 ${okCount} 个，失败 ${failCount} 个`);
-      }
-    } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      const outcomes = Object.fromEntries(results.map(r => [r.subscription.id, syncOutcome(r)]));
+      setSyncResults(prev => ({ ...prev, ...outcomes }));
+      const failed = Object.values(outcomes).filter(item => item.error).length;
+      flash(failed ? "warn" : "ok", "已同步 " + results.length + " 个订阅，失败 " + failed + " 个");
+      await refreshAfterSync();
+    } catch (err) {
+      flash("error", err instanceof Error ? err.message : "全部同步失败，请重试");
     } finally {
       setSyncingAllSubs(false);
     }
@@ -468,6 +486,7 @@ export function NodesManager({
     setPreviewSub(s);
     setPreviewNodes([]);
     setPreviewQuery("");
+    setPreviewError(false);
     setLoadingPreview(true);
     try {
       const res = await api.previewSubscriptionNodes(s.id, ticket.signal);
@@ -475,6 +494,7 @@ export function NodesManager({
       setPreviewNodes(res.nodes || []);
     } catch (ex) {
       if (!ticket.current()) return;
+      setPreviewError(true);
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       if (ticket.current()) setLoadingPreview(false);
@@ -636,6 +656,7 @@ export function NodesManager({
   const openCreate = () => {
     setEditingId(null);
     setForm(EMPTY_FORM);
+    setFormError("");
     setShowForm(true);
   };
 
@@ -667,6 +688,7 @@ export function NodesManager({
       ws_host: n.ws_host || "",
       grpc_service_name: n.grpc_service_name || "",
     });
+    setFormError("");
     setShowForm(true);
   };
 
@@ -711,7 +733,7 @@ export function NodesManager({
       setShowForm(false);
       flash("ok", editingId ? "节点已更新" : "节点已创建");
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      setFormError(ex instanceof Error ? ex.message : "保存失败");
     } finally {
       setBusy(false);
     }
@@ -753,16 +775,6 @@ export function NodesManager({
     }
   };
 
-  const copyText = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedUrl(url);
-      window.setTimeout(() => setCopiedUrl(""), 2000);
-    } catch {
-      flash("error", "复制失败，请手动选中复制");
-    }
-  };
-
   const iptvEnabled = Boolean(features?.iptv_enabled && iptvStatus?.enabled);
 
   return (
@@ -780,12 +792,12 @@ export function NodesManager({
                 background: activeTab === "subscriptions" ? "var(--surface-1)" : "transparent",
                 color: activeTab === "subscriptions" ? "var(--accent)" : "var(--text-secondary)",
                 fontWeight: activeTab === "subscriptions" ? 600 : 400,
-                boxShadow: activeTab === "subscriptions" ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+
               }}
             >
               <CloudDownload size={13} />
               外部订阅
-              <span className="pp-chip !py-0 !px-1.5 text-[10px]">{subscriptions.length}</span>
+              <span className="pp-chip !py-0 !px-1.5 text-[10px]">{subscriptionsError || loadingSubs ? "—" : subscriptions.length}</span>
             </button>
             <button
               type="button"
@@ -795,7 +807,7 @@ export function NodesManager({
                 background: activeTab === "manual" ? "var(--surface-1)" : "transparent",
                 color: activeTab === "manual" ? "var(--accent)" : "var(--text-secondary)",
                 fontWeight: activeTab === "manual" ? 600 : 400,
-                boxShadow: activeTab === "manual" ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+
               }}
             >
               <Server size={13} />
@@ -809,12 +821,12 @@ export function NodesManager({
           {activeTab === "subscriptions" ? (
             <>
               {subscriptions.length > 0 && (
-                <button className="pp-btn" disabled={syncingAllSubs} onClick={() => void handleSyncAllSubs()}>
+                <button className="pp-btn" disabled={subsBusy || !subscriptions.some(s => s.enabled)} onClick={() => void handleSyncAllSubs()}>
                   <RefreshCw size={14} className={syncingAllSubs ? "animate-spin" : ""} />
                   {syncingAllSubs ? "同步中..." : "全部同步"}
                 </button>
               )}
-              <button className="pp-btn pp-btn-primary" onClick={openCreateSub}>
+              <button className="pp-btn pp-btn-primary" disabled={subsBusy || !!subscriptionsError} onClick={openCreateSub}>
                 <Plus size={14} /> 添加订阅
               </button>
             </>
@@ -834,7 +846,10 @@ export function NodesManager({
       {/* ==================== TAB 1: 外部订阅 ==================== */}
       {activeTab === "subscriptions" && (
         <div className="space-y-4">
-          {/* Summary Strip */}
+          {loadingSubs ? <div role="status">正在读取订阅…</div> : subscriptionsError ?
+            <div role="alert" className="pp-error">订阅读取失败 · {subscriptionsError}
+              <button className="pp-btn pp-btn-sm ml-2" onClick={loadSubscriptions}>重试</button>
+            </div> : <>
           <div className="pp-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex flex-wrap items-center gap-3">
               <span>
@@ -863,17 +878,14 @@ export function NodesManager({
               <div className="font-medium text-sm" style={{ color: "var(--text-primary)" }}>
                 尚未添加外部订阅
               </div>
-              <p className="m-0 max-w-md mx-auto leading-relaxed">
-                添加第三方外部订阅链接后，PolicyGate 会自动解析节点、过滤剩余流量/到期提示等无效条目，并按地区正则自动归类，实现自建节点与外部订阅整合，统一编译下发至 sing-box、Mihomo 与 Surge。
-              </p>
-              <button className="pp-btn pp-btn-primary text-xs" onClick={openCreateSub}>
-                <Plus size={14} /> 添加第一个外部订阅
-              </button>
+              <p>使用上方“添加订阅”导入节点。</p>
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
               {subscriptions.map((sub) => {
-                const isSyncing = syncingSubId === sub.id;
+                const isSyncing = (syncingAllSubs && sub.enabled) || syncingIds.includes(sub.id);
+                const outcome = syncResults[sub.id];
+                const error = outcome ? outcome.error : sub.last_error;
                 const ui = sub.userinfo;
                 const usedBytes = ui ? (ui.upload || 0) + (ui.download || 0) : 0;
                 const totalBytes = ui?.total || 0;
@@ -886,8 +898,7 @@ export function NodesManager({
                     key={sub.id}
                     className="pp-card p-4 space-y-3 text-xs flex flex-col"
                     style={{
-                      opacity: sub.enabled ? 1 : 0.65,
-                      borderColor: sub.last_status === "error" ? "var(--critical)" : undefined,
+                      borderColor: error ? "var(--critical)" : undefined,
                     }}
                   >
                     {/* Card Header */}
@@ -895,22 +906,8 @@ export function NodesManager({
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-semibold text-sm">{sub.name}</span>
-                          <StatusBadge
-                            state={
-                              sub.last_status === "ok"
-                                ? "ok"
-                                : sub.last_status === "error"
-                                ? "error"
-                                : "warn"
-                            }
-                            label={
-                              sub.last_status === "ok"
-                                ? "同步正常"
-                                : sub.last_status === "error"
-                                ? "同步失败"
-                                : "待同步"
-                            }
-                          />
+                          <StatusBadge state={isSyncing ? "warn" : error ? "error" : outcome || sub.last_status === "ok" ? "ok" : "warn"}
+                            label={isSyncing ? "同步中" : outcome?.label || (error ? "拉取失败" : sub.last_status === "ok" ? "上次拉取成功" : "待同步")} />
                           {sub.format && (
                             <span className="pp-chip !py-0 !px-1.5 text-[10px]">
                               {FORMAT_LABELS[sub.format] || sub.format}
@@ -937,8 +934,8 @@ export function NodesManager({
 
                       <button
                         type="button"
-                        className="pp-btn !py-1 !px-2 text-[11px] shrink-0"
-                        disabled={busy}
+                        className="pp-btn pp-btn-sm shrink-0"
+                        disabled={subsBusy}
                         onClick={() => void handleToggleSub(sub)}
                         style={{
                           borderColor: sub.enabled ? "var(--good)" : "var(--border)",
@@ -996,7 +993,7 @@ export function NodesManager({
                     )}
 
                     {/* Error banner */}
-                    {sub.last_error && (
+                    {!isSyncing && error && (
                       <div
                         className="px-2.5 py-1.5 rounded-lg text-[11px] break-all"
                         style={{
@@ -1005,7 +1002,8 @@ export function NodesManager({
                           border: "1px solid var(--critical)",
                         }}
                       >
-                        最近错误：{sub.last_error}
+                        {error}
+                        {outcome?.label === "自动发布失败" && <p>重试同步仅在内容变化时触发自动发布，也可前往预演与发布。</p>}
                       </div>
                     )}
 
@@ -1019,35 +1017,35 @@ export function NodesManager({
                           ? `同步于 ${new Date(sub.last_sync_at).toLocaleString("zh-CN", { hour12: false })}`
                           : "尚未同步"}
                       </span>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          className="pp-btn !py-1 !px-2 text-[11px]"
-                          disabled={isSyncing}
+                          className="pp-btn pp-btn-sm"
+                          disabled={syncingAllSubs || isSyncing || busy}
                           onClick={() => void handleSyncSub(sub)}
                         >
                           <RefreshCw size={12} className={isSyncing ? "animate-spin" : ""} />
-                          {isSyncing ? "同步中..." : "立即同步"}
+                          {isSyncing ? "同步中…" : error ? "重试同步" : "立即同步"}
                         </button>
                         <button
                           type="button"
-                          className="pp-btn !py-1 !px-2 text-[11px]"
+                          className="pp-btn pp-btn-sm"
                           onClick={() => void handlePreviewSubNodes(sub)}
                         >
                           <ListFilter size={12} /> 预览节点
                         </button>
                         <button
                           type="button"
-                          className="pp-btn !p-1"
-                          onClick={() => openEditSub(sub)}
+                          className="pp-btn pp-btn-icon"
+                          disabled={subsBusy} onClick={() => openEditSub(sub)}
                           title="编辑订阅"
                         >
                           <Pencil size={12} />
                         </button>
                         <button
                           type="button"
-                          className="pp-btn !p-1 pp-btn-danger"
-                          disabled={busy}
+                          className="pp-btn pp-btn-icon pp-btn-danger"
+                          disabled={subsBusy}
                           onClick={() => void handleDeleteSub(sub)}
                           title="删除订阅"
                         >
@@ -1060,6 +1058,7 @@ export function NodesManager({
               })}
             </div>
           )}
+          </>}
         </div>
       )}
 
@@ -1068,8 +1067,8 @@ export function NodesManager({
         <div className="space-y-5">
           {/* Nodes Table */}
           <div className="pp-card overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[880px] text-left border-collapse text-[13px]">
+            <div className="pp-node-list">
+              <table className="w-full text-left border-collapse text-[13px]">
                 <thead>
                   <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">节点名称</th>
@@ -1087,7 +1086,7 @@ export function NodesManager({
                       key={n.id}
                       style={{
                         borderBottom: "1px solid var(--grid)",
-                        opacity: n.enabled ? 1 : 0.55,
+                        color: n.enabled ? undefined : "var(--text-muted)",
                       }}
                     >
                       <td className="py-2.5 px-3">
@@ -1184,15 +1183,11 @@ export function NodesManager({
                         )}
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
-                        <div className="flex items-center gap-2">
-                          <StatusBadge state={n.client_compat.singbox ? "ok" : "warn"} label="sing-box" />
-                          <StatusBadge state={n.client_compat.clash ? "ok" : "warn"} label="Mihomo" />
-                          <StatusBadge state={n.client_compat.surge ? "ok" : "warn"} label="Surge" />
-                        </div>
+                        <ClientSupport compat={n.client_compat} />
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         <button
-                          className="pp-btn !py-1 !px-2.5 text-xs"
+                          className="pp-btn pp-btn-sm"
                           disabled={busy}
                           onClick={() => handleToggle(n)}
                           style={{
@@ -1206,7 +1201,7 @@ export function NodesManager({
                       <td className="py-2.5 px-3 whitespace-nowrap text-right">
                         <div className="inline-flex items-center gap-1">
                           <button
-                            className="pp-btn !p-1"
+                            className="pp-btn pp-btn-icon"
                             disabled={idx === 0 || busy}
                             onClick={() => handleMove(idx, -1)}
                             title="上移"
@@ -1214,18 +1209,18 @@ export function NodesManager({
                             <ArrowUp size={13} />
                           </button>
                           <button
-                            className="pp-btn !p-1"
+                            className="pp-btn pp-btn-icon"
                             disabled={idx === data.nodes.length - 1 || busy}
                             onClick={() => handleMove(idx, 1)}
                             title="下移"
                           >
                             <ArrowDown size={13} />
                           </button>
-                          <button className="pp-btn !p-1" onClick={() => openEdit(n)} title="编辑">
+                          <button className="pp-btn pp-btn-icon" onClick={() => openEdit(n)} title="编辑">
                             <Pencil size={13} />
                           </button>
                           <button
-                            className="pp-btn !p-1 pp-btn-danger"
+                            className="pp-btn pp-btn-icon pp-btn-danger"
                             onClick={() => handleDelete(n)}
                             disabled={busy}
                             title="删除"
@@ -1258,14 +1253,14 @@ export function NodesManager({
                 {vpsMonitors.length > 0 && (
                   <button
                     type="button"
-                    className="pp-btn text-xs"
+                    className="pp-btn pp-btn-sm"
                     disabled={refreshingVps}
                     onClick={() => void handleRefreshVps()}
                   >
                     <RefreshCw size={13} className={refreshingVps ? "animate-spin" : ""} /> 全部刷新
                   </button>
                 )}
-                <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={openCreateVps}>
+                <button type="button" className="pp-btn pp-btn-sm pp-btn-primary" onClick={openCreateVps}>
                   <Plus size={13} /> 添加监控
                 </button>
               </div>
@@ -1316,19 +1311,19 @@ export function NodesManager({
                         <div className="inline-flex items-center gap-1 shrink-0">
                           <button
                             type="button"
-                            className="pp-btn !p-1"
+                            className="pp-btn pp-btn-icon"
                             disabled={isBusy}
                             onClick={() => void handleRefreshVps(m.id)}
                             title="刷新"
                           >
                             <RefreshCw size={12} className={isBusy ? "animate-spin" : ""} />
                           </button>
-                          <button type="button" className="pp-btn !p-1" onClick={() => openEditVps(m)} title="编辑">
+                          <button type="button" className="pp-btn pp-btn-icon" onClick={() => openEditVps(m)} title="编辑">
                             <Pencil size={12} />
                           </button>
                           <button
                             type="button"
-                            className="pp-btn !p-1 pp-btn-danger"
+                            className="pp-btn pp-btn-icon pp-btn-danger"
                             onClick={() => void handleDeleteVps(m)}
                             title="删除"
                           >
@@ -1396,7 +1391,7 @@ export function NodesManager({
             <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
               <Tv size={15} style={{ color: "var(--accent)" }} /> IPTV 组播播放列表（{iptvStatus.playlist_name || "playlist.m3u"}）
             </h3>
-            <button className="pp-btn text-xs" onClick={handleRefreshIptv} disabled={refreshingIptv}>
+            <button className="pp-btn pp-btn-sm" onClick={handleRefreshIptv} disabled={refreshingIptv}>
               <RefreshCw size={13} className={refreshingIptv ? "animate-spin" : ""} />
               {refreshingIptv ? "刷新中..." : "刷新列表"}
             </button>
@@ -1432,13 +1427,13 @@ export function NodesManager({
                   href={`/iptv/${iptvStatus.playlist_name || "playlist.m3u"}`}
                   target="_blank"
                   rel="noreferrer"
-                  className="pp-btn !py-1 !px-2.5 text-xs no-underline"
+                  className="pp-btn pp-btn-sm no-underline"
                 >
                   <ExternalLink size={12} /> 预览
                 </a>
-                <button className="pp-btn !py-1 !px-2.5 text-xs" onClick={() => copyText(iptvStatus.playlist_url || "")}>
-                  {copiedUrl === iptvStatus.playlist_url ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedUrl === iptvStatus.playlist_url ? "已复制" : "复制 M3U 链接"}
+                <button className="pp-btn pp-btn-sm" onClick={() => copy(iptvStatus.playlist_url || "", "playlist")}>
+                  {copiedUrl === "playlist" ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedUrl === "playlist" ? "已复制" : "复制 M3U 链接"}
                 </button>
               </div>
             </div>
@@ -1657,13 +1652,15 @@ export function NodesManager({
             <div className="py-8 text-center" style={{ color: "var(--text-muted)" }}>
               正在加载节点预览...
             </div>
+          ) : previewError ? (
+            <p className="pp-error">预览读取失败 <button className="pp-btn" onClick={() => previewSub && handlePreviewSubNodes(previewSub)}>重试</button></p>
           ) : filteredPreviewNodes.length === 0 ? (
             <div className="py-8 text-center" style={{ color: "var(--text-muted)" }}>
               {previewNodes.length === 0 ? "尚未同步节点，请先点击「立即同步」" : "无匹配节点"}
             </div>
           ) : (
-            <div className="max-h-[440px] overflow-auto rounded-lg" style={{ border: "1px solid var(--border)" }}>
-              <table className="w-full table-fixed min-w-[800px] text-left border-collapse text-xs">
+            <div className="pp-node-list max-h-[440px] overflow-auto rounded-lg" style={{ border: "1px solid var(--border)" }}>
+              <table className="w-full table-fixed text-left border-collapse text-xs">
                 <colgroup>
                   <col className="w-[24%]" />
                   <col className="w-[100px]" />
@@ -1713,11 +1710,7 @@ export function NodesManager({
                         )}
                       </td>
                       <td className="py-2 px-3 align-middle whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <StatusBadge state={n.client_compat.singbox ? "ok" : "warn"} label="sing-box" />
-                          <StatusBadge state={n.client_compat.clash ? "ok" : "warn"} label="Mihomo" />
-                          <StatusBadge state={n.client_compat.surge ? "ok" : "warn"} label="Surge" />
-                        </div>
+                        <ClientSupport compat={n.client_compat} />
                       </td>
                     </tr>
                   ))}
@@ -1763,6 +1756,8 @@ export function NodesManager({
         maxWidth="max-w-2xl"
       >
         <form onSubmit={handleSaveForm} className="space-y-3 text-xs">
+          <div className="pp-subtle">必填 · 节点名称、服务器、端口、{needsUuid ? "UUID" : "密码"}{editingId && "（已有密钥可留空保留）"}</div>
+          {formError && <p role="alert" className="pp-error">{formError}</p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="nodes-manager-form-tag" className="block mb-1 font-medium">节点名称 (tag)</label>
@@ -1849,127 +1844,131 @@ export function NodesManager({
                 />
               </div>
             )}
-            {form.type === "vless" && (
-              <div>
-                <label htmlFor="nodes-manager-form-flow" className="block mb-1 font-medium">Flow（如 xtls-rprx-vision）</label>
-                <input id="nodes-manager-form-flow"
-                  className="pp-input w-full mono"
-                  value={form.flow}
-                  onChange={(e) => setForm({ ...form, flow: e.target.value })}
-                />
-              </div>
-            )}
-            {form.type !== "shadowsocks" && (
-              <>
-                <div>
-                  <label htmlFor="nodes-manager-form-sni" className="block mb-1 font-medium">SNI / Server Name</label>
-                  <input id="nodes-manager-form-sni"
-                    className="pp-input w-full mono"
-                    value={form.sni}
-                    onChange={(e) => setForm({ ...form, sni: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="nodes-manager-form-alpn" className="block mb-1 font-medium">ALPN（逗号分隔）</label>
-                  <input id="nodes-manager-form-alpn"
-                    className="pp-input w-full mono"
-                    placeholder="h2, http/1.1"
-                    value={form.alpn}
-                    onChange={(e) => setForm({ ...form, alpn: e.target.value })}
-                  />
-                </div>
-              </>
-            )}
           </div>
-
-          {form.type === "vless" && (
-            <div className="p-3 rounded-lg space-y-2.5" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.reality_enabled}
-                  onChange={(e) => setForm({ ...form, reality_enabled: e.target.checked, tls_enabled: true })}
-                />
-                启用 Reality
-              </label>
-              {form.reality_enabled && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <div>
-                    <label htmlFor="nodes-manager-form-reality_public_key" className="block mb-1">Public Key (pbk){editingId ? " 留空保留" : ""}</label>
-                    <input id="nodes-manager-form-reality_public_key"
-                      className="pp-input w-full mono"
-                      value={form.reality_public_key}
-                      onChange={(e) => setForm({ ...form, reality_public_key: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="nodes-manager-form-reality_short_id" className="block mb-1">Short ID (sid)</label>
-                    <input id="nodes-manager-form-reality_short_id"
-                      className="pp-input w-full mono"
-                      value={form.reality_short_id}
-                      onChange={(e) => setForm({ ...form, reality_short_id: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="nodes-manager-form-fingerprint" className="block mb-1">uTLS Fingerprint</label>
-                    <input id="nodes-manager-form-fingerprint"
-                      className="pp-input w-full mono"
-                      placeholder="chrome"
-                      value={form.fingerprint}
-                      onChange={(e) => setForm({ ...form, fingerprint: e.target.value })}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {(form.type === "trojan" || form.type === "vless" || form.type === "vmess") && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div>
-                <label htmlFor="nodes-manager-form-transport_type" className="block mb-1 font-medium">传输层 (transport)</label>
-                <select id="nodes-manager-form-transport_type"
-                  className="pp-input w-full"
-                  value={form.transport_type}
-                  onChange={(e) => setForm({ ...form, transport_type: e.target.value as "" | "ws" | "grpc" })}
-                >
-                  <option value="">TCP (默认)</option>
-                  <option value="ws">WebSocket (ws)</option>
-                  <option value="grpc">gRPC</option>
-                </select>
-              </div>
-              {form.transport_type === "ws" && (
-                <>
-                  <div>
-                    <label htmlFor="nodes-manager-form-ws_path" className="block mb-1 font-medium">WS Path</label>
-                    <input id="nodes-manager-form-ws_path"
-                      className="pp-input w-full mono"
-                      value={form.ws_path}
-                      onChange={(e) => setForm({ ...form, ws_path: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="nodes-manager-form-ws_host" className="block mb-1 font-medium">WS Host</label>
-                    <input id="nodes-manager-form-ws_host"
-                      className="pp-input w-full mono"
-                      value={form.ws_host}
-                      onChange={(e) => setForm({ ...form, ws_host: e.target.value })}
-                    />
-                  </div>
-                </>
-              )}
-              {form.transport_type === "grpc" && (
-                <div className="sm:col-span-2">
-                  <label htmlFor="nodes-manager-form-grpc_service_name" className="block mb-1 font-medium">gRPC Service Name</label>
-                  <input id="nodes-manager-form-grpc_service_name"
+          {form.type !== "shadowsocks" && <details className="space-y-3 rounded-lg p-3" style={{ border: "1px solid var(--border)" }}>
+            <summary>传输与 TLS 设置
+              {advanced.map(label => <span className="pp-chip ml-1" key={String(label)}>{label}</span>)}
+              {formError && <span className="pp-notice ml-1">请核对参数</span>}
+            </summary>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {form.type === "vless" && (
+                <div>
+                  <label htmlFor="nodes-manager-form-flow" className="block mb-1 font-medium">Flow（如 xtls-rprx-vision）</label>
+                  <input id="nodes-manager-form-flow"
                     className="pp-input w-full mono"
-                    value={form.grpc_service_name}
-                    onChange={(e) => setForm({ ...form, grpc_service_name: e.target.value })}
+                    value={form.flow}
+                    onChange={(e) => setForm({ ...form, flow: e.target.value })}
                   />
                 </div>
               )}
+              <div>
+                <label htmlFor="nodes-manager-form-sni" className="block mb-1 font-medium">SNI / Server Name</label>
+                <input id="nodes-manager-form-sni"
+                  className="pp-input w-full mono"
+                  value={form.sni}
+                  onChange={(e) => setForm({ ...form, sni: e.target.value })}
+                />
+              </div>
+              <div>
+                <label htmlFor="nodes-manager-form-alpn" className="block mb-1 font-medium">ALPN（逗号分隔）</label>
+                <input id="nodes-manager-form-alpn"
+                  className="pp-input w-full mono"
+                  placeholder="h2, http/1.1"
+                  value={form.alpn}
+                  onChange={(e) => setForm({ ...form, alpn: e.target.value })}
+                />
+              </div>
             </div>
-          )}
+
+            {form.type === "vless" && (
+              <div className="p-3 rounded-lg space-y-2.5" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.reality_enabled}
+                    onChange={(e) => setForm({ ...form, reality_enabled: e.target.checked, tls_enabled: true })}
+                  />
+                  启用 Reality
+                </label>
+                {form.reality_enabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label htmlFor="nodes-manager-form-reality_public_key" className="block mb-1">Public Key (pbk){editingId ? " 留空保留" : ""}</label>
+                      <input id="nodes-manager-form-reality_public_key"
+                        className="pp-input w-full mono"
+                        value={form.reality_public_key}
+                        onChange={(e) => setForm({ ...form, reality_public_key: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="nodes-manager-form-reality_short_id" className="block mb-1">Short ID (sid)</label>
+                      <input id="nodes-manager-form-reality_short_id"
+                        className="pp-input w-full mono"
+                        value={form.reality_short_id}
+                        onChange={(e) => setForm({ ...form, reality_short_id: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="nodes-manager-form-fingerprint" className="block mb-1">uTLS Fingerprint</label>
+                      <input id="nodes-manager-form-fingerprint"
+                        className="pp-input w-full mono"
+                        placeholder="chrome"
+                        value={form.fingerprint}
+                        onChange={(e) => setForm({ ...form, fingerprint: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(form.type === "trojan" || form.type === "vless" || form.type === "vmess") && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="nodes-manager-form-transport_type" className="block mb-1 font-medium">传输层 (transport)</label>
+                  <select id="nodes-manager-form-transport_type"
+                    className="pp-input w-full"
+                    value={form.transport_type}
+                    onChange={(e) => setForm({ ...form, transport_type: e.target.value as "" | "ws" | "grpc" })}
+                  >
+                    <option value="">TCP (默认)</option>
+                    <option value="ws">WebSocket (ws)</option>
+                    <option value="grpc">gRPC</option>
+                  </select>
+                </div>
+                {form.transport_type === "ws" && (
+                  <>
+                    <div>
+                      <label htmlFor="nodes-manager-form-ws_path" className="block mb-1 font-medium">WS Path</label>
+                      <input id="nodes-manager-form-ws_path"
+                        className="pp-input w-full mono"
+                        value={form.ws_path}
+                        onChange={(e) => setForm({ ...form, ws_path: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="nodes-manager-form-ws_host" className="block mb-1 font-medium">WS Host</label>
+                      <input id="nodes-manager-form-ws_host"
+                        className="pp-input w-full mono"
+                        value={form.ws_host}
+                        onChange={(e) => setForm({ ...form, ws_host: e.target.value })}
+                      />
+                    </div>
+                  </>
+                )}
+                {form.transport_type === "grpc" && (
+                  <div className="sm:col-span-2">
+                    <label htmlFor="nodes-manager-form-grpc_service_name" className="block mb-1 font-medium">gRPC Service Name</label>
+                    <input id="nodes-manager-form-grpc_service_name"
+                      className="pp-input w-full mono"
+                      value={form.grpc_service_name}
+                      onChange={(e) => setForm({ ...form, grpc_service_name: e.target.value })}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </details>}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>

@@ -39,6 +39,7 @@ import { formatBytes, formatGB } from "../utils/format";
 interface TrafficDashboardProps {
   features?: FeatureFlags;
   onAddRule: (domainOrIp: string) => void;
+  onGoSettings: () => void;
   onGoOverview: () => void;
 }
 
@@ -121,7 +122,7 @@ function StackedTrendChart({
         style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
       >
         <Activity size={18} />
-        <span>暂无该筛选条件下的趋势样本（采集器每 30 秒落盘一次）</span>
+        <span>该范围暂无历史样本，可调整时间或筛选条件</span>
       </div>
     );
   }
@@ -129,16 +130,19 @@ function StackedTrendChart({
   const slotW = plotW / points.length;
   const barW = Math.max(4, Math.min(26, slotW * 0.68));
   const labelEvery = Math.max(1, Math.ceil(points.length / 8));
-  const hovered = hoverIdx !== null ? points[hoverIdx] : null;
+  const selected = Math.min(points.length - 1, hoverIdx ?? points.length - 1);
+  const hovered = points[selected];
+  const peak = points.reduce((a, b) => a.total_bytes >= b.total_bytes ? a : b);
+  const summary = points.length + " 个时段 · 合计 " + formatBytes(points.reduce((sum, p) => sum + p.total_bytes, 0))
+    + " · 峰值 " + formatBytes(peak.total_bytes) + "（" + formatFullTs(peak.ts, bucketSec) + "）";
 
   return (
     <div className="relative">
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="w-full h-48 select-none"
-        onMouseLeave={() => setHoverIdx(null)}
         role="img"
-        aria-label="流量趋势堆叠柱状图"
+        aria-label={"流量趋势堆叠柱状图 · " + summary}
       >
         {/* Horizontal grid lines + Y-axis labels */}
         {yTicks.map((t, i) => (
@@ -169,7 +173,7 @@ function StackedTrendChart({
         {points.map((p, idx) => {
           const cx = padL + idx * slotW + slotW / 2;
           const x = cx - barW / 2;
-          const isHover = hoverIdx === idx;
+          const isHover = selected === idx;
 
           const hMetered = (p.metered_bytes / maxTotal) * plotH;
           const hOther = (p.other_proxy_bytes / maxTotal) * plotH;
@@ -182,7 +186,7 @@ function StackedTrendChart({
           return (
             <g
               key={p.ts}
-              onMouseEnter={() => setHoverIdx(idx)}
+              onMouseEnter={() => setHoverIdx(idx)} onPointerDown={() => setHoverIdx(idx)}
               className="cursor-pointer"
             >
               {/* Full-slot invisible hit zone + subtle hover highlight */}
@@ -245,8 +249,13 @@ function StackedTrendChart({
         })}
       </svg>
 
-      {/* Interactive Tooltip */}
-      {hovered && hoverIdx !== null && (
+      <div className="pp-toolbar pp-subtle">
+        <span>{summary}</span>
+        <input type="range" min={0} max={points.length - 1} value={selected}
+          aria-label="选择趋势时段" aria-valuetext={formatFullTs(hovered.ts, bucketSec) + " · " + formatBytes(hovered.total_bytes)}
+          className="w-full" onChange={e => setHoverIdx(Number(e.target.value))} />
+      </div>
+      {hovered && (
         <div
           className="mt-1 px-3 py-2 rounded-lg text-[11px] flex flex-wrap items-center justify-between gap-x-4 gap-y-1"
           style={{
@@ -290,7 +299,7 @@ function StackedTrendChart({
   );
 }
 
-export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficDashboardProps) {
+export function TrafficDashboard({ features, onAddRule, onGoSettings, onGoOverview }: TrafficDashboardProps) {
   const [range, setRange] = useState<TrafficRange>("24h");
   const [scope, setScope] = useState<TrafficScope>("all");
   const [tier, setTier] = useState<string>("");
@@ -320,6 +329,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
 
   const summaryGate = useRequestGate();
   const auxGate = useRequestGate();
+  const leakGate = useRequestGate();
   const [summaryError, setSummaryError] = useState("");
   const [leakError, setLeakError] = useState("");
   const leakRange = range === "24h" ? "24h" : "7d";
@@ -342,26 +352,32 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
     }
   }, [range, scope, tier, tag, outbound, clientKey, scene, summaryGate]);
 
+  const fetchLeaks = useCallback(async () => {
+    const request = leakGate.begin(leakRange);
+    try {
+      const result = await api.getTrafficLeaks(leakRange, request.signal);
+      if (!request.current()) return;
+      setLeaks(result);
+      setLeakError("");
+    } catch {
+      if (request.current()) setLeakError("兜底流量读取失败");
+    }
+  }, [leakGate, leakRange]);
+
   const fetchAux = useCallback(async () => {
-    const request = auxGate.begin(leakRange);
-    const { signal, current } = request;
+    const { signal, current } = auxGate.begin("aux");
     await Promise.allSettled([
-      api.getTrafficLeaks(leakRange, signal).then(result => {
-        if (!current()) return;
-        setLeaks(result);
-        setLeakError("");
-      }).catch(() => {
-        if (current()) setLeakError("兜底流量读取失败");
-      }),
       api.getQuotaForecast(signal).then(res => { if (current()) setForecast(res.monitors || []); }),
       api.getConnAgents(signal).then(res => { if (current()) setAgents(res.agents || []); }),
       api.listTrafficDevices(signal).then(res => { if (current()) setDevicesInfo(res); }),
     ]);
-  }, [auxGate, leakRange]);
+  }, [auxGate]);
+
+  useEffect(() => { void fetchAux(); }, [fetchAux]);
 
   const refreshAll = useCallback(async (silent = false) => {
-    await Promise.all([fetchSummary(silent), fetchAux()]);
-  }, [fetchSummary, fetchAux]);
+    await Promise.all([fetchSummary(silent), fetchAux(), fetchLeaks()]);
+  }, [fetchSummary, fetchAux, fetchLeaks]);
 
   useEffect(() => {
     setLoading(true);
@@ -374,9 +390,9 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   useEffect(() => {
     setLeaks(null);
     setLeakError("");
-    void fetchAux();
-    return auxGate.cancel;
-  }, [fetchAux, auxGate]);
+    void fetchLeaks();
+    return leakGate.cancel;
+  }, [fetchLeaks, leakGate]);
 
   // Light auto-refresh every 30s to align with SQLite flush cadence
   useEffect(() => {
@@ -402,8 +418,9 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
     setSavingAlias(true);
     try {
       const nextDev = await api.setDeviceAlias(aliasModalIp, aliasValue.trim(), aliasNote.trim());
+      auxGate.cancel();
       setDevicesInfo(nextDev);
-      if (clientKey === summary?.clients.find(c => c.source_ip === aliasModalIp)?.client_key) setClientLabel(nextDev.devices.find(d => d.ip === aliasModalIp)?.display_name || aliasModalIp);
+      if (clientKey === "ip:" + aliasModalIp) setClientLabel(nextDev.devices.find(d => d.ip === aliasModalIp)?.display_name || aliasModalIp);
       setAliasModalIp(null);
       flash("ok", `已保存 ${aliasModalIp} 的自定义设备名「${aliasValue.trim()}」`);
       await fetchSummary();
@@ -419,8 +436,9 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
     setSavingAlias(true);
     try {
       const nextDev = await api.deleteDeviceAlias(aliasModalIp);
+      auxGate.cancel();
       setDevicesInfo(nextDev);
-      if (clientKey === summary?.clients.find(c => c.source_ip === aliasModalIp)?.client_key) setClientLabel(nextDev.devices.find(d => d.ip === aliasModalIp)?.display_name || aliasModalIp);
+      if (clientKey === "ip:" + aliasModalIp) setClientLabel(nextDev.devices.find(d => d.ip === aliasModalIp)?.display_name || aliasModalIp);
       setAliasModalIp(null);
       flash("ok", `已清除 ${aliasModalIp} 的手动别名`);
       await fetchSummary();
@@ -481,7 +499,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               title={
                 collector.last_flush_at
                   ? `最近落盘: ${new Date(collector.last_flush_at).toLocaleString("zh-CN", { hour12: false })} · DB ${formatBytes(collector.db_size_bytes)}`
-                  : "等待首次落盘"
+                  : collector.enabled ? "等待首次落盘" : "采集已停用"
               }
             >
               <span
@@ -492,12 +510,12 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                 ? `采集中 (${collector.active_connections} 连接)`
                 : collector.enabled
                 ? "等待代理网关连接流"
-                : "采集已停用"}
+                : "采集已停用，可查询历史"}
             </span>
           )}
           <button
             type="button"
-            className="pp-btn text-xs"
+            className="pp-btn pp-btn-sm"
             disabled={refreshing}
             onClick={() => void refreshAll(false)}
           >
@@ -506,6 +524,12 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </div>
       </div>
 
+      {((!features?.unifi_configured && !devicesInfo?.unifi_configured) || (!features?.conn_agents_configured && !agents.length)) &&
+        <div className="pp-subtle pp-toolbar">
+          {!features?.unifi_configured && !devicesInfo?.unifi_configured && <span>UniFi 未配置，设备名使用别名或地址。</span>}
+          {!features?.conn_agents_configured && !agents.length && <span>未配置探针，无法识别容器归属。</span>}
+          <button className="pp-btn pp-btn-sm" onClick={onGoSettings}>系统设置</button>
+        </div>}
       {/* Filter Bar */}
       <div className="pp-card p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -523,7 +547,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     background: active ? "var(--surface-1)" : "transparent",
                     color: active ? "var(--accent)" : "var(--text-secondary)",
                     fontWeight: active ? 600 : 400,
-                    boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+
                   }}
                 >
                   {opt.label}
@@ -765,8 +789,8 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </button>
 
         {/* KPI 3: Top Client / Container */}
-        <div
-          className="pp-card p-3.5 space-y-1.5 cursor-pointer transition"
+        <button type="button" disabled={!kpis?.top_client}
+          className="pp-card p-3.5 space-y-1.5 cursor-pointer transition text-left min-w-0"
           onClick={() => {
             if (kpis?.top_client) {
               setClientKey(kpis.top_client.client_key);
@@ -789,7 +813,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             <span>{kpis?.top_client ? formatBytes(kpis.top_client.total_bytes) : "-"}</span>
             {kpis?.top_client && <span style={{ color: "var(--accent)" }}>筛选此项 →</span>}
           </div>
-        </div>
+        </button>
 
         {/* KPI 4: Top Domain */}
         <div className="pp-card p-3.5 space-y-1.5">
@@ -855,83 +879,80 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               const isContainer = Boolean(c.container_host && c.container_name);
               const barPct = Math.max(2, Math.round((c.total_bytes / maxClientBytes) * 100));
               return (
-                <div
-                  key={c.client_key}
-                  onClick={() => {
-                    if (isSelected) {
-                      setClientKey("");
-                      setClientLabel("");
-                    } else {
-                      setClientKey(c.client_key);
-                      setClientLabel(c.display_name);
-                    }
-                  }}
-                  className="p-2.5 rounded-lg cursor-pointer transition space-y-1"
-                  style={{
-                    background: isSelected ? "var(--accent-soft)" : "var(--surface-2)",
-                    border: `1px solid ${isSelected ? "var(--accent)" : "transparent"}`,
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {isContainer ? (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
-                          <Box size={11} />
-                          {c.container_host} · {c.container_name}
-                        </span>
-                      ) : (
-                        <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
-                          {c.display_name}
-                        </span>
-                      )}
-                      {!isContainer && c.display_name !== c.source_ip && (
-                        <span className="mono text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
-                          {c.source_ip}
-                        </span>
-                      )}
-                      {c.source_ip && !isContainer && (
-                        <button
-                          type="button"
-                          onClick={(e) => openAliasEditor(c, e)}
-                          className="p-0.5 rounded cursor-pointer bg-transparent border-0 opacity-70 hover:opacity-100"
-                          style={{ color: "var(--text-secondary)" }}
-                          title={`编辑 ${c.source_ip} 的自定义别名`}
-                        >
-                          <Pencil size={11} />
-                        </button>
-                      )}
+                <div key={c.client_key} className="flex items-center gap-1">
+                  <button type="button" aria-pressed={isSelected}
+                    onClick={() => {
+                      if (isSelected) {
+                        setClientKey("");
+                        setClientLabel("");
+                      } else {
+                        setClientKey(c.client_key);
+                        setClientLabel(c.display_name);
+                      }
+                    }}
+                    className="flex-1 min-w-0 p-2.5 rounded-lg cursor-pointer transition space-y-1 text-left"
+                    style={{
+                      background: isSelected ? "var(--accent-soft)" : "var(--surface-2)",
+                      border: `1px solid ${isSelected ? "var(--accent)" : "transparent"}`,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        {isContainer ? (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold break-all"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            <Box size={11} />
+                            {c.container_host} · {c.container_name}
+                          </span>
+                        ) : (
+                          <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
+                            {c.display_name}
+                          </span>
+                        )}
+                        {!isContainer && c.display_name !== c.source_ip && (
+                          <span className="mono text-[10px] break-all" style={{ color: "var(--text-muted)" }}>
+                            {c.source_ip}
+                          </span>
+                        )}
+                        {!isContainer && <span className="pp-subtle">
+                          {c.device_source === "manual" ? "手动" : c.device_source === "ip" ? "地址" : "同步"}
+                        </span>}
+                      </div>
+                      <div className="mono font-semibold whitespace-nowrap shrink-0">
+                        {formatBytes(c.total_bytes)}
+                      </div>
                     </div>
-                    <div className="mono font-semibold whitespace-nowrap shrink-0">
-                      {formatBytes(c.total_bytes)}
+
+                    <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${barPct}%`,
+                          background: c.metered_bytes > c.total_bytes * 0.5 ? "var(--warning)" : "var(--accent)",
+                        }}
+                      />
                     </div>
-                  </div>
 
-                  <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
-                    <div
-                      className="h-full rounded-full"
-                      style={{
-                        width: `${barPct}%`,
-                        background: c.metered_bytes > c.total_bytes * 0.5 ? "var(--warning)" : "var(--accent)",
-                      }}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 text-[10px] mono" style={{ color: "var(--text-muted)" }}>
-                    <span>
-                      ↓ {formatBytes(c.download_bytes)} · ↑ {formatBytes(c.upload_bytes)} · {c.conn_count} 连接
-                    </span>
-                    <span className="flex items-center gap-1.5">
-                      {c.metered_bytes > 0 && (
-                        <span style={{ color: "var(--warning-ink)" }}>
-                          配额 {formatBytes(c.metered_bytes)}
-                        </span>
-                      )}
-                      {c.top_outbound && <span>{c.top_outbound}</span>}
-                    </span>
-                  </div>
+                    <div className="flex items-center justify-between gap-2 text-[10px] mono" style={{ color: "var(--text-muted)" }}>
+                      <span>
+                        ↓ {formatBytes(c.download_bytes)} · ↑ {formatBytes(c.upload_bytes)} · {c.conn_count} 连接
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        {c.metered_bytes > 0 && (
+                          <span style={{ color: "var(--warning-ink)" }}>
+                            配额 {formatBytes(c.metered_bytes)}
+                          </span>
+                        )}
+                        {c.top_outbound && <span>{c.top_outbound}</span>}
+                      </span>
+                    </div>
+                  </button>
+                  {c.source_ip && !isContainer && <button type="button" className="pp-btn pp-btn-icon"
+                    aria-label={"编辑设备别名 " + c.source_ip} title="编辑自定义别名" onClick={e => openAliasEditor(c, e)}>
+                    <Pencil size={13} />
+                  </button>}
                 </div>
               );
             })}
@@ -977,7 +998,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                       <span className="mono font-semibold">{formatBytes(d.total_bytes)}</span>
                       <button
                         type="button"
-                        className="pp-btn !py-0.5 !px-1.5 text-[10px]"
+                        className="pp-btn pp-btn-sm"
                         style={{
                           borderColor: "var(--accent)",
                           color: "var(--accent)",
@@ -1162,9 +1183,9 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         <div className="pp-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
-              <ShieldAlert size={15} style={{ color: "var(--warning-ink)" }} /> 兜底流量分析（{leakRange === "7d" ? "近 7 天" : "近 24 小时"}）
+              <ShieldAlert size={15} style={{ color: "var(--warning-ink)" }} /> 兜底流量分析（{range === "30d" ? "仅支持近 7 天" : leakRange === "7d" ? "近 7 天" : "近 24 小时"}）
             </h3>
-            {leaks && (
+            {!leakError && leaks && (
               <span
                 className="px-2 py-0.5 rounded-full text-[11px] mono font-semibold"
                 style={{
@@ -1200,7 +1221,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     </span>
                     <button
                       type="button"
-                      className="pp-btn pp-btn-primary !py-1 !px-2 text-[11px]"
+                      className="pp-btn pp-btn-sm"
                       onClick={() => onAddRule(item.domain_root)}
                     >
                       <Plus size={11} /> 加规则
@@ -1234,7 +1255,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               </div>
             ))}
             {leakError && <div role="alert" className="pp-error">{leakError} {leaks && "· 上次数据"}
-              <button className="pp-btn ml-2" onClick={() => void fetchAux()}>重试</button></div>}
+              <button className="pp-btn ml-2" onClick={() => void fetchLeaks()}>重试</button></div>}
             {!leaks && !leakError && <p role="status">正在读取兜底统计…</p>}
             {!leakError && leaks && leaks.items.length === 0 && (
               <div className="py-8 text-center text-xs" style={{ color: "var(--good-ink)" }}>
@@ -1252,7 +1273,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             </h3>
             <button
               type="button"
-              className="pp-btn !py-1 !px-2.5 text-[11px]"
+              className="pp-btn pp-btn-sm"
               onClick={onGoOverview}
             >
               调整节点出口 <ArrowRight size={11} />
@@ -1440,7 +1461,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                 )}
                 <button
                   type="button"
-                  className="pp-btn !py-1 !px-2.5 text-[11px]"
+                  className="pp-btn pp-btn-sm"
                   disabled={syncingUnifi}
                   onClick={() => void handleSyncUnifi()}
                 >

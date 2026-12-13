@@ -154,17 +154,21 @@ export function sourceBadgeMeta(source?: SettingSource): { label: string; bg: st
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
+  if (!text) throw Error("没有可复制的内容");
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  const focus = document.activeElement;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  ta.readOnly = true;
+  (focus?.closest('[role="dialog"]') ?? document.body).appendChild(ta);
   try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
     ta.select();
-    try { if (!document.execCommand("copy")) throw Error("复制失败"); }
-    finally { ta.remove(); }
+    if (!document.execCommand("copy")) throw Error("复制失败");
+  } finally {
+    ta.remove();
+    if (focus instanceof HTMLElement) focus.focus({ preventScroll: true });
   }
 }
 

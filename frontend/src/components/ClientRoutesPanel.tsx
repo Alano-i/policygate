@@ -1,3 +1,4 @@
+import { hostCidr } from "../utils/viewState";
 import { useCapabilities } from "./Capabilities";
 import { capabilityState } from "../utils/requestState";
 import { useRequestGate, useUnsaved } from "./Guards";
@@ -99,16 +100,18 @@ export function ClientRoutesPanel({
   const [deviceFilter, setDeviceFilter] = useState("");
 
 
+  const [deviceError, setDeviceError] = useState(false);
   const deviceGate = useRequestGate();
   const loadDevices = async () => {
     const ticket = deviceGate.begin("devices");
     setLoadingDevices(true);
+    setDeviceError(false);
     try {
       const res = await api.listTrafficDevices(ticket.signal);
       if (!ticket.current()) return;
       setDevices(res.devices || []);
     } catch {
-      // Non-blocking: user can still enter IP/MAC manually
+      if (ticket.current()) setDeviceError(true);
     } finally {
       if (ticket.current()) setLoadingDevices(false);
     }
@@ -143,7 +146,7 @@ export function ClientRoutesPanel({
 
   const filteredDevices = useMemo(() => {
     const q = deviceFilter.trim().toLowerCase();
-    if (!q) return devices.slice(0, 20);
+    if (!q) return devices;
     return devices
       .filter(
         (d) =>
@@ -151,8 +154,7 @@ export function ClientRoutesPanel({
           d.ip.toLowerCase().includes(q) ||
           (d.mac || "").toLowerCase().includes(q) ||
           (d.unifi_hostname || "").toLowerCase().includes(q)
-      )
-      .slice(0, 20);
+      );
   }, [devices, deviceFilter]);
 
   const persistClientRoutes = async (
@@ -243,16 +245,12 @@ export function ClientRoutesPanel({
     await persistClientRoutes(next, `已删除设备分流规则 ${item.tag}`);
   };
 
-  const appendUniqueToken = (current: string, value: string): string => {
-    const items = splitListInput(current);
-    if (!items.includes(value)) items.push(value);
-    return items.join(", ");
-  };
+  const selectedIps = new Set(splitListInput(formIps).map(hostCidr));
+  const selectedMacs = new Set(splitListInput(formMacs.toLowerCase()));
 
   const handlePickDeviceIp = (dev: TrafficDeviceItem) => {
     setFormDirty(true);
-    const cidr = dev.ip.includes("/") ? dev.ip : `${dev.ip}${dev.ip.includes(":") ? "/128" : "/32"}`;
-    setFormIps((prev) => appendUniqueToken(prev, cidr));
+    setFormIps([...selectedIps, hostCidr(dev.ip)].join(", "));
     if (!formTag.trim()) {
       setFormTag(slugifyTag(dev.display_name || dev.ip));
     }
@@ -261,7 +259,7 @@ export function ClientRoutesPanel({
   const handlePickDeviceMac = (dev: TrafficDeviceItem) => {
     setFormDirty(true);
     if (!dev.mac) return;
-    setFormMacs((prev) => appendUniqueToken(prev, dev.mac.toLowerCase()));
+    setFormMacs([...selectedMacs, dev.mac.toLowerCase()].join(", "));
     if (!formTag.trim()) {
       setFormTag(slugifyTag(dev.display_name || dev.ip));
     }
@@ -282,9 +280,9 @@ export function ClientRoutesPanel({
       return;
     }
 
-    const ips = splitListInput(formIps);
-    const macs = splitListInput(formMacs).map((m) => m.toLowerCase());
-    const hosts = splitListInput(formHostnames);
+    const ips = Array.from(selectedIps);
+    const macs = Array.from(selectedMacs);
+    const hosts = Array.from(new Set(splitListInput(formHostnames)));
 
     for (const m of macs) {
       if (!MAC_REGEX.test(m)) {
@@ -374,7 +372,7 @@ export function ClientRoutesPanel({
 
           <button
             type="button"
-            className="pp-btn pp-btn-primary text-xs shrink-0"
+            className="pp-btn pp-btn-sm pp-btn-primary shrink-0"
             onClick={openCreateModal}
           >
             <Plus size={14} /> 新增设备分流
@@ -428,7 +426,7 @@ export function ClientRoutesPanel({
           <div className="pt-1">
             <button
               type="button"
-              className="pp-btn pp-btn-primary text-xs"
+              className="pp-btn pp-btn-sm pp-btn-primary"
               onClick={openCreateModal}
             >
               <Plus size={14} /> 创建第一条设备分流规则
@@ -584,14 +582,14 @@ export function ClientRoutesPanel({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      className="pp-btn !py-1 !px-2 text-[11px]"
+                      className="pp-btn pp-btn-sm"
                       onClick={() => openEditModal(idx)}
                     >
                       <Pencil size={12} /> 编辑
                     </button>
                     <button
                       type="button"
-                      className="pp-btn !py-1 !px-2 text-[11px]"
+                      className="pp-btn pp-btn-sm"
                       style={{ color: "var(--critical-ink)" }}
                       disabled={saving}
                       onClick={() => void handleDelete(idx)}
@@ -622,7 +620,7 @@ export function ClientRoutesPanel({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                从已发现局域网设备一键填入（DeviceRegistry）
+                设备快选
               </span>
               <button
                 type="button"
@@ -636,7 +634,9 @@ export function ClientRoutesPanel({
               </button>
             </div>
 
-            {devices.length > 0 ? (
+            <p className="pp-subtle">IPv4 自动补 /32，IPv6 自动补 /128。</p>
+            {loadingDevices ? <p role="status">正在读取设备…</p> : deviceError ?
+              <p role="alert" className="pp-error">读取失败，可刷新重试或手动填写。</p> : devices.length > 0 ? (
               <>
                 <input data-filter aria-label="查找设备"
                   type="text"
@@ -645,8 +645,9 @@ export function ClientRoutesPanel({
                   value={deviceFilter}
                   onChange={(e) => setDeviceFilter(e.target.value)}
                 />
+                <div className="pp-subtle">匹配 {filteredDevices.length} / {devices.length} 台{filteredDevices.length > 20 && "，仅显示前 20 台，请缩小筛选范围"}</div>
                 <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                  {filteredDevices.map((dev) => (
+                  {filteredDevices.slice(0, 20).map((dev) => (
                     <div
                       key={dev.ip}
                       className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg"
@@ -663,16 +664,17 @@ export function ClientRoutesPanel({
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          className="pp-btn !py-0.5 !px-2 text-[10px]"
+                          className="pp-btn pp-btn-sm"
+                          disabled={selectedIps.has(hostCidr(dev.ip))}
                           onClick={() => handlePickDeviceIp(dev)}
                         >
-                          + IP
+                          {selectedIps.has(hostCidr(dev.ip)) ? "已选 IP" : "+ IP"}
                         </button>
                         {dev.mac && (
                           <button
                             type="button"
-                            className="pp-btn !py-0.5 !px-2 text-[10px]"
-                            disabled={macLockedAndUnconfigured}
+                            className="pp-btn pp-btn-sm"
+                            disabled={macLockedAndUnconfigured || selectedMacs.has(dev.mac.toLowerCase())}
                             title={
                               !ge114
                                 ? `1.14+（当前 ${effectiveVersion}）`
@@ -682,7 +684,7 @@ export function ClientRoutesPanel({
                             }
                             onClick={() => handlePickDeviceMac(dev)}
                           >
-                            + MAC
+                            {selectedMacs.has(dev.mac.toLowerCase()) ? "已选 MAC" : "+ MAC"}
                           </button>
                         )}
                       </div>
@@ -746,7 +748,7 @@ export function ClientRoutesPanel({
             <input id="client-routes-panel-formIps"
               type="text"
               className="pp-input w-full mono"
-              placeholder="例如 198.51.100.50/32（多个用逗号分隔，支持裸 IP 自动补 /32）"
+              placeholder="例如 198.51.100.50/32（多个用逗号分隔，裸 IP 自动补掩码）"
               value={formIps}
               onChange={(e) => setFormIps(e.target.value)}
             />

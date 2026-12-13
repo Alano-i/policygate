@@ -244,7 +244,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                       <div className="flex justify-end gap-1.5">
                         <button
                           type="button"
-                          className="pp-btn !py-0.5 !px-2 text-[11px]"
+                          className="pp-btn pp-btn-sm"
                           onClick={() => {
                             setEditingNoteIdx(null);
                           }}
@@ -253,7 +253,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                         </button>
                         <button
                           type="button"
-                          className="pp-btn pp-btn-primary !py-0.5 !px-2 text-[11px]"
+                          className="pp-btn pp-btn-sm pp-btn-primary"
                           onClick={() => {
                             commitSceneNote(sIdx);
                           }}
@@ -394,7 +394,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                       {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
                     </span>
                     <button
-                      className="pp-btn !p-1 pp-btn-danger"
+                      className="pp-btn pp-btn-icon pp-btn-danger"
                       title="删除地区"
                       onClick={() => deleteRegion(idx)}
                     >

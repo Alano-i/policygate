@@ -133,7 +133,7 @@ export const api = {
   login: (token: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) }),
   logout: () => req("/api/auth/logout", { method: "POST" }),
   getStatus: () => req<SystemStatus>("/api/status"),
-  getFeatures: () => req<FeatureFlags>("/api/features"),
+  getFeatures: (signal?: AbortSignal) => req<FeatureFlags>("/api/features", { signal }),
   getGatewayCapabilities: (refresh = false, signal?: AbortSignal) =>
     req<GatewayCapabilitiesResponse>(
       refresh ? "/api/gateway/capabilities?refresh=1" : "/api/gateway/capabilities", { signal }),
@@ -234,7 +234,7 @@ export const api = {
   refreshIptv: () => req<IPTVStatus>("/api/iptv/refresh", { method: "POST" }),
 
   // Live Runtime & Clash Same-Origin Proxy
-  getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
+  getRuntimeOverview: (signal?: AbortSignal) => req<RuntimeOverview>("/api/runtime/overview", { signal }),
   testProxyDelays: (names: string[], url?: string, timeout_ms?: number) =>
     req<DelayTestResponse>("/api/runtime/delay-test", {
       method: "POST",
@@ -249,7 +249,7 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ name: targetName }),
     }),
-  getClashConnections: () => req<ClashConnectionsSnapshot>("/api/clash/connections"),
+  getClashConnections: (signal?: AbortSignal) => req<ClashConnectionsSnapshot>("/api/clash/connections", { signal }),
   closeClashConnection: (id: string) =>
     req<void>(`/api/clash/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   closeAllClashConnections: () =>
@@ -325,10 +325,12 @@ export const api = {
       sourcePort?: string | number;
       destinationIP?: string;
       destinationPort?: string | number;
-    }[]
+    }[],
+    signal?: AbortSignal
   ) =>
     req<EnrichConnectionsResponse>("/api/traffic/enrich-connections", {
       method: "POST",
+      signal,
       body: JSON.stringify({ connections }),
     }),
 
@@ -571,7 +573,11 @@ export async function streamPublishSSE(
     throw new Error(`SSE 请求失败: HTTP ${res.status}`);
   }
 
-  const reader = res.body.getReader();
+  return readPublishStream(res.body, handlers);
+}
+
+export async function readPublishStream(stream: ReadableStream<Uint8Array>, handlers: SSEHandlers) {
+  const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let finalResult: PipelineResult | null = null;
@@ -596,20 +602,18 @@ export async function streamPublishSSE(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx = buffer.indexOf("\n\n");
-    while (idx !== -1) {
-      const block = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      dispatchBlock(block);
-      idx = buffer.indexOf("\n\n");
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      blocks.forEach(dispatchBlock);
+      if (done) break;
     }
+    if (buffer.trim()) dispatchBlock(buffer);
+    return finalResult as PipelineResult | null;
+  } finally {
+    reader.releaseLock();
   }
-  if (buffer.trim()) {
-    dispatchBlock(buffer);
-  }
-  return finalResult;
 }

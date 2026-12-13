@@ -299,3 +299,35 @@ body {
   .pp-settings .pp-card { padding-inline: 12px; }
   header .pp-btn { white-space: nowrap; }
 }
+
+.pp-btn-sm { font-size: 12px; line-height: 1.5; padding: 4px 10px; gap: 4px; }
+.pp-btn-icon { padding: 5px; min-width: 26px; min-height: 26px; }
+.pp-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.pp-subtle { color: var(--text-muted); font-size: 12px; }
+.pp-card summary { cursor: pointer; }
+.pp-list-head { position: sticky; top: 0; background: var(--surface-1); z-index: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .pp-toast-enter { animation: none; }
+  .pp-btn, .pp-toast * { transition: none; }
+}
+
+/* Reflow the same cells for narrow panes, including the preview dialog. */
+.pp-node-list { container-type: inline-size; }
+.pp-node-list td { overflow-wrap: anywhere; }
+@container (max-width: 920px) {
+  .pp-node-list :is(table, tbody, td) { display: block; width: 100%; white-space: normal; }
+  .pp-node-list :is(thead, colgroup) { display: none; }
+  .pp-node-list tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 12px;
+    align-items: start;
+    gap: 8px;
+  }
+  .pp-node-list td { min-width: 0; padding: 0; }
+  .pp-node-list td:nth-child(n+3), .pp-node-list td[colspan] { grid-column: 1 / -1; }
+  .pp-node-list td:nth-child(3)::before { content: "地址　"; color: var(--text-muted); }
+  .pp-node-list td:nth-child(4)::before { content: "地区　"; color: var(--text-muted); }
+  .pp-node-list td:is(:nth-child(3), :nth-child(4)) { display: flex; flex-wrap: wrap; }
+  .pp-node-list .truncate { white-space: normal; overflow-wrap: anywhere; }
+}

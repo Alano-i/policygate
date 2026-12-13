@@ -128,7 +128,7 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
   const { guards, allow } = useNavigation();
   const onLogout = logout && (() => { if (!logoutBusy && allow()) logout(); });
   const setTab = (next: TabId) => {
-    if (next !== tab && allow()) changeTab(next);
+    if (next !== tab && allow()) { setOpenYaml(false); changeTab(next); }
   };
   const [dark, setDark] = useState(document.documentElement.dataset.theme === "dark");
   const [stale, setStale] = useState(false);
@@ -144,6 +144,7 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
   const [showWizardManual, setShowWizardManual] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
+  const [openYaml, setOpenYaml] = useState(false);
   const [prefillDomain, setPrefillDomain] = useState<string | undefined>(undefined);
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
 
@@ -217,6 +218,7 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
 
   const jumpToRuleWithDomain = (domain: string) => {
     if (!allow()) return;
+    setOpenYaml(false);
     setPrefillDomain(domain);
     changeTab("rules");
   };
@@ -319,7 +321,7 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
 
         {/* Main View */}
         <main
-          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-7 overflow-y-auto ${
+          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-7 ${
             showDirtyBanner ? "pb-36 md:pb-20" : "pb-24 md:pb-12"
           }`}
         >
@@ -358,12 +360,19 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
                   <TrafficDashboard
                     features={status?.features}
                     onAddRule={jumpToRuleWithDomain}
+                    onGoSettings={() => setTab("settings")}
                     onGoOverview={() => setTab("overview")}
                   />
                 )}
-                {tab === "connections" && <Connections onAddRule={jumpToRuleWithDomain} />}
+                {tab === "connections" && <Connections enabled={status?.features?.deployment_mode !== "client_only" && status?.features?.gateway_configured !== false} onAddRule={jumpToRuleWithDomain} />}
                 {tab === "dns" && (
                   <DnsManager
+                    onOpenYaml={() => {
+                      if (!allow()) return;
+                      setOpenYaml(true);
+                      setPrefillDomain(undefined);
+                      changeTab("rules");
+                    }}
                     onAddRule={jumpToRuleWithDomain}
                     policyData={policyData}
                     onPolicyUpdated={handlePolicyUpdated}
@@ -373,6 +382,7 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
                   <RulesWorkbench
                     data={policyData}
                     onUpdated={handlePolicyUpdated}
+                    initialYaml={openYaml}
                     initialDomain={prefillDomain}
                     onClearPrefill={() => setPrefillDomain(undefined)}
                   />
@@ -425,7 +435,7 @@ function Panel({ onLogout: logout, logoutBusy, logoutError }: {
             <span className="font-medium truncate">草稿有未发布改动</span>
           </div>
           <button
-            className="pp-btn pp-btn-primary !py-1.5 !px-3 text-xs shrink-0"
+            className="pp-btn pp-btn-sm pp-btn-primary shrink-0"
             onClick={() => setTab("publish")}
           >
             去预演并发布 <ArrowRight size={13} />

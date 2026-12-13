@@ -88,6 +88,9 @@ export function DnsSingboxEnhancementsCard({
 
   const hasCacheConflict = Boolean(dns.disable_cache === true || dns.disable_expire === true);
 
+  const wantsOptimistic = mode === "inherit" ? tierBOptToggleOn : optEnabled;
+  const effectiveOptimistic = !capById.dns_optimistic ? "未知" :
+    !optSupported ? "版本不足" : hasCacheConflict && wantsOptimistic ? "缓存冲突，已省略" : wantsOptimistic ? "开启" : "关闭";
   const optConfiguredInPolicy = saved.mode !== "inherit";
   const timeoutConfiguredInPolicy = saved.timeout.length > 0;
   const evalConfiguredInPolicy = Boolean(dns.evaluate_cn_fallback);
@@ -154,7 +157,7 @@ export function DnsSingboxEnhancementsCard({
   };
 
   return (
-    <fieldset disabled={saving} className="pp-card min-w-0 p-4 sm:p-5 space-y-3.5 text-xs">
+    <fieldset disabled={saving} className="min-w-0 pt-3 space-y-3.5 text-xs">
       {capabilityNotice}
       {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
       {/* Section Header */}
@@ -178,7 +181,7 @@ export function DnsSingboxEnhancementsCard({
           {hasUnsavedChanges && (
             <button
               type="button"
-              className="pp-btn !py-1 !px-2.5 text-xs"
+              className="pp-btn pp-btn-sm"
               disabled={saving}
               onClick={handleReset}
             >
@@ -187,7 +190,7 @@ export function DnsSingboxEnhancementsCard({
           )}
           <button
             type="button"
-            className="pp-btn pp-btn-primary !py-1 !px-3 text-xs"
+            className="pp-btn pp-btn-sm pp-btn-primary"
             disabled={saving || !hasUnsavedChanges}
             onClick={() => void handleSave()}
           >
@@ -270,7 +273,7 @@ export function DnsSingboxEnhancementsCard({
             </div>
           )}
 
-          {optEnabled && hasCacheConflict && (
+          {wantsOptimistic && hasCacheConflict && (
             <div
               className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
               style={{
@@ -286,12 +289,10 @@ export function DnsSingboxEnhancementsCard({
             </div>
           )}
 
-          {mode === "inherit" && !tierBOptToggleOn && optSupported && <p>系统设置未开启，当前继承关闭。</p>}
-          {mode === "inherit" && tierBOptToggleOn && optSupported && (
-            <div className="text-[11px]" style={{ color: "var(--good-ink)" }}>
-              系统设置已开启，当前继承开启。
-            </div>
-          )}
+          <p className="pp-subtle">
+            来源 {mode === "inherit" ? "系统设置（继承" + (!capById.dns_optimistic ? "未知" : tierBOptToggleOn ? "开启" : "关闭") + "）" : "策略草稿（显式设置）"}
+            {" · "}发布后有效状态 {effectiveOptimistic}
+          </p>
 
           {optEnabled && (
             <div className="flex items-center gap-2 flex-wrap pt-1">

@@ -1,3 +1,4 @@
+import { useCompactView } from "../components/useView";
 import { useRequestGate, useUnsaved } from "../components/Guards";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -34,6 +35,7 @@ import type {
 } from "../types";
 
 interface DnsManagerProps {
+  onOpenYaml: () => void;
   onAddRule: (domain: string) => void;
   policyData?: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
@@ -84,7 +86,12 @@ function reasonBadge(reason: string, cached: boolean): { label: string; bg: stri
   return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
 }
 
-export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: DnsManagerProps) {
+export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyUpdated }: DnsManagerProps) {
+  const compact = useCompactView();
+  const dns = policyData?.policy?.dns;
+  const serverTags = Object.keys(dns?.servers || {});
+  const configured = [dns?.optimistic, dns?.timeout, dns?.evaluate_cn_fallback].filter(value => value != null).length;
+  const invalid = policyData?.compile.ok === false;
   const [activeTab, setActiveTab] = useState<DnsTab>("querylog");
   const [status, setStatus] = useState<DnsStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
@@ -504,10 +511,27 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
 
   return (
     <div className="space-y-4 sm:space-y-5">
-      {/* Header */}
+      <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
+      <section className="pp-card space-y-3 p-4">
+        <div className="pp-toolbar justify-between">
+          <h3 className="font-semibold">网关策略草稿（发布后生效）</h3>
+          <button className="pp-btn pp-btn-sm" onClick={onOpenYaml}>编辑 YAML 原文</button>
+        </div>
+        <div className="pp-toolbar pp-subtle">
+          <span>策略规则 {Array.isArray(dns?.rules) ? dns.rules.length : 0} 条 · 上游 {serverTags.length} 个</span>
+          {serverTags.map(tag => <span key={tag} className="pp-chip mono">{tag}</span>)}
+          {!serverTags.length && <span>请在 YAML 中配置上游服务器。</span>}
+        </div>
+        <details open={invalid || configured > 0}>
+          <summary className="text-xs font-medium">sing-box 1.14+ 增强 · 已配置 {configured} / 3
+            {invalid && <span className="pp-chip ml-2" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>编译错误</span>}
+          </summary>
+          <DnsSingboxEnhancementsCard policyData={policyData} onPolicyUpdated={onPolicyUpdated} />
+        </details>
+      </section>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
-          <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
+          <h3 className="font-semibold">AdGuard Home 运行操作（直接作用于服务）</h3>
           {status?.configured && (
             <span
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
@@ -532,7 +556,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             <>
               <button
                 type="button"
-                className="pp-btn text-xs"
+                className="pp-btn pp-btn-sm"
                 onClick={() => setConfirmProtectionNext(!status.protection_enabled)}
                 title="切换 AdGuard Home 全局保护状态"
               >
@@ -545,7 +569,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
               </button>
               <button
                 type="button"
-                className="pp-btn text-xs"
+                className="pp-btn pp-btn-sm"
                 onClick={() => setConfirmClearCache(true)}
               >
                 <Eraser size={13} /> 清空缓存
@@ -555,7 +579,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
           {isConfigured && (
             <button
               type="button"
-              className="pp-btn text-xs"
+              className="pp-btn pp-btn-sm"
               onClick={() => void openConfigModal()}
             >
               <Settings2 size={13} /> 连接设置
@@ -563,7 +587,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
           )}
           <button
             type="button"
-            className="pp-btn text-xs"
+            className="pp-btn pp-btn-sm"
             disabled={loadingStatus}
             onClick={() => void handleRefreshAll()}
           >
@@ -571,12 +595,6 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
           </button>
         </div>
       </div>
-
-      {/* sing-box 1.14+ Advanced DNS Enhancements (policy.yaml) */}
-      <DnsSingboxEnhancementsCard
-        policyData={policyData}
-        onPolicyUpdated={onPolicyUpdated}
-      />
 
       {/* Inline Setup Card when AdGuard Home is not configured */}
       {configError && <div className="pp-error" role="alert">DNS 配置读取失败。{configError}
@@ -704,7 +722,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
             <div className="font-semibold">无法连接到 AdGuard Home 控制接口</div>
             {status.error && <div className="mono opacity-90 break-all">{status.error}</div>}
           </div>
-          <button type="button" className="pp-btn text-xs shrink-0" onClick={() => void openConfigModal()}>
+          <button type="button" className="pp-btn pp-btn-sm shrink-0" onClick={() => void openConfigModal()}>
             <Settings2 size={13} /> 修改连接设置
           </button>
         </div>
@@ -888,7 +906,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                   onChange={(e) => setClientFilter(e.target.value)}
                 />
 
-                <button type="submit" className="pp-btn pp-btn-primary text-xs" disabled={loadingLogs}>
+                <button type="submit" className="pp-btn pp-btn-sm pp-btn-primary" disabled={loadingLogs}>
                   <Search size={12} /> {loadingLogs ? "查询中..." : "查询"}
                 </button>
               </form>
@@ -923,8 +941,8 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                 </div>
               )}
 
-              {/* Desktop Table */}
-              <div className="hidden md:block overflow-x-auto">
+              {/* Only mount the current layout for the query log. */}
+              {!compact ? <div className="overflow-x-auto">
                 <table className="w-full table-fixed min-w-[820px] text-xs border-collapse">
                   <colgroup>
                     <col className="w-[72px]" />
@@ -957,7 +975,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                               </span>
                               <button
                                 type="button"
-                                className="pp-btn !py-1 !px-2 text-[11px]"
+                                className="pp-btn pp-btn-sm"
                                 onClick={() => {
                                   setQueryMode("deep");
                                   void fetchQuerylog({ mode: "deep" });
@@ -1075,7 +1093,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  className="pp-btn !py-1 !px-2 !gap-1 text-xs whitespace-nowrap shrink-0"
+                                  className="pp-btn pp-btn-sm whitespace-nowrap shrink-0"
                                   disabled={!row.domain}
                                   onClick={() => void handleInspectDomain(row.domain)}
                                 >
@@ -1083,7 +1101,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                                 </button>
                                 <button
                                   type="button"
-                                  className="pp-btn pp-btn-primary !py-1 !px-2 !gap-1 text-xs whitespace-nowrap shrink-0"
+                                  className="pp-btn pp-btn-sm whitespace-nowrap shrink-0"
                                   disabled={!row.domain}
                                   onClick={() => onAddRule(row.domain)}
                                 >
@@ -1097,10 +1115,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                     )}
                   </tbody>
                 </table>
-              </div>
-
-              {/* Mobile Card List */}
-              <div className="md:hidden space-y-2">
+              </div> : <div className="space-y-2">
                 {logs.length === 0 ? (
                   <div className="py-6 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
                     {loadingLogs ? (
@@ -1112,7 +1127,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                         </div>
                         <button
                           type="button"
-                          className="pp-btn !py-1 !px-2.5 text-[11px]"
+                          className="pp-btn pp-btn-sm"
                           onClick={() => {
                             setQueryMode("deep");
                             void fetchQuerylog({ mode: "deep" });
@@ -1167,14 +1182,14 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                         <div className="flex items-center justify-end gap-1.5 pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
                           <button
                             type="button"
-                            className="pp-btn !py-1 !px-2 text-[11px]"
+                            className="pp-btn pp-btn-sm"
                             onClick={() => void handleInspectDomain(row.domain)}
                           >
                             <Sparkles size={11} /> 查命中
                           </button>
                           <button
                             type="button"
-                            className="pp-btn pp-btn-primary !py-1 !px-2 text-[11px]"
+                            className="pp-btn pp-btn-sm"
                             onClick={() => onAddRule(row.domain)}
                           >
                             <Plus size={11} /> 加规则
@@ -1184,7 +1199,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                     );
                   })
                 )}
-              </div>
+              </div>}
             </div>
           )}
 
@@ -1206,7 +1221,7 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                     onChange={(e) => setRewriteSearch(e.target.value)}
                   />
                 </div>
-                <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={openAddRewrite}>
+                <button type="button" className="pp-btn pp-btn-sm pp-btn-primary" onClick={openAddRewrite}>
                   <Plus size={13} /> 新增重写
                 </button>
               </div>
@@ -1273,14 +1288,14 @@ export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: Dn
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  className="pp-btn !py-1 !px-2 !gap-1 text-[11px] whitespace-nowrap shrink-0"
+                                  className="pp-btn pp-btn-sm whitespace-nowrap shrink-0"
                                   onClick={() => openEditRewrite(item)}
                                 >
                                   <Pencil size={11} /> 编辑
                                 </button>
                                 <button
                                   type="button"
-                                  className="pp-btn pp-btn-danger !py-1 !px-2 !gap-1 text-[11px] whitespace-nowrap shrink-0"
+                                  className="pp-btn pp-btn-sm pp-btn-danger whitespace-nowrap shrink-0"
                                   onClick={() => setDeleteTarget(item)}
                                 >
                                   <Trash2 size={11} /> 删除

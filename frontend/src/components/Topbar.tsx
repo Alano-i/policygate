@@ -115,7 +115,7 @@ export function Topbar({
               {err ? (
                 <div className="flex items-center justify-between" style={{ color: "var(--critical-ink)" }}>
                   <span>{err}</span>
-                  <button className="pp-btn !py-0.5 !px-2 text-xs" onClick={() => setErr("")}>
+                  <button className="pp-btn pp-btn-sm" onClick={() => setErr("")}>
                     关闭
                   </button>
                 </div>
@@ -145,7 +145,7 @@ export function Topbar({
                     <div className="flex items-center justify-between pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
                       <span style={{ color: "var(--text-secondary)" }}>{result.match_detail}</span>
                       <button
-                        className="pp-btn pp-btn-primary !py-1 !px-2.5 text-xs"
+                        className="pp-btn pp-btn-sm pp-btn-primary"
                         onClick={() => {
                           onJumpQuickAdd(result.domain);
                           setResult(null);
@@ -185,10 +185,10 @@ export function Topbar({
           </>}
         </button>
 
-        {onLogout && <button className="pp-btn text-xs" disabled={logoutBusy} onClick={onLogout}>{logoutBusy ? "退出中…" : "退出登录"}</button>}
+        {onLogout && <button className="pp-btn pp-btn-sm" disabled={logoutBusy} onClick={onLogout}>{logoutBusy ? "退出中…" : "退出登录"}</button>}
         {onGoSettings && (
           <button
-            className="pp-btn !p-1.5"
+            className="pp-btn pp-btn-icon"
             onClick={onGoSettings}
             title="系统设置"
             aria-label="系统设置"
@@ -198,7 +198,7 @@ export function Topbar({
         )}
 
         <button
-          className="pp-btn !p-1.5"
+          className="pp-btn pp-btn-icon"
           onClick={onToggleTheme}
           title={dark ? "切换到浅色模式" : "切换到深色模式"}
           aria-label="切换深浅色"

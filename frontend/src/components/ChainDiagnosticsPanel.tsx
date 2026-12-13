@@ -1,3 +1,4 @@
+import { useCopyFeedback } from "./useView";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -96,7 +97,7 @@ function formatReportText(res: DiagnosticsRunResponse): string {
 }
 
 function CheckCard({ item }: { item: DiagnosticCheckItem }) {
-  const [expanded, setExpanded] = useState(item.status === "error" || item.status === "warn");
+  const [expanded, setExpanded] = useState(false);
   const meta = checkStatusMeta(item.status);
   const hasDetails = item.details && Object.keys(item.details).length > 0;
 
@@ -132,7 +133,7 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
         {hasDetails && (
           <button
             type="button"
-            className="pp-btn !py-1 !px-2 text-[11px] shrink-0"
+            className="pp-btn pp-btn-sm shrink-0"
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -164,25 +165,8 @@ export function ChainDiagnosticsPanel({
   onRerun,
   onClose,
 }: ChainDiagnosticsPanelProps) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopyReport = async () => {
-    if (!result) return;
-    const text = formatReportText(result);
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
-  };
-
+  const { copied, copy } = useCopyFeedback();
+  const priority = { error: 0, warn: 1, ok: 2, skipped: 3 };
   const ov = result ? overallMeta(result.status) : null;
 
   return (
@@ -193,7 +177,7 @@ export function ChainDiagnosticsPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
           <h3 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
-            <Stethoscope size={15} style={{ color: "var(--accent)" }} /> 🩺 一键链路体检
+            <Stethoscope size={15} style={{ color: "var(--accent)" }} /> 链路体检
           </h3>
           {ov && result && (
             <>
@@ -201,7 +185,7 @@ export function ChainDiagnosticsPanel({
                 className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
                 style={{ background: ov.bg, color: ov.fg }}
               >
-                {ov.label}
+                {(error || running) && "上次结果 · "}{ov.label}
               </span>
               <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                 总耗时 {result.total_latency_ms} ms · 驱动 {result.driver}
@@ -209,12 +193,12 @@ export function ChainDiagnosticsPanel({
             </>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="pp-toolbar">
           {result && (
             <button
               type="button"
-              className="pp-btn !py-1 !px-2.5 text-xs"
-              onClick={() => void handleCopyReport()}
+              className="pp-btn pp-btn-sm"
+              onClick={() => void copy(formatReportText(result))}
             >
               {copied ? <Check size={12} style={{ color: "var(--good-ink)" }} /> : <Copy size={12} />}
               {copied ? "已复制报告" : "复制诊断报告"}
@@ -222,7 +206,7 @@ export function ChainDiagnosticsPanel({
           )}
           <button
             type="button"
-            className="pp-btn pp-btn-primary !py-1 !px-2.5 text-xs"
+            className="pp-btn pp-btn-sm pp-btn-primary"
             disabled={running}
             onClick={onRerun}
           >
@@ -232,7 +216,7 @@ export function ChainDiagnosticsPanel({
           {onClose && (
             <button
               type="button"
-              className="pp-btn !p-1"
+              className="pp-btn pp-btn-icon"
               onClick={onClose}
               aria-label="收起链路体检"
               title="收起"
@@ -267,7 +251,7 @@ export function ChainDiagnosticsPanel({
 
       {result && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          {result.checks.map((item) => (
+          {[...result.checks].sort((a, b) => priority[a.status] - priority[b.status]).map((item) => (
             <CheckCard key={item.id} item={item} />
           ))}
         </div>

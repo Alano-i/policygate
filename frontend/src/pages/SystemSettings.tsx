@@ -161,6 +161,13 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
   const setDiagPbrMode = sections.diagnostics.field("diagPbrMode");
 
   const kernelQuery = useRequestGate();
+  const kernelWrite = useRequestGate();
+  const nativeQuery = useRequestGate();
+  useEffect(() => {
+    nativeQuery.cancel();
+    setNativeProbe(null);
+    setProbingNative(false);
+  }, [nativeQuery, gatewayAccessType, httpControl, gatewayCtlUrl, gatewayCtlSocket, gatewayCtlToken, clearGatewayCtlToken]);
   const fetchKernelCapabilities = useCallback(async (refresh = false) => {
     const request = kernelQuery.begin(refresh ? "probe" : "cached");
     if (refresh) {
@@ -170,7 +177,10 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
     }
     try {
       const caps = await api.getGatewayCapabilities(refresh, request.signal);
-      if (request.current()) setKernelCaps(caps);
+      if (request.current()) {
+        setKernelCaps(caps);
+        return true;
+      }
     } catch (ex) {
       if (!request.current()) return;
       setKernelCaps(null);
@@ -223,58 +233,41 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
   };
 
   useEffect(() => {
-    if (sections.gateway_ctl.completed || sections.basic.completed) void fetchKernelCapabilities();
-  }, [sections.gateway_ctl.completed, sections.basic.completed, sections.gateway_ctl.saved, sections.basic.saved, fetchKernelCapabilities]);
+    if (sections.gateway_ctl.saved) void fetchKernelCapabilities();
+  }, [sections.gateway_ctl.saved, sections.basic.saved, fetchKernelCapabilities]);
 
   const handleRefreshKernelCapabilities = async () => {
-    await fetchKernelCapabilities(true);
+    if (!await fetchKernelCapabilities(true)) return;
     try { await onSettingsChanged(); } catch { flash("warn", "状态刷新失败"); }
   };
 
-  const handleChangeTargetVersion = async (nextVersion: TargetSingBoxVersion) => {
-    setSavingTargetVersion(true);
+  const saveKernel = async (change: { version: TargetSingBoxVersion } | { id: string; enabled: boolean }) => {
+    if (savingTargetVersion || savingToggleId || refreshingKernelCaps || loadingKernelCaps) return;
+    const ticket = kernelWrite.begin("version" in change ? "version" : change.id);
+    setSavingTargetVersion("version" in change);
+    setSavingToggleId("id" in change ? change.id : null);
     try {
-      const updated = await api.updateRuntimeSettings({
-        target_singbox_version: nextVersion,
-      });
-      setTargetSingboxVersion(updated.target_singbox_version || nextVersion);
-      try { await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]); }
-      catch { flash("warn", "已保存，但状态刷新失败"); return; }
-      flash(
-        "ok",
-        nextVersion === "auto"
-          ? "已恢复为自动探测目标 sing-box 版本"
-          : `已将目标 sing-box 渲染版本锁定为 ${nextVersion}`
-      );
+      const updated = await api.updateRuntimeSettings("version" in change ?
+        { target_singbox_version: change.version } : { kernel_feature_toggles: { [change.id]: change.enabled } });
+      if (!ticket.current()) return;
+      if ("version" in change) setTargetSingboxVersion(updated.target_singbox_version || change.version);
+      else setKernelFeatureToggles(prev => ({ ...prev, [change.id]: updated.kernel_feature_toggles?.[change.id] ?? change.enabled }));
+      const [caps, status] = await Promise.allSettled([fetchKernelCapabilities(), Promise.resolve().then(onSettingsChanged)]);
+      if (!ticket.current()) return;
+      if (caps.status === "fulfilled" && caps.value && status.status === "fulfilled") flash("ok", "内核设置已保存，下次发布生效");
+      else flash("warn", "已保存，但状态刷新失败");
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (ticket.current()) flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
-      setSavingTargetVersion(false);
+      if (ticket.current()) {
+        setSavingToggleId(null);
+        setSavingTargetVersion(false);
+      }
     }
   };
-
-  const handleToggleKernelFeature = async (featureId: string, enabled: boolean) => {
-    if (savingToggleId) return;
-    setSavingToggleId(featureId);
-    try {
-      const updated = await api.updateRuntimeSettings({
-        kernel_feature_toggles: { [featureId]: enabled },
-      });
-      setKernelFeatureToggles((prev) => ({
-        ...prev, [featureId]: updated.kernel_feature_toggles?.[featureId] ?? enabled,
-      }));
-      try { await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]); }
-      catch { flash("warn", "已保存，但状态刷新失败"); return; }
-      flash("ok", enabled ? `已开启 ${featureId}，下次预演/发布即时生效` : `已关闭 ${featureId}`);
-    } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
-    } finally {
-      setSavingToggleId(null);
-    }
-  };
-
 
   const handleNativeProbe = async () => {
+    const ticket = nativeQuery.begin("control");
     setProbingNative(true);
     setNativeProbe(null);
     try {
@@ -282,37 +275,50 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
         gateway_driver: "native_agent", ...controlTransport(httpControl, gatewayCtlSocket, gatewayCtlUrl),
         gateway_ctl_token: gatewayCtlToken || undefined, use_saved_ctl_token: !gatewayCtlToken && !clearGatewayCtlToken,
       });
-      setNativeProbe({ ok: result.ok, error: result.error || undefined, singboxVersion: result.singbox_version || undefined,
+      if (!ticket.current()) return;
+      setNativeProbe({ checkedAt: new Date().toLocaleTimeString(), ok: result.ok, error: result.error || undefined, singboxVersion: result.singbox_version || undefined,
         singboxTags: result.singbox_tags, capabilities: result.capabilities || {}, latencyMs: result.latency_ms,
         networkMode: result.network_mode, proxyEngine: result.proxy_engine, health: result.health, lkgAvailable: result.lkg_available });
       flash(result.ok ? "ok" : "error", result.ok ? "控制口连接正常" : result.error || "控制口连接失败");
-    } catch (err) { flash("error", err instanceof Error ? err.message : "测试失败"); }
-    finally { setProbingNative(false); }
+    } catch (err) { if (ticket.current()) flash("error", err instanceof Error ? err.message : "测试失败"); }
+    finally { if (ticket.current()) setProbingNative(false); }
   };
 
-  const handleNativeOverlayDetected = (res: GatewayOverlayDetectResponse) => {
-    if (!res.ok) return;
-    setNativeProbe({
-      ok: true,
-      endpoint: res.endpoint,
-      singboxVersion: res.singbox_version,
-      singboxTags: res.singbox_tags || [],
-      capabilities: res.capabilities || {},
-      networkMode: res.network_mode,
-      proxyEngine: res.proxy_engine,
-      lkgAvailable: res.lkg_available,
-      health: res.health,
-      tproxyPort: res.tproxy_port,
-      dnsPort: res.dns_port,
-      mixedPort: res.mixed_port,
-    });
+  const startNativeDetection = () => {
+    const ticket = nativeQuery.begin("overlay");
+    setProbingNative(false);
+    return (res: GatewayOverlayDetectResponse) => {
+      if (!ticket.current() || !res.ok) return;
+      setNativeProbe({
+        checkedAt: new Date().toLocaleTimeString(), ok: true,
+        endpoint: res.endpoint,
+        singboxVersion: res.singbox_version,
+        singboxTags: res.singbox_tags || [],
+        capabilities: res.capabilities || {},
+        networkMode: res.network_mode,
+        proxyEngine: res.proxy_engine,
+        lkgAvailable: res.lkg_available,
+        health: res.health,
+        tproxyPort: res.tproxy_port,
+        dnsPort: res.dns_port,
+        mixedPort: res.mixed_port,
+      });
+    };
   };
+
+  const clashProbe = useRequestGate();
+  useEffect(() => {
+    clashProbe.cancel();
+    setTestingGateway(false);
+    setGatewayTestRes(null);
+  }, [clashProbe, gatewayApiUrl, gatewaySecret, clearGatewaySecret, gatewayAccessType]);
 
   const handleTestGateway = async () => {
     if (!gatewayApiUrl.trim()) {
       flash("warn", "请先填写代理网关 Clash API 地址");
       return;
     }
+    const ticket = clashProbe.begin("clash");
     setTestingGateway(true);
     setGatewayTestRes(null);
     try {
@@ -321,6 +327,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
         secret: gatewaySecret || undefined,
         use_saved_secret: !clearGatewaySecret && !gatewaySecret,
       });
+      if (!ticket.current()) return;
       setGatewayTestRes(res);
       if (res.ok) {
         flash("ok", `网关连接成功：${res.version}（${res.latency_ms} ms）`);
@@ -329,9 +336,9 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
         flash("error", res.error || "网关连接测试失败");
       }
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (ticket.current()) flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
-      setTestingGateway(false);
+      if (ticket.current()) setTestingGateway(false);
     }
   };
 
@@ -463,7 +470,6 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
     try { await remove(key); } catch (err) { flash("error", err instanceof Error ? err.message : "删除失败"); }
     finally { pending(false); }
   }
-  useEffect(() => { void fetchKernelCapabilities(); }, [fetchKernelCapabilities]);
   useEffect(() => {
     const cmd = sections.ssh.saved?.reloadCmd;
     if (cmd) setCustomReloadMode(!RELOAD_CMD_PRESETS.some(p => p.value === cmd));
@@ -589,15 +595,15 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-semibold">系统设置</h2>
           <div className="flex flex-wrap gap-2">
-            <button className="pp-btn text-xs" disabled={busy} onClick={() => {
-              if (!dirty || confirmDiscard()) { if (dirty) setEditorKey(k => k + 1); load(); void fetchKernelCapabilities(); }
+            <button className="pp-btn pp-btn-sm" disabled={busy} onClick={() => {
+              if (!dirty || confirmDiscard()) { if (dirty) setEditorKey(k => k + 1); load(); }
             }}><RefreshCw size={13}/> 刷新状态</button>
-            <button className="pp-btn text-xs" onClick={onOpenWizard}><Wand2 size={13}/> 重新打开向导</button>
+            <button className="pp-btn pp-btn-sm" onClick={onOpenWizard}><Wand2 size={13}/> 重新打开向导</button>
           </div>
         </div>
         <nav className="flex flex-wrap gap-2" aria-label="设置分区">
           {Object.entries({ basic: "基础", gateway_ctl: "网关", dns: "DNS", sub_and_probes: "订阅与集成", diagnostics: "诊断" })
-            .map(([key, name]) => <a key={key} className="pp-btn text-xs" href={"#" + key}>{name}</a>)}
+            .map(([key, name]) => <a key={key} className="pp-btn pp-btn-sm" href={"#" + key}>{name}</a>)}
         </nav>
       </>}
       <fieldset className="space-y-5 min-w-0" disabled={advancing || deletingAgh || deletingUnifi}>
@@ -611,7 +617,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
           </div>
           <button
             type="button"
-            className="pp-btn pp-btn-primary text-xs"
+            className="pp-btn pp-btn-sm pp-btn-primary"
             disabled={sections.basic.saving}
             onClick={() => void save.basic()}
           >
@@ -701,7 +707,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             {gatewayDriver === "native_agent" && (
               <button
                 type="button"
-                className="pp-btn text-xs"
+                className="pp-btn pp-btn-sm"
                 disabled={probingNative || !(httpControl ? gatewayCtlUrl : gatewayCtlSocket).trim()}
                 onClick={() => void handleNativeProbe()}
               >
@@ -711,7 +717,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             )}
             <button
               type="button"
-              className="pp-btn text-xs"
+              className="pp-btn pp-btn-sm"
               disabled={testingGateway || !gatewayApiUrl.trim()}
               onClick={() => void handleTestGateway()}
             >
@@ -720,7 +726,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             </button>
             <button
               type="button"
-              className="pp-btn pp-btn-primary text-xs"
+              className="pp-btn pp-btn-sm pp-btn-primary"
               disabled={sections.gateway_ctl.saving}
               onClick={() => void save.gateway_ctl()}
             >
@@ -740,8 +746,8 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
           targetVersion={targetSingboxVersion}
           featureToggles={kernelFeatureToggles}
           onRefresh={handleRefreshKernelCapabilities}
-          onChangeTargetVersion={handleChangeTargetVersion}
-          onToggleFeature={handleToggleKernelFeature}
+          onChangeTargetVersion={version => saveKernel({ version })}
+          onToggleFeature={(id, enabled) => saveKernel({ id, enabled })}
         />
 
         {/* 3-in-1 Gateway Access Mode Cards (1:1 parity with Setup Wizard Step 2) */}
@@ -1030,7 +1036,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
           showSecretBadge={false}
           onSelectPreset={handleSelectOverlayPreset}
           onFieldsChange={handleOverlayFieldsChange}
-          onNativeDetected={handleNativeOverlayDetected}
+          startNativeDetection={startNativeDetection}
           onSaveOverlay={() => void save.overlay()}
         />
       </SettingsSection>}
@@ -1060,7 +1066,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
           <div className="flex items-center gap-2">
             <button
               type="button"
-              className="pp-btn text-xs"
+              className="pp-btn pp-btn-sm"
               disabled={testingSsh || !routerSsh.trim()}
               onClick={() => void handleTestSsh()}
             >
@@ -1069,7 +1075,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             </button>
             <button
               type="button"
-              className="pp-btn pp-btn-primary text-xs"
+              className="pp-btn pp-btn-sm pp-btn-primary"
               disabled={sections.ssh.saving}
               onClick={() => void save.ssh()}
             >
@@ -1165,7 +1171,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
               {!sshInfo?.has_managed_key ? (
                 <button
                   type="button"
-                  className="pp-btn text-xs"
+                  className="pp-btn pp-btn-sm"
                   disabled={generatingKey}
                   onClick={() => void handleGenerateSshKey(false)}
                 >
@@ -1179,7 +1185,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
                   </span>
                   <button
                     type="button"
-                    className="pp-btn pp-btn-danger !py-1 !px-2 text-xs"
+                    className="pp-btn pp-btn-sm pp-btn-danger"
                     disabled={generatingKey}
                     onClick={() => void handleGenerateSshKey(true)}
                   >
@@ -1187,7 +1193,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
                   </button>
                   <button
                     type="button"
-                    className="pp-btn !py-1 !px-2 text-xs"
+                    className="pp-btn pp-btn-sm"
                     onClick={() => setConfirmRotate(false)}
                   >
                     取消
@@ -1196,7 +1202,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
               ) : (
                 <button
                   type="button"
-                  className="pp-btn text-xs"
+                  className="pp-btn pp-btn-sm"
                   onClick={() => setConfirmRotate(true)}
                 >
                   轮换密钥
@@ -1234,7 +1240,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
                   </button>
                   <button
                     type="button"
-                    className="pp-btn !py-0.5 !px-2 text-[11px]"
+                    className="pp-btn pp-btn-sm"
                     onClick={() => void handleCopy(sshInfo.public_key, "纯公钥")}
                   >
                     <Copy size={11} /> 复制公钥
@@ -1250,7 +1256,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
                 </code>
                 <button
                   type="button"
-                  className="pp-btn !py-1.5 !px-2.5 text-xs shrink-0"
+                  className="pp-btn pp-btn-sm shrink-0"
                   onClick={() =>
                     void handleCopy(
                       sshAuthTab === "dropbear" ? sshInfo.install_cmd_dropbear : sshInfo.install_cmd_openssh,
@@ -1305,7 +1311,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             {aghSource === "file" && (
               <button
                 type="button"
-                className="pp-btn pp-btn-danger text-xs"
+                className="pp-btn pp-btn-sm pp-btn-danger"
                 disabled={deletingAgh}
                 onClick={() => void removeConnection("dns")}
               >
@@ -1314,7 +1320,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             )}
             <button
               type="button"
-              className="pp-btn text-xs"
+              className="pp-btn pp-btn-sm"
               disabled={testingAgh || !aghUrl.trim()}
               onClick={() => void handleTestAgh()}
             >
@@ -1323,7 +1329,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             </button>
             <button
               type="button"
-              className="pp-btn pp-btn-primary text-xs"
+              className="pp-btn pp-btn-sm pp-btn-primary"
               disabled={sections.dns.saving || !aghUrl.trim()}
               onClick={() => void save.dns()}
             >
@@ -1400,7 +1406,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
           </div>
           <button
             type="button"
-            className="pp-btn pp-btn-primary text-xs"
+            className="pp-btn pp-btn-sm pp-btn-primary"
             disabled={sections.sub_and_probes.saving}
             onClick={() => void save.sub_and_probes()}
           >
@@ -1426,14 +1432,14 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             {gatewayHost && (
               <button
                 type="button"
-                className="pp-btn text-xs"
+                className="pp-btn pp-btn-sm"
                 onClick={() => setSubFetchProxy(`http://${gatewayHost}:${mixedPort || 7890}`)}
               >
                 填入网关代理 (:{mixedPort || 7890})
               </button>
             )}
             {subFetchProxy && (
-              <button type="button" className="pp-btn text-xs" onClick={() => setSubFetchProxy("")}>
+              <button type="button" className="pp-btn pp-btn-sm" onClick={() => setSubFetchProxy("")}>
                 清空
               </button>
             )}
@@ -1449,7 +1455,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
             </div>
             <button
               type="button"
-              className="pp-btn !py-1 !px-2 text-xs"
+              className="pp-btn pp-btn-sm"
               onClick={() => setConnAgents((prev) => [...prev, { name: "", url: "" }])}
             >
               <Plus size={12} /> 添加探针
@@ -1487,7 +1493,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
                   />
                   <button
                     type="button"
-                    className="pp-btn pp-btn-danger !p-1.5"
+                    className="pp-btn pp-btn-danger pp-btn-icon"
                     onClick={() => setConnAgents((prev) => prev.filter((_, i) => i !== idx))}
                     aria-label="删除探针"
                   >
@@ -1524,7 +1530,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
               {(unifiConfigured || sections.unifi.saved?.unifiUrl) && (
                 <button
                   type="button"
-                  className="pp-btn pp-btn-danger text-xs"
+                  className="pp-btn pp-btn-sm pp-btn-danger"
                   disabled={deletingUnifi}
                   onClick={() => void removeConnection("unifi")}
                 >
@@ -1533,7 +1539,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
               )}
               <button
                 type="button"
-                className="pp-btn text-xs"
+                className="pp-btn pp-btn-sm"
                 disabled={testingUnifi || !unifiUrl.trim()}
                 onClick={() => void handleTestUnifi()}
               >
@@ -1542,7 +1548,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
               </button>
               <button
                 type="button"
-                className="pp-btn pp-btn-primary text-xs"
+                className="pp-btn pp-btn-sm pp-btn-primary"
                 disabled={sections.unifi.saving || !unifiUrl.trim()}
                 onClick={() => void save.unifi()}
               >
@@ -1618,7 +1624,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard, wizard }: Syst
           </div>
           <button
             type="button"
-            className="pp-btn pp-btn-primary text-xs"
+            className="pp-btn pp-btn-sm pp-btn-primary"
             disabled={sections.diagnostics.saving}
             onClick={() => void save.diagnostics()}
           >

@@ -1,3 +1,5 @@
+import { useLiveFeed } from "./useLiveFeed";
+import { useCopyFeedback } from "./useView";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -111,109 +113,64 @@ export function RuntimeLogsPanel() {
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [keyword, setKeyword] = useState("");
   const [entries, setEntries] = useState<LogEntry[]>([]);
-  const [paused, setPaused] = useState(false);
-  const [wsState, setWsState] = useState<"connecting" | "connected" | "disconnected">("connecting");
+  const [frozen, setFrozen] = useState<LogEntry[] | null>(null);
+  const paused = frozen !== null;
   const [reconnectSeq, setReconnectSeq] = useState(0);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
 
   const nextIdRef = useRef(1);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const pausedRef = useRef(paused);
-  pausedRef.current = paused;
-
-  useEffect(() => {
-    let ws: WebSocket | null = null;
-    let retryTimer: number | null = null;
-    let closedByCleanup = false;
-
-    const connect = () => {
-      if (closedByCleanup) return;
-      setWsState("connecting");
-      try {
-        ws = new WebSocket(buildRuntimeLogsWsUrl(level));
-      } catch {
-        setWsState("disconnected");
-        return;
-      }
-
-      ws.onopen = () => {
-        if (!closedByCleanup) setWsState("connected");
-      };
-
-      ws.onmessage = (ev) => {
-        if (closedByCleanup) return;
-        let parsedLevel = level;
-        let payload = String(ev.data || "");
-        try {
-          const frame = JSON.parse(ev.data) as ClashLogFrame;
-          if (frame && typeof frame === "object") {
-            if (typeof frame.type === "string" && frame.type.trim()) {
-              parsedLevel = frame.type.trim().toLowerCase() as LogLevel;
-            }
-            if (typeof frame.payload === "string") {
-              payload = frame.payload;
-            }
-          }
-        } catch {
-          // Non-JSON raw log line fallback
+  const wsState = useLiveFeed(buildRuntimeLogsWsUrl(level), raw => {
+    let parsedLevel = level;
+    let payload = String(raw || "");
+    try {
+      const frame = JSON.parse(raw) as ClashLogFrame;
+      if (frame && typeof frame === "object") {
+        if (typeof frame.type === "string" && frame.type.trim()) {
+          parsedLevel = frame.type.trim().toLowerCase() as LogLevel;
         }
-        if (!payload.trim()) return;
-
-        const item: LogEntry = {
-          id: nextIdRef.current++,
-          time: formatNowTime(),
-          level: parsedLevel,
-          payload,
-        };
-        setEntries((prev) => {
-          const next = prev.length >= MAX_LOG_ENTRIES ? prev.slice(prev.length - MAX_LOG_ENTRIES + 1) : prev;
-          return [...next, item];
-        });
-      };
-
-      ws.onclose = () => {
-        if (closedByCleanup) return;
-        setWsState("disconnected");
-        retryTimer = window.setTimeout(connect, 3000);
-      };
-
-      ws.onerror = () => {
-        ws?.close();
-      };
+        if (typeof frame.payload === "string") {
+          payload = frame.payload;
+        }
+      }
+    } catch {
+      // Non-JSON raw log line fallback
+    }
+    if (!payload.trim()) return false;
+    const item: LogEntry = {
+      id: nextIdRef.current++,
+      time: formatNowTime(),
+      level: parsedLevel,
+      payload,
     };
+    setEntries((prev) => {
+      const next = prev.length >= MAX_LOG_ENTRIES ? prev.slice(prev.length - MAX_LOG_ENTRIES + 1) : prev;
+      return [...next, item];
+    });
+    return true;
+  }, reconnectSeq, false);
 
-    connect();
-    return () => {
-      closedByCleanup = true;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      ws?.close();
-    };
-  }, [level, reconnectSeq]);
-
+  const displayed = frozen ?? entries;
   const filteredEntries = useMemo(() => {
     const q = keyword.trim().toLowerCase();
-    return entries.filter((item) => {
+    return displayed.filter((item) => {
       if (!matchesCategory(item, category)) return false;
       if (!q) return true;
       return item.payload.toLowerCase().includes(q) || item.level.toLowerCase().includes(q);
     });
-  }, [entries, category, keyword]);
+  }, [displayed, category, keyword]);
 
   // Auto-scroll to bottom when new entries arrive and not paused
   useEffect(() => {
-    if (pausedRef.current) return;
+    if (paused) return;
     const el = scrollContainerRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [filteredEntries.length]);
+  }, [filteredEntries[filteredEntries.length - 1]?.id, paused]);
 
   const handleResumeAndScroll = useCallback(() => {
-    setPaused(false);
-    window.requestAnimationFrame(() => {
-      const el = scrollContainerRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
+    setFrozen(null);
   }, []);
 
   const handleCopySnippet = async () => {
@@ -222,21 +179,7 @@ export function RuntimeLogsPanel() {
       `# PolicyGate 代理内核实时日志排障片段（级别=${level}，筛选=${category}，共 ${slice.length} 条）`,
       ...slice.map((e) => `[${e.time}] [${e.level.toUpperCase()}] ${e.payload}`),
     ];
-    try {
-      await navigator.clipboard.writeText(lines.join("\n"));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Fallback textarea copy
-      const ta = document.createElement("textarea");
-      ta.value = lines.join("\n");
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    }
+    await copy(lines.join("\n"));
   };
 
   const statusMeta =
@@ -269,15 +212,15 @@ export function RuntimeLogsPanel() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            className="pp-btn !py-1 !px-2.5 text-xs"
-            onClick={() => (paused ? handleResumeAndScroll() : setPaused(true))}
+            className="pp-btn pp-btn-sm"
+            onClick={() => { if (paused) handleResumeAndScroll(); else setFrozen(entries); }}
           >
             {paused ? <Play size={12} /> : <Pause size={12} />}
             {paused ? "恢复滚动" : "暂停滚动"}
           </button>
           <button
             type="button"
-            className="pp-btn !py-1 !px-2.5 text-xs"
+            className="pp-btn pp-btn-sm"
             disabled={filteredEntries.length === 0}
             onClick={() => void handleCopySnippet()}
           >
@@ -286,15 +229,15 @@ export function RuntimeLogsPanel() {
           </button>
           <button
             type="button"
-            className="pp-btn !py-1 !px-2.5 text-xs"
+            className="pp-btn pp-btn-sm"
             disabled={entries.length === 0}
-            onClick={() => setEntries([])}
+            onClick={() => { setEntries([]); setFrozen(paused ? [] : null); }}
           >
             <Trash2 size={12} /> 清空
           </button>
           <button
             type="button"
-            className="pp-btn !py-1 !px-2.5 text-xs"
+            className="pp-btn pp-btn-sm"
             onClick={() => setReconnectSeq((n) => n + 1)}
           >
             <RefreshCw size={12} /> 重连
@@ -389,7 +332,7 @@ export function RuntimeLogsPanel() {
               {entries.length === 0
                 ? wsState === "connected"
                   ? "已连接代理内核日志流，等待新日志输出..."
-                  : "正在连接 sing-box / Mihomo 实时日志流..."
+                  : wsState === "disconnected" ? "日志流已断开，正在重试" : "正在连接实时日志流…"
                 : "当前筛选条件下无匹配日志"}
             </div>
           </div>

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
 import { previewKey } from "../utils/requestState";
-import { useUnsaved } from "../components/Guards";
+import { useCopyFeedback } from "../components/useView";
+import { useRequestGate, useUnsaved } from "../components/Guards";
 import { api, HttpError, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
@@ -24,6 +25,9 @@ interface PublishHistoryProps {
   status: SystemStatus;
   onRefreshAll: () => Promise<void>;
 }
+
+const LOG_LIMIT = 1000;
+const logLine = (log: PipelineLog) => "[" + log.level.toUpperCase() + " · 步骤 " + log.step + "] " + log.message;
 
 const INITIAL_STEPS: PipelineStep[] = [
   { step: 1, title: "编译策略", status: "pending", detail: "等待预演" },
@@ -74,7 +78,20 @@ function summarizeDiffMessage(diff: StructuredDiff | null): string {
 
 export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: PublishHistoryProps) {
   const [steps, setSteps] = useState<PipelineStep[]>(INITIAL_STEPS);
-  const [logs, setLogs] = useState<PipelineLog[]>([]);
+  const [logs, setLogs] = useState<(PipelineLog & { id: number })[]>([]);
+  const [paused, setPaused] = useState(false);
+  const logArea = useRef<HTMLDivElement>(null);
+  const logId = useRef(0);
+  const { copy, copied } = useCopyFeedback();
+  const errors = logs.filter(log => log.level === "error");
+  function appendLog(log: PipelineLog) {
+    const item = { ...log, id: ++logId.current };
+    setLogs(prev => [...prev.slice(1 - LOG_LIMIT), item]);
+  }
+  useEffect(() => {
+    const area = logArea.current;
+    if (!paused && area) area.scrollTop = area.scrollHeight;
+  }, [logs, paused]);
   const [running, setRunning] = useState(false);
   const [validated, setValidated] = useState("");
   const [notice, setNotice] = useState("");
@@ -95,45 +112,74 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
   const { flash } = useToast();
 
   // Inspect commit modal
-  const [inspectCommit, setInspectCommit] = useState<{ sha: string; yaml: string } | null>(null);
-
+  const [inspectCommit, setInspectCommit] = useState<Awaited<ReturnType<typeof api.getHistoryDetail>> | null>(null);
+  const detailGate = useRequestGate();
+  const [loadingDetail, setLoadingDetail] = useState("");
+  const [loadingDiff, setLoadingDiff] = useState(true);
+  const [loadingHistory, setLoadingHistory] = useState(true);
   const requestGeneration = useRef(0);
   const historyGeneration = useRef(0);
-  const loadDiffAndHistory = async () => {
-    const generation = ++requestGeneration.current;
-    const historyRequest = ++historyGeneration.current;
-    await Promise.all([
-      api.getPublishDiff().then(d => {
-        if (generation !== requestGeneration.current) return;
-        setDiff(d.diff);
-        setDiffError(d.compile_ok === false ? d.compile_errors.join("，") || "草稿编译失败" : "");
-      }).catch(() => {
-        if (generation === requestGeneration.current) setDiffError("差异读取失败");
-      }),
-      api.listHistory().then(h => {
-        if (historyRequest !== historyGeneration.current) return;
-        setCommits(h.commits);
-        setHistoryError("");
-      }).catch(() => {
-        if (historyRequest === historyGeneration.current) setHistoryError("历史读取失败");
-      }),
-    ]);
-  };
 
-  useEffect(() => {
+  function invalidatePreview() {
     setValidated("");
-    setDiff(null);
     setLastTargetKernel(null);
     setDegradations([]);
-    void loadDiffAndHistory();
-    return () => { ++requestGeneration.current; ++historyGeneration.current; };
-  }, [revision, status.dirty, status.live?.commit_sha, status.gateway_out_of_sync, status.settings_generation]);
+    setShowDegradations(false);
+  }
+
+  async function loadDiff() {
+    const generation = ++requestGeneration.current;
+    setLoadingDiff(true);
+    setDiffError("");
+    try {
+      const d = await api.getPublishDiff();
+      if (generation !== requestGeneration.current) return;
+      setDiff(d.diff);
+      if (d.compile_ok === false) setDiffError(d.compile_errors.join("，") || "草稿编译失败");
+    } catch {
+      if (generation === requestGeneration.current) setDiffError("差异读取失败");
+    } finally {
+      if (generation === requestGeneration.current) setLoadingDiff(false);
+    }
+  }
+
+  async function loadHistory() {
+    const generation = ++historyGeneration.current;
+    setLoadingHistory(true);
+    setHistoryError("");
+    try {
+      const h = await api.listHistory();
+      if (generation === historyGeneration.current) setCommits(h.commits);
+    } catch {
+      if (generation === historyGeneration.current) setHistoryError("历史读取失败");
+    } finally {
+      if (generation === historyGeneration.current) setLoadingHistory(false);
+    }
+  }
+
+  // A successful refresh supplies one new status snapshot even for an unchanged commit.
+  useEffect(() => {
+    invalidatePreview();
+    setDiff(null);
+    setInspectCommit(null);
+    setLoadingDetail("");
+    void loadDiff();
+    void loadHistory();
+    return () => { ++requestGeneration.current; ++historyGeneration.current; detailGate.cancel(); };
+  }, [revision, status, detailGate]);
 
   useUnsaved(Boolean(commitMessage.trim()), running);
   const refresh = async () => {
     try { await onRefreshAll(); }
-    catch { setNotice("状态刷新失败，请重新核对线上版本与草稿"); }
-    await loadDiffAndHistory();
+    catch {
+      setNotice("状态刷新失败，请重新核对线上版本与草稿");
+      await Promise.all([loadDiff(), loadHistory()]);
+    }
+  };
+  const uncertain = async () => {
+    invalidatePreview();
+    await refresh();
+    setNotice("结果待核对 · 未收到最终结果，请核对线上版本和草稿后再操作");
   };
 
   const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
@@ -142,7 +188,7 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
   const isNativeAgent =
     (status.gateway?.driver_name ?? status.features?.gateway_driver) === "native_agent";
   const effectiveCheckRouter = gatewayControlAvailable ? checkRouter : false;
-  const displayKernel = lastTargetKernel ?? status.gateway_kernel ?? status.features?.gateway_kernel ?? null;
+  const displayKernel = status.gateway_kernel ?? status.features?.gateway_kernel ?? null;
   const displayKernelSource = displayKernel
     ? formatKernelSourceBadge(displayKernel.source, displayKernel.stale)
     : null;
@@ -155,7 +201,8 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
   const reapplyLive = async () => {
     if (!status.live) return;
     ++requestGeneration.current;
-    setValidated("");
+    setLoadingDiff(false);
+    invalidatePreview();
     setNotice("");
     setRunning(true);
     try {
@@ -171,11 +218,12 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
 
   const runPreview = async () => {
     ++requestGeneration.current;
-    setValidated("");
+    setLoadingDiff(false);
+    invalidatePreview();
     setNotice("");
     setRunning(true);
     setLogs([]);
-    setDegradations([]);
+    setPaused(false);
     setSteps(INITIAL_STEPS);
     try {
       const res: PipelineResult | null = await streamPublishSSE(
@@ -184,27 +232,29 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
         {
           onStep: (st) =>
             setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
-          onLog: (lg) => setLogs((prev) => [...prev, lg]),
+          onLog: appendLog,
           onResult: (r) => {
             ++requestGeneration.current;
             if (r.diff) setDiff(r.diff);
             if (r.target_kernel) setLastTargetKernel(r.target_kernel);
             setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
             setDiffError("");
-            setValidated(r.passed && r.diff ? key : "");
           },
         }
       );
-      if (res?.passed && (res.diff?.gateway_out_of_sync || status.gateway_out_of_sync) && !res.diff?.has_changes) {
+      if (!res) { await uncertain(); return; }
+      setValidated(res.passed && res.diff ? key : "");
+      if (res.passed && (res.diff?.gateway_out_of_sync || status.gateway_out_of_sync) && !res.diff?.has_changes) {
         flash("warn", "网关尚未同步，可重新下发线上版本。");
       } else if (res?.passed && res?.diff && !res.diff.has_changes) {
         flash("ok", "预演校验全部通过，策略与全部产物均与当前线上版本一致，无需发布。");
       } else if (res?.passed) {
-        flash("ok", "预演校验全部通过！现在可以点击「2. 发布到线上」。");
+        flash("ok", "预演校验通过，可以发布");
       } else {
         flash("error", `预演未通过：${res?.errors?.[0] || "请查看下方日志"}`);
       }
     } catch (ex) {
+      await uncertain();
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setRunning(false);
@@ -214,11 +264,12 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
   const runPublish = async () => {
     if (!canPublish) return;
     ++requestGeneration.current;
-    setValidated("");
+    setLoadingDiff(false);
+    invalidatePreview();
     setNotice("");
     setRunning(true);
     setLogs([]);
-    setDegradations([]);
+    setPaused(false);
     setSteps(INITIAL_STEPS);
     try {
       // Detect changes from another tab even when the local draft was already dirty.
@@ -241,17 +292,16 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
         {
           onStep: (st) =>
             setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
-          onLog: (lg) => setLogs((prev) => [...prev, lg]),
+          onLog: appendLog,
           onResult: (r) => {
             ++requestGeneration.current;
             if (r.diff) setDiff(r.diff);
-            if (r.target_kernel) setLastTargetKernel(r.target_kernel);
-            setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
           },
         }
       );
-      if (res?.applied) {
-        setValidated("");
+      if (!res) { await uncertain(); return; }
+      if (res.applied) {
+        invalidatePreview();
         setCommitMessage("");
         const pending = res.diff?.gateway_out_of_sync || (reloadMomo && gatewayControlAvailable && !res.gateway_reloaded && !res.momo_reloaded);
         const warning = res.warnings?.join("，");
@@ -260,13 +310,14 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
         flash(pending || warning ? "warn" : "ok", msg);
         await refresh();
       } else if (res?.no_changes) {
-        setValidated("");
+        invalidatePreview();
         if (res.diff?.gateway_out_of_sync || needsSync) flash("warn", "草稿无变化，网关尚未同步");
         else flash("ok", "草稿无变化，已跳过发布");
       } else {
         flash("error", `发布中止：${res?.errors?.[0] || "校验未通过"}`);
       }
     } catch (ex) {
+      await uncertain();
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setRunning(false);
@@ -276,7 +327,8 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
   const handleResetDraft = async () => {
     if (!window.confirm("放弃当前所有未发布草稿改动，恢复为当前线上版本？")) return;
     setRunning(true);
-    setValidated("");
+    invalidatePreview();
+    setNotice("");
     try {
       await api.resetDraft();
       await refresh();
@@ -289,11 +341,15 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
   };
 
   const handleInspect = async (sha: string) => {
+    const request = detailGate.begin(sha);
+    setLoadingDetail(sha);
     try {
       const detail = await api.getHistoryDetail(sha);
-      setInspectCommit({ sha: detail.sha, yaml: detail.policy_yaml });
+      if (request.current()) setInspectCommit(detail);
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (request.current()) flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (request.current()) setLoadingDetail("");
     }
   };
 
@@ -302,7 +358,8 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
       ? `确定将版本 ${sha.slice(0, 7)} 立即校验并回滚发布到线上吗？`
       : `将版本 ${sha.slice(0, 7)} 恢复到草稿区（不会立即改动线上）？`;
     if (!window.confirm("此操作将覆盖当前草稿。" + promptText)) return;
-    setValidated("");
+    setInspectCommit(null);
+    invalidatePreview();
     setNotice("");
     setRunning(true);
     try {
@@ -339,13 +396,12 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
       </div>
 
       <div className="flex flex-wrap gap-2 text-xs">
-        <span className="pp-chip">{diffError ? "差异待确认" : hasChanges ? "草稿有变更" : "无变更"}</span>
-        <span className="pp-chip">线上 {status.live?.short_sha || "尚未发布"}</span>
+        <span className="pp-chip">{loadingDiff ? "正在读取差异…" : diffError ? "差异待确认" : hasChanges ? "草稿有变更" : "无变更"}</span>
         {needsSync && <span className="pp-notice">网关未同步 · {status.gateway_sync?.error || (gatewayControlAvailable ? "可重新下发线上版本" : "请检查网关控制口配置")}</span>}
       </div>
       {notice && <p className="pp-notice" role="status">{notice}</p>}
-      {(diffError || historyError) && <div className="pp-error" role="alert">{[diffError, historyError].filter(Boolean).join(" · ")}
-        <button className="pp-btn ml-2" disabled={running} onClick={loadDiffAndHistory}>重试</button></div>}
+      {diffError && <div className="pp-error" role="alert">{diffError}
+        <button className="pp-btn ml-2" disabled={running || loadingDiff} onClick={loadDiff}>重试差异</button></div>}
 
       {/* 5-step Visual Pipeline */}
       <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
@@ -387,40 +443,12 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
 
       {/* Clean Action Controls Card */}
       <div className="pp-card p-4 space-y-3.5">
-        {displayKernel && displayKernelSource && (
-          <div
-            className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs"
-            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-          >
-            <div className="flex items-center gap-2 flex-wrap">
-              <Cpu size={13} style={{ color: "var(--accent)" }} />
-              <span style={{ color: "var(--text-secondary)" }}>目标渲染内核：</span>
-              <span className="font-semibold mono" style={{ color: "var(--text-primary)" }}>
-                sing-box {displayKernel.effective_version}
-              </span>
-              <span
-                className="px-1.5 py-0.5 rounded text-[11px] mono"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-              >
-                {displayKernel.effective_profile}
-              </span>
-              <span
-                className="px-1.5 py-0.5 rounded text-[11px]"
-                style={{ background: displayKernelSource.bg, color: displayKernelSource.fg }}
-              >
-                {displayKernelSource.label}
-              </span>
-            </div>
-            {degradations.length > 0 && (
-              <span
-                className="px-2 py-0.5 rounded text-[11px] font-medium"
-                style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-              >
-                {degradations.length} 项版本能力降级
-              </span>
-            )}
-          </div>
-        )}
+        <div className="pp-toolbar text-xs">
+          <Cpu size={14} />
+          <span className="pp-chip">当前目标 {displayKernel?.effective_version || "—"} {displayKernelSource?.label}</span>
+          <span className="pp-chip">预演目标 {lastTargetKernel?.effective_version || "—"} {lastTargetKernel?.effective_profile}</span>
+          <span className="pp-chip">线上提交 {status.live?.short_sha || "—"} {status.live?.target_kernel?.effective_version}</span>
+        </div>
 
         <div className="space-y-1.5">
           <label htmlFor="publish-history-commitMessage" className="block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
@@ -450,6 +478,7 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
           </label>
 
           <div className="flex flex-wrap items-center gap-2">
+            <span className="pp-subtle">{loadingDiff ? "正在读取差异…" : diffError || autoSummary || (hasChanges ? "草稿有变更" : "草稿无变更")}</span>
             {needsSync && gatewayControlAvailable && status.live && (
               <button className={hasChanges ? "pp-btn" : "pp-btn pp-btn-primary"} disabled={running} onClick={reapplyLive}
                 title={status.gateway_sync?.error || "只校验并下发已发布制品，保留草稿"}>
@@ -457,7 +486,7 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
               </button>
             )}
             {status.has_live && status.dirty && (
-              <button className="pp-btn" onClick={handleResetDraft} disabled={running}>
+              <button className="pp-btn pp-btn-danger" onClick={handleResetDraft} disabled={running}>
                 <Undo2 size={14} /> 放弃草稿
               </button>
             )}
@@ -478,7 +507,7 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
             >
               <Rocket size={14} /> 2. 发布到线上
             </button>
-            {!running && !needsSync && !hasChanges && (
+            {!running && !loadingDiff && !diffError && !needsSync && !hasChanges && (
               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 与线上一致，无需发布
               </span>
@@ -520,7 +549,7 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
                   type="checkbox"
                   disabled={running}
                   checked={checkRemote}
-                  onChange={(e) => { setValidated(""); setCheckRemote(e.target.checked); }}
+                  onChange={(e) => { invalidatePreview(); setCheckRemote(e.target.checked); }}
                 />
                 <span>联网检查远端规则集 URL (HTTP 200)</span>
               </label>
@@ -536,7 +565,7 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
                   type="checkbox"
                   checked={effectiveCheckRouter}
                   disabled={running || !gatewayControlAvailable}
-                  onChange={(e) => { setValidated(""); setCheckRouter(e.target.checked); }}
+                  onChange={(e) => { invalidatePreview(); setCheckRouter(e.target.checked); }}
                 />
                 <span>
                   {isNativeAgent
@@ -605,14 +634,22 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
           </div>
         )}
 
-        {logs.length > 0 && (
+        {logs.length > 0 && <>
+          <div className="pp-toolbar pp-subtle">
+            <span>执行日志 · 最近 {logs.length} / {LOG_LIMIT} 条</span>
+            <button type="button" className="pp-btn pp-btn-sm" aria-pressed={paused} onClick={() => setPaused(p => !p)}>
+              {paused ? "恢复跟随" : "暂停跟随"}
+            </button>
+            <button type="button" className="pp-btn pp-btn-sm" disabled={!errors.length}
+              onClick={() => copy(errors.map(logLine).join("\n"))}>{copied ? "已复制" : "复制错误日志"}</button>
+          </div>
           <div
-            className="rounded-lg p-3 mono text-xs max-h-60 overflow-y-auto space-y-1"
+            ref={logArea} className="rounded-lg p-3 mono text-xs max-h-60 overflow-y-auto break-all space-y-1"
             style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
           >
-            {logs.map((l, i) => (
+            {logs.map(l => (
               <div
-                key={i}
+                key={l.id}
                 style={{
                   color:
                     l.level === "error"
@@ -624,11 +661,11 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
                       : "var(--text-secondary)",
                 }}
               >
-                <span style={{ color: "var(--text-muted)" }}>[步骤 {l.step}]</span> {l.message}
+                {logLine(l)}
               </div>
             ))}
           </div>
-        )}
+        </>}
       </div>
 
       {/* Structured Diff Viewer */}
@@ -761,8 +798,11 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
       <div className="pp-card overflow-hidden">
         <div className="px-4 py-3 flex items-center gap-2" style={{ borderBottom: "1px solid var(--border)" }}>
           <History size={15} style={{ color: "var(--accent)" }} />
-          <h3 className="text-sm font-semibold m-0">Git 历史版本与一键回滚</h3>
+          <h3 className="text-sm font-semibold m-0">历史版本</h3>
+          {loadingHistory && <span role="status" className="pp-subtle">正在读取历史…</span>}
         </div>
+        {historyError && <div className="pp-error" role="alert">{historyError}
+          <button className="pp-btn ml-2" disabled={running || loadingHistory} onClick={loadHistory}>重试历史</button></div>}
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
@@ -788,29 +828,15 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
                   <td className="py-2.5 px-4">{c.message}</td>
                   <td className="py-2.5 px-4 text-right whitespace-nowrap">
                     <div className="inline-flex gap-1.5">
-                      <button className="pp-btn !py-1 !px-2 text-xs" onClick={() => handleInspect(c.sha)}>
-                        <FileCode2 size={12} /> 查看
-                      </button>
-                      <button
-                        className="pp-btn !py-1 !px-2 text-xs"
-                        disabled={running}
-                        onClick={() => handleRollback(c.sha, false)}
-                      >
-                        恢复草稿
-                      </button>
-                      <button
-                        className="pp-btn !py-1 !px-2 text-xs"
-                        style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
-                        disabled={running || c.is_live}
-                        onClick={() => handleRollback(c.sha, true)}
-                      >
-                        <RotateCcw size={12} /> 回滚发布
+                      <button className="pp-btn pp-btn-sm" disabled={running || !!loadingDetail}
+                        onClick={() => handleInspect(c.sha)}>
+                        <FileCode2 size={12} /> {loadingDetail === c.sha ? "读取中…" : "与线上对比"}
                       </button>
                     </div>
                   </td>
                 </tr>
               ))}
-              {commits.length === 0 && (
+              {!historyError && !loadingHistory && commits.length === 0 && (
                 <tr>
                   <td colSpan={4} className="py-6 text-center" style={{ color: "var(--text-muted)" }}>
                     暂无提交历史
@@ -824,19 +850,26 @@ export function PublishHistory({ draftYaml, revision, status, onRefreshAll }: Pu
 
       {/* View Historical YAML Modal */}
       <Modal
-        open={inspectCommit !== null}
+        open={inspectCommit !== null} dirty={false} busy={running}
         title={inspectCommit ? `历史版本 ${inspectCommit.sha.slice(0, 7)} · policy.yaml` : ""}
         onClose={() => setInspectCommit(null)}
         maxWidth="max-w-3xl"
       >
-        {inspectCommit && (
-          <pre
-            className="mono text-xs p-3 rounded-lg overflow-auto max-h-[65vh] m-0"
-            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-          >
-            {inspectCommit.yaml}
-          </pre>
-        )}
+        {inspectCommit && <div className="space-y-3 text-xs">
+          <strong>与线上 {status.live?.short_sha || "—"} 对比</strong>
+          <p>{summarizeDiffMessage(inspectCommit.diff_vs_live) ||
+            (inspectCommit.diff_vs_live.has_changes ? "策略内容有变化" : "策略无变化")}</p>
+          {inspectCommit.diff_vs_live.yaml_diff && <pre className="mono p-3 rounded-lg overflow-auto max-h-64"
+            style={{ background: "var(--surface-2)" }}>{inspectCommit.diff_vs_live.yaml_diff}</pre>}
+          <details><summary>查看历史 YAML</summary><pre className="mono overflow-auto max-h-64">{inspectCommit.policy_yaml}</pre></details>
+          <p className="pp-notice">两种操作均覆盖当前草稿。回滚发布将同时校验并更新线上版本。</p>
+          <div className="pp-toolbar">
+            <button className="pp-btn" disabled={running} onClick={() => handleRollback(inspectCommit.sha, false)}>恢复草稿</button>
+            <button className="pp-btn pp-btn-danger" disabled={running || inspectCommit.sha === status.live?.commit_sha ||
+              commits.some(c => c.sha === inspectCommit.sha && c.is_live)}
+              onClick={() => handleRollback(inspectCommit.sha, true)}>回滚发布</button>
+          </div>
+        </div>}
       </Modal>
     </div>
   );

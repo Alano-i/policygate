@@ -128,7 +128,7 @@ function Dialog({ title, onClose, children, maxWidth = "max-w-xl", busy, dirty }
         <div className="flex items-center justify-between gap-2 px-4 py-3"
           style={{ borderBottom: "1px solid var(--border)" }}>
           <h3 id={id} className="font-semibold text-[15px] m-0 break-all">{title}</h3>
-          <button type="button" className="pp-btn !p-1.5" disabled={busy} onClick={close} aria-label="关闭">
+          <button type="button" className="pp-btn pp-btn-icon" disabled={busy} onClick={close} aria-label="关闭">
             <X size={16} />
           </button>
         </div>

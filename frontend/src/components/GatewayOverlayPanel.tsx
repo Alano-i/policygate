@@ -42,7 +42,7 @@ interface GatewayOverlayPanelProps {
   showSecretBadge?: boolean;
   onSelectPreset: (preset: Exclude<OverlayPreset, "custom">) => void;
   onFieldsChange: (patch: GatewayOverlayFieldsPatch) => void;
-  onNativeDetected?: (res: GatewayOverlayDetectResponse) => void;
+  startNativeDetection?: () => (res: GatewayOverlayDetectResponse) => void;
   onSaveOverlay: () => void | Promise<void>;
 }
 
@@ -103,7 +103,7 @@ export function GatewayOverlayPanel({
   showSecretBadge = false,
   onSelectPreset,
   onFieldsChange,
-  onNativeDetected,
+  startNativeDetection,
   onSaveOverlay,
 }: GatewayOverlayPanelProps) {
   const { flash } = useToast();
@@ -133,6 +133,7 @@ export function GatewayOverlayPanel({
       return;
     }
     const ticket = detection.begin("overlay");
+    const reportNative = isNative ? startNativeDetection?.() : undefined;
     setDetecting(true);
     try {
       const res: GatewayOverlayDetectResponse = isNative
@@ -162,7 +163,7 @@ export function GatewayOverlayPanel({
       if (res.clash_api_listen) patch.clashApiListen = res.clash_api_listen;
       if (res.cache_file_path) patch.cacheFilePath = res.cache_file_path;
 
-      if (isNative) onNativeDetected?.(res);
+      reportNative?.(res);
       const before = { preset: overlayPreset, tproxyPort, dnsPort, mixedPort, clashApiListen, cacheFilePath };
       const changes = (Object.keys(patch) as (keyof GatewayOverlayFieldsPatch)[])
         .filter(key => patch[key] !== before[key])
@@ -223,7 +224,7 @@ export function GatewayOverlayPanel({
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <button
             type="button"
-            className="pp-btn text-xs"
+            className="pp-btn pp-btn-sm"
             disabled={detecting || !canDetect}
             title={
               isNative
@@ -240,7 +241,7 @@ export function GatewayOverlayPanel({
           </button>
           <button
             type="button"
-            className="pp-btn pp-btn-primary text-xs"
+            className="pp-btn pp-btn-sm pp-btn-primary"
             disabled={savingOverlay || detecting}
             onClick={() => void onSaveOverlay()}
           >
