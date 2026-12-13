@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { MixedLoopbackReset } from "./GatewayOverlayPanel";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "./NativeGatewayStatusCard";
 import { useToast } from "./ToastProvider";
 import type {
@@ -39,6 +40,9 @@ import {
   DEPLOYMENT_MODE_OPTIONS,
   GATEWAY_ACCESS_OPTIONS,
   OVERLAY_PRESET_DEFAULTS,
+  gatewayStepAction,
+  mixedLoopbackPatch,
+  requiresControllerSecret,
   RELOAD_CMD_PRESETS,
   copyToClipboard,
   extractHostFromUrl,
@@ -115,6 +119,7 @@ interface SetupWizardProps {
   reopenMode?: boolean;
   onCompleted: () => void | Promise<void>;
   onCancel?: () => void;
+  onLogout?: () => void;
 }
 
 const STEP_ITEMS = [
@@ -124,7 +129,7 @@ const STEP_ITEMS = [
   { num: 4, title: "初始节点与首次切管", icon: <Rocket size={14} /> },
 ] as const;
 
-export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: SetupWizardProps) {
+export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogout }: SetupWizardProps) {
   const { flash } = useToast();
   const [step, setStep] = useState<number>(1);
   const [loading, setLoading] = useState(true);
@@ -165,7 +170,9 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
   const [tproxyPort, setTproxyPort] = useState(7895);
   const [dnsPort, setDnsPort] = useState(1053);
   const [mixedPort, setMixedPort] = useState(7890);
-  const [clashApiListen, setClashApiListen] = useState("0.0.0.0:9095");
+  const [resetMixed, setResetMixed] = useState<boolean | null>(null);
+  const [overlaySecretSet, setOverlaySecretSet] = useState(false);
+  const [clashApiListen, setClashApiListen] = useState("127.0.0.1:9095");
   const [cacheFilePath, setCacheFilePath] = useState("/var/lib/policygate-gateway/cache.db");
   const [overlayDirty, setOverlayDirty] = useState(false);
 
@@ -280,6 +287,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
       setGatewaySecretSet(settings.gateway_api_secret_set);
       setSecretPromptRequired(false);
 
+      setOverlaySecretSet(overlay.clash_api_secret_set);
+      setResetMixed(overlay.mixed_needs_loopback ? false : null);
       if (!overlay.exists) {
         const def = OVERLAY_PRESET_DEFAULTS[inferredType];
         setOverlayPreset(inferredType);
@@ -687,6 +696,25 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
       return;
     }
 
+    const action = gatewayStepAction(
+      gatewayType, Boolean(gatewayIp.trim() || effectiveApiUrl || effectiveSsh),
+      overlayDirty || resetMixed === true, Boolean(gatewaySecret || clearGatewaySecret)
+    );
+    if (action === "skip") {
+      setStep(3);
+      return;
+    }
+    if (action === "overlay") {
+      if (resetMixed === false) {
+        flash("error", "请勾选 Mixed 仅限网关本机访问，或为代理配置用户认证");
+        return;
+      }
+      if (requiresControllerSecret(clashApiListen, gatewaySecret, overlaySecretSet, clearGatewaySecret)) {
+        setSecretPromptRequired(true);
+        flash("error", "Clash API 监听非回环地址时必须设置非空密钥");
+        return;
+      }
+    }
     if (gatewayType === "native_gateway") {
       setSaving(true);
       try {
@@ -716,6 +744,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
           tproxy_port: Number(tproxyPort) || defaultOverlay.tproxy_port,
           dns_port: Number(dnsPort) || defaultOverlay.dns_port,
           mixed_port: Number(mixedPort) || defaultOverlay.mixed_port,
+          ...mixedLoopbackPatch(resetMixed),
           clash_api_listen: clashApiListen.trim() || defaultOverlay.clash_api_listen,
           cache_file_path: cacheFilePath.trim() || defaultOverlay.cache_file_path,
           default_mark: overlayPreset === "native_gateway" ? 512 : undefined,
@@ -725,6 +754,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
         });
         setOverlayPreset(ovRes.preset);
         setOverlayDirty(false);
+        setOverlaySecretSet(ovRes.clash_api_secret_set);
+        setResetMixed(ovRes.mixed_needs_loopback ? false : null);
         setGatewaySecretSet(ovRes.clash_api_secret_set);
 
         setGatewaySecret("");
@@ -747,13 +778,6 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
     const defaultReload =
       gatewayType === "openwrt_momo" ? "/etc/init.d/momo restart" : "/etc/init.d/sing-box restart";
     const finalReloadCmd = reloadCmd.trim() || defaultReload;
-    const hasGatewayTarget = Boolean(gatewayIp.trim() || finalApiUrl || finalSsh);
-
-    // Allow users skipping Step 2 without entering an IP to continue cleanly without touching an existing live overlay
-    if (!hasGatewayTarget && !overlayDirty && !gatewaySecret && !clearGatewaySecret) {
-      setStep(3);
-      return;
-    }
 
     setSaving(true);
     try {
@@ -772,13 +796,14 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
       const updated = await api.updateRuntimeSettings(payload);
       setGatewaySecretSet(updated.gateway_api_secret_set);
 
-      if (hasGatewayTarget || overlayDirty) {
+      if (action === "overlay") {
         const defaultOverlay = OVERLAY_PRESET_DEFAULTS[gatewayType];
         const ovRes = await api.updateGatewayOverlay({
           preset: overlayPreset,
           tproxy_port: Number(tproxyPort) || defaultOverlay.tproxy_port,
           dns_port: Number(dnsPort) || defaultOverlay.dns_port,
           mixed_port: Number(mixedPort) || defaultOverlay.mixed_port,
+          ...mixedLoopbackPatch(resetMixed),
           clash_api_listen: clashApiListen.trim() || defaultOverlay.clash_api_listen,
           cache_file_path: cacheFilePath.trim() || defaultOverlay.cache_file_path,
           clash_api_secret: gatewaySecret || undefined,
@@ -787,6 +812,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
         });
         setOverlayPreset(ovRes.preset);
         setOverlayDirty(false);
+        setOverlaySecretSet(ovRes.clash_api_secret_set);
+        setResetMixed(ovRes.mixed_needs_loopback ? false : null);
         setGatewaySecretSet(ovRes.clash_api_secret_set);
       }
 
@@ -1016,6 +1043,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
             </p>
           </div>
 
+          {onLogout && <button className="pp-btn text-xs" onClick={onLogout}>退出登录</button>}
           <button
             type="button"
             className="pp-btn text-xs"
@@ -1242,6 +1270,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
                         })}
                       </div>
                     </div>
+
+                    <MixedLoopbackReset checked={resetMixed} onChange={setResetMixed} />
 
                     {gatewayType === "native_gateway" ? (
                       <>
@@ -1478,7 +1508,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
                                 </div>
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                   <div className="space-y-1">
-                                    <label className="block text-xs font-medium">Clash API 监听地址</label>
+                                    <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
                                     <input
                                       type="text"
                                       className="pp-input w-full mono"
@@ -1943,7 +1973,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               <div className="space-y-1">
-                                <label className="block text-xs font-medium">Clash API 监听地址</label>
+                                <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
                                 <input
                                   type="text"
                                   className="pp-input w-full mono"

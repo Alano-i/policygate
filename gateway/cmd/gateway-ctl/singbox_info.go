@@ -38,9 +38,10 @@ type SingBoxCapabilities struct {
 
 // SingBoxRuntimeHints captures lightweight, read-only runtime prerequisites on the gateway host/container.
 type SingBoxRuntimeHints struct {
-	HasLibcronet    bool   `json:"has_libcronet"`
-	KernelTLSModule bool   `json:"kernel_tls_module"`
-	OSKernel        string `json:"os_kernel"`
+	DHCPLeaseFilesReady bool   `json:"dhcp_lease_files_ready"`
+	HasLibcronet        bool   `json:"has_libcronet"`
+	KernelTLSModule     bool   `json:"kernel_tls_module"`
+	OSKernel            string `json:"os_kernel"`
 }
 
 // SingBoxVersionInfo summarizes `sing-box version` output.
@@ -63,7 +64,7 @@ type ConfigOverlaySummary struct {
 }
 
 var (
-	semverRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?`)
+	semverRe = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$`)
 )
 
 // ProbeSingBoxVersion runs `<singbox_bin> version` and parses version, tags, and capabilities.
@@ -177,6 +178,40 @@ func probeSingBoxRuntimeHintsWithPaths(
 	return hints
 }
 
+// Inspect only file readiness, never lease contents. Explicit paths override discovery.
+func dhcpLeaseFilesReady(configPath string) bool {
+	var config struct {
+		Route struct {
+			LeaseFiles []string `json:"dhcp_lease_files"`
+		} `json:"route"`
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil || json.Unmarshal(raw, &config) != nil {
+		return false
+	}
+	files := config.Route.LeaseFiles
+	explicit := len(files) > 0
+	if !explicit {
+		files = []string{"/tmp/dhcp.leases", "/var/lib/misc/dnsmasq.leases", "/var/lib/dhcp/dhcpd.leases"}
+	}
+	for _, path := range files {
+		st, err := os.Stat(path)
+		if filepath.IsAbs(path) && err == nil && st.Mode().IsRegular() {
+			if f, openErr := os.Open(path); openErr == nil {
+				f.Close()
+				if !explicit {
+					return true
+				}
+				continue
+			}
+		}
+		if explicit {
+			return false
+		}
+	}
+	return explicit
+}
+
 // ParseSingBoxVersionOutput parses the stdout of `sing-box version`.
 func ParseSingBoxVersionOutput(raw string) SingBoxVersionInfo {
 	trimmed := strings.TrimSpace(raw)
@@ -189,8 +224,8 @@ func ParseSingBoxVersionOutput(raw string) SingBoxVersionInfo {
 	for _, line := range lines {
 		ln := strings.TrimSpace(line)
 		lower := strings.ToLower(ln)
-		if strings.HasPrefix(lower, "sing-box version") && info.Version == "unknown" {
-			if m := semverRe.FindStringSubmatch(ln); len(m) >= 4 {
+		if strings.HasPrefix(lower, "sing-box version ") && info.Version == "unknown" {
+			if m := semverRe.FindStringSubmatch(strings.TrimSpace(ln[len("sing-box version "):])); len(m) >= 4 {
 				info.Version = m[0]
 				major, _ := strconv.Atoi(m[1])
 				minor, _ := strconv.Atoi(m[2])
@@ -205,15 +240,6 @@ func ParseSingBoxVersionOutput(raw string) SingBoxVersionInfo {
 					info.Tags = append(info.Tags, tag)
 				}
 			}
-		}
-	}
-	if info.Version == "unknown" {
-		if m := semverRe.FindStringSubmatch(trimmed); len(m) >= 4 {
-			info.Version = m[0]
-			major, _ := strconv.Atoi(m[1])
-			minor, _ := strconv.Atoi(m[2])
-			patch, _ := strconv.Atoi(m[3])
-			info.Capabilities = buildCapabilities(info.Version, major, minor, patch)
 		}
 	}
 	return info

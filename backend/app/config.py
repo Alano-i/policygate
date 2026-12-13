@@ -145,7 +145,7 @@ def load_settings() -> Settings:
         singbox_bin=os.environ.get("SINGBOX_BIN", "sing-box").strip(),
         node_bin=os.environ.get("NODE_BIN", "node").strip(),
         legacy_sub_prefix=os.environ.get("LEGACY_SUB_PREFIX", "").strip().strip("/"),
-        admin_auth_token=os.environ.get("ADMIN_AUTH_TOKEN", "").strip(),
+        admin_auth_token=os.environ.get("ADMIN_TOKEN", "").strip() or os.environ.get("ADMIN_AUTH_TOKEN", "").strip(),
         sub_base_url=os.environ.get("SUB_BASE_URL", "").strip().rstrip("/"),
         iptv_msd=os.environ.get("IPTV_MSD", "").strip(),
         iptv_source_url=os.environ.get("IPTV_SOURCE_URL", "").strip(),

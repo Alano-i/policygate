@@ -11,7 +11,12 @@ fi
 
 IFACE="${PBR_IFACE:-br0-lan.90}"
 GW="${PBR_GW:-10.20.0.1}"
-TABLE="${PBR_TABLE:-90}"
+TABLE="${PBR_RETURN_TABLE:-${PBR_TABLE:-90}}"
+case "$TABLE" in
+  ""|0*|*[!0-9]*|253|254|255|"${TPROXY_TABLE:-100}"|"${TUN_TABLE:-101}")
+    echo "Invalid, reserved or conflicting PBR routing table" >&2; exit 1 ;;
+esac
+[ "$TABLE" -le 4294967295 ] || exit 1
 MARK="${PBR_MARK:-0x1000}"
 PREF="${PBR_PREF:-2000}"
 LAN_SUBNET="${LAN_SUBNET:-192.168.1.0/24}"
@@ -69,8 +74,8 @@ EOF
 
 clear_rules() {
   nft delete table inet pbr_return 2>/dev/null || true
-  ip rule del fwmark "${MARK}/${MARK}" table "$TABLE" 2>/dev/null || true
-  ip route flush table "$TABLE" 2>/dev/null || true
+  ip rule del pref "$PREF" fwmark "${MARK}/${MARK}" table "$TABLE" 2>/dev/null || true
+  ip route del default via "$GW" dev "$IFACE" table "$TABLE" 2>/dev/null || true
 }
 
 case "${1:-start}" in

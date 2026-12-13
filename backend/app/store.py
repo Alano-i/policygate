@@ -20,6 +20,8 @@ from typing import Any
 
 import yaml
 
+from .device_id import device_published, validate_device_id
+
 DEFAULT_STARTER_POLICY = """version: 1
 
 settings:
@@ -113,17 +115,54 @@ def canonicalize_policy_yaml(raw_yaml: str) -> str | None:
     return dumped
 
 
-def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp-{uuid.uuid4().hex[:8]}")
-    tmp.write_text(text, encoding="utf-8")
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    tmp = path.with_suffix(path.suffix + f".tmp-{uuid.uuid4().hex}")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            os.fchmod(stream.fileno(), mode)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), mode if mode is not None else 0o600)
 
 
 def _atomic_write_json(path: Path, data: Any, mode: int | None = None) -> None:
     _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
+
+
+def _device_file(directory: Path, device: str, target: str) -> Path:
+    ext = {"clash": "yaml", "surge": "conf"}[target]
+    path = directory / f"{validate_device_id(device)}.{ext}"
+    if (directory.is_symlink() or directory.parent.is_symlink() or path.is_symlink()
+            or not path.resolve().is_relative_to(directory.resolve())):
+        raise ValueError("设备订阅路径不安全")
+    return path
+
+
+def _private_tree(root: Path, destination: Path | None = None) -> None:
+    """Repair old snapshots in place, or clone into a private backup staging tree."""
+    if root.is_symlink():
+        raise ValueError("配置目录不能是符号链接")
+    if destination is None:
+        root.chmod(0o700)
+    else:
+        destination.mkdir(mode=0o700)
+    for path in root.iterdir():
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            _private_tree(path, destination / path.name if destination else None)
+        elif path.is_file():
+            if destination is None:
+                path.chmod(0o600)
+            else:
+                _atomic_write_bytes(destination / path.name, path.read_bytes())
 
 
 class PolicyStore:
@@ -155,6 +194,10 @@ class PolicyStore:
             os.chmod(self.secrets_dir, 0o700)
         except OSError:
             pass
+
+        for root in (self.live_dir, self.backups_dir):
+            if root.exists():
+                _private_tree(root)
 
         is_first_init = not (self.data_dir / ".git").exists()
         if not self.policy_path.exists():
@@ -402,15 +445,20 @@ class PolicyStore:
         return out
 
     def get_live_rendered(self, target: str, device: str = "") -> str | None:
+        if device:
+            device = validate_device_id(device)
         rendered_dir = self.live_dir / "rendered"
         if not rendered_dir.is_dir():
             return None
         tgt = target.lower()
+        if device and not device_published(self.load_live_manifest() or {}, device, tgt):
+            return None
         if device and tgt in {"clash", "surge"}:
-            ext = "yaml" if tgt == "clash" else "conf"
-            dev_file = rendered_dir / "devices" / f"{device.lower()}.{ext}"
-            if dev_file.is_file():
-                return dev_file.read_text(encoding="utf-8")
+            try:
+                dev_file = _device_file(rendered_dir / "devices", device, tgt)
+            except ValueError:
+                return None
+            return dev_file.read_text(encoding="utf-8") if dev_file.is_file() else None
         base_map = {
             "singbox": rendered_dir / "singbox.json",
             "clash": rendered_dir / "clash.yaml",
@@ -436,12 +484,21 @@ class PolicyStore:
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         published_at = datetime.now(timezone.utc).isoformat()
 
+        for key in rendered:
+            if key.startswith("device:"):
+                _, device, target = key.split(":", 2)
+                validate_device_id(device)
+                if target not in {"clash", "surge"}:
+                    raise ValueError("设备订阅目标无效")
+
         # 1. Backup existing live/ if present
         backup_name = ""
         if self.live_dir.exists():
-            self.backups_dir.mkdir(parents=True, exist_ok=True)
+            self.backups_dir.mkdir(mode=0o700, exist_ok=True)
             backup_name = f"live-{ts}-{uuid.uuid4().hex[:6]}"
-            shutil.copytree(self.live_dir, self.backups_dir / backup_name)
+            pending = self.backups_dir / f".tmp-{backup_name}"
+            _private_tree(self.live_dir, pending)
+            os.replace(pending, self.backups_dir / backup_name)
             # Prune old backups beyond 20
             backups = sorted(self.backups_dir.iterdir(), key=lambda p: p.name)
             for old in backups[:-20]:
@@ -452,30 +509,25 @@ class PolicyStore:
 
         # 3. Stage complete new live directory
         stage_dir = self.data_dir / f"live.tmp-{ts}-{uuid.uuid4().hex[:6]}"
-        (stage_dir / "rendered" / "devices").mkdir(parents=True, exist_ok=True)
-        (stage_dir / "policy.yaml").write_text(policy_yaml, encoding="utf-8")
-        (stage_dir / "rules.json").write_text(
-            json.dumps(rules_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        devices_dir = stage_dir / "rendered" / "devices"
+        for directory in (stage_dir, stage_dir / "rendered", devices_dir):
+            directory.mkdir(mode=0o700)
+        _atomic_write_text(stage_dir / "policy.yaml", policy_yaml, 0o600)
+        _atomic_write_json(stage_dir / "rules.json", rules_json, 0o600)
 
         sizes: dict[str, int] = {}
         device_sizes: dict[str, int] = {}
+        filenames = {"singbox": "singbox.json", "clash": "clash.yaml", "surge": "surge.conf"}
         for key, content in rendered.items():
-            raw_bytes = content.encode("utf-8")
-            if key == "singbox":
-                (stage_dir / "rendered" / "singbox.json").write_bytes(raw_bytes)
-                sizes["singbox"] = len(raw_bytes)
-            elif key == "clash":
-                (stage_dir / "rendered" / "clash.yaml").write_bytes(raw_bytes)
-                sizes["clash"] = len(raw_bytes)
-            elif key == "surge":
-                (stage_dir / "rendered" / "surge.conf").write_bytes(raw_bytes)
-                sizes["surge"] = len(raw_bytes)
+            size = len(content.encode("utf-8"))
+            if key in filenames:
+                _atomic_write_text(stage_dir / "rendered" / filenames[key], content, 0o600)
+                sizes[key] = size
             elif key.startswith("device:"):
                 _, dev_id, tgt = key.split(":", 2)
-                ext = "yaml" if tgt == "clash" else "conf"
-                (stage_dir / "rendered" / "devices" / f"{dev_id}.{ext}").write_bytes(raw_bytes)
-                device_sizes[f"{dev_id}:{tgt}"] = len(raw_bytes)
+                dev_id = validate_device_id(dev_id)
+                _atomic_write_text(_device_file(devices_dir, dev_id, tgt), content, 0o600)
+                device_sizes[f"{dev_id}:{tgt}"] = size
 
         manifest: dict[str, Any] = {
             "commit_sha": commit_sha,
@@ -493,9 +545,7 @@ class PolicyStore:
             manifest["target_kernel"] = target_kernel
         if isinstance(degradations, list) and degradations:
             manifest["degradations"] = degradations
-        (stage_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        _atomic_write_json(stage_dir / "manifest.json", manifest, 0o600)
 
         # 4. Atomic swap
         old_live_tmp = self.data_dir / f"live.old-{uuid.uuid4().hex[:8]}"

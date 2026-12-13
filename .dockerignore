@@ -12,5 +12,6 @@ examples
 sandbox
 .git
 .env
+.env.stack
 *.pyc
 .DS_Store

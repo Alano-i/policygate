@@ -6,6 +6,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .device_id import validate_device_id
+
 
 class RenderError(RuntimeError):
     """Raised when Node.js render_bridge.js fails."""
@@ -50,7 +52,7 @@ class Renderer:
             "proxies": proxies,
             "overlay": overlay or {},
             "home_wg": home_wg,
-            "device": device.lower() if device else "",
+            "device": validate_device_id(device) if device else "",
         }
         if compat is not None:
             payload["compat"] = compat
@@ -97,11 +99,12 @@ class Renderer:
 
         seen_device_jobs: set[tuple[str, str]] = set()
         for dev_id, meta in (devices or {}).items():
+            dev_id = validate_device_id(dev_id)
             if not isinstance(meta, dict):
                 continue
             for client_name in meta.get("clients") or []:
                 tgt = "surge" if str(client_name).lower() == "surge" else "clash"
-                key = (dev_id.lower(), tgt)
+                key = (dev_id, tgt)
                 if key in seen_device_jobs:
                     continue
                 seen_device_jobs.add(key)

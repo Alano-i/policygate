@@ -45,6 +45,8 @@ import {
   DEPLOYMENT_MODE_OPTIONS,
   GATEWAY_ACCESS_OPTIONS,
   OVERLAY_PRESET_DEFAULTS,
+  mixedLoopbackPatch,
+  requiresControllerSecret,
   RELOAD_CMD_PRESETS,
   copyToClipboard,
   extractHostFromUrl,
@@ -111,7 +113,8 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
   const [tproxyPort, setTproxyPort] = useState(7895);
   const [dnsPort, setDnsPort] = useState(1053);
   const [mixedPort, setMixedPort] = useState(7890);
-  const [clashApiListen, setClashApiListen] = useState("0.0.0.0:9095");
+  const [resetMixed, setResetMixed] = useState<boolean | null>(null);
+  const [clashApiListen, setClashApiListen] = useState("127.0.0.1:9095");
   const [cacheFilePath, setCacheFilePath] = useState("/var/lib/policygate-gateway/cache.db");
   const [overlaySecretSet, setOverlaySecretSet] = useState(false);
   const [savingOverlay, setSavingOverlay] = useState(false);
@@ -252,6 +255,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       setTproxyPort(overlay.tproxy_port);
       setDnsPort(overlay.dns_port);
       setMixedPort(overlay.mixed_port);
+      setResetMixed(overlay.mixed_needs_loopback ? false : null);
       setClashApiListen(overlay.clash_api_listen);
       setCacheFilePath(overlay.cache_file_path);
       setOverlaySecretSet(overlay.clash_api_secret_set);
@@ -530,6 +534,14 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
   };
 
   const handleSaveOverlay = async () => {
+    if (resetMixed === false) {
+      flash("error", "请勾选 Mixed 仅限网关本机访问，或为代理配置用户认证");
+      return;
+    }
+    if (requiresControllerSecret(clashApiListen, gatewaySecret, overlaySecretSet, clearGatewaySecret)) {
+      flash("error", "Clash API 监听非回环地址时必须设置非空密钥");
+      return;
+    }
     setSavingOverlay(true);
     try {
       const res = await api.updateGatewayOverlay({
@@ -537,6 +549,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         tproxy_port: Number(tproxyPort) || 7895,
         dns_port: Number(dnsPort) || 1053,
         mixed_port: Number(mixedPort) || 7890,
+        ...mixedLoopbackPatch(resetMixed),
         clash_api_listen: clashApiListen.trim(),
         cache_file_path: cacheFilePath.trim(),
         default_mark: overlayPreset === "native_gateway" ? 512 : undefined,
@@ -546,6 +559,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       });
       setOverlayPreset(res.preset);
       setOverlaySecretSet(res.clash_api_secret_set);
+      setResetMixed(res.mixed_needs_loopback ? false : null);
       if (gatewaySecret || clearGatewaySecret) {
         setGatewaySecretSet(res.clash_api_secret_set);
         setGatewaySecret("");
@@ -1218,6 +1232,8 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
           tproxyPort={tproxyPort}
           dnsPort={dnsPort}
           mixedPort={mixedPort}
+          resetMixed={resetMixed}
+          onResetMixed={setResetMixed}
           clashApiListen={clashApiListen}
           cacheFilePath={cacheFilePath}
           routerSsh={routerSsh}

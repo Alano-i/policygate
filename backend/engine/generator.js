@@ -1202,6 +1202,7 @@ function resolveSingBoxCompat(compat) {
     dns_evaluate: false,
     optimistic_dns: false,
     dns_optimistic: false,
+    dns_optimistic_toggle: false,
     dns_timeout: false,
     ruleset_initial_path: false,
     source_mac_rule: false,
@@ -1360,15 +1361,16 @@ function resolveSingBoxCompat(compat) {
     if (typeof src.dns_evaluate === "boolean") {
       parsed.dns_evaluate = src.dns_evaluate;
     }
+    var hasFeaturesMap = Boolean(compat.features && typeof compat.features === "object");
     if (typeof src.dns_optimistic === "boolean") {
       parsed.dns_optimistic = src.dns_optimistic;
       parsed.optimistic_dns = src.dns_optimistic;
+      if (hasFeaturesMap) {
+        parsed.dns_optimistic_toggle = src.dns_optimistic;
+      }
     } else if (typeof src.optimistic_dns === "boolean") {
       parsed.optimistic_dns = src.optimistic_dns;
       parsed.dns_optimistic = src.optimistic_dns;
-    }
-    if (typeof src.dns_timeout === "boolean") {
-      parsed.dns_timeout = src.dns_timeout;
     }
     if (typeof src.ruleset_initial_path === "boolean") {
       parsed.ruleset_initial_path = src.ruleset_initial_path;
@@ -1399,6 +1401,7 @@ var DNS_RULE_ACTION_ONLY_KEYS = {
   server: true,
   action: true,
   disable_cache: true,
+  disable_optimistic_cache: true,
   rewrite_ttl: true,
   client_subnet: true,
   strategy: true,
@@ -1406,7 +1409,17 @@ var DNS_RULE_ACTION_ONLY_KEYS = {
   no_drop: true,
   invert: true,
   mode: true,
+  timeout: true,
+  tag: true,
+  speculative: true,
+  race: true,
 };
+
+function isSingBoxGe114(compat) {
+  return Boolean(
+    compat && (compat.major > 1 || (compat.major === 1 && compat.minor >= 14))
+  );
+}
 
 function applySingBoxCompatAdapters(output, compat, degradations) {
   if (!output || typeof output !== "object" || !compat) {
@@ -1619,25 +1632,93 @@ function applySingBoxCompatAdapters(output, compat, degradations) {
   }
 
   // Safe non-destructive downgrade hooks for version-gated optional fields (never modifies source files).
+  var ge114 = isSingBoxGe114(compat);
   if (output.dns && typeof output.dns === "object") {
-    if (!compat.dns_optimistic && Object.prototype.hasOwnProperty.call(output.dns, "optimistic")) {
-      delete output.dns.optimistic;
-      recordDeg(
-        "dns_optimistic",
-        "omit_safely",
-        "dns.optimistic",
-        "目标内核 sing-box " + compat.semver + " 未启用 DNS 乐观缓存（需 >= 1.14.0 且在设置中开启），发布时已安全跳过"
-      );
+    if (Object.prototype.hasOwnProperty.call(output.dns, "optimistic")) {
+      if (!ge114) {
+        delete output.dns.optimistic;
+        recordDeg(
+          "dns_optimistic",
+          "omit_safely",
+          "dns.optimistic",
+          "目标内核 sing-box " + compat.semver + " 低于 1.14.0，不支持 DNS 乐观缓存（dns.optimistic），发布时已安全跳过，原配置保留"
+        );
+      } else if (output.dns.disable_cache === true || output.dns.disable_expire === true) {
+        delete output.dns.optimistic;
+        recordDeg(
+          "dns_optimistic",
+          "omit_safely",
+          "dns.optimistic",
+          "DNS 乐观缓存与 dns.disable_cache / dns.disable_expire 冲突，发布时已安全省略 dns.optimistic"
+        );
+      }
     }
-    if (!compat.dns_timeout && Object.prototype.hasOwnProperty.call(output.dns, "timeout")) {
+    if (!ge114 && Object.prototype.hasOwnProperty.call(output.dns, "timeout")) {
       delete output.dns.timeout;
       recordDeg(
         "dns_timeout",
         "omit_safely",
         "dns.timeout",
-        "目标内核 sing-box " + compat.semver + " 未启用 DNS 全局超时控制（需 >= 1.14.0 且在设置中开启），发布时已安全跳过"
+        "目标内核 sing-box " + compat.semver + " 低于 1.14.0，不支持 DNS 全局超时（dns.timeout），发布时已安全跳过，原配置保留"
       );
     }
+    if (Array.isArray(output.dns.rules)) {
+      var strippedRuleTimeouts = 0;
+      var strippedRuleDisableOpt = 0;
+      var strippedEvalRules = 0;
+      // A response-dependent subtree cannot be weakened by removing just one predicate.
+      function adaptDnsRule(rule) {
+        if (!rule || typeof rule !== "object") return true;
+        if ((!ge114 || compat.dns_evaluate === false) &&
+            (rule.action === "evaluate" || rule.action === "respond" ||
+             Object.prototype.hasOwnProperty.call(rule, "match_response"))) return false;
+        if (!ge114) {
+          delete rule.speculative;
+          delete rule.race;
+          if (Object.prototype.hasOwnProperty.call(rule, "timeout")) {
+            delete rule.timeout;
+            strippedRuleTimeouts++;
+          }
+          if (Object.prototype.hasOwnProperty.call(rule, "disable_optimistic_cache")) {
+            delete rule.disable_optimistic_cache;
+            strippedRuleDisableOpt++;
+          }
+        }
+        return !Array.isArray(rule.rules) || rule.rules.every(adaptDnsRule);
+      }
+      output.dns.rules = output.dns.rules.filter(function (rule) {
+        if (adaptDnsRule(rule)) return true;
+        strippedEvalRules++;
+        return false;
+      });
+      if (strippedRuleTimeouts > 0) {
+        recordDeg(
+          "dns_timeout",
+          "omit_safely",
+          "dns.rules[].timeout",
+          "目标内核 sing-box " + compat.semver + " 低于 1.14.0，已安全剥离 " + strippedRuleTimeouts + " 条 DNS 规则级 timeout 字段"
+        );
+      }
+      if (strippedRuleDisableOpt > 0) {
+        recordDeg(
+          "dns_optimistic",
+          "omit_safely",
+          "dns.rules[].disable_optimistic_cache",
+          "目标内核 sing-box " + compat.semver + " 低于 1.14.0，已安全剥离 " + strippedRuleDisableOpt + " 条 DNS 规则级 disable_optimistic_cache 字段"
+        );
+      }
+      if (strippedEvalRules > 0) {
+        recordDeg(
+          "dns_evaluate",
+          "fallback",
+          "dns.rules",
+          "目标内核 sing-box " + compat.semver + " 低于 1.14.0，已安全回退并跳过 " + strippedEvalRules + " 条 DNS 响应评估规则（evaluate / match_response）"
+        );
+      }
+    }
+  }
+  if (!ge114 && output.route && Object.prototype.hasOwnProperty.call(output.route, "find_neighbor")) {
+    delete output.route.find_neighbor;
   }
   if (
     !compat.ruleset_initial_path &&
@@ -1700,7 +1781,16 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
   var dns = (config && config.dns) || {};
   var dnsServersMap = dns.servers || {};
 
-  var outbounds = buildOutbounds(config, proxies);
+  var singboxNodes = (proxies || []).filter(function (node) {
+    if (!node || !node._tls_pin_sha256 || (node.tls && node.tls.insecure === true)) return true;
+    degradations.push({
+      capability_id: "tls_pin_sha256", action: "omit_safely", target: node.tag,
+      message: "sing-box 不支持 Hysteria2 叶证书 pinSHA256，已跳过节点 " + node.tag,
+    });
+    return false;
+  });
+  var outbounds = buildOutbounds(config, singboxNodes);
+  outbounds.forEach(function (node) { delete node._tls_pin_sha256; });
   var validOutboundTags = {};
   outbounds.forEach(function (ob) {
     if (ob && ob.tag) {
@@ -1718,7 +1808,7 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
 
   var dnsRules = Array.isArray(dns.rules)
     ? dns.rules.map(function (rule) {
-        return deepMerge({}, rule);
+        return JSON.parse(JSON.stringify(rule));
       })
     : [];
 
@@ -1730,6 +1820,83 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
     .filter(function (item) {
       return !!item;
     });
+
+  var ge114 = isSingBoxGe114(resolvedCompat);
+
+  // DNS 1.14+ RealIP CN response evaluation pipeline (evaluate + match_response + geoip-cn + respond)
+  var evalCfg = dns.evaluate_cn_fallback;
+  if (evalCfg && typeof evalCfg === "object" && evalCfg.enabled === true) {
+    if (ge114 && resolvedCompat.dns_evaluate !== false) {
+      var cnServer = "";
+      if (typeof evalCfg.server === "string" && evalCfg.server.trim() && dnsServersMap[evalCfg.server.trim()]) {
+        cnServer = evalCfg.server.trim();
+      } else if (dnsServersMap.local) {
+        cnServer = "local";
+      } else if (dnsServers.length > 0 && dnsServers[0].tag) {
+        cnServer = dnsServers[0].tag;
+      }
+      if (!cnServer) throw new Error("dns.evaluate_cn_fallback 缺少 DNS 服务器");
+      var usedTags = Object.create(null);
+      function inspectDnsRules(rules, path) {
+        rules.forEach(function (rule, index) {
+          var label = path + "[" + index + "]";
+          if (rule.tag) usedTags[rule.tag] = true;
+          ["strategy", "ip_is_private", "ip_cidr", "geoip", "ip_accept_any"].forEach(function (key) {
+            if ((key === "strategy" || !rule.match_response) && Object.prototype.hasOwnProperty.call(rule, key)) {
+              throw new Error(label + "." + key + " 与 evaluate_cn_fallback 冲突");
+            }
+          });
+          if (Array.isArray(rule.rules)) inspectDnsRules(rule.rules, label + ".rules");
+        });
+      }
+      inspectDnsRules(dnsRules, "dns.rules");
+      var responseTag = "pg_cn_resp";
+      for (var suffix = 2; usedTags[responseTag]; suffix++) responseTag = "pg_cn_resp_" + suffix;
+      var hasGeoipCn = routeRuleSet.some(function (rs) {
+        return rs && rs.tag === "geoip-cn";
+      });
+      if (!hasGeoipCn) {
+        var geoipCnRuleSet = buildSingBoxRuleSet({ type: "geoip", category: "cn" }, ghProxy);
+        if (geoipCnRuleSet) {
+          routeRuleSet.push(geoipCnRuleSet);
+        }
+      }
+      var evalRule = {
+        action: "evaluate",
+        server: cnServer,
+        tag: responseTag,
+      };
+      var respondRule = {
+        match_response: responseTag,
+        rule_set: ["geoip-cn"],
+        action: "respond",
+      };
+      if (evalCfg.race !== false) {
+        respondRule.race = true;
+      }
+      dnsRules.push(evalRule);
+      dnsRules.push(respondRule);
+      var fbServer =
+        typeof evalCfg.fallback_server === "string" ? evalCfg.fallback_server.trim() : "";
+      var dnsFinalTag = dns.final || "public";
+      if (fbServer && dnsServersMap[fbServer] && fbServer !== dnsFinalTag) {
+        dnsRules.push({
+          match_response: responseTag,
+          server: fbServer,
+        });
+      }
+    } else {
+      degradations.push({
+        capability_id: "dns_evaluate",
+        action: "fallback",
+        target: "dns.rules",
+        message:
+          "目标内核 sing-box " +
+          resolvedCompat.semver +
+          " 低于 1.14.0，不支持 DNS 响应评估防污染（evaluate / match_response），已自动回退为标准 rule_set 静态 DNS 规则，原配置保留",
+      });
+    }
+  }
 
   var routeRules = [];
   var overlayPrepend =
@@ -1747,6 +1914,148 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
   routeRules.push({ ip_is_private: true, outbound: "🎯 全球直连" });
   routeRules.push({ clash_mode: "direct", outbound: "🎯 全球直连" });
   routeRules.push({ clash_mode: "global", outbound: "GLOBAL" });
+
+  // LAN device routing (client_routes): placed AFTER hijack-dns, sniff, ip_is_private, clash_mode
+  // and BEFORE general domain/geosite rules so per-device policy overrides general rules safely.
+  var usedNeighborMatcher = false;
+  var clientRoutes = Array.isArray(config.client_routes) ? config.client_routes : [];
+  clientRoutes.forEach(function (cr, idx) {
+    if (!cr || typeof cr !== "object" || cr.enabled === false) {
+      return;
+    }
+    var tag =
+      typeof cr.tag === "string" && cr.tag.trim()
+        ? cr.tag.trim()
+        : "client-route-" + idx;
+    var match = cr.match && typeof cr.match === "object" ? cr.match : {};
+    var ips = Array.isArray(match.source_ip_cidr)
+      ? match.source_ip_cidr
+          .map(function (v) {
+            return String(v || "").trim();
+          })
+          .filter(Boolean)
+      : [];
+    var macs = Array.isArray(match.source_mac_address)
+      ? match.source_mac_address
+          .map(function (v) {
+            return String(v || "").trim().toLowerCase();
+          })
+          .filter(Boolean)
+      : [];
+    var hosts = Array.isArray(match.source_hostname)
+      ? match.source_hostname
+          .map(function (v) {
+            return String(v || "").trim();
+          })
+          .filter(Boolean)
+      : [];
+
+    if (ips.length === 0 && macs.length === 0 && hosts.length === 0) {
+      return;
+    }
+
+    var rawTarget = String(cr.outbound || cr.to || "").trim();
+    var targetLow = rawTarget.toLowerCase();
+    var isReject = targetLow === "reject";
+    var resolvedTarget = targetLow === "direct" ? "🎯 全球直连" : rawTarget;
+    if (!isReject && !Object.prototype.hasOwnProperty.call(validOutboundTags, resolvedTarget)) {
+      degradations.push({
+        capability_id: "client_route_target",
+        action: cr.strict === true ? "block_with_warning" : "omit_safely",
+        target: "client_routes." + tag,
+        message: "设备分流规则 " + tag + " 的目标 " + resolvedTarget + " 无可用节点，已被裁剪，" +
+          (cr.strict === true ? "严格模式阻止发布" : "已跳过该规则，流量将继续匹配后续规则"),
+      });
+      return;
+    }
+
+    var buildTargetRule = function (baseObj) {
+      if (isReject) {
+        baseObj.action = "reject";
+      } else {
+        baseObj.outbound = resolvedTarget;
+      }
+      return baseObj;
+    };
+
+    if (ge114) {
+      var ruleObj = {};
+      if (ips.length > 0) ruleObj.source_ip_cidr = ips;
+      if (macs.length > 0) {
+        ruleObj.source_mac_address = macs;
+        usedNeighborMatcher = true;
+      }
+      if (hosts.length > 0) {
+        ruleObj.source_hostname = hosts;
+        usedNeighborMatcher = true;
+      }
+      routeRules.push(buildTargetRule(ruleObj));
+      return;
+    }
+
+    // Target kernel < 1.14.0
+    if (macs.length === 0 && hosts.length === 0) {
+      routeRules.push(buildTargetRule({ source_ip_cidr: ips }));
+      return;
+    }
+
+    var capId = macs.length > 0 ? "source_mac_rule" : "source_hostname_rule";
+    var matcherDesc =
+      macs.length > 0 && hosts.length > 0
+        ? "MAC/主机名"
+        : macs.length > 0
+          ? "MAC 地址"
+          : "设备主机名";
+
+    if (ips.length > 0) {
+      routeRules.push(buildTargetRule({ source_ip_cidr: ips }));
+      degradations.push({
+        capability_id: capId,
+        action: "fallback",
+        target: "client_routes." + tag,
+        message:
+          "设备分流规则 " +
+          tag +
+          " 的 " +
+          matcherDesc +
+          " 匹配需 sing-box >= 1.14.0（当前 " +
+          resolvedCompat.semver +
+          "），已自动回退为仅按 source_ip_cidr 匹配，原配置保留",
+      });
+      return;
+    }
+
+    if (cr.strict === true) {
+      degradations.push({
+        capability_id: capId,
+        action: "block_with_warning",
+        target: "client_routes." + tag,
+        message:
+          "严格模式设备分流规则 " +
+          tag +
+          " 仅配置了 " +
+          matcherDesc +
+          " 匹配且无 source_ip_cidr 回退，当前目标内核 sing-box " +
+          resolvedCompat.semver +
+          "（需 >= 1.14.0）无法执行；请升级内核至 >= 1.14.0、补充 source_ip_cidr 回退或关闭 strict 模式",
+      });
+      return;
+    }
+
+    degradations.push({
+      capability_id: capId,
+      action: "fallback",
+      target: "client_routes." + tag,
+      message:
+        "设备分流规则 " +
+        tag +
+        " 仅包含需 sing-box >= 1.14.0 的 " +
+        matcherDesc +
+        " 匹配（当前 " +
+        resolvedCompat.semver +
+        "），发布时已安全跳过，原配置保留",
+    });
+  });
 
   configRules.forEach(function (rule) {
     var tag = getRuleTag(rule);
@@ -1810,6 +2119,88 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
 
   if (dns.client_subnet) {
     output.dns.client_subnet = dns.client_subnet;
+  }
+  if (typeof dns.disable_cache === "boolean") {
+    output.dns.disable_cache = dns.disable_cache;
+  }
+  if (typeof dns.disable_expire === "boolean") {
+    output.dns.disable_expire = dns.disable_expire;
+  }
+
+  // DNS 1.14+ optimistic cache (precedence: explicit policy.yaml > System Settings Tier B toggle > default OFF)
+  var hasExplicitOpt =
+    Object.prototype.hasOwnProperty.call(dns, "optimistic") &&
+    dns.optimistic !== null &&
+    dns.optimistic !== undefined;
+  var optValueToEmit = null;
+  if (hasExplicitOpt) {
+    if (dns.optimistic === true) {
+      optValueToEmit = true;
+    } else if (dns.optimistic && typeof dns.optimistic === "object" && dns.optimistic.enabled === true) {
+      var optTimeout =
+        typeof dns.optimistic.timeout === "string" ? dns.optimistic.timeout.trim() : "";
+      optValueToEmit = optTimeout ? { enabled: true, timeout: optTimeout } : true;
+    }
+  } else if (resolvedCompat.dns_optimistic_toggle === true && ge114) {
+    optValueToEmit = true;
+  }
+  if (optValueToEmit !== null) {
+    if (!ge114) {
+      degradations.push({
+        capability_id: "dns_optimistic",
+        action: "omit_safely",
+        target: "dns.optimistic",
+        message:
+          "目标内核 sing-box " +
+          resolvedCompat.semver +
+          " 低于 1.14.0，不支持 DNS 乐观缓存（dns.optimistic），发布时已安全跳过，原配置保留",
+      });
+    } else if (output.dns.disable_cache === true || output.dns.disable_expire === true) {
+      degradations.push({
+        capability_id: "dns_optimistic",
+        action: "omit_safely",
+        target: "dns.optimistic",
+        message:
+          "DNS 乐观缓存与 dns.disable_cache / dns.disable_expire 冲突，发布时已安全省略 dns.optimistic",
+      });
+    } else {
+      output.dns.optimistic = optValueToEmit;
+    }
+  }
+
+  // DNS 1.14+ global query timeout (emitted only when explicitly configured in policy.yaml and kernel >= 1.14.0)
+  if (typeof dns.timeout === "string" && dns.timeout.trim()) {
+    var trimmedDnsTimeout = dns.timeout.trim();
+    if (ge114) {
+      output.dns.timeout = trimmedDnsTimeout;
+    } else {
+      degradations.push({
+        capability_id: "dns_timeout",
+        action: "omit_safely",
+        target: "dns.timeout",
+        message:
+          "目标内核 sing-box " +
+          resolvedCompat.semver +
+          " 低于 1.14.0，不支持 DNS 全局超时（dns.timeout），发布时已安全跳过，原配置保留",
+      });
+    }
+  }
+
+  var leases = overlay && overlay.route && overlay.route.dhcp_lease_files;
+  if (leases == null && config.route) leases = config.route.dhcp_lease_files;
+  if (leases !== undefined && leases !== null) {
+    if (!Array.isArray(leases) || !leases.every(function (path) {
+      return typeof path === "string" && /^\/[A-Za-z0-9_./-]+$/.test(path) &&
+        path.split("/").slice(1).every(function (part) { return part && part !== "." && part !== ".."; });
+    })) throw new Error("route.dhcp_lease_files 必须是无相对路径段的绝对文件路径列表");
+    if (ge114) output.route.dhcp_lease_files = leases.slice();
+    else if (leases.length) degradations.push({
+      capability_id: "source_hostname_rule", action: "omit_safely", target: "route.dhcp_lease_files",
+      message: "目标 sing-box 低于 1.14.0，已跳过 route.dhcp_lease_files",
+    });
+  }
+  if (usedNeighborMatcher) {
+    output.route.find_neighbor = true;
   }
 
   if (overlay && overlay.log) {
@@ -2070,6 +2461,7 @@ function singNodeToClashProxy(node) {
     }
   } else if (nodeType === "hysteria2") {
     proxy.type = "hysteria2";
+    if (node._tls_pin_sha256) proxy.fingerprint = node._tls_pin_sha256;
     proxy.password = node.password || "";
     proxy.udp = true;
     if (node.tls) {
@@ -2587,7 +2979,7 @@ function isSurgeCompatible(node) {
     return plugin === "" || plugin === "obfs-local" || plugin === "simple-obfs" || plugin === "obfs";
   }
   if (t === "hysteria2") {
-    return !(node.obfs && String(node.obfs.type || "").trim());
+    return !node._tls_pin_sha256 && !(node.obfs && String(node.obfs.type || "").trim());
   }
   if (t === "anytls") {
     return true;

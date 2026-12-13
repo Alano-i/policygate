@@ -60,8 +60,29 @@ import type {
   VPSTestResponse,
 } from "../types";
 
+export interface AuthStatus {
+  auth_required: boolean;
+  authenticated: boolean;
+}
+
+// A rejected WebSocket handshake does not expose the HTTP status to the browser.
+export async function recheckSession() {
+  const status = await api.authStatus();
+  if (status.auth_required && !status.authenticated) {
+    window.dispatchEvent(new Event("policygate:unauthorized"));
+  }
+}
+
+async function adminFetch(path: string, init: RequestInit) {
+  const res = await fetch(path, { ...init, credentials: "same-origin" });
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    window.dispatchEvent(new Event("policygate:unauthorized"));
+  }
+  return res;
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await adminFetch(path, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -87,6 +108,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  authStatus: () => req<AuthStatus>("/api/auth/status"),
+  login: (token: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) }),
+  logout: () => req("/api/auth/logout", { method: "POST" }),
   getStatus: () => req<SystemStatus>("/api/status"),
   getFeatures: () => req<FeatureFlags>("/api/features"),
   getGatewayCapabilities: (refresh = false) =>
@@ -465,6 +489,7 @@ export const api = {
     tproxy_port: number;
     dns_port: number;
     mixed_port: number;
+    mixed_listen?: "127.0.0.1" | "::1";
     clash_api_listen: string;
     cache_file_path: string;
     default_mark?: number | null;
@@ -527,7 +552,7 @@ export async function streamPublishSSE(
   payload: Record<string, unknown>,
   handlers: SSEHandlers
 ): Promise<PipelineResult | null> {
-  const res = await fetch(endpoint, {
+  const res = await adminFetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),

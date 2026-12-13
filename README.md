@@ -22,7 +22,7 @@ openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gatewa
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 ```
 
-启动后访问 `http://<宿主机IP>:8080`，在初始化向导中选择「内置原生 `sing-box` 网关」即可免 SSH 自动匹配内核版本与端口。完整架构、双模式参数、内核升级与独立 LXC 旁挂验收见 [3+1 原生网关栈指南 (`docs/NATIVE-GATEWAY-STACK.md`)](docs/NATIVE-GATEWAY-STACK.md)。
+默认在宿主机访问 `http://127.0.0.1:8080`。远程管理请通过 HTTPS 反向代理，或在 `.env.stack` 设置 `ADMIN_TOKEN` 并将 `PANEL_BIND_IP` 限定到管理地址，使用加密连接。登录后，在初始化向导中选择「内置原生 `sing-box` 网关」即可免 SSH 自动匹配内核版本与端口。完整架构、双模式参数、内核升级与独立 LXC 旁挂验收见 [3+1 原生网关栈指南 (`docs/NATIVE-GATEWAY-STACK.md`)](docs/NATIVE-GATEWAY-STACK.md)。
 
 ### 方式二：对接已有 OpenWrt `momo` / 通用 Linux 网关或纯客户端模式（兼容模式）
 

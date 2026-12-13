@@ -509,8 +509,7 @@ def _parse_hysteria2(uri: str) -> dict[str, Any]:
         tls["server_name"] = sni
     insecure = _parse_bool(_first(qs, "insecure", "allowInsecure", "skip-cert-verify"))
     pin_sha256 = _first(qs, "pinSHA256", "pinsha256")
-    # sing-box 1.12 rejects unknown TLS fields like pinSHA256; mark insecure when pinning self-signed cert
-    if insecure or pin_sha256:
+    if insecure:
         tls["insecure"] = True
     alpn = _extract_alpn(_first(qs, "alpn"))
     if alpn:
@@ -524,6 +523,9 @@ def _parse_hysteria2(uri: str) -> dict[str, Any]:
         "password": password,
         "tls": tls,
     }
+
+    if pin_sha256:
+        out["_tls_pin_sha256"] = pin_sha256
 
     mport = _first(qs, "mport", "ports")
     if mport:
@@ -847,7 +849,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         sni = str(proxy.get("sni") or proxy.get("servername") or "").strip()
         if sni:
             tls["server_name"] = sni
-        if _parse_bool(proxy.get("skip-cert-verify")) or proxy.get("fingerprint"):
+        if _parse_bool(proxy.get("skip-cert-verify")):
             tls["insecure"] = True
         alpn = _extract_alpn(proxy.get("alpn"))
         if alpn:
@@ -860,6 +862,9 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
             "password": password,
             "tls": tls,
         }
+        fingerprint = str(proxy.get("fingerprint") or "").strip()
+        if fingerprint:
+            out["_tls_pin_sha256"] = fingerprint
         obfs = str(proxy.get("obfs") or "").strip().lower()
         if obfs and obfs != "none":
             obfs_obj: dict[str, Any] = {"type": obfs}
@@ -1072,6 +1077,8 @@ def serialize_uri(outbound: dict[str, Any]) -> str:
             params.append("insecure=1")
         if tls.get("alpn"):
             params.append(f"alpn={quote(','.join(tls['alpn']), safe='')}")
+        if outbound.get("_tls_pin_sha256"):
+            params.append("pinSHA256=" + quote(outbound["_tls_pin_sha256"], safe=""))
         obfs = outbound.get("obfs") or {}
         if obfs.get("type"):
             params.append(f"obfs={quote(str(obfs['type']), safe='')}")
@@ -1170,6 +1177,8 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
             raise ValueError(f"{t} node requires password")
         out["password"] = pwd
         if t == "hysteria2":
+            if existing.get("_tls_pin_sha256"):
+                out["_tls_pin_sha256"] = existing["_tls_pin_sha256"]
             if existing.get("obfs"):
                 out["obfs"] = existing["obfs"]
             if existing.get("server_ports"):
@@ -1278,6 +1287,8 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
         return False
     if not t or not server or not (1 <= port <= 65535):
         return False
+    if outbound.get("_tls_pin_sha256"):
+        return False
     if t not in SURGE_ALLOWED_TYPES:
         return False
     tr = outbound.get("transport")
@@ -1305,7 +1316,9 @@ def is_surge_compatible(outbound: dict[str, Any]) -> bool:
 def client_compat(outbound: dict[str, Any]) -> dict[str, bool]:
     t = str(outbound.get("type") or "").strip().lower()
     return {
-        "singbox": t in SUPPORTED_SINGBOX_TYPES,
+        "singbox": t in SUPPORTED_SINGBOX_TYPES and (
+            not outbound.get("_tls_pin_sha256") or (outbound.get("tls") or {}).get("insecure") is True
+        ),
         "clash": t in SUPPORTED_CLASH_TYPES,
         "surge": is_surge_compatible(outbound),
     }

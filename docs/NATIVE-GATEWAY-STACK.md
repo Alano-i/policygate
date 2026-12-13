@@ -101,7 +101,7 @@ flowchart TB
         GATEWAY_API_URL: http://127.0.0.1:9095
         AGH_URL: http://127.0.0.1:3000
   ```
-  使用覆盖文件校验并启动（`panel` 将直接监听宿主 `:8080`）：
+  使用覆盖文件时，`panel` 将直接监听宿主 `:8080`，端口映射中的回环限制不再生效。启动前设置 `ADMIN_TOKEN` 并限制防火墙访问。
   ```bash
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack config -q
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
@@ -130,7 +130,13 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 docker compose -f docker-compose.stack.yml --env-file .env.stack --profile conn-agent up -d --build
 ```
 
-启动后访问 `http://192.168.1.2:8080`，在初始化向导第 2 步选择 **「内置原生 `sing-box` 网关（推荐，免 SSH）」**，系统自动经由 UDS 读取 `sing-box` 版本、能力集与端口，全程无需配置 SSH。
+默认仅在宿主机开放 `http://127.0.0.1:8080`。可用 `PANEL_PORT` 调整端口。若同时设置旧变量 `POLICYGATE_PORT`，则优先使用旧变量。远程访问建议通过 HTTPS 反向代理，保留原始 Host 并设置 X-Forwarded-Proto。修改 `PANEL_BIND_IP` 对外监听前，请设置 `ADMIN_TOKEN` 或通过认证代理限制访问，并按实际可达地址配置 `SUB_BASE_URL`。网页使用同源会话，API 仍可使用 Bearer 令牌。
+
+Mixed 与 Clash API 默认仅监听网关回环地址。桥接网络中的面板如需访问 Clash API，请将其监听地址改为面板可达的管理地址，设置非空密钥并同步 `GATEWAY_API_URL`。外部 Mixed 代理需配置 `users`。
+
+要在 1.14 及以上版本按主机名分流，可在 Compose 覆盖文件的 `services.gateway.volumes` 添加只读挂载 `/var/lib/misc/dnsmasq.leases:/run/dnsmasq.leases:ro`，并在策略中设置 `route.dhcp_lease_files: ["/run/dnsmasq.leases"]`。同一条规则内 IP、MAC 和主机名必须同时命中，跨三层 PBR 建议仅按 IP 分流。
+
+启动后，在初始化向导第 2 步选择 **「内置原生 `sing-box` 网关（推荐，免 SSH）」**，系统自动经由 UDS 读取 `sing-box` 版本、能力集与端口，全程无需配置 SSH。
 
 ### 2.3 双网络模式与引擎选型
 

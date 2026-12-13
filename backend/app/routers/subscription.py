@@ -7,6 +7,8 @@ from __future__ import annotations
 import hmac
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
+from ..device_id import device_published, validate_device_id
+
 router = APIRouter(tags=["subscription"])
 
 MEDIA_TYPES = {
@@ -45,9 +47,14 @@ def _serve_live_subscription(request: Request, target_param: str | None, device_
     target = detect_target(target_param, request.headers.get("user-agent"))
     if target not in MEDIA_TYPES:
         raise HTTPException(status_code=400, detail=f"不支持的订阅目标: {target}")
-    device = (device_param or "").strip().lower()
+    try:
+        device = validate_device_id(device_param) if device_param is not None else ""
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     manifest = store.load_live_manifest() or {}
+    if device and not device_published(manifest, device, target):
+        raise HTTPException(404, "未发布该设备的订阅")
     content = store.get_live_rendered(target, device=device)
     if content is None:
         # Fallback: render strictly from live/rules.json (never draft)

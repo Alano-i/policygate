@@ -19,7 +19,9 @@ from app.config import BACKEND_ROOT, Settings
 from app.gateway_driver import LegacySSHDriver
 from app.kernel_capabilities import (
     CAPABILITY_REGISTRY,
+    _probe_local_singbox_version,
     evaluate_capabilities,
+    parse_clash_api_singbox_version,
     parse_semver,
     parse_singbox_version_output,
     version_gte,
@@ -227,7 +229,7 @@ def test_tags_and_runtime_preconditions_matrix():
     assert by_id["dns_optimistic"]["effective_enabled"] is False
     assert by_id["dns_optimistic"]["reason_code"] == "disabled_by_user"
     assert eff["dns_optimistic"] is False
-    assert eff["dns_timeout"] is False
+    assert eff["dns_timeout"] is True
 
     # Missing with_quic blocks hysteria2_v114
     assert by_id["hysteria2_v114"]["supported"] is False
@@ -270,7 +272,7 @@ def test_tags_and_runtime_preconditions_matrix():
     assert by_id2["naive_outbound"]["supported"] is True
     assert by_id2["icmp_proxy"]["supported"] is True
     assert by_id2["tls_ktls"]["supported"] is True
-    assert summary2["tier_b_enabled"] == 2
+    assert summary2["tier_b_enabled"] == 1
     assert summary2["tier_c_supported"] > summary["tier_c_supported"]
 
     # tags_known=False conservatively gates tag-dependent features while allowing pure-version features
@@ -337,7 +339,7 @@ def test_native_agent_probe_cache_stale_fallback_and_tier_b_toggles(tmp_path: Pa
         assert d1["runtime_hints"]["kernel_tls_module"] is True
         # Tier B default OFF
         assert d1["effective_map"]["dns_optimistic"] is False
-        assert d1["effective_map"]["dns_timeout"] is False
+        assert d1["effective_map"]["dns_timeout"] is True
         assert d1["effective_map"]["dns_evaluate"] is True
         assert d1["effective_map"]["tls_ktls"] is True
         assert d1["effective_map"]["naive_outbound"] is False
@@ -366,13 +368,13 @@ def test_native_agent_probe_cache_stale_fallback_and_tier_b_toggles(tmp_path: Pa
         )
         assert r_put.status_code == 200
         assert r_put.json()["kernel_feature_toggles"]["dns_optimistic"] is True
-        assert r_put.json()["kernel_feature_toggles"]["dns_timeout"] is False
+        assert "dns_timeout" not in r_put.json()["kernel_feature_toggles"]
 
         r3 = client.get("/api/gateway/capabilities")
         assert r3.status_code == 200
         d3 = r3.json()
         assert d3["effective_map"]["dns_optimistic"] is True
-        assert d3["effective_map"]["dns_timeout"] is False
+        assert d3["effective_map"]["dns_timeout"] is True
         assert len(srv.calls) == 2
 
         # 5. Force refresh when gateway is offline -> falls back to disk snapshot marked stale=True
@@ -388,7 +390,7 @@ def test_native_agent_probe_cache_stale_fallback_and_tier_b_toggles(tmp_path: Pa
 def test_legacy_ssh_probe_and_clash_api_fallback_and_ssh_test(tmp_path: Path, monkeypatch):
     def clash_handler(method: str, path: str, raw: bytes, headers: Any):
         if path == "/version":
-            return 200, {"version": "1.14.4"}
+            return 200, {"version": "sing-box 1.14.4", "meta": True, "premium": True}
         return 404, {"error": "not found"}
 
     with _MockHTTPServer(clash_handler) as clash_srv:
@@ -682,4 +684,62 @@ def test_registry_has_expected_structure_and_all_tiers():
     by_id = {c.id: c for c in CAPABILITY_REGISTRY}
     assert by_id["dns_evaluate"].min_version == "1.14.0"
     assert by_id["dns_optimistic"].mode == "auto_optimize"
-    assert by_id["dns_timeout"].mode == "auto_optimize"
+    assert by_id["dns_timeout"].mode == "user_feature"
+
+
+def test_unknown_version_does_not_pick_up_go_environment_or_mihomo(tmp_path):
+    for text in ("sing-box version unknown\nEnvironment: go1.26.11 linux/arm64",
+                 "Environment: go1.26.11", "sing-box version unknown 1.14.9"):
+        assert parse_singbox_version_output(text)["version"] is None
+    app, _, _, _ = _make_app(tmp_path)
+    probe = app.state.kernel_capabilities._probe_clash_api_version
+    for payload in ({"meta": True, "version": "1.19.0"}, {"version": "Mihomo 1.19.0"}, {"version": "1.19.0"}):
+        with _MockHTTPServer(lambda *_: (200, payload)) as srv:
+            assert probe(LegacySSHDriver(srv.url))[0] is None
+
+
+def test_timeout_availability_is_independent_of_legacy_toggle():
+    for flag in (True, False):
+        items, effective, _ = evaluate_capabilities(
+            effective_version="1.14.9", tags=[], tags_known=False, deployment_mode="client_only",
+            network_mode="none", proxy_engine="", feature_toggles={"dns_timeout": flag},
+        )
+        item = next(c for c in items if c["id"] == "dns_timeout")
+        assert item["mode"] == "user_feature" and item["user_enabled"] is None and effective["dns_timeout"]
+
+
+def test_version_probes_require_explicit_product_identity(monkeypatch):
+    from types import SimpleNamespace
+
+    assert parse_clash_api_singbox_version({"version": "sing-box 1.14.9", "meta": True, "premium": True}) == "1.14.9"
+    assert parse_clash_api_singbox_version({"version": "Sing-Box version 1.15.0-beta.1"}) == "1.15.0-beta.1"
+    for data in (None, [], {"meta": True, "version": "v1.19.1"}, {"version": "sing-box 1.14.9 other"}):
+        assert parse_clash_api_singbox_version(data) is None
+    settings = SimpleNamespace(singbox_bin="sing-box", has_singbox=lambda: True)
+    for stdout in ("sing-box version unknown\nEnvironment: go1.26.11", "Environment: go1.26.11"):
+        monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout=stdout))
+        assert _probe_local_singbox_version(settings) == ""
+
+
+@pytest.mark.parametrize("path", ["/api/runtime/overview", "/api/settings/gateway/test"])
+def test_clash_version_cache_identity(tmp_path, path):
+    payload = {"version": "v1.19.1", "meta": True}
+    with _MockHTTPServer(lambda method, route, *_: (200, payload if route == "/version" else {})) as srv:
+        app, client, data, _ = _make_app(tmp_path, gateway_api_url=srv.url, gateway_driver="legacy_ssh")
+        resolver = app.state.kernel_capabilities
+        cache = data / "cache/gateway_kernel.json"
+
+        def observe():
+            response = client.get(path) if path.endswith("overview") else client.post(path, json={"url": srv.url})
+            assert response.status_code == 200
+            assert response.json()["version"] == payload["version"]
+
+        observe()
+        assert resolver._mem_probe is None and not cache.exists()
+        payload.update(version="sing-box 1.14.9", premium=True)
+        observe()
+        assert resolver._mem_probe["detected_version"] == "1.14.9"
+        cached = cache.read_bytes()
+        payload.update(version="v1.19.1")
+        observe()
+        assert resolver._mem_probe["detected_version"] == "1.14.9" and cache.read_bytes() == cached

@@ -212,3 +212,42 @@ func TestProbeSingBoxRuntimeHints(t *testing.T) {
 		t.Fatalf("expected libDir + /sys/module/tls detection to succeed, got %+v", got2)
 	}
 }
+
+func TestRejectEnvironmentVersion(t *testing.T) {
+	for _, raw := range []string{"sing-box version unknown\nEnvironment: go1.26.11", "Environment: go1.26.11", "sing-box version unknown 1.26.11"} {
+		if info := ParseSingBoxVersionOutput(raw); info.Version != "unknown" || info.Capabilities.DNSEvaluate {
+			t.Fatalf("unexpected version for %q: %+v", raw, info)
+		}
+	}
+}
+
+func TestDHCPLeaseFilesReady(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	lease := filepath.Join(dir, "dhcp.leases")
+	if err := os.WriteFile(path, []byte(`{"route":{"dhcp_lease_files":["`+lease+`"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sup := &Supervisor{activePath: path}
+	ready := func() bool {
+		return sup.InfoSnapshot("", "")["singbox"].(SingBoxVersionInfo).Runtime.DHCPLeaseFilesReady
+	}
+	if ready() {
+		t.Fatal("absent lease file")
+	}
+	if err := os.WriteFile(lease, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !ready() {
+		t.Fatal("mounted lease file not detected")
+	}
+	if err := os.Remove(lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lease, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if ready() {
+		t.Fatal("directory is not a lease file")
+	}
+}

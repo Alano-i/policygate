@@ -27,7 +27,6 @@ VALID_TARGET_SINGBOX_VERSIONS = ("auto", "1.12", "1.13", "1.14")
 DEFAULT_TARGET_SINGBOX_VERSION = "auto"
 DEFAULT_KERNEL_FEATURE_TOGGLES: dict[str, bool] = {
     "dns_optimistic": False,
-    "dns_timeout": False,
     "ruleset_initial_path": False,
 }
 DEFAULT_GATEWAY_CTL_SOCKET = "/run/policygate/gateway-ctl.sock"
@@ -42,7 +41,6 @@ _SSH_TARGET_RE = re.compile(
     r"(?P<host>(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9][A-Za-z0-9.-]{0,252}))"
     r"(?::(?P<port>[0-9]{1,5}))?$"
 )
-_SAFE_RELOAD_CMD_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:=+-]+$")
 _DANGEROUS_SHELL_CHARS = frozenset({";", "|", "&", "$", "`", "<", ">", "(", ")", "{", "}", "'", '"', "\\"})
 _DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -130,6 +128,8 @@ def validate_url_field(
         raise ValueError(f"{field_label}不能为空")
     if any(ch.isspace() for ch in cleaned):
         raise ValueError(f"{field_label}不能包含空白字符")
+    if "'" in cleaned or "`" in cleaned or not raw.isprintable():
+        raise ValueError(f"{field_label}不能包含单引号、反引号或控制字符")
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     allowed = {"http", "https"} | ({"socks5", "socks5h"} if allow_socks else set())
@@ -210,13 +210,12 @@ def validate_gateway_reload_cmd(value: str) -> str:
     if any(ch in _DANGEROUS_SHELL_CHARS for ch in cleaned):
         raise ValueError("网关重载命令包含不安全的 Shell 元字符")
     tokens = cleaned.split()
-    if not tokens:
-        raise ValueError("网关重载命令不能为空")
-    if tokens[0].startswith("-"):
-        raise ValueError("网关重载命令首项不能以 '-' 开头")
-    for tok in tokens:
-        if not _SAFE_RELOAD_CMD_TOKEN_RE.match(tok):
-            raise ValueError(f"网关重载命令包含非法参数片段：{tok}")
+    if not re.fullmatch(
+        r"(?:/etc/init[.]d/(?:momo|sing-box|mihomo) (?:reload|restart)"
+        r"|systemctl (?:reload|restart) (?:sing-box|mihomo)(?:[.]service)?"
+        r"|/usr/local/bin/gateway-reload)", " ".join(tokens),
+    ):
+        raise ValueError("仅允许预设服务的 reload/restart 或 /usr/local/bin/gateway-reload")
     return " ".join(tokens)
 
 

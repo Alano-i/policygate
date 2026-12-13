@@ -87,7 +87,7 @@ export const OVERLAY_PRESET_DEFAULTS: Record<
     tproxy_port: 7895,
     dns_port: 1053,
     mixed_port: 7890,
-    clash_api_listen: "0.0.0.0:9095",
+    clash_api_listen: "127.0.0.1:9095",
     cache_file_path: "/var/lib/policygate-gateway/cache.db",
     default_mark: 512,
   },
@@ -97,7 +97,7 @@ export const OVERLAY_PRESET_DEFAULTS: Record<
     tproxy_port: 7895,
     dns_port: 1053,
     mixed_port: 7890,
-    clash_api_listen: "0.0.0.0:9095",
+    clash_api_listen: "127.0.0.1:9095",
     cache_file_path: "/etc/momo/run/cache.db",
   },
   linux_singbox: {
@@ -106,7 +106,7 @@ export const OVERLAY_PRESET_DEFAULTS: Record<
     tproxy_port: 7895,
     dns_port: 1053,
     mixed_port: 7890,
-    clash_api_listen: "0.0.0.0:9095",
+    clash_api_listen: "127.0.0.1:9095",
     cache_file_path: "/var/lib/sing-box/cache.db",
   },
 };
@@ -160,4 +160,22 @@ export async function copyToClipboard(text: string): Promise<void> {
     document.execCommand("copy");
     document.body.removeChild(ta);
   }
+}
+
+export function requiresControllerSecret(listen: string, secret: string, saved: boolean, clear: boolean) {
+  const address = listen.trim();
+  return address !== "" && !/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/i.test(address)
+    && (clear || !(secret ? secret.trim() : saved));
+}
+
+// null hides the recovery choice when no unauthenticated public Mixed listener exists.
+export function mixedLoopbackPatch(reset: boolean | null) {
+  return reset ? { mixed_listen: "127.0.0.1" as const } : {};
+}
+
+export function gatewayStepAction(
+  type: GatewayAccessType, hasTarget: boolean, overlayChanged: boolean, secretChanged: boolean
+) {
+  if (type === "native_gateway" || hasTarget || overlayChanged) return "overlay";
+  return secretChanged ? "settings" : "skip";
 }

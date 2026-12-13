@@ -13,6 +13,7 @@ import {
   Database,
   Eye,
   GripVertical,
+  Laptop,
   Layers,
   Pencil,
   Plus,
@@ -24,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ClientRoutesPanel } from "../components/ClientRoutesPanel";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
@@ -254,7 +256,7 @@ export function RulesWorkbench({
   prefillDomain,
   onClearPrefill,
 }: RulesWorkbenchProps) {
-  const [viewMode, setViewMode] = useState<"visual" | "yaml">("visual");
+  const [viewMode, setViewMode] = useState<"visual" | "devices" | "yaml">("visual");
   const [yamlText, setYamlText] = useState(data.raw_yaml);
   const [saving, setSaving] = useState(false);
   const { flash } = useToast();
@@ -1278,20 +1280,23 @@ export function RulesWorkbench({
           <h2 className="text-lg sm:text-xl font-semibold m-0">路由规则工作台</h2>
           <p className="text-xs mt-0.5 m-0" style={{ color: "var(--text-secondary)" }}>
             共 {policy.routes.length} 条规则（固定地区 {data.compile.stats.constraints} 条）
+            {(policy.client_routes?.length || 0) > 0 && ` · ${policy.client_routes!.length} 条设备分流`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="pp-btn pp-btn-primary text-xs"
-            onClick={() => {
-              setStandaloneOpen((v) => !v);
-              setViewMode("visual");
-            }}
-          >
-            <Plus size={14} /> 新增规则
-          </button>
+          {viewMode !== "devices" && (
+            <button
+              type="button"
+              className="pp-btn pp-btn-primary text-xs"
+              onClick={() => {
+                setStandaloneOpen((v) => !v);
+                setViewMode("visual");
+              }}
+            >
+              <Plus size={14} /> 新增规则
+            </button>
+          )}
 
           <div className="inline-flex rounded-lg overflow-hidden" style={{ border: "1px solid var(--border)" }}>
             <button
@@ -1304,6 +1309,33 @@ export function RulesWorkbench({
               onClick={() => setViewMode("visual")}
             >
               <Layers size={13} /> 可视化视图
+            </button>
+            <button
+              type="button"
+              className="px-2.5 sm:px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              style={{
+                borderLeft: "1px solid var(--border)",
+                background: viewMode === "devices" ? "var(--accent-soft)" : "var(--surface-1)",
+                color: viewMode === "devices" ? "var(--accent)" : "var(--text-secondary)",
+              }}
+              onClick={() => {
+                setStandaloneOpen(false);
+                setViewMode("devices");
+              }}
+            >
+              <Laptop size={13} />
+              <span>设备分流（仅网关）</span>
+              {(policy.client_routes?.length || 0) > 0 && (
+                <span
+                  className="px-1.5 py-0 rounded-full text-[10px] font-semibold"
+                  style={{
+                    background: viewMode === "devices" ? "var(--accent)" : "var(--chip)",
+                    color: viewMode === "devices" ? "#ffffff" : "var(--text-secondary)",
+                  }}
+                >
+                  {policy.client_routes!.length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -1911,7 +1943,8 @@ export function RulesWorkbench({
         </div>
       )}
 
-      {/* Primary Card: Focused Route Diagnostics */}
+      {/* Primary Card: Focused Route Diagnostics (domain rules & YAML views) */}
+      {viewMode !== "devices" && (
       <div className="pp-card p-3 sm:p-4 space-y-3">
         <form
           onSubmit={(e) => {
@@ -2952,9 +2985,16 @@ export function RulesWorkbench({
           </div>
         )}
       </div>
+      )}
 
-      {/* Main Content: Visual Rules Order Table OR Raw YAML */}
-      {viewMode === "yaml" ? (
+      {/* Main Content: LAN Device Routing OR Raw YAML OR Visual Rules Order Table */}
+      {viewMode === "devices" ? (
+        <ClientRoutesPanel
+          data={data}
+          onUpdated={onUpdated}
+          allTargets={allTargets}
+        />
+      ) : viewMode === "yaml" ? (
         <div className="pp-card p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>

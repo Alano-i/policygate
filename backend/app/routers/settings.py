@@ -37,7 +37,11 @@ from ..gateway_driver import (
     refresh_gateway_driver,
     sanitize_secret,
 )
-from ..kernel_capabilities import KernelCapabilityResolver, parse_singbox_version_output
+from ..kernel_capabilities import (
+    KernelCapabilityResolver,
+    parse_clash_api_singbox_version,
+    parse_singbox_version_output,
+)
 from ..runtime_settings import (
     DEFAULT_GATEWAY_CTL_SOCKET,
     RuntimeSettingsStore,
@@ -56,7 +60,7 @@ OVERLAY_PRESETS: dict[str, dict[str, Any]] = {
         "tproxy_port": 7895,
         "dns_port": 1053,
         "mixed_port": 7890,
-        "clash_api_listen": "0.0.0.0:9095",
+        "clash_api_listen": "127.0.0.1:9095",
         "cache_file_path": "/var/lib/policygate-gateway/cache.db",
         "default_mark": 512,
         "native_gateway": True,
@@ -65,14 +69,14 @@ OVERLAY_PRESETS: dict[str, dict[str, Any]] = {
         "tproxy_port": 7895,
         "dns_port": 1053,
         "mixed_port": 7890,
-        "clash_api_listen": "0.0.0.0:9095",
+        "clash_api_listen": "127.0.0.1:9095",
         "cache_file_path": "/etc/momo/run/cache.db",
     },
     "linux_singbox": {
         "tproxy_port": 7895,
         "dns_port": 1053,
         "mixed_port": 7890,
-        "clash_api_listen": "0.0.0.0:9095",
+        "clash_api_listen": "127.0.0.1:9095",
         "cache_file_path": "/var/lib/sing-box/cache.db",
     },
 }
@@ -158,7 +162,8 @@ class GatewayOverlayUpdateRequest(BaseModel):
     tproxy_port: int = Field(default=7895, ge=1, le=65535)
     dns_port: int = Field(default=1053, ge=1, le=65535)
     mixed_port: int = Field(default=7890, ge=1, le=65535)
-    clash_api_listen: str = "0.0.0.0:9095"
+    mixed_listen: Literal["127.0.0.1", "::1"] | None = None
+    clash_api_listen: str = "127.0.0.1:9095"
     cache_file_path: str = "/var/lib/policygate-gateway/cache.db"
     default_mark: int | None = Field(default=None, ge=0, le=2147483647)
     clash_api_secret: str | None = None
@@ -222,6 +227,19 @@ def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     _atomic_write_file(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
 
 
+def _unsafe_mixed(inbound: dict[str, Any]) -> bool:
+    if str(inbound.get("type")).strip().lower() != "mixed":
+        return False
+    if inbound.get("listen") in ("127.0.0.1", "::1", "localhost"):
+        return False
+    users = inbound.get("users")
+    return not isinstance(users, list) or not users or not all(
+        isinstance(user, dict)
+        and all(isinstance(user.get(k), str) and user[k].strip() for k in ("username", "password"))
+        for user in users
+    )
+
+
 def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict[str, Any]:
     raw_overlay = store.load_singbox_overlay() or {}
     has_content = isinstance(raw_overlay, dict) and bool(raw_overlay)
@@ -235,7 +253,8 @@ def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict
     default_preset = OVERLAY_PRESETS[default_preset_key]
     tproxy_port = default_preset["tproxy_port"]
     dns_port = default_preset["dns_port"]
-    mixed_port = default_preset["mixed_port"]
+    # Match the first Mixed listener, as _upsert_inbound does on save.
+    mixed_port = None
 
     for ib in inbounds:
         if not isinstance(ib, dict):
@@ -249,8 +268,11 @@ def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict
             tproxy_port = lport
         elif itype == "direct" or itag == "dns-in":
             dns_port = lport
-        elif itype == "mixed" or itag == "mixed-in":
+        elif mixed_port is None and (itype == "mixed" or itag == "mixed-in"):
             mixed_port = lport
+
+    if mixed_port is None:
+        mixed_port = default_preset["mixed_port"]
 
     exp = raw_overlay.get("experimental") if isinstance(raw_overlay.get("experimental"), dict) else {}
     capi = exp.get("clash_api") if isinstance(exp.get("clash_api"), dict) else {}
@@ -274,7 +296,7 @@ def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict
             tproxy_port == p_vals["tproxy_port"]
             and dns_port == p_vals["dns_port"]
             and mixed_port == p_vals["mixed_port"]
-            and clash_api_listen == p_vals["clash_api_listen"]
+            and clash_api_listen in (p_vals["clash_api_listen"], "0.0.0.0:9095")
             and cache_file_path == p_vals["cache_file_path"]
         ):
             preset = p_name
@@ -288,6 +310,7 @@ def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict
         "tproxy_port": tproxy_port,
         "dns_port": dns_port,
         "mixed_port": mixed_port,
+        "mixed_needs_loopback": any(_unsafe_mixed(ib) for ib in inbounds if isinstance(ib, dict)),
         "clash_api_listen": clash_api_listen,
         "clash_api_secret_set": clash_api_secret_set,
         "cache_file_path": cache_file_path,
@@ -337,10 +360,10 @@ def _build_native_probe_driver(
 def _validate_listen_addr(value: str) -> str:
     cleaned = reject_control_chars(str(value or ""), "Clash API 监听地址").strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise ValueError("Clash API 监听地址格式无效（示例：0.0.0.0:9095）")
+        raise ValueError("Clash API 监听地址格式无效（示例：127.0.0.1:9095）")
     m = _LISTEN_ADDR_RE.match(cleaned)
     if not m:
-        raise ValueError("Clash API 监听地址格式无效（示例：0.0.0.0:9095）")
+        raise ValueError("Clash API 监听地址格式无效（示例：127.0.0.1:9095）")
     port = int(m.group(1))
     if not (1 <= port <= 65535):
         raise ValueError("Clash API 监听端口必须在 1 到 65535 之间")
@@ -731,9 +754,10 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
             data = resp.json() if resp.content else {}
             version = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
             kc = getattr(request.app.state, "kernel_capabilities", None)
-            if kc is not None and version:
+            singbox_version = parse_clash_api_singbox_version(data)
+            if kc is not None and singbox_version:
                 kc.record_probe(
-                    version=version,
+                    version=singbox_version,
                     source="clash_api_version",
                     tags_known=False,
                     driver_name="legacy_ssh",
@@ -829,7 +853,14 @@ def put_gateway_overlay(payload: GatewayOverlayUpdateRequest, request: Request) 
 
     _upsert_inbound("tproxy", "tproxy-in", "::", payload.tproxy_port)
     _upsert_inbound("direct", "dns-in", "::", payload.dns_port)
-    _upsert_inbound("mixed", "mixed-in", "0.0.0.0", payload.mixed_port)
+    _upsert_inbound("mixed", "mixed-in", payload.mixed_listen or "127.0.0.1", payload.mixed_port)
+    for inbound in inbounds:
+        if not _unsafe_mixed(inbound):
+            continue
+        if payload.mixed_listen is None:
+            raise HTTPException(422, "非回环 Mixed 代理必须配置 users 用户名和密码，或勾选仅限本机访问")
+        # Only repair unauthenticated listeners. Preserve custom authenticated proxies.
+        inbound["listen"] = payload.mixed_listen
     overlay["inbounds"] = inbounds
 
     if not isinstance(overlay.get("route_prepend_rules"), list) or not overlay["route_prepend_rules"]:
@@ -871,6 +902,8 @@ def put_gateway_overlay(payload: GatewayOverlayUpdateRequest, request: Request) 
     else:
         capi["secret"] = effective_secret
 
+    if listen_addr.rsplit(":", 1)[0].lower() not in ("127.0.0.1", "[::1]", "localhost") and not effective_secret.strip():
+        raise HTTPException(422, "Clash API 监听非回环地址时必须设置非空密钥")
     exp["clash_api"] = capi
     overlay["experimental"] = exp
 

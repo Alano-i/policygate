@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from .device_id import validate_device_id
 from .node_parser import client_compat
 
 SPECIAL = {"🐸 手动选择", "♻️ 自动选择"}
@@ -14,6 +16,11 @@ DIRECT = "🎯 全球直连"
 REJECT = "REJECT"
 META = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat"
 B7 = "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge"
+
+_DURATION_FULL_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d))+$")
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)")
+_MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 
 # Must match generator.js SURGE_CATEGORY_MAP
 SURGE_CATEGORY_MAP: dict[str, str | None] = {
@@ -111,6 +118,272 @@ def norm_target(t: str) -> str:
     return {"DIRECT": DIRECT, "REJECT": REJECT}.get(t, t)
 
 
+def norm_client_route_target(t: Any) -> str:
+    raw = str(t or "").strip()
+    low = raw.lower()
+    if low == "direct":
+        return DIRECT
+    if low == "reject":
+        return REJECT
+    return norm_target(raw)
+
+
+def validate_positive_duration(raw: Any, field_label: str) -> tuple[str | None, str | None]:
+    """Validate a positive Go/sing-box duration string such as `3s`, `5s`, `1500ms`, `3d`."""
+    if not isinstance(raw, str):
+        return None, f"{field_label} 必须是正时长字符串（如 5s、1500ms、3d）"
+    cleaned = raw.strip()
+    if not cleaned or not _DURATION_FULL_RE.match(cleaned):
+        return None, f"{field_label} 格式无效：{cleaned!r}（示例：3s、5s、1500ms、3d）"
+    total = sum(float(m.group(1)) for m in _DURATION_PART_RE.finditer(cleaned))
+    if total <= 0:
+        return None, f"{field_label} 必须大于 0（当前：{cleaned}）"
+    return cleaned, None
+
+
+def _validate_dns_config(
+    dns_raw: Any,
+    errors: list[str],
+    warnings: list[str],
+) -> dict[str, Any]:
+    if dns_raw is None:
+        return {}
+    if not isinstance(dns_raw, dict):
+        errors.append("dns 配置必须是映射对象")
+        return {}
+
+    dns_out = copy.deepcopy(dns_raw)
+    servers_map = dns_out.get("servers") if isinstance(dns_out.get("servers"), dict) else {}
+
+    # 1. dns.optimistic: bool | { enabled: bool, timeout?: "<duration>" }
+    opt_enabled = False
+    if "optimistic" in dns_out and dns_out["optimistic"] is not None:
+        opt = dns_out["optimistic"]
+        if isinstance(opt, bool):
+            opt_enabled = opt
+        elif isinstance(opt, dict):
+            if "enabled" not in opt or not isinstance(opt["enabled"], bool):
+                errors.append("dns.optimistic.enabled 必须是布尔值")
+            else:
+                opt_enabled = opt["enabled"]
+            if "timeout" in opt:
+                norm_dur, err = validate_positive_duration(opt["timeout"], "dns.optimistic.timeout")
+                if err:
+                    errors.append(err)
+                else:
+                    opt["timeout"] = norm_dur
+        else:
+            errors.append("dns.optimistic 必须是布尔值或 {enabled, timeout} 对象")
+
+    if opt_enabled and (dns_out.get("disable_cache") is True or dns_out.get("disable_expire") is True):
+        warnings.append(
+            "dns.optimistic 与 dns.disable_cache / dns.disable_expire 冲突，渲染 sing-box 时将自动安全跳过 optimistic"
+        )
+
+    # 2. dns.timeout: optional positive duration
+    if "timeout" in dns_out:
+        norm_dur, err = validate_positive_duration(dns_out["timeout"], "dns.timeout")
+        if err:
+            errors.append(err)
+        else:
+            dns_out["timeout"] = norm_dur
+
+    # Response matching disables legacy DNS rule behavior throughout the tree.
+    template = dns_out.get("evaluate_cn_fallback")
+    evaluating = isinstance(template, dict) and template.get("enabled") is True
+
+    def validate_rules(rules: Any, path: str) -> None:
+        if not isinstance(rules, list):
+            return
+        for idx, rule in enumerate(rules):
+            label = f"{path}[{idx}]"
+            if not isinstance(rule, dict):
+                errors.append(f"{label} 必须是映射对象")
+                continue
+            if "timeout" in rule:
+                duration, err = validate_positive_duration(rule["timeout"], f"{label}.timeout")
+                if err:
+                    errors.append(err)
+                else:
+                    rule["timeout"] = duration
+            if "disable_optimistic_cache" in rule and not isinstance(rule["disable_optimistic_cache"], bool):
+                errors.append(f"{label}.disable_optimistic_cache 必须是布尔值")
+            if evaluating:
+                if "strategy" in rule:
+                    errors.append(f"{label}.strategy 与 evaluate_cn_fallback 冲突，请移除规则级 strategy")
+                if not rule.get("match_response"):
+                    for field_name in ("ip_is_private", "ip_cidr", "geoip", "ip_accept_any"):
+                        if field_name in rule:
+                            errors.append(f"{label}.{field_name} 与 evaluate_cn_fallback 冲突，请指定 match_response 或移除此条件")
+            validate_rules(rule.get("rules"), f"{label}.rules")
+
+    validate_rules(dns_out.get("rules"), "dns.rules")
+
+    # 4. dns.evaluate_cn_fallback: { enabled, server?, fallback_server?, speculative?, race? }
+    if "evaluate_cn_fallback" in dns_out and dns_out["evaluate_cn_fallback"] is not None:
+        ev = dns_out["evaluate_cn_fallback"]
+        if not isinstance(ev, dict):
+            errors.append("dns.evaluate_cn_fallback 必须是映射对象")
+        else:
+            if "enabled" in ev and not isinstance(ev["enabled"], bool):
+                errors.append("dns.evaluate_cn_fallback.enabled 必须是布尔值")
+            if "speculative" in ev and ev["speculative"] is not None and not isinstance(ev["speculative"], bool):
+                errors.append("dns.evaluate_cn_fallback.speculative 必须是布尔值")
+            if "race" in ev and ev["race"] is not None and not isinstance(ev["race"], bool):
+                errors.append("dns.evaluate_cn_fallback.race 必须是布尔值")
+            ev_enabled = bool(ev.get("enabled", False))
+            if ev_enabled:
+                if not servers_map:
+                    errors.append("dns.evaluate_cn_fallback 已启用但未配置任何 DNS 服务器")
+                srv = str(ev.get("server") or "").strip()
+                if srv:
+                    if servers_map and srv not in servers_map:
+                        errors.append(f"dns.evaluate_cn_fallback.server 指向不存在的 DNS 服务器：{srv}")
+                    ev["server"] = srv
+                fb = str(ev.get("fallback_server") or "").strip()
+                if fb:
+                    if servers_map and fb not in servers_map:
+                        errors.append(f"dns.evaluate_cn_fallback.fallback_server 指向不存在的 DNS 服务器：{fb}")
+                    ev["fallback_server"] = fb
+
+    return dns_out
+
+
+def _compile_client_routes(
+    raw_client_routes: Any,
+    known: set[str],
+    scene_names: list[str],
+    used_scenes: set[str],
+    errors: list[str],
+) -> list[dict[str, Any]]:
+    if raw_client_routes is None:
+        return []
+    if not isinstance(raw_client_routes, list):
+        errors.append("client_routes 必须是列表")
+        return []
+
+    compiled_list: list[dict[str, Any]] = []
+    seen_tags: set[str] = set()
+
+    for idx, entry in enumerate(raw_client_routes):
+        prefix = f"client_routes[{idx}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{prefix} 格式无效（必须是对象）")
+            continue
+
+        tag = str(entry.get("tag") or "").strip()
+        if not tag:
+            errors.append(f"{prefix} 缺少非空 tag")
+        elif tag in seen_tags:
+            errors.append(f"{prefix} 标签重复：{tag}")
+        else:
+            seen_tags.add(tag)
+        label = tag or prefix
+
+        enabled = entry.get("enabled", True)
+        if not isinstance(enabled, bool):
+            errors.append(f"设备分流 {label} 的 enabled 必须是布尔值")
+            enabled = True
+
+        strict = entry.get("strict", False)
+        if not isinstance(strict, bool):
+            errors.append(f"设备分流 {label} 的 strict 必须是布尔值")
+            strict = False
+
+        to = norm_client_route_target(entry.get("to", ""))
+        if not to or to not in known:
+            errors.append(f"设备分流 {label} 的目标 {entry.get('to')!r} 不存在")
+        elif to in scene_names:
+            used_scenes.add(to)
+
+        raw_match = entry.get("match")
+        if not isinstance(raw_match, dict):
+            errors.append(f"设备分流 {label} 缺少有效的 match 对象")
+            continue
+
+        match_out: dict[str, list[str]] = {}
+
+        # source_ip_cidr
+        raw_ips = raw_match.get("source_ip_cidr")
+        if raw_ips is not None:
+            if not isinstance(raw_ips, list):
+                errors.append(f"设备分流 {label} 的 match.source_ip_cidr 必须是字符串列表")
+            else:
+                norm_ips: list[str] = []
+                for raw_ip in raw_ips:
+                    s = str(raw_ip or "").strip()
+                    if not s:
+                        continue
+                    try:
+                        net = ipaddress.ip_network(s, strict=False)
+                        norm_val = net.with_prefixlen
+                        if norm_val not in norm_ips:
+                            norm_ips.append(norm_val)
+                    except ValueError:
+                        errors.append(f"设备分流 {label} 包含无效 IP/CIDR：{s!r}")
+                if norm_ips:
+                    match_out["source_ip_cidr"] = norm_ips
+
+        # source_mac_address
+        raw_macs = raw_match.get("source_mac_address")
+        if raw_macs is not None:
+            if not isinstance(raw_macs, list):
+                errors.append(f"设备分流 {label} 的 match.source_mac_address 必须是字符串列表")
+            else:
+                norm_macs: list[str] = []
+                for raw_mac in raw_macs:
+                    s = str(raw_mac or "").strip()
+                    if not s:
+                        continue
+                    if not _MAC_RE.match(s):
+                        errors.append(f"设备分流 {label} 包含无效 MAC 地址：{s!r}（格式应为 aa:bb:cc:dd:ee:ff）")
+                        continue
+                    low_mac = s.lower()
+                    if low_mac not in norm_macs:
+                        norm_macs.append(low_mac)
+                if norm_macs:
+                    match_out["source_mac_address"] = norm_macs
+
+        # source_hostname
+        raw_hosts = raw_match.get("source_hostname")
+        if raw_hosts is not None:
+            if not isinstance(raw_hosts, list):
+                errors.append(f"设备分流 {label} 的 match.source_hostname 必须是字符串列表")
+            else:
+                norm_hosts: list[str] = []
+                for raw_h in raw_hosts:
+                    s = str(raw_h or "").strip()
+                    if not s:
+                        continue
+                    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s) or not _HOSTNAME_RE.match(s):
+                        errors.append(f"设备分流 {label} 包含无效设备主机名：{s!r}")
+                        continue
+                    if s not in norm_hosts:
+                        norm_hosts.append(s)
+                if norm_hosts:
+                    match_out["source_hostname"] = norm_hosts
+
+        if not match_out:
+            errors.append(
+                f"设备分流 {label} 至少需要配置一项有效匹配条件（source_ip_cidr / source_mac_address / source_hostname）"
+            )
+            continue
+
+        item: dict[str, Any] = {
+            "tag": label,
+            "enabled": enabled,
+            "match": match_out,
+            "outbound": to,
+            "strict": strict,
+        }
+        why = str(entry.get("why") or "").strip()
+        if why:
+            item["why"] = why
+        compiled_list.append(item)
+
+    return compiled_list
+
+
 def denorm_target(t: str) -> str:
     return {DIRECT: "DIRECT", REJECT: "REJECT"}.get(t, t)
 
@@ -137,6 +410,8 @@ def rule_kind(rule: dict[str, Any]) -> str:
 
 
 def has_surge_source(rule: dict[str, Any]) -> tuple[bool, str]:
+    if str(rule.get("scope") or "").strip().lower() == "gateway" or isinstance(rule.get("match"), dict):
+        return True, "gateway-only"
     kind = rule_kind(rule)
     if kind == "inline":
         return True, "inline"
@@ -170,6 +445,20 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
 
     if not isinstance(policy, dict):
         return CompileResult(rules_json={}, errors=["policy 顶层必须是 YAML 映射对象"])
+
+    devices = policy.get("devices", {})
+    if not isinstance(devices, dict):
+        errors.append("devices 必须是映射对象")
+    else:
+        seen_devices = set()
+        for key in devices:
+            try:
+                device = validate_device_id(key)
+                if device in seen_devices:
+                    errors.append(f"设备 ID 重复：{key}")
+                seen_devices.add(device)
+            except ValueError as exc:
+                errors.append(str(exc))
 
     regions = policy.get("regions")
     if not isinstance(regions, dict) or not isinstance(regions.get("list"), list):
@@ -281,6 +570,22 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
         errors.append(f"final {final} 不存在")
     used_scenes.add(final)
 
+    compiled_client_routes = _compile_client_routes(
+        policy.get("client_routes"),
+        known,
+        scene_names,
+        used_scenes,
+        errors,
+    )
+    validated_dns = _validate_dns_config(policy.get("dns"), errors, warnings)
+    route = policy.get("route") or {}
+    leases = route.get("dhcp_lease_files") if isinstance(route, dict) else None
+    if leases is not None and (not isinstance(leases, list) or any(
+        not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
+        or any(part in ("", ".", "..") for part in path.split("/")[1:]) for path in leases
+    )):
+        errors.append("route.dhcp_lease_files 必须是无相对路径段的绝对文件路径列表")
+
     for s in scene_names:
         referenced = s in used_scenes or any(s in g["children"] for g in groups)
         if not referenced:
@@ -291,10 +596,12 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
 
     rules_json = {
         "settings": policy.get("settings", {}),
-        "dns": policy.get("dns", {}),
+        "dns": validated_dns,
+        **({"route": {"dhcp_lease_files": leases}} if leases is not None else {}),
         "regions": out_regions,
         "groups": groups,
         "rules": rules,
+        "client_routes": compiled_client_routes,
         "final": final,
     }
     return CompileResult(
@@ -307,6 +614,7 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
             "scenes": len(groups),
             "rules": len(rules),
             "constraints": constraints,
+            "client_routes": len(compiled_client_routes),
         },
     )
 

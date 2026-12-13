@@ -19,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { DnsSingboxEnhancementsCard } from "../components/DnsSingboxEnhancementsCard";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -28,10 +29,13 @@ import type {
   DnsRewriteItem,
   DnsStatusResponse,
   DomainTestResponse,
+  PolicyResponse,
 } from "../types";
 
 interface DnsManagerProps {
   onAddRule: (domain: string) => void;
+  policyData?: PolicyResponse | null;
+  onPolicyUpdated?: (next: PolicyResponse) => void;
 }
 
 type DnsTab = "querylog" | "rewrites";
@@ -79,7 +83,7 @@ function reasonBadge(reason: string, cached: boolean): { label: string; bg: stri
   return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
 }
 
-export function DnsManager({ onAddRule }: DnsManagerProps) {
+export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: DnsManagerProps) {
   const [activeTab, setActiveTab] = useState<DnsTab>("querylog");
   const [status, setStatus] = useState<DnsStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
@@ -546,6 +550,12 @@ export function DnsManager({ onAddRule }: DnsManagerProps) {
           </button>
         </div>
       </div>
+
+      {/* sing-box 1.14+ Advanced DNS Enhancements (policy.yaml) */}
+      <DnsSingboxEnhancementsCard
+        policyData={policyData}
+        onPolicyUpdated={onPolicyUpdated}
+      />
 
       {/* Inline Setup Card when AdGuard Home is not configured */}
       {!loadingStatus && status && !status.configured && (

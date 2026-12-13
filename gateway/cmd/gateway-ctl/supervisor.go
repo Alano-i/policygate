@@ -486,6 +486,14 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 	verInfo := s.versionInfo
 	s.mu.Unlock()
 
+	// Refresh per request because mounts and the active config may change after startup.
+	var hints SingBoxRuntimeHints
+	if verInfo.Runtime != nil {
+		hints = *verInfo.Runtime
+	}
+	hints.DHCPLeaseFilesReady = dhcpLeaseFilesReady(activePath)
+	verInfo.Runtime = &hints
+
 	lkgAvailable := false
 	if st, err := os.Stat(s.cfg.LKGPath()); err == nil && !st.IsDir() {
 		lkgAvailable = true

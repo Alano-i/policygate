@@ -403,7 +403,7 @@ def test_native_overlay_detect_zero_ssh_and_native_preset(tmp_path: Path, monkey
                 "tproxy_port": 7895,
                 "dns_port": 1053,
                 "mixed_port": 7890,
-                "clash_api_listen": "0.0.0.0:9095",
+                "clash_api_listen": "127.0.0.1:9095",
                 "cache_file_path": "/var/lib/policygate-gateway/cache.db",
             },
         )

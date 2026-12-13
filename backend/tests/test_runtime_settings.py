@@ -292,7 +292,7 @@ def test_gateway_overlay_presets_secret_sync_and_client_overlay_seed(tmp_path: P
             "tproxy_port": 7896,
             "dns_port": 1054,
             "mixed_port": 7891,
-            "clash_api_listen": "0.0.0.0:9096",
+            "clash_api_listen": "127.0.0.1:9096",
             "cache_file_path": "/tmp/cache.db",
             "clear_clash_api_secret": True,
             "sync_gateway_secret": True,

@@ -107,7 +107,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "${POLICYGATE_PORT:-8080}:8080"
+      - "${PANEL_BIND_IP:-127.0.0.1}:${POLICYGATE_PORT:-${PANEL_PORT:-8080}}:8080"
     cap_drop:
       - ALL
     security_opt:
@@ -133,7 +133,7 @@ services:
       RULESET_REFRESH_TIME: "${RULESET_REFRESH_TIME:-04:30}"
       TRAFFIC_COLLECTOR_ENABLED: "${TRAFFIC_COLLECTOR_ENABLED:-1}"
       CONN_AGENTS: "${CONN_AGENTS:-}"
-      ADMIN_AUTH_TOKEN: "${ADMIN_AUTH_TOKEN:-}"
+      ADMIN_AUTH_TOKEN: "${ADMIN_TOKEN:-${ADMIN_AUTH_TOKEN:-}}"
       LEGACY_SUB_PREFIX: "${LEGACY_SUB_PREFIX:-}"
       DIAG_DOMESTIC_DOMAIN: "${DIAG_DOMESTIC_DOMAIN:-www.baidu.com}"
       DIAG_OVERSEAS_DOMAIN: "${DIAG_OVERSEAS_DOMAIN:-www.google.com}"

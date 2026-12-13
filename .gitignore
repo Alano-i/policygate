@@ -1,5 +1,6 @@
 # Runtime & Secrets (NEVER commit)
 .env
+.env.stack
 .env.local
 docker-compose.override.yml
 data/

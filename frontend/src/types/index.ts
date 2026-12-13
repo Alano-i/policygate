@@ -48,6 +48,47 @@ export interface DeviceConfig {
   note?: string;
 }
 
+export interface ClientRouteMatch {
+  source_ip_cidr?: string[];
+  source_mac_address?: string[];
+  source_hostname?: string[];
+}
+
+export interface ClientRouteRule {
+  tag: string;
+  enabled?: boolean;
+  match: ClientRouteMatch;
+  to: string;
+  strict?: boolean;
+  why?: string;
+}
+
+export type DnsOptimisticConfig = boolean | { enabled: boolean; timeout?: string };
+
+export interface DnsEvaluateCnFallbackConfig {
+  enabled: boolean;
+  server?: string;
+  fallback_server?: string;
+  speculative?: boolean;
+  race?: boolean;
+}
+
+export interface PolicyDnsConfig {
+  servers?: Record<string, Record<string, unknown>>;
+  rules?: Record<string, unknown>[];
+  final?: string;
+  strategy?: string;
+  independent_cache?: boolean;
+  cache_capacity?: number;
+  client_subnet?: string;
+  disable_cache?: boolean;
+  disable_expire?: boolean;
+  optimistic?: DnsOptimisticConfig;
+  timeout?: string;
+  evaluate_cn_fallback?: DnsEvaluateCnFallbackConfig;
+  [k: string]: unknown;
+}
+
 export interface PolicyDocument {
   version?: number;
   settings?: { gh_proxy?: string; [k: string]: unknown };
@@ -59,8 +100,9 @@ export interface PolicyDocument {
   };
   scenes: SceneConfig[];
   routes: RouteRule[];
+  client_routes?: ClientRouteRule[];
   final: string;
-  dns?: Record<string, unknown>;
+  dns?: PolicyDnsConfig;
   devices?: Record<string, DeviceConfig>;
 }
 
@@ -92,6 +134,7 @@ export interface PolicyResponse {
       scenes: number;
       rules: number;
       constraints: number;
+      client_routes?: number;
     };
   };
   conflicts: ConflictFinding[];
@@ -1246,6 +1289,7 @@ export interface GatewayOverlayResponse {
   tproxy_port: number;
   dns_port: number;
   mixed_port: number;
+  mixed_needs_loopback: boolean;
   clash_api_listen: string;
   clash_api_secret_set: boolean;
   cache_file_path: string;

@@ -1,0 +1,73 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { clientTarget, clientTargets, compileError, draftWarning, needsEvaluationRepair, readDnsForm, saveDnsForm } from "../src/utils/policyForms.ts";
+import { gatewayStepAction, mixedLoopbackPatch, requiresControllerSecret } from "../src/utils/settingsMeta.ts";
+
+test("optimistic inheritance and explicit overrides survive timeout-only edits", () => {
+  for (const dns of [{}, { optimistic: false }, { optimistic: true }, { optimistic: { enabled: false, timeout: "3d" } }]) {
+    const form = readDnsForm(dns);
+    assert.deepEqual(saveDnsForm(dns, { ...form, timeout: "5s" }), { ...dns, timeout: "5s" });
+  }
+  assert.deepEqual(saveDnsForm({ optimistic: false }, { ...readDnsForm({}), mode: "inherit" }), {});
+});
+
+test("evaluation defaults to a real upstream and retains parameters when disabled", () => {
+  const servers = { primary: {}, backup: {} };
+  assert.equal(readDnsForm({ servers }).server, "primary");
+  assert.equal(readDnsForm({}).server, "");
+  const evaluation = { enabled: true, server: "primary", fallback_server: "backup", race: false };
+  const dns = { servers, evaluate_cn_fallback: evaluation };
+  const saved = saveDnsForm(dns, { ...readDnsForm(dns), evalEnabled: false });
+  assert.deepEqual(saved.evaluate_cn_fallback, { ...evaluation, enabled: false });
+});
+
+test("HTTP success with compile failure remains an invalid draft", () => {
+  assert.equal(compileError({ compile: { ok: false, errors: ["invalid IP"] } }), "invalid IP");
+  assert.equal(compileError({ compile: { ok: false, errors: [] } }), draftWarning);
+  assert.equal(compileError({ compile: { ok: true } }), "");
+});
+
+test("client route targets normalize aliases and preserve unknown names", () => {
+  assert.equal(clientTarget("direct"), "DIRECT");
+  assert.equal(clientTarget("reject"), "REJECT");
+  assert.equal(clientTarget("custom"), "custom");
+  assert.deepEqual(clientTargets(["direct", "DIRECT"]), ["DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"]);
+});
+
+test("public listeners require an effective secret", () => {
+  assert.equal(requiresControllerSecret("0.0.0.0:9095", "", false, false), true);
+  assert.equal(requiresControllerSecret("0.0.0.0:9095", "", true, true), true);
+  assert.equal(requiresControllerSecret("[::1]:9095", "", false, false), false);
+});
+
+test("a deleted evaluation server enables Save and can be repaired without unrelated edits", () => {
+  const dns = {
+    servers: { primary: {}, backup: {} },
+    evaluate_cn_fallback: { enabled: true, server: "removed", fallback_server: "old-backup" },
+  };
+  const form = readDnsForm(dns);
+  assert.equal(form.server, "primary");
+  assert.equal(form.fallback, "old-backup");
+  assert.equal(needsEvaluationRepair(dns, form.evalEnabled, form.server), true);
+  assert.equal(needsEvaluationRepair(dns, false, form.server), false);
+  const saved = saveDnsForm(dns, { ...form, fallback: "backup" });
+  assert.deepEqual(saved.evaluate_cn_fallback, { enabled: true, server: "primary", fallback_server: "backup" });
+  assert.equal(needsEvaluationRepair(saved, true, "primary"), false);
+  assert.equal(saveDnsForm(dns, form).evaluate_cn_fallback.server, "primary");
+});
+
+test("Mixed listener recovery is explicit and only sends a loopback address", () => {
+  assert.deepEqual(mixedLoopbackPatch(null), {});
+  assert.deepEqual(mixedLoopbackPatch(false), {});
+  assert.deepEqual(mixedLoopbackPatch(true), { mixed_listen: "127.0.0.1" });
+});
+
+test("legacy wizard skips overlay validation without a target or template edits", () => {
+  for (const gateway of ["openwrt_momo", "linux_singbox"]) {
+    assert.equal(gatewayStepAction(gateway, false, false, false), "skip");
+    assert.equal(gatewayStepAction(gateway, false, false, true), "settings");
+    assert.equal(gatewayStepAction(gateway, true, false, false), "overlay");
+    assert.equal(gatewayStepAction(gateway, false, true, false), "overlay");
+  }
+  assert.equal(gatewayStepAction("native_gateway", false, false, false), "overlay");
+});

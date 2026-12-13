@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -13,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import auth
 from .agh_client import AGHClient
 from .config import Settings, load_settings
 from .device_registry import DeviceRegistry
@@ -207,16 +207,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def admin_auth_middleware(request: Request, call_next):
-        admin_tok = cfg.admin_auth_token
-        if admin_tok and request.url.path.startswith("/api/"):
-            supplied = request.headers.get("x-admin-token", "").strip()
-            if not supplied:
-                auth = request.headers.get("authorization", "")
-                if auth.lower().startswith("bearer "):
-                    supplied = auth[7:].strip()
-            if not supplied or not hmac.compare_digest(supplied, admin_tok):
-                return JSONResponse(status_code=401, content={"detail": "Admin authentication required"})
+        path = request.url.path
+        if path.startswith("/api/") and not path.startswith("/api/auth/") and not auth.authenticated(request):
+            return JSONResponse(status_code=401, content={"detail": "Admin authentication required"})
         return await call_next(request)
+
+    app.include_router(auth.router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

@@ -436,6 +436,7 @@ export function GatewayKernelCapabilitiesCard({
                       style={{ color: "var(--text-secondary)" }}
                     >
                       {item.reason}
+                      {item.recommended_label && <div>{item.recommended_label}</div>}
                     </div>
                   </div>
                 ))}

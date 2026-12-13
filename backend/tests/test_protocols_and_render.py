@@ -45,9 +45,11 @@ def test_parse_and_roundtrip_hysteria2_tuic_anytls_and_ss_plugins():
     assert client_compat(hy2_plain) == {"singbox": True, "clash": True, "surge": True}
     assert parse_uri(serialize_uri(hy2_plain)) == hy2_plain
 
-    # hysteria2 with pinSHA256 sets tls.insecure without emitting invalid sing-box field
-    hy2_pin = parse_uri("hysteria2://p@host.example.test:443?pinSHA256=abcdef123456#HK-Pin")
-    assert hy2_pin["tls"]["insecure"] is True
+    # hysteria2 preserves pinSHA256 outside the sing-box TLS schema
+    pin = "ab" * 32
+    hy2_pin = parse_uri(f"hysteria2://p@host.example.test:443?pinSHA256={pin}#HK-Pin")
+    assert "insecure" not in hy2_pin["tls"]
+    assert hy2_pin["_tls_pin_sha256"] == pin
     assert "pinSHA256" not in hy2_pin["tls"]
 
     # 2. tuic://

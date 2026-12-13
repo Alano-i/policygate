@@ -35,7 +35,6 @@ LEGACY_SSH_TTL_SEC = 60.0
 
 TIER_B_TOGGLE_IDS = frozenset({
     "dns_optimistic",
-    "dns_timeout",
     "ruleset_initial_path",
 })
 
@@ -111,6 +110,15 @@ def version_to_profile(ver: ParsedSemver | None) -> str:
     return "legacy"
 
 
+def parse_clash_api_singbox_version(data: Any) -> str | None:
+    """Both sing-box and Mihomo can report meta=true. Require the product prefix."""
+    if not isinstance(data, dict):
+        return None
+    raw_ver = str(data.get("version") or "").strip()
+    match = re.fullmatch(r"sing-box\s+(?:version\s+)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)", raw_ver, re.I)
+    return match[1] if match else None
+
+
 def parse_singbox_version_output(raw: str) -> dict[str, Any]:
     """Parse full `sing-box version` stdout into version, tags, and tags_known."""
     trimmed = str(raw or "").strip()
@@ -121,8 +129,9 @@ def parse_singbox_version_output(raw: str) -> dict[str, Any]:
     for line in trimmed.splitlines():
         ln = line.strip()
         lower = ln.lower()
-        if lower.startswith("sing-box version") and version is None:
-            parsed = parse_semver(ln)
+        match = re.fullmatch(r"sing-box version\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)", ln, re.I)
+        if match and version is None:
+            parsed = parse_semver(match[1])
             if parsed is not None:
                 version = parsed.normalized
         elif lower.startswith("tags:"):
@@ -132,11 +141,6 @@ def parse_singbox_version_output(raw: str) -> dict[str, Any]:
                 t = part.strip()
                 if t and t not in tags:
                     tags.append(t)
-
-    if version is None:
-        parsed = parse_semver(trimmed)
-        if parsed is not None:
-            version = parsed.normalized
 
     return {
         "version": version,
@@ -254,24 +258,13 @@ CAPABILITY_REGISTRY: tuple[CapabilitySpec, ...] = (
         downgrade_behavior="omit_safely",
         requires_label="sing-box >= 1.14.0",
     ),
-    # ---------------- Tier B: Opt-In Optimizations (3 items, default OFF) ----------------
+    # ---------------- Tier B: Opt-In Optimizations (2 items, default OFF) ----------------
     CapabilitySpec(
         id="dns_optimistic",
         category="dns",
         mode="auto_optimize",
         title="DNS 乐观缓存（Optimistic Cache）",
         description="缓存过期但在宽限期内立即返回旧记录并后台异步刷新，降低解析尾延迟。",
-        min_version="1.14.0",
-        downgrade_behavior="omit_safely",
-        requires_label="sing-box >= 1.14.0",
-        recommended_label="1.14+ 推荐开启",
-    ),
-    CapabilitySpec(
-        id="dns_timeout",
-        category="dns",
-        mode="auto_optimize",
-        title="DNS 全局与规则级超时控制",
-        description="允许在 1.14+ 中透传 dns.timeout 与规则级超时，避免上游异常时长时间阻塞。",
         min_version="1.14.0",
         downgrade_behavior="omit_safely",
         requires_label="sing-box >= 1.14.0",
@@ -288,7 +281,7 @@ CAPABILITY_REGISTRY: tuple[CapabilitySpec, ...] = (
         downgrade_behavior="omit_safely",
         requires_label="sing-box >= 1.14.0 · 需本地种子目录",
     ),
-    # ---------------- Tier C: User-Facing Version-Gated Features (9 items) ----------------
+    # ---------------- Tier C: User-Facing Version-Gated Features (10 items) ----------------
     CapabilitySpec(
         id="dial_tcp_keep_alive",
         category="transport",
@@ -298,6 +291,17 @@ CAPABILITY_REGISTRY: tuple[CapabilitySpec, ...] = (
         min_version="1.13.0",
         downgrade_behavior="omit_safely",
         requires_label="sing-box >= 1.13.0",
+    ),
+    CapabilitySpec(
+        id="dns_timeout",
+        category="dns",
+        mode="user_feature",
+        title="DNS 全局与规则级超时控制",
+        description="允许在 1.14+ 中透传 dns.timeout 与规则级超时，避免上游异常时长时间阻塞。",
+        min_version="1.14.0",
+        downgrade_behavior="omit_safely",
+        requires_label="sing-box >= 1.14.0",
+        recommended_label="请前往「DNS 管理」设置具体超时值",
     ),
     CapabilitySpec(
         id="dns_evaluate",
@@ -626,8 +630,7 @@ def _probe_local_singbox_version(settings: Any) -> str:
             timeout=5,
         )
         if proc.returncode == 0 and proc.stdout:
-            parsed = parse_semver(proc.stdout.splitlines()[0].strip())
-            return parsed.normalized if parsed else ""
+            return parse_singbox_version_output(proc.stdout)["version"] or ""
     except Exception:
         pass
     return ""
@@ -781,10 +784,9 @@ class KernelCapabilityResolver:
                 resp = client.get(url, headers=headers)
             if resp.status_code == 200:
                 data = resp.json() if resp.content else {}
-                raw_ver = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
-                parsed = parse_semver(raw_ver)
-                if parsed is not None:
-                    return parsed.normalized, None
+                version = parse_clash_api_singbox_version(data)
+                if version:
+                    return version, None
                 return None, "网关 /version 未返回有效 sing-box 版本号"
             return None, f"网关 /version 返回 HTTP {resp.status_code}"
         except Exception as exc:

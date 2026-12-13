@@ -21,7 +21,7 @@ import {
   WifiOff,
   Zap,
 } from "lucide-react";
-import { api } from "../api/client";
+import { api, recheckSession } from "../api/client";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
@@ -274,12 +274,11 @@ export function Overview({
           // ignore malformed frames
         }
       };
-      ws.onclose = () => {
-        if (!mountedRef.current) return;
+      ws.onclose = (event) => {
+        if (!mountedRef.current || closedByCleanup) return;
+        if (event.code === 1006 || event.code === 1008) void recheckSession().catch(() => {});
         setWsLive(false);
-        if (!closedByCleanup) {
-          retryTimer = window.setTimeout(connect, 3000);
-        }
+        retryTimer = window.setTimeout(connect, 3000);
       };
       ws.onerror = () => {
         ws?.close();

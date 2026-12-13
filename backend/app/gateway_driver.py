@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import re
+import shlex
 import subprocess
 import time
 from abc import ABC, abstractmethod
@@ -28,6 +29,8 @@ from .runtime_settings import (
     DEFAULT_GATEWAY_LOCAL_CHECK_URL,
     DEFAULT_GATEWAY_RELOAD_CMD,
     parse_router_ssh,
+    validate_gateway_reload_cmd,
+    validate_url_field,
 )
 
 logger = logging.getLogger("policy-panel.gateway")
@@ -619,9 +622,12 @@ class LegacySSHDriver(GatewayDriver):
         if not target:
             return False, "未配置网关 SSH，跳过网关重载"
         try:
+            reload_cmd = shlex.join(validate_gateway_reload_cmd(self.reload_cmd).split())
+            health_url = validate_url_field(self.local_check_url, "健康检查 URL", allow_empty=False,
+                                            strip_trailing_slash=False)
             remote_cmd = (
-                f"{self.reload_cmd} >/dev/null 2>&1; "
-                f"for i in $(seq 1 40); do curl -s -m2 '{self.local_check_url}' >/dev/null && break; sleep 1; done; echo ok"
+                f"{reload_cmd} >/dev/null 2>&1; "
+                f"for i in $(seq 1 40); do curl -s -m2 -- {shlex.quote(health_url)} >/dev/null && break; sleep 1; done; echo ok"
             )
             proc = subprocess.run(
                 self.build_ssh_cmd(remote_cmd, connect_timeout=5, target_override=target),
@@ -647,7 +653,7 @@ class LegacySSHDriver(GatewayDriver):
         try:
             proc = subprocess.run(
                 self.build_ssh_cmd(
-                    f"logread | grep -i failover | tail -n {max(1, min(limit, 200))}",
+                    f"logread | grep -i failover | tail -n {shlex.quote(str(max(1, min(limit, 200))))}",
                     connect_timeout=4,
                     target_override=target,
                 ),
@@ -1158,7 +1164,7 @@ class NativeAgentDriver(GatewayDriver):
             return err_res
 
         health = self.get_gateway_health()
-        sb = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
+        singbox_info = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
         active_cfg = info.get("active_config") if isinstance(info.get("active_config"), dict) else {}
         ov = active_cfg.get("overlay") if isinstance(active_cfg.get("overlay"), dict) else {}
 
@@ -1170,9 +1176,9 @@ class NativeAgentDriver(GatewayDriver):
         cache_file_path = str(ov.get("cache_file_path") or "").strip() or "/var/lib/policygate-gateway/cache.db"
         cfg_path = str(active_cfg.get("path") or "").strip() or "/var/lib/policygate-gateway/config.json"
 
-        raw_tags = sb.get("tags")
+        raw_tags = singbox_info.get("tags")
         tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
-        capabilities = sb.get("capabilities") if isinstance(sb.get("capabilities"), dict) else {}
+        capabilities = singbox_info.get("capabilities") if isinstance(singbox_info.get("capabilities"), dict) else {}
 
         return {
             "ok": True,
@@ -1182,10 +1188,10 @@ class NativeAgentDriver(GatewayDriver):
             "tproxy_port": tproxy_port or 7895,
             "dns_port": dns_port or 1053,
             "mixed_port": mixed_port or 7890,
-            "clash_api_listen": clash_api_listen or "0.0.0.0:9095",
+            "clash_api_listen": clash_api_listen or "127.0.0.1:9095",
             "clash_api_secret_set": clash_api_secret_set,
             "cache_file_path": cache_file_path,
-            "singbox_version": str(sb.get("version") or "").strip() or None,
+            "singbox_version": str(singbox_info.get("version") or "").strip() or None,
             "singbox_tags": tags,
             "capabilities": capabilities,
             "network_mode": str(info.get("network_mode") or "").strip() or None,

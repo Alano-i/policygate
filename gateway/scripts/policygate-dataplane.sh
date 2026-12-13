@@ -37,7 +37,7 @@ TUN_PREF="${TUN_PREF:-1100}"
 
 BYPASS_MARK="0x0200"
 
-PBR_TABLE="${PBR_TABLE:-90}"
+PBR_TABLE="${PBR_RETURN_TABLE:-${PBR_TABLE:-90}}"
 PBR_MARK="0x1000"
 PBR_PREF="${PBR_PREF:-2000}"
 
@@ -149,20 +149,47 @@ clear_ip_rule() {
   while ip "$family" rule del pref "$pref" fwmark "${mark}/${mark}" table "$table" 2>/dev/null; do
     :
   done
-  ip "$family" route flush table "$table" 2>/dev/null || true
 }
 
-# Atomic, scoped cleanup: only deletes PolicyGate-owned nftables tables and ip rules/tables.
-# Never modifies unrelated host nftables tables or main routing tables.
-clear_rules() {
-  nft delete table inet policygate_tproxy 2>/dev/null || true
-  nft delete table inet policygate_pbr 2>/dev/null || true
-  nft delete table inet policygate_tun 2>/dev/null || true
+# Accept canonical decimal IDs only, including for clear (no octal aliases).
+validate_tables() {
+  for id in "$TPROXY_TABLE" "$TUN_TABLE" "$PBR_TABLE"; do
+    case "$id" in
+      ""|0*|*[!0-9]*|253|254|255) log_err "invalid or reserved routing table: $id"; exit 1 ;;
+    esac
+    [ "$id" -le 4294967295 ] || { log_err "routing table out of range"; exit 1; }
+  done
+  if [ "$TPROXY_TABLE" = "$TUN_TABLE" ] || [ "$PBR_TABLE" = "$TPROXY_TABLE" ] || [ "$PBR_TABLE" = "$TUN_TABLE" ]; then
+    log_err "routing table IDs must be distinct"
+    exit 1
+  fi
+}
 
+clear_rules() {
+  case "$MODE:$ENGINE" in
+    none:*) return 0 ;;
+    side_router:tun)
+      nft delete table inet policygate_tun 2>/dev/null || true
+      clear_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+      ip -4 route del default dev "$TUN_IFACE" table "$TUN_TABLE" 2>/dev/null || true
+      return 0 ;;
+    side_router:tproxy|pbr_return:tproxy) ;;
+    *) log_err "invalid network mode or engine"; exit 1 ;;
+  esac
+  nft delete table inet policygate_tproxy 2>/dev/null || true
   clear_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
-  clear_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
-  clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
-  clear_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+  ip -4 route del local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+  if is_truthy "$ENABLE_IPV6"; then
+    clear_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+    ip -6 route del local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+  fi
+  if [ "$MODE" = "pbr_return" ]; then
+    nft delete table inet policygate_pbr 2>/dev/null || true
+    clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+    if [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
+      ip -4 route del default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE" 2>/dev/null || true
+    fi
+  fi
 }
 
 validate_inputs() {
@@ -259,18 +286,11 @@ EOF
 }
 
 apply_tproxy() {
-  # Remove any stale TUN table before installing TProxy tables.
-  nft delete table inet policygate_tun 2>/dev/null || true
-  clear_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
-
   if [ "$MODE" = "pbr_return" ]; then
     IN_IFACE="$TRANSIT_IFACE"
     apply_pbr_return_table
   else
     IN_IFACE="$LAN_IFACE"
-    # side_router must NOT keep policygate_pbr or table 90 loaded.
-    nft delete table inet policygate_pbr 2>/dev/null || true
-    clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
   fi
 
   ip -4 route replace local default dev lo table "$TPROXY_TABLE"
@@ -333,13 +353,6 @@ EOF
 }
 
 apply_tun_routes() {
-  # Remove any stale TProxy or PBR tables; TUN fallback is strictly side_router only.
-  nft delete table inet policygate_tproxy 2>/dev/null || true
-  nft delete table inet policygate_pbr 2>/dev/null || true
-  clear_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
-  clear_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
-  clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
-
   bypass_cidrs_nft="$(format_bypass_cidrs "$BYPASS_CIDRS")"
   dns_bypass_tun="$(build_dns_bypass_rules "")"
 
@@ -371,18 +384,19 @@ EOF
 
 show_status() {
   printf 'mode=%s engine=%s\n' "$MODE" "$ENGINE"
-  printf '--- ip rules ---\n'
-  ip -4 rule show | grep -E "lookup (${TPROXY_TABLE}|${PBR_TABLE}|${TUN_TABLE})|fwmark" || true
-  printf '--- policy routes ---\n'
+  printf '%s\n' '--- ip rules ---'
+  ip -4 rule show 2>/dev/null | grep -E "lookup (${TPROXY_TABLE}|${PBR_TABLE}|${TUN_TABLE})|fwmark" || true
+  printf '%s\n' '--- policy routes ---'
   ip -4 route show table "$TPROXY_TABLE" 2>/dev/null || true
   ip -4 route show table "$PBR_TABLE" 2>/dev/null || true
   ip -4 route show table "$TUN_TABLE" 2>/dev/null || true
-  printf '--- nftables ---\n'
+  printf '%s\n' '--- nftables ---'
   nft list table inet policygate_pbr 2>/dev/null || true
   nft list table inet policygate_tproxy 2>/dev/null || true
   nft list table inet policygate_tun 2>/dev/null || true
 }
 
+validate_tables
 case "${1:-apply}" in
   apply)
     validate_inputs

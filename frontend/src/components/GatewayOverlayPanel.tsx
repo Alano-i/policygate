@@ -31,6 +31,8 @@ interface GatewayOverlayPanelProps {
   tproxyPort: number;
   dnsPort: number;
   mixedPort: number;
+  resetMixed: boolean | null;
+  onResetMixed: (reset: boolean) => void;
   clashApiListen: string;
   cacheFilePath: string;
   routerSsh: string;
@@ -65,6 +67,20 @@ const PRESET_CARDS: {
   },
 ];
 
+export function MixedLoopbackReset({ checked, onChange }: {
+  checked: boolean | null;
+  onChange: (reset: boolean) => void;
+}) {
+  if (checked === null) return null;
+  return (
+    <label className="flex items-start gap-2 rounded-lg p-3 text-xs cursor-pointer"
+      style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span>现有 Mixed 代理对外开放且未配置用户认证。勾选后保存模板，将未认证的监听地址改为 127.0.0.1，仅限网关本机访问。</span>
+    </label>
+  );
+}
+
 export function GatewayOverlayPanel({
   title = "sing-box 网关模板",
   gatewayDriver = "legacy_ssh",
@@ -76,6 +92,8 @@ export function GatewayOverlayPanel({
   tproxyPort,
   dnsPort,
   mixedPort,
+  resetMixed,
+  onResetMixed,
   clashApiListen,
   cacheFilePath,
   routerSsh,
@@ -251,6 +269,8 @@ export function GatewayOverlayPanel({
         })}
       </div>
 
+      <MixedLoopbackReset checked={resetMixed} onChange={onResetMixed} />
+
       {/* Compact Read-Only Parameter Summary Strip */}
       <div
         className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap"
@@ -329,7 +349,7 @@ export function GatewayOverlayPanel({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="block text-xs font-medium">Clash API 监听地址</label>
+                <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
                 <input
                   type="text"
                   className="pp-input w-full mono"

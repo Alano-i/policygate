@@ -12,6 +12,7 @@ interface TopbarProps {
   onToggleTheme: () => void;
   onJumpQuickAdd: (domain: string) => void;
   onGoPublish: () => void;
+  onLogout?: () => void;
   onGoSettings?: () => void;
 }
 
@@ -24,6 +25,7 @@ export function Topbar({
   onToggleTheme,
   onJumpQuickAdd,
   onGoPublish,
+  onLogout,
   onGoSettings,
 }: TopbarProps) {
   const [query, setQuery] = useState("");
@@ -166,6 +168,7 @@ export function Topbar({
           <span className="sm:hidden">{!hasLive ? "未发布" : dirty ? "草稿未发布" : "线上一致"}</span>
         </button>
 
+        {onLogout && <button className="pp-btn text-xs" onClick={onLogout}>退出登录</button>}
         {onGoSettings && (
           <button
             className="pp-btn !p-1.5"

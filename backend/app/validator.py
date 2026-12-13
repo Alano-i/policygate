@@ -17,7 +17,7 @@ import yaml
 from .compiler import analyze_conflicts, compile_policy
 from .config import Settings
 from .gateway_driver import GatewayDriver, create_gateway_driver
-from .kernel_capabilities import KernelCapabilityResolver
+from .kernel_capabilities import KernelCapabilityResolver, parse_singbox_version_output
 from .renderer import Renderer
 from .store import PolicyStore, canonicalize_policy_yaml
 
@@ -287,9 +287,7 @@ def _get_local_singbox_version(settings: Settings) -> str:
     try:
         proc = subprocess.run([settings.singbox_bin, "version"], capture_output=True, text=True, timeout=5)
         if proc.returncode == 0 and proc.stdout:
-            first_line = proc.stdout.splitlines()[0].strip()
-            m = _SEMVER_RE.search(first_line)
-            return m.group(0) if m else first_line
+            return parse_singbox_version_output(proc.stdout)["version"] or ""
     except Exception:
         pass
     return ""
@@ -355,8 +353,11 @@ def _validate_singbox_detailed(
     warnings: list[str] = []
     try:
         parsed = json.loads(content)
-        if not isinstance(parsed, dict) or "outbounds" not in parsed or "route" not in parsed:
-            return "error", "sing-box JSON 缺少 outbounds 或 route 字段", warnings
+        if (not isinstance(parsed, dict) or not isinstance(parsed.get("outbounds"), list)
+                or not isinstance(parsed.get("route"), dict)):
+            return "error", "sing-box JSON 缺少 outbounds 或 route 字段或字段类型错误", warnings
+        if not all(isinstance(outbound, dict) for outbound in parsed["outbounds"]):
+            return "error", "sing-box JSON outbounds 各项必须是对象", warnings
     except Exception as exc:
         return "error", f"sing-box JSON 解析失败: {exc}", warnings
 
@@ -419,11 +420,17 @@ def _validate_singbox_detailed(
         warnings.extend(_check_singbox_build_tags(check_outbounds, target_tags))
 
     skip_local_for_version_mismatch = False
-    if check_router and driver is not None and driver.control_available and target_ver:
+    if target_ver:
         local_ver = _get_local_singbox_version(settings)
         target_mm = _parse_semver_major_minor(target_ver)
         local_mm = _parse_semver_major_minor(local_ver)
-        if target_mm and local_mm and target_mm != local_mm:
+        remote_available = check_router and driver is not None and driver.control_available
+        if target_mm and local_mm and target_mm > local_mm and not remote_available:
+            detail = (f"目标版本 {target_ver} 高于面板内置离线校验器 {local_ver}，"
+                      "已跳过跨版本本地 sing-box check，仅完成 JSON 结构与语义校验")
+            warnings.append(detail)
+            return "skipped", detail, warnings
+        if remote_available and target_mm and local_mm and target_mm != local_mm:
             skip_local_for_version_mismatch = True
             warnings.append(
                 f"内核版本差异提示：控制面本地 sing-box ({local_ver}) 与目标网关 sing-box ({target_ver}) 主次版本不同，已优先以目标网关实跑校验结果为准"
@@ -756,7 +763,11 @@ async def run_validation_pipeline(
         return
 
     s = compiled.stats
-    summary_1 = f"{s['scenes']} 个场景 · {s['rules']} 条路由（约束 {s['constraints']} 条）"
+    cr_count = s.get("client_routes", 0)
+    summary_1 = (
+        f"{s['scenes']} 个场景 · {s['rules']} 条路由（约束 {s['constraints']} 条）"
+        + (f" · {cr_count} 条设备分流" if cr_count else "")
+    )
     yield ("log", {"step": 1, "level": "ok", "message": f"✅ 编译通过：{summary_1}"})
     yield _emit_step(0, "ok", summary_1)
 
@@ -865,6 +876,59 @@ async def run_validation_pipeline(
         else:
             all_warnings.append(f"[能力降级] {deg_msg}")
             yield ("log", {"step": 2, "level": "warn", "message": f"⚠️ [能力降级] {deg_msg}"})
+
+    # Topology-aware advisory warnings for LAN client_routes
+    net_mode = str(kernel_snapshot.get("network_mode") or "").strip().lower()
+    rt_hints = kernel_snapshot.get("runtime_hints") if isinstance(kernel_snapshot.get("runtime_hints"), dict) else {}
+    compiled_client_routes = compiled.rules_json.get("client_routes") or []
+    if compiled_client_routes:
+        enabled_mac_tags = [
+            str(cr.get("tag") or "未命名")
+            for cr in compiled_client_routes
+            if isinstance(cr, dict)
+            and cr.get("enabled", True)
+            and isinstance(cr.get("match"), dict)
+            and bool(cr["match"].get("source_mac_address"))
+        ]
+        if enabled_mac_tags and net_mode == "pbr_return":
+            sample = "、".join(enabled_mac_tags[:5])
+            extra = f" 等 {len(enabled_mac_tags)} 项" if len(enabled_mac_tags) > 5 else ""
+            topo_warn = (
+                f"[拓扑提示] 设备分流规则（{sample}{extra}）配置了 source_mac_address，"
+                f"但当前网关处于 pbr_return 跨三层转发模式，主路由转发会改写以太网源 MAC 导致 MAC 规则难以命中，"
+                f"1.14 同条规则的多种条件按 AND 匹配，不会自动回退，建议仅使用 source_ip_cidr（源 IP/网段）"
+            )
+            all_warnings.append(topo_warn)
+            yield ("log", {"step": 2, "level": "warn", "message": f"⚠️ {topo_warn}"})
+
+        eff_major = int(singbox_compat.get("major") or 1)
+        eff_minor = int(singbox_compat.get("minor") or 12)
+        if eff_major > 1 or (eff_major == 1 and eff_minor >= 14):
+            if any(
+                cr.get("enabled", True) and sum(bool(cr["match"].get(key)) for key in (
+                    "source_ip_cidr", "source_mac_address", "source_hostname"
+                )) > 1 for cr in compiled_client_routes
+            ):
+                match_warn = "[设备分流] 1.14 同条规则的 IP、MAC、主机名按 AND 匹配，缺失任一条件都不会回退到 IP。"
+                all_warnings.append(match_warn)
+                yield ("log", {"step": 2, "level": "warn", "message": match_warn})
+            enabled_host_tags = [
+                str(cr.get("tag") or "未命名")
+                for cr in compiled_client_routes
+                if isinstance(cr, dict)
+                and cr.get("enabled", True)
+                and isinstance(cr.get("match"), dict)
+                and bool(cr["match"].get("source_hostname"))
+            ]
+            if enabled_host_tags and not bool(rt_hints.get("dhcp_lease_files_ready")):
+                sample = "、".join(enabled_host_tags[:5])
+                extra = f" 等 {len(enabled_host_tags)} 项" if len(enabled_host_tags) > 5 else ""
+                host_warn = (
+                    f"[拓扑提示] 设备分流规则（{sample}{extra}）使用了 source_hostname，"
+                    f"需在网关侧配置并挂载 DHCP 租约文件（route.dhcp_lease_files）才能生效"
+                )
+                all_warnings.append(host_warn)
+                yield ("log", {"step": 2, "level": "warn", "message": f"⚠️ {host_warn}"})
 
     dev_keys = [k for k in rendered if k.startswith("device:")]
     for key in ("singbox", "clash", "surge"):

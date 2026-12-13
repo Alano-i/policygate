@@ -11,7 +11,7 @@ import {
   Shield,
   TrendingUp,
 } from "lucide-react";
-import { api } from "./api/client";
+import { api, type AuthStatus } from "./api/client";
 import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
 import { Topbar } from "./components/Topbar";
@@ -49,6 +49,70 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
 ];
 
 export function App() {
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const lock = () => setAuth({ auth_required: true, authenticated: false });
+    window.addEventListener("policygate:unauthorized", lock);
+    api.authStatus().then((status) => {
+      if (active) setAuth(status);
+    }).catch(() => { if (active) setError("无法获取登录状态"); });
+    return () => {
+      active = false;
+      window.removeEventListener("policygate:unauthorized", lock);
+    };
+  }, []);
+
+  if (!auth) return (
+    <main className="p-8 text-center text-sm">
+      {error || "正在连接 PolicyGate…"}
+      {error && <button className="pp-btn ml-3" onClick={() => location.reload()}>重试</button>}
+    </main>
+  );
+
+  if (auth.auth_required && !auth.authenticated) return (
+    <main className="min-h-screen grid place-items-center p-6" style={{ background: "var(--bg)" }}>
+      <form className="pp-card p-8 space-y-5 w-full max-w-sm" onSubmit={async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        setBusy(true);
+        setError("");
+        try {
+          await api.login(String(new FormData(form).get("token")));
+          form.reset();
+          const status = await api.authStatus();
+          if (!status.authenticated) setError("登录失败，请检查浏览器是否允许 Cookie");
+          setAuth(status);
+        } catch (ex) {
+          setError(ex instanceof Error ? ex.message : "登录失败");
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <h1 className="flex gap-2 items-center font-semibold text-xl"><Shield size={22} /> PolicyGate</h1>
+        <label className="block text-sm">管理令牌
+          <input name="token" className="pp-input mt-2 w-full" type="password" required autoComplete="current-password" />
+        </label>
+        {error && <p role="alert" className="text-sm" style={{ color: "var(--critical-ink)" }}>{error}</p>}
+        <button className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录…" : "登录"}</button>
+      </form>
+    </main>
+  );
+
+  return <Panel onLogout={auth.auth_required ? async () => {
+    try {
+      await api.logout();
+      setAuth({ auth_required: true, authenticated: false });
+    } catch {
+      window.alert("退出登录失败，请检查网络后重试");
+    }
+  } : undefined} />;
+}
+
+function Panel({ onLogout }: { onLogout?: () => void }) {
   const [tab, setTab] = useState<TabId>("overview");
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem("pp-theme");
@@ -129,6 +193,7 @@ export function App() {
     <ToastProvider>
     {showWizard ? (
       <SetupWizard
+        onLogout={onLogout}
         reopenMode={showWizardManual && !setupStatus?.needs_setup}
         onCompleted={async () => {
           setShowWizardManual(false);
@@ -139,6 +204,7 @@ export function App() {
     ) : (
     <div className="min-h-screen flex flex-col" style={{ background: "var(--bg)", color: "var(--text-primary)" }}>
       <Topbar
+        onLogout={onLogout}
         dirty={dirty}
         hasLive={hasLive}
         liveShortSha={status?.live?.short_sha}
@@ -249,7 +315,13 @@ export function App() {
                   />
                 )}
                 {tab === "connections" && <Connections onAddRule={jumpToRuleWithDomain} />}
-                {tab === "dns" && <DnsManager onAddRule={jumpToRuleWithDomain} />}
+                {tab === "dns" && (
+                  <DnsManager
+                    onAddRule={jumpToRuleWithDomain}
+                    policyData={policyData}
+                    onPolicyUpdated={handlePolicyUpdated}
+                  />
+                )}
                 {tab === "rules" && policyData && (
                   <RulesWorkbench
                     data={policyData}

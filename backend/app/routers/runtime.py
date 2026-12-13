@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -12,6 +11,7 @@ import websockets
 from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
+from ..auth import authenticated
 from ..gateway_driver import (
     GatewayDriver,
     LegacySSHDriver,
@@ -22,6 +22,7 @@ from ..gateway_driver import (
     sanitize_secret,
     ws_connect_kwargs,
 )
+from ..kernel_capabilities import parse_clash_api_singbox_version
 from ..models import DelayTestRequest
 
 logger = logging.getLogger("policy-panel.runtime")
@@ -266,14 +267,14 @@ async def get_runtime_overview(request: Request) -> dict[str, Any]:
             vdata = ver_res.json()
             if isinstance(vdata, dict):
                 version = str(vdata.get("version") or "")
-                if version:
-                    kc = getattr(request.app.state, "kernel_capabilities", None)
-                    if kc is not None and hasattr(kc, "record_probe"):
-                        kc.record_probe(
-                            version=version,
-                            source="clash_api_version",
-                            tags_known=False,
-                        )
+                singbox_version = parse_clash_api_singbox_version(vdata)
+                kc = getattr(request.app.state, "kernel_capabilities", None)
+                if singbox_version and kc is not None and hasattr(kc, "record_probe"):
+                    kc.record_probe(
+                        version=singbox_version,
+                        source="clash_api_version",
+                        tags_known=False,
+                    )
         else:
             error_msg = f"网关 /version 返回 HTTP {ver_res.status_code}"
 
@@ -357,17 +358,10 @@ async def _bridge_clash_ws(
     settings = websocket.app.state.settings
     driver = _get_driver(websocket.app.state)
 
-    # Respect ADMIN_AUTH_TOKEN if configured
     admin_tok = settings.admin_auth_token
-    if admin_tok:
-        supplied = websocket.query_params.get("token", "").strip()
-        if not supplied:
-            auth = websocket.headers.get("authorization", "")
-            if auth.lower().startswith("bearer "):
-                supplied = auth[7:].strip()
-        if not supplied or not hmac.compare_digest(supplied, admin_tok):
-            await websocket.close(code=1008, reason="Admin authentication required")
-            return
+    if not authenticated(websocket):
+        await websocket.close(code=1008, reason="Admin authentication required")
+        return
 
     # Validate log level allowlist for /logs streams before accepting upstream connection
     normalized_pairs: list[tuple[str, str]] | None = None
@@ -450,6 +444,7 @@ async def ws_clash_memory(websocket: WebSocket) -> None:
     await _bridge_clash_ws(websocket, "memory")
 
 
+@router.websocket("/ws/connections")
 @router.websocket("/api/clash/connections")
 async def ws_clash_connections(websocket: WebSocket) -> None:
     await _bridge_clash_ws(websocket, "connections")
