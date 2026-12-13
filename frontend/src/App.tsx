@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -25,17 +25,12 @@ import { ScenesRegions } from "./pages/ScenesRegions";
 import { SystemSettings } from "./pages/SystemSettings";
 import { TrafficDashboard } from "./pages/TrafficDashboard";
 import type { NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
-
-type TabId =
-  | "overview"
-  | "traffic"
-  | "connections"
-  | "dns"
-  | "rules"
-  | "scenes"
-  | "nodes"
-  | "publish"
-  | "settings";
+import {
+  createBrowserRouter,
+  parseRoute,
+  type RouteState,
+  type TabId,
+} from "./utils/router";
 
 const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.ReactNode }[] = [
   { id: "overview", label: "实时总览", shortLabel: "总览", icon: <Activity size={16} /> },
@@ -113,7 +108,11 @@ export function App() {
 }
 
 function Panel({ onLogout }: { onLogout?: () => void }) {
-  const [tab, setTab] = useState<TabId>("overview");
+  const router = useMemo(() => createBrowserRouter(window), []);
+  const [route, setRoute] = useState<RouteState>(
+    () => parseRoute(window.location.pathname, window.location.search).route
+  );
+  const tab = route.tab;
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem("pp-theme");
     if (saved === "dark" || saved === "light") return saved === "dark";
@@ -127,8 +126,30 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const [showWizardManual, setShowWizardManual] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
-  const [prefillDomain, setPrefillDomain] = useState<string | undefined>(undefined);
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
+
+  const navigate = useCallback(
+    (next: RouteState, options?: { replace?: boolean }) => {
+      const result = router.navigate(next, options);
+      setRoute(result.route);
+    },
+    [router]
+  );
+
+  const navigateTab = useCallback(
+    (nextTab: TabId) => {
+      navigate({ tab: nextTab });
+    },
+    [navigate]
+  );
+
+  useEffect(() => {
+    const initial = router.syncInitialRoute();
+    setRoute(initial);
+    return router.subscribe((nextRoute) => {
+      setRoute(nextRoute);
+    });
+  }, [router]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -178,10 +199,12 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
       .catch(() => {});
   };
 
-  const jumpToRuleWithDomain = (domain: string) => {
-    setPrefillDomain(domain);
-    setTab("rules");
-  };
+  const jumpToRuleWithDomain = useCallback(
+    (domain: string) => {
+      navigate({ tab: "rules", domain });
+    },
+    [navigate]
+  );
 
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
   const hasLive = status?.has_live ?? policyData?.has_live ?? false;
@@ -212,8 +235,8 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         hideQuickSearch={tab === "rules"}
         onToggleTheme={() => setDark((d) => !d)}
         onJumpQuickAdd={jumpToRuleWithDomain}
-        onGoPublish={() => setTab("publish")}
-        onGoSettings={() => setTab("settings")}
+        onGoPublish={() => navigateTab("publish")}
+        onGoSettings={() => navigateTab("settings")}
       />
 
       <div className="flex flex-1 min-h-0">
@@ -227,7 +250,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
             return (
               <button
                 key={item.id}
-                onClick={() => setTab(item.id)}
+                onClick={() => navigateTab(item.id)}
                 className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
                 style={{
                   background: active ? "var(--accent-soft)" : "transparent",
@@ -255,7 +278,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           <div className="mt-auto pt-3 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
             <button
               type="button"
-              onClick={() => setTab("settings")}
+              onClick={() => navigateTab("settings")}
               className="flex items-center gap-2.5 w-full px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
               style={{
                 background: tab === "settings" ? "var(--accent-soft)" : "transparent",
@@ -296,14 +319,14 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 {tab === "overview" && (
                   <Overview
                     features={status?.features}
-                    onGoConnections={() => setTab("connections")}
-                    onGoScenes={() => setTab("scenes")}
-                    onGoDns={() => setTab("dns")}
-                    onGoSettings={() => setTab("settings")}
-                    onGoPublish={() => setTab("publish")}
+                    onGoConnections={() => navigateTab("connections")}
+                    onGoScenes={() => navigateTab("scenes")}
+                    onGoDns={() => navigateTab("dns")}
+                    onGoSettings={() => navigateTab("settings")}
+                    onGoPublish={() => navigateTab("publish")}
                     onGoVpsConfig={(openModal) => {
                       if (openModal) setAutoOpenVpsModal(true);
-                      setTab("nodes");
+                      navigate({ tab: "nodes", nodesTab: "manual" });
                     }}
                   />
                 )}
@@ -311,7 +334,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                   <TrafficDashboard
                     features={status?.features}
                     onAddRule={jumpToRuleWithDomain}
-                    onGoOverview={() => setTab("overview")}
+                    onGoOverview={() => navigateTab("overview")}
                   />
                 )}
                 {tab === "connections" && <Connections onAddRule={jumpToRuleWithDomain} />}
@@ -320,14 +343,21 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onAddRule={jumpToRuleWithDomain}
                     policyData={policyData}
                     onPolicyUpdated={handlePolicyUpdated}
+                    activeTab={route.dnsTab}
+                    onTabChange={(nextDnsTab) =>
+                      navigate({ tab: "dns", dnsTab: nextDnsTab === "querylog" ? undefined : nextDnsTab })
+                    }
                   />
                 )}
                 {tab === "rules" && policyData && (
                   <RulesWorkbench
                     data={policyData}
                     onUpdated={handlePolicyUpdated}
-                    initialDomain={prefillDomain}
-                    onClearPrefill={() => setPrefillDomain(undefined)}
+                    initialDomain={route.domain}
+                    viewMode={route.rulesView}
+                    onViewModeChange={(nextView) =>
+                      navigate({ tab: "rules", rulesView: nextView === "visual" ? undefined : nextView })
+                    }
                   />
                 )}
                 {tab === "scenes" && policyData && nodesData && (
@@ -344,6 +374,8 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     features={status?.features}
                     onUpdated={handleNodesUpdated}
                     onRefreshNodes={refreshNodesOnly}
+                    activeTab={route.nodesTab}
+                    onTabChange={(nextNodesTab) => navigate({ tab: "nodes", nodesTab: nextNodesTab })}
                     autoOpenVpsModal={autoOpenVpsModal}
                     onConsumedVpsModal={() => setAutoOpenVpsModal(false)}
                   />
@@ -379,7 +411,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           </div>
           <button
             className="pp-btn pp-btn-primary !py-1.5 !px-3 text-xs shrink-0"
-            onClick={() => setTab("publish")}
+            onClick={() => navigateTab("publish")}
           >
             去预演并发布 <ArrowRight size={13} />
           </button>
@@ -396,7 +428,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           return (
             <button
               key={item.id}
-              onClick={() => setTab(item.id)}
+              onClick={() => navigateTab(item.id)}
               className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative"
               style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
             >

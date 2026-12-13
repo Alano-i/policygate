@@ -55,6 +55,8 @@ interface RulesWorkbenchProps {
   initialDomain?: string;
   prefillDomain?: string;
   onClearPrefill?: () => void;
+  viewMode?: "visual" | "devices" | "yaml";
+  onViewModeChange?: (mode: "visual" | "devices" | "yaml") => void;
 }
 
 type MatchSituation = "specific_ruleset" | "catch_all_or_final" | "inline_group";
@@ -255,8 +257,18 @@ export function RulesWorkbench({
   initialDomain,
   prefillDomain,
   onClearPrefill,
+  viewMode: viewModeProp,
+  onViewModeChange,
 }: RulesWorkbenchProps) {
-  const [viewMode, setViewMode] = useState<"visual" | "devices" | "yaml">("visual");
+  const [localViewMode, setLocalViewMode] = useState<"visual" | "devices" | "yaml">("visual");
+  const viewMode = onViewModeChange ? (viewModeProp ?? "visual") : localViewMode;
+  const setViewMode = (next: "visual" | "devices" | "yaml") => {
+    if (onViewModeChange) {
+      if (next !== viewMode) onViewModeChange(next);
+    } else {
+      setLocalViewMode(next);
+    }
+  };
   const [yamlText, setYamlText] = useState(data.raw_yaml);
   const [saving, setSaving] = useState(false);
   const { flash } = useToast();

@@ -36,6 +36,8 @@ interface DnsManagerProps {
   onAddRule: (domain: string) => void;
   policyData?: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
+  activeTab?: DnsTab;
+  onTabChange?: (tab: DnsTab) => void;
 }
 
 type DnsTab = "querylog" | "rewrites";
@@ -83,8 +85,22 @@ function reasonBadge(reason: string, cached: boolean): { label: string; bg: stri
   return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
 }
 
-export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: DnsManagerProps) {
-  const [activeTab, setActiveTab] = useState<DnsTab>("querylog");
+export function DnsManager({
+  onAddRule,
+  policyData = null,
+  onPolicyUpdated,
+  activeTab: activeTabProp,
+  onTabChange,
+}: DnsManagerProps) {
+  const [localTab, setLocalTab] = useState<DnsTab>("querylog");
+  const activeTab = onTabChange ? (activeTabProp ?? "querylog") : localTab;
+  const setActiveTab = (next: DnsTab) => {
+    if (onTabChange) {
+      if (next !== activeTab) onTabChange(next);
+    } else {
+      setLocalTab(next);
+    }
+  };
   const [status, setStatus] = useState<DnsStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
   const { flash } = useToast();

@@ -43,6 +43,8 @@ interface NodesManagerProps {
   features?: FeatureFlags;
   onUpdated: (next: NodesResponse) => void;
   onRefreshNodes?: () => Promise<void>;
+  activeTab?: "subscriptions" | "manual";
+  onTabChange?: (tab: "subscriptions" | "manual") => void;
   autoOpenVpsModal?: boolean;
   onConsumedVpsModal?: () => void;
 }
@@ -183,12 +185,22 @@ export function NodesManager({
   features,
   onUpdated,
   onRefreshNodes,
+  activeTab: activeTabProp,
+  onTabChange,
   autoOpenVpsModal = false,
   onConsumedVpsModal,
 }: NodesManagerProps) {
-  const [activeTab, setActiveTab] = useState<"subscriptions" | "manual">(
-    data.nodes.length === 0 ? "subscriptions" : "manual"
-  );
+  const defaultTab: "subscriptions" | "manual" =
+    data.nodes.length === 0 ? "subscriptions" : "manual";
+  const [localTab, setLocalTab] = useState<"subscriptions" | "manual">(defaultTab);
+  const activeTab = onTabChange ? (activeTabProp ?? defaultTab) : localTab;
+  const setActiveTab = (next: "subscriptions" | "manual") => {
+    if (onTabChange) {
+      if (next !== activeTab) onTabChange(next);
+    } else {
+      setLocalTab(next);
+    }
+  };
   const [busy, setBusy] = useState(false);
   const { flash } = useToast();
 

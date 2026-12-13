@@ -44,6 +44,37 @@ from .vps_monitor import VPSMonitorService
 
 logger = logging.getLogger("policy-panel")
 
+_SPA_RESERVED_EXACT_SEGMENTS = ("api", "sub", "iptv", "assets", "openapi.json")
+_SPA_RESERVED_SEGMENT_PREFIXES = ("health", "docs", "redoc", "ws")
+
+
+def _is_reserved_spa_path(full_path: str) -> bool:
+    normalized = full_path.strip("/")
+    if not normalized:
+        return False
+    first_segment = normalized.split("/", 1)[0].lower()
+    if first_segment in _SPA_RESERVED_EXACT_SEGMENTS:
+        return True
+    if any(first_segment.startswith(prefix) for prefix in _SPA_RESERVED_SEGMENT_PREFIXES):
+        return True
+    return False
+
+
+def _is_within_dir(path: Path, root_resolved: Path) -> bool:
+    try:
+        path.resolve().relative_to(root_resolved)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _has_static_file_extension(full_path: str) -> bool:
+    normalized = full_path.strip("/")
+    if not normalized:
+        return False
+    last_segment = normalized.rsplit("/", 1)[-1]
+    return last_segment.startswith(".") or bool(Path(last_segment).suffix)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
@@ -236,28 +267,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Serve built frontend static files if present
     dist_dir = Path(cfg.frontend_dist_dir)
-    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+    index_file = dist_dir / "index.html"
+    if dist_dir.is_dir() and index_file.is_file():
+        dist_dir_resolved = dist_dir.resolve()
         assets_dir = dist_dir / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+        if assets_dir.is_dir() and _is_within_dir(assets_dir, dist_dir_resolved):
+            app.mount(
+                "/assets",
+                StaticFiles(directory=str(assets_dir.resolve()), follow_symlink=False),
+                name="assets",
+            )
 
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str):
-            # Do not shadow API, IPTV, or subscription paths
-            if (
-                full_path.startswith("api/")
-                or full_path.startswith("iptv/")
-                or full_path == "sub"
-            ):
+            # Do not shadow API, subscription, IPTV, assets, health, or docs paths
+            if _is_reserved_spa_path(full_path):
                 return JSONResponse(status_code=404, content={"detail": "Not found"})
             candidate = (dist_dir / full_path).resolve()
-            try:
-                candidate.relative_to(dist_dir.resolve())
-            except ValueError:
+            if not _is_within_dir(candidate, dist_dir_resolved):
                 return JSONResponse(status_code=404, content={"detail": "Not found"})
             if full_path and candidate.is_file():
                 return FileResponse(str(candidate))
-            return FileResponse(str(dist_dir / "index.html"))
+            # Missing static assets (paths with file extensions or dotfiles) must 404, not return index.html
+            if _has_static_file_extension(full_path):
+                return JSONResponse(status_code=404, content={"detail": "Not found"})
+            index_resolved = index_file.resolve()
+            if not _is_within_dir(index_resolved, dist_dir_resolved) or not index_resolved.is_file():
+                return JSONResponse(status_code=404, content={"detail": "Not found"})
+            return FileResponse(str(index_resolved))
 
     return app
 
