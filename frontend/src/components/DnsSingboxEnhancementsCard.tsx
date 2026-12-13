@@ -1,6 +1,3 @@
-import { useCapabilities } from "./Capabilities";
-import { capabilityState } from "../utils/requestState";
-import { useUnsaved } from "./Guards";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -39,7 +36,8 @@ export function DnsSingboxEnhancementsCard({
   onPolicyUpdated,
 }: DnsSingboxEnhancementsCardProps) {
   const { flash } = useToast();
-  const { caps, loadingCaps, capabilityNotice } = useCapabilities();
+  const [caps, setCaps] = useState<GatewayCapabilitiesResponse | null>(null);
+  const [loadingCaps, setLoadingCaps] = useState(true);
   const [saving, setSaving] = useState(false);
   const [evalDetailsOpen, setEvalDetailsOpen] = useState(false);
 
@@ -70,6 +68,22 @@ export function DnsSingboxEnhancementsCard({
 
   useEffect(handleReset, [saved]);
 
+  useEffect(() => {
+    let active = true;
+    setLoadingCaps(true);
+    api
+      .getGatewayCapabilities(false)
+      .then((res) => {
+        if (active) setCaps(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingCaps(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const capById = useMemo(() => {
     const out: Record<string, GatewayCapabilitiesResponse["capabilities"][number]> = {};
@@ -79,8 +93,8 @@ export function DnsSingboxEnhancementsCard({
     return out;
   }, [caps]);
 
-  const effectiveVersion = caps?.effective_version || "未知";
-  const effectiveProfile = caps?.effective_profile || "";
+  const effectiveVersion = caps?.effective_version || "1.12.0";
+  const effectiveProfile = caps?.effective_profile || "v1.12";
   const optSupported = Boolean(capById.dns_optimistic?.version_supported);
   const timeoutSupported = Boolean(capById.dns_timeout?.version_supported);
   const evalSupported = Boolean(capById.dns_evaluate?.version_supported);
@@ -88,29 +102,20 @@ export function DnsSingboxEnhancementsCard({
 
   const hasCacheConflict = Boolean(dns.disable_cache === true || dns.disable_expire === true);
 
-  const wantsOptimistic = mode === "inherit" ? tierBOptToggleOn : optEnabled;
-  const effectiveOptimistic = !capById.dns_optimistic ? "未知" :
-    !optSupported ? "版本不足" : hasCacheConflict && wantsOptimistic ? "缓存冲突，已省略" : wantsOptimistic ? "开启" : "关闭";
   const optConfiguredInPolicy = saved.mode !== "inherit";
   const timeoutConfiguredInPolicy = saved.timeout.length > 0;
-  const evalConfiguredInPolicy = Boolean(dns.evaluate_cn_fallback);
+  const evalConfiguredInPolicy = saved.evalEnabled;
 
-  const locked = (supported: boolean | undefined, configured: boolean) => {
-    const state = capabilityState(supported, configured);
-    return state === "unknown" || state === "locked";
-  };
-  const optLockedAndUnconfigured = locked(capById.dns_optimistic?.version_supported, optConfiguredInPolicy);
-  const timeoutLockedAndUnconfigured = locked(capById.dns_timeout?.version_supported, timeoutConfiguredInPolicy);
-  const evalLockedAndUnconfigured = locked(capById.dns_evaluate?.version_supported, evalConfiguredInPolicy);
-  const revealEvaluation = evalConfiguredInPolicy && !evalSupported;
-  const notice = caps ? "已配置，本次不生效。原配置完整保留" : "能力未知，已保存的参数仍可编辑";
+  const optLockedAndUnconfigured = !loadingCaps && !optSupported && !optConfiguredInPolicy && !optEnabled;
+  const timeoutLockedAndUnconfigured =
+    !loadingCaps && !timeoutSupported && !timeoutConfiguredInPolicy && !dnsTimeout.trim();
+  const evalLockedAndUnconfigured = !loadingCaps && !evalSupported && !evalConfiguredInPolicy && !evalEnabled;
 
   const hasUnsavedChanges = mode !== saved.mode || (optEnabled && optTimeout.trim() !== saved.optTimeout)
     || dnsTimeout.trim() !== saved.timeout || evalEnabled !== saved.evalEnabled
     || needsEvaluationRepair(dns, evalEnabled, evalServer)
-    || ((evalEnabled || evalConfiguredInPolicy) && (evalServer !== saved.server || evalFallbackServer !== saved.fallback));
+    || (evalEnabled && (evalServer !== saved.server || evalFallbackServer !== saved.fallback));
 
-  useUnsaved(hasUnsavedChanges, saving);
   if (!policy) return null;
   const errors = policyData && compileError(policyData);
 
@@ -157,8 +162,7 @@ export function DnsSingboxEnhancementsCard({
   };
 
   return (
-    <fieldset disabled={saving} className="min-w-0 pt-3 space-y-3.5 text-xs">
-      {capabilityNotice}
+    <div className="pp-card p-4 sm:p-5 space-y-3.5 text-xs">
       {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
       {/* Section Header */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -181,7 +185,7 @@ export function DnsSingboxEnhancementsCard({
           {hasUnsavedChanges && (
             <button
               type="button"
-              className="pp-btn pp-btn-sm"
+              className="pp-btn !py-1 !px-2.5 text-xs"
               disabled={saving}
               onClick={handleReset}
             >
@@ -190,7 +194,7 @@ export function DnsSingboxEnhancementsCard({
           )}
           <button
             type="button"
-            className="pp-btn pp-btn-sm pp-btn-primary"
+            className="pp-btn pp-btn-primary !py-1 !px-3 text-xs"
             disabled={saving || !hasUnsavedChanges}
             onClick={() => void handleSave()}
           >
@@ -239,7 +243,7 @@ export function DnsSingboxEnhancementsCard({
                     style={{ background: "var(--chip)", color: "var(--text-muted)" }}
                     title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
                   >
-                    1.14+
+                    需 &gt;= 1.14.0
                   </span>
                 )}
               </div>
@@ -268,12 +272,12 @@ export function DnsSingboxEnhancementsCard({
             >
               <AlertTriangle size={12} className="shrink-0" />
               <span>
-                {notice}
+                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
               </span>
             </div>
           )}
 
-          {wantsOptimistic && hasCacheConflict && (
+          {optEnabled && hasCacheConflict && (
             <div
               className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
               style={{
@@ -289,17 +293,18 @@ export function DnsSingboxEnhancementsCard({
             </div>
           )}
 
-          <p className="pp-subtle">
-            来源 {mode === "inherit" ? "系统设置（继承" + (!capById.dns_optimistic ? "未知" : tierBOptToggleOn ? "开启" : "关闭") + "）" : "策略草稿（显式设置）"}
-            {" · "}发布后有效状态 {effectiveOptimistic}
-          </p>
+          {mode === "inherit" && tierBOptToggleOn && optSupported && (
+            <div className="text-[11px]" style={{ color: "var(--good-ink)" }}>
+              系统设置中的 Tier B 乐观缓存优化已开启，当前策略未显式覆盖，发布时将自动启用。
+            </div>
+          )}
 
           {optEnabled && (
             <div className="flex items-center gap-2 flex-wrap pt-1">
-              <label htmlFor="dns-singbox-enhancements-card-optTimeout" className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                 宽限时长（可选）：
               </label>
-              <input id="dns-singbox-enhancements-card-optTimeout"
+              <input
                 type="text"
                 className="pp-input mono text-xs w-28 !py-1"
                 placeholder="默认 3d"
@@ -360,7 +365,7 @@ export function DnsSingboxEnhancementsCard({
                     style={{ background: "var(--chip)", color: "var(--text-muted)" }}
                     title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
                   >
-                    1.14+
+                    需 &gt;= 1.14.0
                   </span>
                 )}
               </div>
@@ -371,7 +376,7 @@ export function DnsSingboxEnhancementsCard({
 
             {!timeoutLockedAndUnconfigured && (
               <div className="flex items-center gap-1.5 shrink-0">
-                <input aria-label="DNS 超时"
+                <input
                   type="text"
                   className="pp-input mono text-xs w-24 !py-1"
                   placeholder="默认 10s"
@@ -417,7 +422,7 @@ export function DnsSingboxEnhancementsCard({
             >
               <AlertTriangle size={12} className="shrink-0" />
               <span>
-                {notice}
+                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
               </span>
             </div>
           )}
@@ -457,7 +462,7 @@ export function DnsSingboxEnhancementsCard({
                     style={{ background: "var(--chip)", color: "var(--text-muted)" }}
                     title={`当前目标内核 ${effectiveVersion}，升级至 sing-box >= 1.14.0 即可启用`}
                   >
-                    1.14+
+                    需 &gt;= 1.14.0
                   </span>
                 )}
               </div>
@@ -491,18 +496,17 @@ export function DnsSingboxEnhancementsCard({
             >
               <AlertTriangle size={12} className="shrink-0" />
               <span>
-                {notice}
+                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全回退为标准 rule_set 静态 DNS 规则，原配置完整保留
               </span>
             </div>
           )}
 
-          {(evalEnabled || revealEvaluation) && (
+          {evalEnabled && (
             <div className="pt-1 space-y-2">
               <button
                 type="button"
                 className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
-                disabled={revealEvaluation}
                 onClick={() => setEvalDetailsOpen((v) => !v)}
               >
                 {evalDetailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -511,16 +515,16 @@ export function DnsSingboxEnhancementsCard({
                 </span>
               </button>
 
-              {(evalDetailsOpen || revealEvaluation) && (
+              {evalDetailsOpen && (
                 <div
                   className="rounded-lg p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]"
                   style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                 >
                   <div>
-                    <label htmlFor="dns-singbox-enhancements-card-evalServer" className="block mb-1" style={{ color: "var(--text-secondary)" }}>
+                    <label className="block mb-1" style={{ color: "var(--text-secondary)" }}>
                       国内评估 DNS 服务器 (server)
                     </label>
-                    <select id="dns-singbox-enhancements-card-evalServer"
+                    <select
                       className="pp-input w-full text-xs !py-1 mono"
                       value={evalServer}
                       onChange={(e) => setEvalServer(e.target.value)}
@@ -534,10 +538,10 @@ export function DnsSingboxEnhancementsCard({
                   </div>
 
                   <div>
-                    <label htmlFor="dns-singbox-enhancements-card-evalFallbackServer" className="block mb-1" style={{ color: "var(--text-secondary)" }}>
+                    <label className="block mb-1" style={{ color: "var(--text-secondary)" }}>
                       非国内回退 DNS（可选）
                     </label>
-                    <select id="dns-singbox-enhancements-card-evalFallbackServer"
+                    <select
                       className="pp-input w-full text-xs !py-1 mono"
                       value={evalFallbackServer}
                       onChange={(e) => setEvalFallbackServer(e.target.value)}
@@ -560,6 +564,6 @@ export function DnsSingboxEnhancementsCard({
           )}
         </div>
       </div>
-    </fieldset>
+    </div>
   );
 }

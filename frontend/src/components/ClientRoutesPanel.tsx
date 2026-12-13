@@ -1,7 +1,3 @@
-import { hostCidr } from "../utils/viewState";
-import { useCapabilities } from "./Capabilities";
-import { capabilityState } from "../utils/requestState";
-import { useRequestGate, useUnsaved } from "./Guards";
 import { clientTarget, clientTargets, compileError, draftWarning } from "../utils/policyForms";
 import React, { useEffect, useMemo, useState } from "react";
 import {
@@ -80,7 +76,8 @@ export function ClientRoutesPanel({
     [policy.client_routes]
   );
 
-  const { caps, loadingCaps, capabilityNotice } = useCapabilities();
+  const [caps, setCaps] = useState<GatewayCapabilitiesResponse | null>(null);
+  const [loadingCaps, setLoadingCaps] = useState(true);
   const [devices, setDevices] = useState<TrafficDeviceItem[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -99,21 +96,32 @@ export function ClientRoutesPanel({
   const [showHostnameInput, setShowHostnameInput] = useState(false);
   const [deviceFilter, setDeviceFilter] = useState("");
 
+  useEffect(() => {
+    let active = true;
+    setLoadingCaps(true);
+    api
+      .getGatewayCapabilities(false)
+      .then((res) => {
+        if (active) setCaps(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingCaps(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  const [deviceError, setDeviceError] = useState(false);
-  const deviceGate = useRequestGate();
   const loadDevices = async () => {
-    const ticket = deviceGate.begin("devices");
     setLoadingDevices(true);
-    setDeviceError(false);
     try {
-      const res = await api.listTrafficDevices(ticket.signal);
-      if (!ticket.current()) return;
+      const res = await api.listTrafficDevices();
       setDevices(res.devices || []);
     } catch {
-      if (ticket.current()) setDeviceError(true);
+      // Non-blocking: user can still enter IP/MAC manually
     } finally {
-      if (ticket.current()) setLoadingDevices(false);
+      setLoadingDevices(false);
     }
   };
 
@@ -129,24 +137,29 @@ export function ClientRoutesPanel({
     return out;
   }, [caps]);
 
-  const effectiveVersion = caps?.effective_version || "未知";
-  const effectiveProfile = caps?.effective_profile || "";
+  const effectiveVersion = caps?.effective_version || "1.12.0";
+  const effectiveProfile = caps?.effective_profile || "v1.12";
   const networkMode = caps?.network_mode || "pbr_return";
   const deploymentMode = caps?.deployment_mode || "pbr_router";
-  const macSupported = capById.source_mac_rule?.version_supported;
-  const hostSupported = capById.source_hostname_rule?.version_supported;
-  const ge114 = Boolean(macSupported);
+  const ge114 = Boolean(capById.source_mac_rule?.version_supported);
   const isSideRouterL2 = networkMode === "side_router";
   const isPbrReturn = networkMode === "pbr_return";
   const dhcpReady = Boolean(capById.source_hostname_rule?.runtime_supported);
 
-  const hasDowngradedMacOrHostRules = caps && clientRoutes.some(rule =>
-    (!macSupported && rule.match?.source_mac_address?.length) ||
-    (!hostSupported && rule.match?.source_hostname?.length));
+  const hasDowngradedMacOrHostRules = useMemo(
+    () =>
+      !ge114 &&
+      clientRoutes.some(
+        (r) =>
+          (r.match?.source_mac_address?.length || 0) > 0 ||
+          (r.match?.source_hostname?.length || 0) > 0
+      ),
+    [ge114, clientRoutes]
+  );
 
   const filteredDevices = useMemo(() => {
     const q = deviceFilter.trim().toLowerCase();
-    if (!q) return devices;
+    if (!q) return devices.slice(0, 20);
     return devices
       .filter(
         (d) =>
@@ -154,7 +167,8 @@ export function ClientRoutesPanel({
           d.ip.toLowerCase().includes(q) ||
           (d.mac || "").toLowerCase().includes(q) ||
           (d.unifi_hostname || "").toLowerCase().includes(q)
-      );
+      )
+      .slice(0, 20);
   }, [devices, deviceFilter]);
 
   const persistClientRoutes = async (
@@ -185,13 +199,9 @@ export function ClientRoutesPanel({
     }
   };
 
-  const [formDirty, setFormDirty] = useState(false);
-  const [existing, setExisting] = useState({ mac: false, host: false });
-  useUnsaved(false, saving);
   const openCreateModal = () => {
     const defaultTarget =
       allTargets.find((t) => t !== "DIRECT" && t !== "REJECT") || allTargets[0] || "DIRECT";
-    setExisting({ mac: false, host: false });
     setEditingIndex(null);
     setFormTag("");
     setFormEnabled(true);
@@ -203,14 +213,12 @@ export function ClientRoutesPanel({
     setFormWhy("");
     setShowHostnameInput(false);
     setDeviceFilter("");
-    setFormDirty(false);
     setModalOpen(true);
   };
 
   const openEditModal = (idx: number) => {
     const item = clientRoutes[idx];
     if (!item) return;
-    setExisting({ mac: Boolean(item.match?.source_mac_address?.length), host: Boolean(item.match?.source_hostname?.length) });
     setEditingIndex(idx);
     setFormTag(item.tag || "");
     setFormEnabled(item.enabled !== false);
@@ -222,7 +230,6 @@ export function ClientRoutesPanel({
     setFormWhy(item.why || "");
     setShowHostnameInput((item.match?.source_hostname?.length || 0) > 0);
     setDeviceFilter("");
-    setFormDirty(false);
     setModalOpen(true);
   };
 
@@ -240,26 +247,27 @@ export function ClientRoutesPanel({
   const handleDelete = async (idx: number) => {
     const item = clientRoutes[idx];
     if (!item) return;
-    if (!window.confirm(`确定删除设备分流规则「${item.tag}」？`)) return;
     const next = clientRoutes.filter((_, i) => i !== idx);
     await persistClientRoutes(next, `已删除设备分流规则 ${item.tag}`);
   };
 
-  const selectedIps = new Set(splitListInput(formIps).map(hostCidr));
-  const selectedMacs = new Set(splitListInput(formMacs.toLowerCase()));
+  const appendUniqueToken = (current: string, value: string): string => {
+    const items = splitListInput(current);
+    if (!items.includes(value)) items.push(value);
+    return items.join(", ");
+  };
 
   const handlePickDeviceIp = (dev: TrafficDeviceItem) => {
-    setFormDirty(true);
-    setFormIps([...selectedIps, hostCidr(dev.ip)].join(", "));
+    const cidr = dev.ip.includes("/") ? dev.ip : `${dev.ip}${dev.ip.includes(":") ? "/128" : "/32"}`;
+    setFormIps((prev) => appendUniqueToken(prev, cidr));
     if (!formTag.trim()) {
       setFormTag(slugifyTag(dev.display_name || dev.ip));
     }
   };
 
   const handlePickDeviceMac = (dev: TrafficDeviceItem) => {
-    setFormDirty(true);
     if (!dev.mac) return;
-    setFormMacs([...selectedMacs, dev.mac.toLowerCase()].join(", "));
+    setFormMacs((prev) => appendUniqueToken(prev, dev.mac.toLowerCase()));
     if (!formTag.trim()) {
       setFormTag(slugifyTag(dev.display_name || dev.ip));
     }
@@ -280,9 +288,9 @@ export function ClientRoutesPanel({
       return;
     }
 
-    const ips = Array.from(selectedIps);
-    const macs = Array.from(selectedMacs);
-    const hosts = Array.from(new Set(splitListInput(formHostnames)));
+    const ips = splitListInput(formIps);
+    const macs = splitListInput(formMacs).map((m) => m.toLowerCase());
+    const hosts = splitListInput(formHostnames);
 
     for (const m of macs) {
       if (!MAC_REGEX.test(m)) {
@@ -326,17 +334,13 @@ export function ClientRoutesPanel({
     }
   };
 
-  const macState = capabilityState(macSupported, existing.mac);
-  const hostState = capabilityState(hostSupported, existing.host);
-  const macLockedAndUnconfigured = macState === "locked" || macState === "unknown";
-  const hostLockedAndUnconfigured = hostState === "locked" || hostState === "unknown";
-  const downgradeHint = !caps ? "能力未知，已保存的条件仍可编辑" : formStrict && !splitListInput(formIps).length
-    ? "已配置，本次不生效。严格模式无源 IP 回退，将阻止发布"
-    : "已配置，本次不生效。保留原配置，有源 IP 时按 IP 匹配";
+  const macHasValue = splitListInput(formMacs).length > 0;
+  const hostHasValue = splitListInput(formHostnames).length > 0;
+  const macLockedAndUnconfigured = !loadingCaps && !ge114 && !macHasValue;
+  const hostLockedAndUnconfigured = !loadingCaps && !ge114 && !hostHasValue;
 
   return (
     <div className="space-y-3.5 text-xs">
-      {capabilityNotice}
       {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
       {/* Header Summary Card */}
       <div className="pp-card p-4 space-y-3">
@@ -372,7 +376,7 @@ export function ClientRoutesPanel({
 
           <button
             type="button"
-            className="pp-btn pp-btn-sm pp-btn-primary shrink-0"
+            className="pp-btn pp-btn-primary text-xs shrink-0"
             onClick={openCreateModal}
           >
             <Plus size={14} /> 新增设备分流
@@ -391,7 +395,7 @@ export function ClientRoutesPanel({
           >
             <AlertTriangle size={14} className="shrink-0 mt-0.5" />
             <div>
-              当前目标内核为 <span className="mono font-semibold">{effectiveVersion}</span>：已配置的 MAC / 主机名规则完整保留在 <span className="mono">policy.yaml</span> 中；发布时若同条规则包含 <span className="mono">source_ip_cidr</span> 将自动回退为源 IP 匹配，无 IP 回退的非严格规则将跳过，严格模式规则将阻止发布。
+              当前目标内核为 <span className="mono font-semibold">{effectiveVersion}</span>（低于 1.14.0）：已配置的 MAC / 主机名规则完整保留在 <span className="mono">policy.yaml</span> 中；发布时若同条规则包含 <span className="mono">source_ip_cidr</span> 将自动回退为源 IP 匹配，无 IP 回退的非严格规则将安全跳过，严格模式规则将阻断发布。
             </div>
           </div>
         )}
@@ -426,7 +430,7 @@ export function ClientRoutesPanel({
           <div className="pt-1">
             <button
               type="button"
-              className="pp-btn pp-btn-sm pp-btn-primary"
+              className="pp-btn pp-btn-primary text-xs"
               onClick={openCreateModal}
             >
               <Plus size={14} /> 创建第一条设备分流规则
@@ -440,7 +444,8 @@ export function ClientRoutesPanel({
             const ips = rule.match?.source_ip_cidr || [];
             const macs = rule.match?.source_mac_address || [];
             const hosts = rule.match?.source_hostname || [];
-            const isDowngraded = caps && ((!macSupported && macs.length > 0) || (!hostSupported && hosts.length > 0));
+            const usesV114Matcher = macs.length > 0 || hosts.length > 0;
+            const isDowngraded = !ge114 && usesV114Matcher;
             const pbrMacWarn = ge114 && isPbrReturn && macs.length > 0;
 
             return (
@@ -483,7 +488,7 @@ export function ClientRoutesPanel({
                           <span
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
                             style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-                            title="降级到 < 1.14.0 且无 source_ip_cidr 回退时将阻止发布"
+                            title="降级到 < 1.14.0 且无 source_ip_cidr 回退时将阻断发布"
                           >
                             <ShieldAlert size={10} /> 严格模式
                           </span>
@@ -556,8 +561,8 @@ export function ClientRoutesPanel({
                             {ips.length > 0
                               ? `当前内核 ${effectiveVersion} 暂不支持 MAC/主机名 · 发布时将回退为源 IP，原配置完整保留`
                               : rule.strict
-                                ? `当前内核 ${effectiveVersion} 暂不生效 · 严格模式无 IP 回退将阻止发布（原配置完整保留）`
-                                : `当前内核 ${effectiveVersion} 暂不生效 · 发布时将跳过，原配置完整保留`}
+                                ? `当前内核 ${effectiveVersion} 暂不生效 · 严格模式无 IP 回退将阻断发布（原配置完整保留）`
+                                : `当前内核 ${effectiveVersion} 暂不生效 · 发布时将安全跳过，原配置完整保留`}
                           </span>
                         </div>
                       )}
@@ -582,14 +587,14 @@ export function ClientRoutesPanel({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      className="pp-btn pp-btn-sm"
+                      className="pp-btn !py-1 !px-2 text-[11px]"
                       onClick={() => openEditModal(idx)}
                     >
                       <Pencil size={12} /> 编辑
                     </button>
                     <button
                       type="button"
-                      className="pp-btn pp-btn-sm"
+                      className="pp-btn !py-1 !px-2 text-[11px]"
                       style={{ color: "var(--critical-ink)" }}
                       disabled={saving}
                       onClick={() => void handleDelete(idx)}
@@ -606,11 +611,11 @@ export function ClientRoutesPanel({
 
       {/* Add / Edit Modal */}
       <Modal
-        dirty={formDirty} busy={saving} open={modalOpen}
+        open={modalOpen}
         title={editingIndex === null ? "新增局域网设备分流规则" : `编辑设备分流 · ${formTag}`}
         onClose={() => setModalOpen(false)}
       >
-        <form onChangeCapture={e => { if (!(e.target as HTMLInputElement).hasAttribute("data-filter")) setFormDirty(true); }} onSubmit={handleSubmitModal} className="space-y-3.5 text-xs">
+        <form onSubmit={handleSubmitModal} className="space-y-3.5 text-xs">
           {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
           <p>sing-box 1.14 及以上按 AND 匹配同条规则的 IP、MAC 和主机名，任一条件不满足都不会回退到 IP。pbr_return 模式建议仅填写源 IP。</p>
           {/* DeviceRegistry 1-click Picker */}
@@ -620,7 +625,7 @@ export function ClientRoutesPanel({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                设备快选
+                从已发现局域网设备一键填入（DeviceRegistry）
               </span>
               <button
                 type="button"
@@ -634,20 +639,17 @@ export function ClientRoutesPanel({
               </button>
             </div>
 
-            <p className="pp-subtle">IPv4 自动补 /32，IPv6 自动补 /128。</p>
-            {loadingDevices ? <p role="status">正在读取设备…</p> : deviceError ?
-              <p role="alert" className="pp-error">读取失败，可刷新重试或手动填写。</p> : devices.length > 0 ? (
+            {devices.length > 0 ? (
               <>
-                <input data-filter aria-label="查找设备"
+                <input
                   type="text"
                   className="pp-input w-full text-xs !py-1"
                   placeholder="按设备名 / IP / MAC 筛选..."
                   value={deviceFilter}
                   onChange={(e) => setDeviceFilter(e.target.value)}
                 />
-                <div className="pp-subtle">匹配 {filteredDevices.length} / {devices.length} 台{filteredDevices.length > 20 && "，仅显示前 20 台，请缩小筛选范围"}</div>
                 <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-                  {filteredDevices.slice(0, 20).map((dev) => (
+                  {filteredDevices.map((dev) => (
                     <div
                       key={dev.ip}
                       className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg"
@@ -664,27 +666,26 @@ export function ClientRoutesPanel({
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          className="pp-btn pp-btn-sm"
-                          disabled={selectedIps.has(hostCidr(dev.ip))}
+                          className="pp-btn !py-0.5 !px-2 text-[10px]"
                           onClick={() => handlePickDeviceIp(dev)}
                         >
-                          {selectedIps.has(hostCidr(dev.ip)) ? "已选 IP" : "+ IP"}
+                          + IP
                         </button>
                         {dev.mac && (
                           <button
                             type="button"
-                            className="pp-btn pp-btn-sm"
-                            disabled={macLockedAndUnconfigured || selectedMacs.has(dev.mac.toLowerCase())}
+                            className="pp-btn !py-0.5 !px-2 text-[10px]"
+                            disabled={!ge114 && !macHasValue}
                             title={
                               !ge114
-                                ? `1.14+（当前 ${effectiveVersion}）`
+                                ? `需 sing-box >= 1.14.0（当前 ${effectiveVersion}）`
                                 : isPbrReturn
                                   ? "pbr_return 跨三层模式下 MAC 不可靠，建议仅使用 IP"
                                   : "填入该设备 MAC"
                             }
                             onClick={() => handlePickDeviceMac(dev)}
                           >
-                            {selectedMacs.has(dev.mac.toLowerCase()) ? "已选 MAC" : "+ MAC"}
+                            + MAC
                           </button>
                         )}
                       </div>
@@ -706,8 +707,8 @@ export function ClientRoutesPanel({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label htmlFor="client-routes-panel-formTag" className="block mb-1 font-medium">规则标签 (tag)</label>
-              <input id="client-routes-panel-formTag"
+              <label className="block mb-1 font-medium">规则标签 (tag)</label>
+              <input
                 type="text"
                 className="pp-input w-full mono"
                 placeholder="例如 dev-media-box"
@@ -718,8 +719,8 @@ export function ClientRoutesPanel({
             </div>
 
             <div>
-              <label htmlFor="client-routes-panel-formTo" className="block mb-1 font-medium">出口目标 (to)</label>
-              <select id="client-routes-panel-formTo"
+              <label className="block mb-1 font-medium">出口目标 (to)</label>
+              <select
                 className="pp-input w-full"
                 value={formTo}
                 onChange={(e) => setFormTo(e.target.value)}
@@ -737,7 +738,7 @@ export function ClientRoutesPanel({
           {/* source_ip_cidr (all versions & topologies) */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label htmlFor="client-routes-panel-formIps" className="font-medium">源 IP / 网段 (source_ip_cidr)</label>
+              <label className="font-medium">源 IP / 网段 (source_ip_cidr)</label>
               <span
                 className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                 style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
@@ -745,10 +746,10 @@ export function ClientRoutesPanel({
                 全版本 &amp; 全拓扑可用
               </span>
             </div>
-            <input id="client-routes-panel-formIps"
+            <input
               type="text"
               className="pp-input w-full mono"
-              placeholder="例如 198.51.100.50/32（多个用逗号分隔，裸 IP 自动补掩码）"
+              placeholder="例如 198.51.100.50/32（多个用逗号分隔，支持裸 IP 自动补 /32）"
               value={formIps}
               onChange={(e) => setFormIps(e.target.value)}
             />
@@ -760,7 +761,7 @@ export function ClientRoutesPanel({
             style={{
               background: "var(--surface-2)",
               border: `1px solid ${
-                (macState === "configured") || (ge114 && isPbrReturn)
+                (!ge114 && macHasValue) || (ge114 && isPbrReturn)
                   ? "var(--warning)"
                   : "var(--border)"
               }`,
@@ -780,9 +781,9 @@ export function ClientRoutesPanel({
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                     style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                    title={`当前目标内核 ${effectiveVersion}，1.14+`}
+                    title={`当前目标内核 ${effectiveVersion}，需 sing-box >= 1.14.0`}
                   >
-                    1.14+
+                    需 sing-box &gt;= 1.14.0
                   </span>
                 ) : (
                   <span
@@ -795,14 +796,14 @@ export function ClientRoutesPanel({
               </div>
             </div>
 
-            {macState === "configured" && (
+            {!ge114 && macHasValue && (
               <div
                 className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
                 style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
               >
                 <AlertTriangle size={12} className="shrink-0" />
                 <span>
-                  {downgradeHint}
+                  当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全降级/跳过，原配置完整保留
                 </span>
               </div>
             )}
@@ -820,7 +821,7 @@ export function ClientRoutesPanel({
             )}
 
             {!macLockedAndUnconfigured && (
-              <input aria-label="源 MAC 地址"
+              <input
                 type="text"
                 className="pp-input w-full mono"
                 placeholder="例如 aa:bb:cc:dd:ee:ff（多个用逗号分隔）"
@@ -852,25 +853,25 @@ export function ClientRoutesPanel({
                   className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                   style={{ background: "var(--chip)", color: "var(--text-muted)" }}
                 >
-                  {hostSupported ? (dhcpReady ? "1.14+ · DHCP 就绪" : "1.14+ · 需 DHCP 租约文件") : "1.14+"}
+                  {ge114 ? (dhcpReady ? "1.14+ · DHCP 就绪" : "1.14+ · 需 DHCP 租约文件") : "需 sing-box >= 1.14.0"}
                 </span>
               </div>
             </button>
 
             {showHostnameInput && !hostLockedAndUnconfigured && (
               <div className="space-y-1.5">
-                {hostState === "configured" && (
+                {!ge114 && hostHasValue && (
                   <div
                     className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
                     style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
                   >
                     <AlertTriangle size={12} className="shrink-0" />
                     <span>
-                      {downgradeHint}
+                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 原配置完整保留
                     </span>
                   </div>
                 )}
-                <input aria-label="源主机名"
+                <input
                   type="text"
                   className="pp-input w-full mono"
                   placeholder="例如 living-room-tv（多个用逗号分隔）"
@@ -883,8 +884,8 @@ export function ClientRoutesPanel({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
             <div>
-              <label htmlFor="client-routes-panel-formWhy" className="block mb-1 font-medium">备注说明 (why)</label>
-              <input id="client-routes-panel-formWhy"
+              <label className="block mb-1 font-medium">备注说明 (why)</label>
+              <input
                 type="text"
                 className="pp-input w-full"
                 placeholder="例如 客厅媒体设备固定走流媒体出口"
@@ -896,7 +897,7 @@ export function ClientRoutesPanel({
             <div className="space-y-1.5 pt-2 sm:pt-4">
               <label
                 className="inline-flex items-center gap-2 cursor-pointer"
-                title="降级至 sing-box < 1.14.0 且该规则仅含 MAC/主机名、没有 source_ip_cidr 回退时，勾选此项将阻止发布以防策略意图被静默跳过"
+                title="降级至 sing-box < 1.14.0 且该规则仅含 MAC/主机名、没有 source_ip_cidr 回退时，勾选此项将阻断发布以防策略意图被静默跳过"
               >
                 <input
                   type="checkbox"
@@ -910,7 +911,7 @@ export function ClientRoutesPanel({
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <button data-dialog-cancel
+            <button
               type="button"
               className="pp-btn"
               onClick={() => setModalOpen(false)}

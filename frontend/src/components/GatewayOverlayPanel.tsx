@@ -1,5 +1,4 @@
-import { useRequestGate } from "./Guards";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -14,9 +13,9 @@ import type { GatewayDriverKind, GatewayOverlayDetectResponse, OverlayPreset } f
 
 export interface GatewayOverlayFieldsPatch {
   preset?: OverlayPreset;
-  tproxyPort?: string;
-  dnsPort?: string;
-  mixedPort?: string;
+  tproxyPort?: number;
+  dnsPort?: number;
+  mixedPort?: number;
   clashApiListen?: string;
   cacheFilePath?: string;
 }
@@ -29,9 +28,9 @@ interface GatewayOverlayPanelProps {
   gatewayCtlToken?: string;
   clearGatewayCtlToken?: boolean;
   overlayPreset: OverlayPreset;
-  tproxyPort: string;
-  dnsPort: string;
-  mixedPort: string;
+  tproxyPort: number;
+  dnsPort: number;
+  mixedPort: number;
   resetMixed: boolean | null;
   onResetMixed: (reset: boolean) => void;
   clashApiListen: string;
@@ -42,7 +41,7 @@ interface GatewayOverlayPanelProps {
   showSecretBadge?: boolean;
   onSelectPreset: (preset: Exclude<OverlayPreset, "custom">) => void;
   onFieldsChange: (patch: GatewayOverlayFieldsPatch) => void;
-  startNativeDetection?: () => (res: GatewayOverlayDetectResponse) => void;
+  onNativeDetected?: (res: GatewayOverlayDetectResponse) => void;
   onSaveOverlay: () => void | Promise<void>;
 }
 
@@ -103,7 +102,7 @@ export function GatewayOverlayPanel({
   showSecretBadge = false,
   onSelectPreset,
   onFieldsChange,
-  startNativeDetection,
+  onNativeDetected,
   onSaveOverlay,
 }: GatewayOverlayPanelProps) {
   const { flash } = useToast();
@@ -111,16 +110,9 @@ export function GatewayOverlayPanel({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [detectedPath, setDetectedPath] = useState<string | null>(null);
 
-  const detection = useRequestGate();
-  useEffect(() => {
-    detection.cancel();
-    setDetecting(false);
-  }, [detection, gatewayDriver, gatewayCtlSocket, gatewayCtlUrl, gatewayCtlToken, clearGatewayCtlToken, routerSsh,
-    overlayPreset, tproxyPort, dnsPort, mixedPort, clashApiListen, cacheFilePath, savingOverlay]);
-
   const isNative = gatewayDriver === "native_agent";
   const hasSshTarget = Boolean(routerSsh.trim());
-  const canDetect = isNative ? Boolean(gatewayCtlSocket.trim() || gatewayCtlUrl.trim()) : hasSshTarget;
+  const canDetect = isNative || hasSshTarget;
 
   const handlePresetClick = (preset: Exclude<OverlayPreset, "custom">) => {
     setDetectedPath(null);
@@ -132,8 +124,6 @@ export function GatewayOverlayPanel({
       flash("warn", "请先配置网关 SSH 地址，即可一键自动读取真实端口");
       return;
     }
-    const ticket = detection.begin("overlay");
-    const reportNative = isNative ? startNativeDetection?.() : undefined;
     setDetecting(true);
     try {
       const res: GatewayOverlayDetectResponse = isNative
@@ -148,7 +138,6 @@ export function GatewayOverlayPanel({
             gateway_driver: "legacy_ssh",
             router_ssh: routerSsh.trim(),
           });
-      if (!ticket.current()) return;
       if (!res.ok) {
         flash("error", res.error || "从网关自动探测失败");
         return;
@@ -157,24 +146,14 @@ export function GatewayOverlayPanel({
       const patch: GatewayOverlayFieldsPatch = {
         preset: res.preset || (isNative ? "native_gateway" : "custom"),
       };
-      if (typeof res.tproxy_port === "number") patch.tproxyPort = String(res.tproxy_port);
-      if (typeof res.dns_port === "number") patch.dnsPort = String(res.dns_port);
-      if (typeof res.mixed_port === "number") patch.mixedPort = String(res.mixed_port);
+      if (typeof res.tproxy_port === "number") patch.tproxyPort = res.tproxy_port;
+      if (typeof res.dns_port === "number") patch.dnsPort = res.dns_port;
+      if (typeof res.mixed_port === "number") patch.mixedPort = res.mixed_port;
       if (res.clash_api_listen) patch.clashApiListen = res.clash_api_listen;
       if (res.cache_file_path) patch.cacheFilePath = res.cache_file_path;
 
-      reportNative?.(res);
-      const before = { preset: overlayPreset, tproxyPort, dnsPort, mixedPort, clashApiListen, cacheFilePath };
-      const changes = (Object.keys(patch) as (keyof GatewayOverlayFieldsPatch)[])
-        .filter(key => patch[key] !== before[key])
-        .map(key => {
-          const labels = { preset: "预设", tproxyPort: "TProxy 端口", dnsPort: "DNS 端口", mixedPort: "Mixed 端口",
-            clashApiListen: "Clash API", cacheFilePath: "缓存路径" };
-          return labels[key] + "：" + before[key] + " → " + patch[key];
-        });
-      if (!changes.length) { flash("info", "模板参数一致"); return; }
-      if (!window.confirm("将以下差异填入表单？保存后才会更新模板。\n" + changes.join("\n"))) return;
       onFieldsChange(patch);
+      onNativeDetected?.(res);
       setDetectedPath(res.config_path || "gateway");
 
       const portSummary = [
@@ -193,9 +172,9 @@ export function GatewayOverlayPanel({
           : `已从 ${pathText} 读取网关参数，请点击「保存网关模板」生效`
       );
     } catch (ex) {
-      if (ticket.current()) flash("error", ex instanceof Error ? ex.message : String(ex));
+      flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
-      if (ticket.current()) setDetecting(false);
+      setDetecting(false);
     }
   };
 
@@ -221,11 +200,11 @@ export function GatewayOverlayPanel({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
           <button
             type="button"
-            className="pp-btn pp-btn-sm"
-            disabled={detecting || !canDetect}
+            className="pp-btn text-xs"
+            disabled={detecting}
             title={
               isNative
                 ? "通过内置原生控制口（/v1/info）免 SSH 自动读取运行中的端口、内核版本与能力标签"
@@ -237,12 +216,12 @@ export function GatewayOverlayPanel({
             onClick={() => void handleDetect()}
           >
             {detecting ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
-            读取模板
+            {isNative ? "从原生网关自动探测" : "从网关自动探测"}
           </button>
           <button
             type="button"
-            className="pp-btn pp-btn-sm pp-btn-primary"
-            disabled={savingOverlay || detecting}
+            className="pp-btn pp-btn-primary text-xs"
+            disabled={savingOverlay}
             onClick={() => void onSaveOverlay()}
           >
             {savingOverlay ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
@@ -280,7 +259,7 @@ export function GatewayOverlayPanel({
               {active && (
                 <span
                   className="w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0"
-                  style={{ background: "var(--primary-fill)", color: "#ffffff" }}
+                  style={{ background: "var(--accent)", color: "#ffffff" }}
                 >
                   <Check size={12} />
                 </span>
@@ -331,38 +310,38 @@ export function GatewayOverlayPanel({
           <div className="mt-2.5 space-y-3 pt-2.5" style={{ borderTop: "1px solid var(--grid)" }}>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="space-y-1">
-                <label htmlFor="gateway-overlay-panel-tproxyPort" className="block text-xs font-medium">TProxy 端口</label>
-                <input id="gateway-overlay-panel-tproxyPort"
+                <label className="block text-xs font-medium">TProxy 端口</label>
+                <input
                   type="number"
                   className="pp-input w-full mono"
                   value={tproxyPort}
                   onChange={(e) => {
                     setDetectedPath(null);
-                    onFieldsChange({ tproxyPort: e.target.value, preset: "custom" });
+                    onFieldsChange({ tproxyPort: Number(e.target.value), preset: "custom" });
                   }}
                 />
               </div>
               <div className="space-y-1">
-                <label htmlFor="gateway-overlay-panel-dnsPort" className="block text-xs font-medium">DNS 端口</label>
-                <input id="gateway-overlay-panel-dnsPort"
+                <label className="block text-xs font-medium">DNS 端口</label>
+                <input
                   type="number"
                   className="pp-input w-full mono"
                   value={dnsPort}
                   onChange={(e) => {
                     setDetectedPath(null);
-                    onFieldsChange({ dnsPort: e.target.value, preset: "custom" });
+                    onFieldsChange({ dnsPort: Number(e.target.value), preset: "custom" });
                   }}
                 />
               </div>
               <div className="space-y-1">
-                <label htmlFor="gateway-overlay-panel-mixedPort" className="block text-xs font-medium">Mixed 混合代理端口</label>
-                <input id="gateway-overlay-panel-mixedPort"
+                <label className="block text-xs font-medium">Mixed 混合代理端口</label>
+                <input
                   type="number"
                   className="pp-input w-full mono"
                   value={mixedPort}
                   onChange={(e) => {
                     setDetectedPath(null);
-                    onFieldsChange({ mixedPort: e.target.value, preset: "custom" });
+                    onFieldsChange({ mixedPort: Number(e.target.value), preset: "custom" });
                   }}
                 />
               </div>
@@ -370,8 +349,8 @@ export function GatewayOverlayPanel({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label htmlFor="gateway-overlay-panel-clashApiListen" className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
-                <input id="gateway-overlay-panel-clashApiListen"
+                <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
+                <input
                   type="text"
                   className="pp-input w-full mono"
                   value={clashApiListen}
@@ -382,8 +361,8 @@ export function GatewayOverlayPanel({
                 />
               </div>
               <div className="space-y-1">
-                <label htmlFor="gateway-overlay-panel-cacheFilePath" className="block text-xs font-medium">缓存文件路径（cache_file.path）</label>
-                <input id="gateway-overlay-panel-cacheFilePath"
+                <label className="block text-xs font-medium">缓存文件路径（cache_file.path）</label>
+                <input
                   type="text"
                   className="pp-input w-full mono"
                   value={cacheFilePath}

@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 :root {
   color-scheme: light;
@@ -9,9 +8,8 @@
   --border: #e2e2dd;
   --text-primary: #191919;
   --text-secondary: #666666;
-  --text-muted: #666660;
-  --accent: #155eae;
-  --primary-fill: #1465bf;
+  --text-muted: #8a8a85;
+  --accent: #257de0;
   --accent-soft: #e5f0fc;
   --good: #0aac23;
   --good-ink: #006c10;
@@ -58,9 +56,8 @@
   --border: #2f2f2f;
   --text-primary: #efefef;
   --text-secondary: #9c9c9c;
-  --text-muted: #aaaaaa;
-  --accent: #82bfff;
-  --primary-fill: #1767bd;
+  --text-muted: #777777;
+  --accent: #338ced;
   --accent-soft: #1b2a3b;
   --good: #2ec247;
   --good-ink: #4cc75f;
@@ -163,14 +160,14 @@ body {
 }
 
 .pp-btn-primary {
-  background: var(--primary-fill);
-  border-color: var(--primary-fill);
+  background: var(--accent);
+  border-color: var(--accent);
   color: #ffffff;
   font-weight: 600;
 }
 
 .pp-btn-primary:hover:not(:disabled) {
-  background: var(--primary-fill);
+  background: var(--accent);
   opacity: 0.92;
 }
 
@@ -272,62 +269,4 @@ body {
 .pp-toast-badge {
   background: var(--toast-badge-bg);
   color: var(--toast-badge-ink);
-}
-
-:focus-visible, .pp-input:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.pp-input, fieldset, select { min-width: 0; max-width: 100%; }
-.pp-notice, .pp-error {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--warning-soft);
-  color: var(--warning-ink);
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-.pp-error { background: var(--critical-soft); color: var(--critical-ink); }
-.pp-settings [id] { scroll-margin-top: 7rem; }
-.pp-settings { overflow-wrap: anywhere; }
-.pp-settings fieldset:disabled { opacity: .75; }
-@media (max-width: 480px) {
-  .pp-card { min-width: 0; overflow-wrap: anywhere; }
-  .pp-btn { padding-inline: 9px; max-width: 100%; white-space: normal; }
-  .pp-chip { white-space: normal; }
-  .pp-settings .pp-card { padding-inline: 12px; }
-  header .pp-btn { white-space: nowrap; }
-}
-
-.pp-btn-sm { font-size: 12px; line-height: 1.5; padding: 4px 10px; gap: 4px; }
-.pp-btn-icon { padding: 5px; min-width: 26px; min-height: 26px; }
-.pp-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.pp-subtle { color: var(--text-muted); font-size: 12px; }
-.pp-card summary { cursor: pointer; }
-.pp-list-head { position: sticky; top: 0; background: var(--surface-1); z-index: 1; }
-@media (prefers-reduced-motion: reduce) {
-  .pp-toast-enter { animation: none; }
-  .pp-btn, .pp-toast * { transition: none; }
-}
-
-/* Reflow the same cells for narrow panes, including the preview dialog. */
-.pp-node-list { container-type: inline-size; }
-.pp-node-list td { overflow-wrap: anywhere; }
-@container (max-width: 920px) {
-  .pp-node-list :is(table, tbody, td) { display: block; width: 100%; white-space: normal; }
-  .pp-node-list :is(thead, colgroup) { display: none; }
-  .pp-node-list tr {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    padding: 12px;
-    align-items: start;
-    gap: 8px;
-  }
-  .pp-node-list td { min-width: 0; padding: 0; }
-  .pp-node-list td:nth-child(n+3), .pp-node-list td[colspan] { grid-column: 1 / -1; }
-  .pp-node-list td:nth-child(3)::before { content: "地址　"; color: var(--text-muted); }
-  .pp-node-list td:nth-child(4)::before { content: "地区　"; color: var(--text-muted); }
-  .pp-node-list td:is(:nth-child(3), :nth-child(4)) { display: flex; flex-wrap: wrap; }
-  .pp-node-list .truncate { white-space: normal; overflow-wrap: anywhere; }
 }

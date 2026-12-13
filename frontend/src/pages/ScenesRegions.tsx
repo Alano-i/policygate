@@ -1,7 +1,4 @@
-import { PolicyRepair } from "../components/PolicyRepair";
-import { confirmDiscard, useUnsaved } from "../components/Guards";
-import { compileError, draftWarning, visualPolicyReady } from "../utils/policyForms";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Pencil, Plus, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import { Modal } from "../components/Modal";
@@ -17,14 +14,7 @@ interface ScenesRegionsProps {
 
 const SPECIAL_OPTIONS = ["DIRECT", "🐸 手动选择", "♻️ 自动选择"];
 
-export function ScenesRegions(props: ScenesRegionsProps) {
-  if (!visualPolicyReady(props.policyData.policy)) {
-    return <PolicyRepair data={props.policyData} onUpdated={props.onPolicyUpdated} />;
-  }
-  return <SceneEditor {...props} />;
-}
-
-function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }: ScenesRegionsProps) {
+export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }: ScenesRegionsProps) {
   const policy = policyData.policy;
   const [saving, setSaving] = useState(false);
   const { flash } = useToast();
@@ -45,33 +35,15 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
     return [...regions, ...scenes, ...SPECIAL_OPTIONS];
   }, [policy]);
 
-  const [retryScene, setRetryScene] = useState<number>();
-  const [retryRegion, setRetryRegion] = useState<number>();
-  const [rows, setRows] = useState<Record<string, RegionConfig>>({});
-  const locked = useRef(false);
-  const noteDirty = editingNoteIdx !== null && editingNoteVal !== (policy.scenes[editingNoteIdx]?.note ?? "");
-  useUnsaved(noteDirty || Object.keys(rows).length > 0, saving);
-
-  // Keep the editor locked until the parent has accepted the latest document.
   const savePolicy = async (next: PolicyDocument) => {
-    if (locked.current) return "failed";
-    locked.current = true;
     setSaving(true);
     try {
       const res = await api.savePolicy(next);
       onPolicyUpdated(res);
-      if (compileError(res)) {
-        flash("warn", draftWarning);
-        return "invalid";
-      }
-      try { await onRefreshNodes(); flash("ok", "草稿已保存"); }
-      catch { flash("warn", "已保存，但节点刷新失败"); }
-      return "ok";
+      await onRefreshNodes();
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
-      return "failed";
     } finally {
-      locked.current = false;
       setSaving(false);
     }
   };
@@ -117,15 +89,15 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
   };
 
   const startEditNote = (idx: number, current: string) => {
-    if (saving || (noteDirty && !confirmDiscard())) return;
     setEditingNoteIdx(idx);
     setEditingNoteVal(current);
   };
 
-  const commitSceneNote = async (idx: number) => {
+  const commitSceneNote = (idx: number) => {
     const trimmed = editingNoteVal.trim();
     const orig = (policy.scenes[idx]?.note || "").trim();
-    if (trimmed === orig) { setEditingNoteIdx(null); return; }
+    setEditingNoteIdx(null);
+    if (trimmed === orig) return;
     const scenes = policy.scenes.map((sc, i) => {
       if (i !== idx) return sc;
       const copy = { ...sc };
@@ -133,10 +105,10 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
       else delete copy.note;
       return copy;
     });
-    if (await savePolicy({ ...policy, scenes }) === "ok") setEditingNoteIdx(null);
+    void savePolicy({ ...policy, scenes });
   };
 
-  const createScene = async () => {
+  const createScene = () => {
     const name = newScene.name.trim();
     if (!name) return;
     const sc: SceneConfig = {
@@ -144,50 +116,35 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
       note: newScene.note.trim() || undefined,
       options: [newScene.defaultTarget, "🐸 手动选择"].filter((v, i, a) => a.indexOf(v) === i),
     };
-    const scenes = [...policy.scenes];
-    const idx = retryScene ?? scenes.length;
-    scenes[idx] = sc;
-    const result = await savePolicy({ ...policy, scenes });
-    if (result === "invalid") setRetryScene(idx);
-    if (result === "ok") closeScene();
+    setShowAddScene(false);
+    setNewScene({ name: "", note: "", defaultTarget: "🚀 默认代理" });
+    void savePolicy({ ...policy, scenes: [...policy.scenes, sc] });
   };
 
-  function closeScene() {
-    setShowAddScene(false);
-    setRetryScene(undefined);
-    setNewScene({ name: "", note: "", defaultTarget: "🚀 默认代理" });
-  }
-  function closeRegion() {
+  // --- Region Helpers ---
+  const updateRegion = (idx: number, patch: Partial<RegionConfig>) => {
+    const list = policy.regions.list.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    void savePolicy({ ...policy, regions: { ...policy.regions, list } });
+  };
+
+  const createRegion = () => {
+    if (!newRegion.name.trim() || !newRegion.filter.trim()) return;
+    const list = [
+      ...policy.regions.list,
+      {
+        name: newRegion.name.trim(),
+        filter: newRegion.filter.trim(),
+        ...(newRegion.prefer?.trim() ? { prefer: newRegion.prefer.trim() } : {}),
+      },
+    ];
     setShowAddRegion(false);
-    setRetryRegion(undefined);
     setNewRegion({ name: "", filter: "", prefer: "" });
-  }
-  function discardRow(name: string) {
-    setRows(prev => {
-      const next = { ...prev };
-      delete next[name];
-      return next;
-    });
-  }
-  async function saveRegion(idx: number, value: RegionConfig, creating: boolean) {
-    if (!value.name.trim() || !value.filter.trim()) return;
-    const list = [...policy.regions.list];
-    list[idx] = { ...value, name: value.name.trim(), filter: value.filter.trim(), prefer: value.prefer?.trim() || undefined };
-    const result = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
-    if (creating && result === "invalid") setRetryRegion(idx);
-    if (result === "ok") {
-      if (creating) closeRegion();
-      else discardRow(value.name);
-    }
-  }
+    void savePolicy({ ...policy, regions: { ...policy.regions, list } });
+  };
 
   const deleteRegion = (idx: number) => {
-    const name = policy.regions.list[idx].name;
-    if (!window.confirm("删除地区「" + name + "」？")) return;
     const list = policy.regions.list.filter((_, i) => i !== idx);
-    void savePolicy({ ...policy, regions: { ...policy.regions, list } }).then(result => {
-      if (result !== "failed") discardRow(name);
-    });
+    void savePolicy({ ...policy, regions: { ...policy.regions, list } });
   };
 
   const previewMap = useMemo(() => {
@@ -199,8 +156,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
   }, [nodesData.regions_preview]);
 
   return (
-    <fieldset className="space-y-6 min-w-0" disabled={saving}>
-      {compileError(policyData) && <div role="alert" className="pp-error">{compileError(policyData)}</div>}
+    <div className="space-y-6">
       {/* Scenes Section */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -227,13 +183,14 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                   {/* Multi-line wrapping scene note with inline click-to-edit textarea */}
                   {isEditingNote ? (
                     <div className="space-y-1.5">
-                      <textarea aria-label="场景说明"
+                      <textarea
                         className="pp-input w-full text-xs leading-relaxed"
                         rows={2}
                         autoFocus
                         placeholder="输入场景说明..."
                         value={editingNoteVal}
                         onChange={(e) => setEditingNoteVal(e.target.value)}
+                        onBlur={() => commitSceneNote(sIdx)}
                         onKeyDown={(e) => {
                           if (e.key === "Escape") {
                             e.preventDefault();
@@ -244,8 +201,9 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                       <div className="flex justify-end gap-1.5">
                         <button
                           type="button"
-                          className="pp-btn pp-btn-sm"
-                          onClick={() => {
+                          className="pp-btn !py-0.5 !px-2 text-[11px]"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
                             setEditingNoteIdx(null);
                           }}
                         >
@@ -253,8 +211,9 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                         </button>
                         <button
                           type="button"
-                          className="pp-btn pp-btn-sm pp-btn-primary"
-                          onClick={() => {
+                          className="pp-btn pp-btn-primary !py-0.5 !px-2 text-[11px]"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
                             commitSceneNote(sIdx);
                           }}
                         >
@@ -290,7 +249,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                   <span className="w-12 shrink-0" style={{ color: "var(--text-secondary)" }}>
                     默认出口
                   </span>
-                  <select aria-label="默认出口"
+                  <select
                     className="pp-input flex-1 text-xs"
                     disabled={saving}
                     value={scene.options[0] || ""}
@@ -348,7 +307,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
 
                 {addable.length > 0 && (
                   <div className="pt-1 mt-auto" style={{ borderTop: "1px solid var(--grid)" }}>
-                    <select aria-label="添加可选出口"
+                    <select
                       className="pp-input w-full text-xs"
                       value=""
                       disabled={saving}
@@ -382,8 +341,6 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {policy.regions.list.map((reg, idx) => {
-            const draft = Object.prototype.hasOwnProperty.call(rows, reg.name) ? rows[reg.name] : reg;
-            const change = (patch: Partial<RegionConfig>) => setRows(prev => ({ ...prev, [reg.name]: { ...draft, ...patch } }));
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
             return (
               <div key={reg.name} className="pp-card p-4 space-y-3">
@@ -394,7 +351,7 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
                       {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
                     </span>
                     <button
-                      className="pp-btn pp-btn-icon pp-btn-danger"
+                      className="pp-btn !p-1 pp-btn-danger"
                       title="删除地区"
                       onClick={() => deleteRegion(idx)}
                     >
@@ -405,32 +362,33 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
-                    <label htmlFor={"scenes-regions-draft-filter" + "-" + idx} className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
+                    <label className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
                       匹配正则 (filter)
                     </label>
-                    <input id={"scenes-regions-draft-filter" + "-" + idx}
+                    <input
                       className="pp-input w-full mono text-xs"
-                      value={draft.filter}
-                      onChange={e => change({ filter: e.target.value })}
+                      defaultValue={reg.filter}
+                      onBlur={(e) => {
+                        if (e.target.value !== reg.filter) updateRegion(idx, { filter: e.target.value });
+                      }}
                     />
                   </div>
                   <div>
-                    <label htmlFor={"scenes-regions-draft-prefer" + "-" + idx} className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
+                    <label className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
                       优先关键词 (prefer)
                     </label>
-                    <input id={"scenes-regions-draft-prefer" + "-" + idx}
+                    <input
                       className="pp-input w-full mono text-xs"
-                      value={draft.prefer || ""}
-                      placeholder="优先关键词（可选）"
-                      onChange={e => change({ prefer: e.target.value })}
+                      defaultValue={reg.prefer || ""}
+                      placeholder="如 IEPL|专线（可选）"
+                      onBlur={(e) => {
+                        if (e.target.value !== (reg.prefer || "")) {
+                          updateRegion(idx, { prefer: e.target.value || undefined });
+                        }
+                      }}
                     />
                   </div>
                 </div>
-                {draft !== reg && <div className="flex justify-end gap-2">
-                  <button className="pp-btn" onClick={() => discardRow(reg.name)}>取消</button>
-                  <button className="pp-btn pp-btn-primary" disabled={!draft.filter.trim()}
-                    onClick={() => saveRegion(idx, draft, false)}>保存</button>
-                </div>}
 
                 <div>
                   <div className="text-[11px] mb-1.5" style={{ color: "var(--text-secondary)" }}>
@@ -466,12 +424,11 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
       </section>
 
       {/* Add Scene Modal */}
-      <Modal open={showAddScene} title="新增场景组" busy={saving} onClose={closeScene}>
-        {compileError(policyData) && <div className="pp-error" role="alert">{compileError(policyData)}</div>}
+      <Modal open={showAddScene} title="新增场景组" onClose={() => setShowAddScene(false)}>
         <div className="space-y-3 text-xs">
           <div>
-            <label htmlFor="scenes-regions-newScene-name" className="block mb-1 font-medium">场景名称（建议带 Emoji）</label>
-            <input id="scenes-regions-newScene-name"
+            <label className="block mb-1 font-medium">场景名称（建议带 Emoji）</label>
+            <input
               className="pp-input w-full"
               placeholder="例如 🎮 游戏"
               value={newScene.name}
@@ -479,8 +436,8 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
             />
           </div>
           <div>
-            <label htmlFor="scenes-regions-newScene-note" className="block mb-1 font-medium">说明</label>
-            <textarea id="scenes-regions-newScene-note"
+            <label className="block mb-1 font-medium">说明</label>
+            <textarea
               className="pp-input w-full"
               rows={2}
               placeholder="用途说明"
@@ -489,8 +446,8 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
             />
           </div>
           <div>
-            <label htmlFor="scenes-regions-newScene-defaultTarget" className="block mb-1 font-medium">默认出口</label>
-            <select id="scenes-regions-newScene-defaultTarget"
+            <label className="block mb-1 font-medium">默认出口</label>
+            <select
               className="pp-input w-full"
               value={newScene.defaultTarget}
               onChange={(e) => setNewScene({ ...newScene, defaultTarget: e.target.value })}
@@ -503,23 +460,22 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
             </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button data-dialog-cancel className="pp-btn" onClick={closeScene}>
+            <button className="pp-btn" onClick={() => setShowAddScene(false)}>
               取消
             </button>
             <button className="pp-btn pp-btn-primary" onClick={createScene} disabled={!newScene.name.trim()}>
-              {retryScene === undefined ? "创建场景" : "保存修改"}
+              创建场景
             </button>
           </div>
         </div>
       </Modal>
 
       {/* Add Region Modal */}
-      <Modal open={showAddRegion} title="新增地区组" busy={saving} onClose={closeRegion}>
-        {compileError(policyData) && <div className="pp-error" role="alert">{compileError(policyData)}</div>}
+      <Modal open={showAddRegion} title="新增地区组" onClose={() => setShowAddRegion(false)}>
         <div className="space-y-3 text-xs">
           <div>
-            <label htmlFor="scenes-regions-newRegion-name" className="block mb-1 font-medium">地区名称</label>
-            <input id="scenes-regions-newRegion-name"
+            <label className="block mb-1 font-medium">地区名称</label>
+            <input
               className="pp-input w-full"
               placeholder="例如 🇹🇼 台湾"
               value={newRegion.name}
@@ -527,8 +483,8 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
             />
           </div>
           <div>
-            <label htmlFor="scenes-regions-newRegion-filter" className="block mb-1 font-medium">节点匹配正则 (filter)</label>
-            <input id="scenes-regions-newRegion-filter"
+            <label className="block mb-1 font-medium">节点匹配正则 (filter)</label>
+            <input
               className="pp-input w-full mono"
               placeholder="如 台|TW|Taiwan"
               value={newRegion.filter}
@@ -536,8 +492,8 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
             />
           </div>
           <div>
-            <label htmlFor="scenes-regions-newRegion-prefer" className="block mb-1 font-medium">优先关键词 (prefer)</label>
-            <input id="scenes-regions-newRegion-prefer"
+            <label className="block mb-1 font-medium">优先关键词 (prefer)</label>
+            <input
               className="pp-input w-full mono"
               placeholder="如 CN2"
               value={newRegion.prefer || ""}
@@ -545,19 +501,19 @@ function SceneEditor({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }:
             />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button data-dialog-cancel className="pp-btn" onClick={closeRegion}>
+            <button className="pp-btn" onClick={() => setShowAddRegion(false)}>
               取消
             </button>
             <button
               className="pp-btn pp-btn-primary"
-              onClick={() => saveRegion(retryRegion ?? policy.regions.list.length, newRegion, true)}
+              onClick={createRegion}
               disabled={!newRegion.name.trim() || !newRegion.filter.trim()}
             >
-              {retryRegion === undefined ? "创建地区" : "保存修改"}
+              创建地区
             </button>
           </div>
         </div>
       </Modal>
-    </fieldset>
+    </div>
   );
 }

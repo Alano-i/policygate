@@ -25,11 +25,3 @@ export function StatusBadge({ state, label }: BadgeProps) {
     </span>
   );
 }
-
-export function ClientSupport({ compat }: { compat: { singbox: boolean; clash: boolean; surge: boolean } }) {
-  const clients = [["singbox", "sing-box"], ["clash", "Clash / Mihomo"], ["surge", "Surge"]] as const;
-  return <div className="flex flex-wrap gap-x-3 gap-y-1">
-    {clients.map(([id, name]) => <StatusBadge key={id} state={compat[id] ? "ok" : "warn"}
-      label={name + (compat[id] ? " 支持" : " 不导出")} />)}
-  </div>;
-}

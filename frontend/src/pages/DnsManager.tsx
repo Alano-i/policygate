@@ -1,5 +1,3 @@
-import { useCompactView } from "../components/useView";
-import { useRequestGate, useUnsaved } from "../components/Guards";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -35,7 +33,6 @@ import type {
 } from "../types";
 
 interface DnsManagerProps {
-  onOpenYaml: () => void;
   onAddRule: (domain: string) => void;
   policyData?: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
@@ -86,12 +83,7 @@ function reasonBadge(reason: string, cached: boolean): { label: string; bg: stri
   return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
 }
 
-export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyUpdated }: DnsManagerProps) {
-  const compact = useCompactView();
-  const dns = policyData?.policy?.dns;
-  const serverTags = Object.keys(dns?.servers || {});
-  const configured = [dns?.optimistic, dns?.timeout, dns?.evaluate_cn_fallback].filter(value => value != null).length;
-  const invalid = policyData?.compile.ok === false;
+export function DnsManager({ onAddRule, policyData = null, onPolicyUpdated }: DnsManagerProps) {
   const [activeTab, setActiveTab] = useState<DnsTab>("querylog");
   const [status, setStatus] = useState<DnsStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
@@ -154,36 +146,25 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
     };
   }, []);
 
-  const statusGate = useRequestGate();
-  const logsGate = useRequestGate();
-  const [configError, setConfigError] = useState("");
-  const configGate = useRequestGate();
-  const rewriteGate = useRequestGate();
-  const inspectGate = useRequestGate();
-  useUnsaved(!configModalOpen && !status?.configured && Boolean(cfgUrl !== (dnsConfig?.url || "") ||
-    cfgUsername !== (dnsConfig?.username || "") || cfgPassword || cfgClearPassword || cfgTimeout !== (dnsConfig?.timeout_seconds ?? 5)), savingConfig);
-
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
-    const request = statusGate.begin("getDnsStatus");
     try {
-      const res = await api.getDnsStatus(request.signal);
-      if (request.current()) setStatus(res);
-      return request.current() ? res : null;
+      const res = await api.getDnsStatus();
+      if (mountedRef.current) setStatus(res);
+      return res;
     } catch (ex) {
-      if (request.current()) {
+      if (mountedRef.current) {
         flash("error", ex instanceof Error ? ex.message : String(ex));
       }
       return null;
     } finally {
-      if (request.current()) setLoadingStatus(false);
+      if (mountedRef.current) setLoadingStatus(false);
     }
   }, []);
 
   const fetchQuerylog = useCallback(
     async (opts?: { search?: string; response_status?: string; client?: string; mode?: "fast" | "deep" }) => {
       setLoadingLogs(true);
-      const request = logsGate.begin(JSON.stringify([opts, searchInput, responseStatus, clientFilter, queryMode]));
       try {
         const res = await api.getDnsQuerylog({
           search: opts?.search ?? searchInput,
@@ -191,17 +172,17 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
           client: opts?.client ?? clientFilter,
           mode: opts?.mode ?? queryMode,
           limit: 120,
-        }, request.signal);
-        if (request.current()) {
+        });
+        if (mountedRef.current) {
           setLogs(res.items || []);
           setScannedCount(res.scanned_count ?? (res.items || []).length);
         }
       } catch (ex) {
-        if (request.current()) {
+        if (mountedRef.current) {
           flash("error", `查询日志加载失败: ${ex instanceof Error ? ex.message : String(ex)}`);
         }
       } finally {
-        if (request.current()) setLoadingLogs(false);
+        if (mountedRef.current) setLoadingLogs(false);
       }
     },
     [searchInput, responseStatus, clientFilter, queryMode]
@@ -209,42 +190,38 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
   const fetchRewrites = useCallback(async () => {
     setLoadingRewrites(true);
-    const request = rewriteGate.begin("listDnsRewrites");
     try {
-      const res = await api.listDnsRewrites(request.signal);
-      if (request.current()) {
+      const res = await api.listDnsRewrites();
+      if (mountedRef.current) {
         setRewrites(res.items || []);
       }
     } catch (ex) {
-      if (request.current()) {
+      if (mountedRef.current) {
         flash("error", `域名重写列表加载失败: ${ex instanceof Error ? ex.message : String(ex)}`);
       }
     } finally {
-      if (request.current()) setLoadingRewrites(false);
+      if (mountedRef.current) setLoadingRewrites(false);
     }
   }, []);
 
   const fetchConfig = useCallback(async () => {
-    const request = configGate.begin("getDnsConfig");
     try {
-      const cfg = await api.getDnsConfig(request.signal);
-      if (request.current()) {
+      const cfg = await api.getDnsConfig();
+      if (mountedRef.current) {
         setDnsConfig(cfg);
-        setConfigError("");
       }
-      return request.current() ? cfg : null;
-    } catch (err) {
-      if (request.current()) setConfigError(err instanceof Error ? err.message : "读取 DNS 配置失败");
+      return cfg;
+    } catch {
       return null;
     }
-  }, [configGate]);
+  }, []);
 
   const populateConfigForm = (cfg: DnsConfigResponse | null) => {
     setCfgUrl(cfg?.url || "");
     setCfgUsername(cfg?.username || "");
     setCfgPassword("");
     setCfgClearPassword(false);
-    setCfgTimeout(cfg?.timeout_seconds ?? 5);
+    setCfgTimeout(cfg?.timeout_seconds || 5);
     setTestResult(null);
     setConfirmDisconnect(false);
   };
@@ -262,16 +239,14 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
   }, []);
 
   const handleRefreshAll = async () => {
-    const [st, cfg] = await Promise.all([fetchStatus(), fetchConfig()]);
-    if (cfg && !dnsConfig) populateConfigForm(cfg);
+    const [st] = await Promise.all([fetchStatus(), fetchConfig()]);
     if (st?.configured && st.reachable) {
       await Promise.all([fetchQuerylog(), fetchRewrites()]);
     }
   };
 
   const openConfigModal = async () => {
-    const latest = await fetchConfig();
-    if (!latest) { flash("error", "无法读取 DNS 配置，请重试"); return; }
+    const latest = (await fetchConfig()) || dnsConfig;
     populateConfigForm(latest);
     setConfigModalOpen(true);
   };
@@ -296,7 +271,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
         url: trimmedUrl,
         username: cfgUsername.trim(),
         password: cfgPassword || undefined,
-        timeout_seconds: cfgTimeout,
+        timeout_seconds: Number(cfgTimeout) || 5,
         use_saved_password: Boolean(!cfgPassword && dnsConfig?.password_set && !cfgClearPassword),
       });
       if (mountedRef.current) setTestResult(res);
@@ -323,8 +298,6 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
       flash("error", "AdGuard Home 地址不能为空");
       return;
     }
-    if (!dnsConfig || configError || !(cfgTimeout >= 1 && cfgTimeout <= 60)) { flash("error", "请检查配置及超时秒数"); return; }
-    configGate.cancel();
     setSavingConfig(true);
     try {
       const saved = await api.saveDnsConfig({
@@ -332,7 +305,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
         username: cfgUsername.trim(),
         password: cfgPassword || undefined,
         clear_password: cfgClearPassword,
-        timeout_seconds: cfgTimeout,
+        timeout_seconds: Number(cfgTimeout) || 5,
       });
       if (mountedRef.current) {
         setDnsConfig(saved);
@@ -415,14 +388,13 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
     setSimError("");
     setSimLoading(true);
     setSimModalOpen(true);
-    const request = inspectGate.begin(domain);
     try {
-      const res = await api.testDomain(domain, request.signal);
-      if (request.current()) setSimResult(res);
+      const res = await api.testDomain(domain);
+      if (mountedRef.current) setSimResult(res);
     } catch (ex) {
-      if (request.current()) setSimError(ex instanceof Error ? ex.message : String(ex));
+      if (mountedRef.current) setSimError(ex instanceof Error ? ex.message : String(ex));
     } finally {
-      if (request.current()) setSimLoading(false);
+      if (mountedRef.current) setSimLoading(false);
     }
   };
 
@@ -511,27 +483,10 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
   return (
     <div className="space-y-4 sm:space-y-5">
-      <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
-      <section className="pp-card space-y-3 p-4">
-        <div className="pp-toolbar justify-between">
-          <h3 className="font-semibold">网关策略草稿（发布后生效）</h3>
-          <button className="pp-btn pp-btn-sm" onClick={onOpenYaml}>编辑 YAML 原文</button>
-        </div>
-        <div className="pp-toolbar pp-subtle">
-          <span>策略规则 {Array.isArray(dns?.rules) ? dns.rules.length : 0} 条 · 上游 {serverTags.length} 个</span>
-          {serverTags.map(tag => <span key={tag} className="pp-chip mono">{tag}</span>)}
-          {!serverTags.length && <span>请在 YAML 中配置上游服务器。</span>}
-        </div>
-        <details open={invalid || configured > 0}>
-          <summary className="text-xs font-medium">sing-box 1.14+ 增强 · 已配置 {configured} / 3
-            {invalid && <span className="pp-chip ml-2" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>编译错误</span>}
-          </summary>
-          <DnsSingboxEnhancementsCard policyData={policyData} onPolicyUpdated={onPolicyUpdated} />
-        </details>
-      </section>
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
-          <h3 className="font-semibold">AdGuard Home 运行操作（直接作用于服务）</h3>
+          <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
           {status?.configured && (
             <span
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
@@ -556,7 +511,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             <>
               <button
                 type="button"
-                className="pp-btn pp-btn-sm"
+                className="pp-btn text-xs"
                 onClick={() => setConfirmProtectionNext(!status.protection_enabled)}
                 title="切换 AdGuard Home 全局保护状态"
               >
@@ -569,7 +524,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
               </button>
               <button
                 type="button"
-                className="pp-btn pp-btn-sm"
+                className="pp-btn text-xs"
                 onClick={() => setConfirmClearCache(true)}
               >
                 <Eraser size={13} /> 清空缓存
@@ -579,7 +534,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
           {isConfigured && (
             <button
               type="button"
-              className="pp-btn pp-btn-sm"
+              className="pp-btn text-xs"
               onClick={() => void openConfigModal()}
             >
               <Settings2 size={13} /> 连接设置
@@ -587,7 +542,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
           )}
           <button
             type="button"
-            className="pp-btn pp-btn-sm"
+            className="pp-btn text-xs"
             disabled={loadingStatus}
             onClick={() => void handleRefreshAll()}
           >
@@ -596,11 +551,14 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
         </div>
       </div>
 
+      {/* sing-box 1.14+ Advanced DNS Enhancements (policy.yaml) */}
+      <DnsSingboxEnhancementsCard
+        policyData={policyData}
+        onPolicyUpdated={onPolicyUpdated}
+      />
+
       {/* Inline Setup Card when AdGuard Home is not configured */}
-      {configError && <div className="pp-error" role="alert">DNS 配置读取失败。{configError}
-        <button className="pp-btn" onClick={handleRefreshAll}>重试</button>
-      </div>}
-      {!loadingStatus && status && !status.configured && dnsConfig && !configError && (
+      {!loadingStatus && status && !status.configured && (
         <div className="pp-card p-5 sm:p-6 space-y-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-base font-semibold">
@@ -615,18 +573,18 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
           <form onSubmit={handleSaveConfig} className="space-y-3.5 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label htmlFor="dns-manager-cfgUrl" className="block mb-1 font-medium">AdGuard Home 地址</label>
-                <input id="dns-manager-cfgUrl"
+                <label className="block mb-1 font-medium">AdGuard Home 地址</label>
+                <input
                   className="pp-input w-full mono"
-                  placeholder="http://192.0.2.3:3000"
+                  placeholder="http://192.168.1.3 或 http://192.168.1.3:3000"
                   value={cfgUrl}
                   onChange={(e) => setCfgUrl(e.target.value)}
                   required
                 />
               </div>
               <div>
-                <label htmlFor="dns-manager-cfgUsername" className="block mb-1 font-medium">用户名（可选）</label>
-                <input id="dns-manager-cfgUsername"
+                <label className="block mb-1 font-medium">用户名（可选）</label>
+                <input
                   className="pp-input w-full"
                   placeholder="例如：admin"
                   value={cfgUsername}
@@ -634,8 +592,8 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                 />
               </div>
               <div>
-                <label htmlFor="dns-manager-cfgPassword" className="block mb-1 font-medium">密码（可选）</label>
-                <input id="dns-manager-cfgPassword"
+                <label className="block mb-1 font-medium">密码（可选）</label>
+                <input
                   type="password"
                   className="pp-input w-full mono"
                   placeholder="如实例未开启认证可留空"
@@ -644,12 +602,12 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                 />
               </div>
               <div>
-                <label htmlFor="dns-manager-cfgTimeout" className="block mb-1 font-medium">请求超时（秒）</label>
-                <input id="dns-manager-cfgTimeout"
+                <label className="block mb-1 font-medium">请求超时（秒）</label>
+                <input
                   type="number"
                   min={1}
                   max={60}
-                  step="any"
+                  step={1}
                   className="pp-input w-full mono"
                   value={cfgTimeout}
                   onChange={(e) => setCfgTimeout(Number(e.target.value))}
@@ -695,7 +653,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
               <button
                 type="submit"
                 className="pp-btn pp-btn-primary"
-                disabled={savingConfig || !!configError || !cfgUrl.trim() || !cfgTimeout}
+                disabled={savingConfig || !cfgUrl.trim()}
               >
                 <CheckCircle2 size={13} />
                 {savingConfig ? "保存中..." : "保存并启用"}
@@ -707,7 +665,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             className="text-[11px] pt-2.5 leading-relaxed"
             style={{ borderTop: "1px solid var(--grid)", color: "var(--text-muted)" }}
           >
-            凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+            🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
           </div>
         </div>
       )}
@@ -722,7 +680,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             <div className="font-semibold">无法连接到 AdGuard Home 控制接口</div>
             {status.error && <div className="mono opacity-90 break-all">{status.error}</div>}
           </div>
-          <button type="button" className="pp-btn pp-btn-sm shrink-0" onClick={() => void openConfigModal()}>
+          <button type="button" className="pp-btn text-xs shrink-0" onClick={() => void openConfigModal()}>
             <Settings2 size={13} /> 修改连接设置
           </button>
         </div>
@@ -843,7 +801,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                     style={{ color: "var(--text-muted)" }}
                   />
-                  <input aria-label="搜索 DNS 日志"
+                  <input
                     type="text"
                     className="pp-input w-full !pl-8 !pr-7 text-xs"
                     placeholder="搜索域名或关键词..."
@@ -898,7 +856,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                   <option value="deep">深度检索（历史全量）</option>
                 </select>
 
-                <input aria-label="按客户端筛选"
+                <input
                   type="text"
                   className="pp-input text-xs w-44"
                   placeholder="按客户端 IP / 设备名..."
@@ -906,7 +864,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                   onChange={(e) => setClientFilter(e.target.value)}
                 />
 
-                <button type="submit" className="pp-btn pp-btn-sm pp-btn-primary" disabled={loadingLogs}>
+                <button type="submit" className="pp-btn pp-btn-primary text-xs" disabled={loadingLogs}>
                   <Search size={12} /> {loadingLogs ? "查询中..." : "查询"}
                 </button>
               </form>
@@ -928,7 +886,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                         }}
                         className="px-2 py-0.5 rounded-full cursor-pointer transition"
                         style={{
-                          background: active ? "var(--primary-fill)" : "var(--surface-2)",
+                          background: active ? "var(--accent)" : "var(--surface-2)",
                           color: active ? "#fff" : "var(--text-secondary)",
                           border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
                         }}
@@ -941,8 +899,8 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                 </div>
               )}
 
-              {/* Only mount the current layout for the query log. */}
-              {!compact ? <div className="overflow-x-auto">
+              {/* Desktop Table */}
+              <div className="hidden md:block overflow-x-auto">
                 <table className="w-full table-fixed min-w-[820px] text-xs border-collapse">
                   <colgroup>
                     <col className="w-[72px]" />
@@ -975,7 +933,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                               </span>
                               <button
                                 type="button"
-                                className="pp-btn pp-btn-sm"
+                                className="pp-btn !py-1 !px-2 text-[11px]"
                                 onClick={() => {
                                   setQueryMode("deep");
                                   void fetchQuerylog({ mode: "deep" });
@@ -1093,7 +1051,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  className="pp-btn pp-btn-sm whitespace-nowrap shrink-0"
+                                  className="pp-btn !py-1 !px-2 !gap-1 text-xs whitespace-nowrap shrink-0"
                                   disabled={!row.domain}
                                   onClick={() => void handleInspectDomain(row.domain)}
                                 >
@@ -1101,7 +1059,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                                 </button>
                                 <button
                                   type="button"
-                                  className="pp-btn pp-btn-sm whitespace-nowrap shrink-0"
+                                  className="pp-btn pp-btn-primary !py-1 !px-2 !gap-1 text-xs whitespace-nowrap shrink-0"
                                   disabled={!row.domain}
                                   onClick={() => onAddRule(row.domain)}
                                 >
@@ -1115,7 +1073,10 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                     )}
                   </tbody>
                 </table>
-              </div> : <div className="space-y-2">
+              </div>
+
+              {/* Mobile Card List */}
+              <div className="md:hidden space-y-2">
                 {logs.length === 0 ? (
                   <div className="py-6 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
                     {loadingLogs ? (
@@ -1127,7 +1088,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                         </div>
                         <button
                           type="button"
-                          className="pp-btn pp-btn-sm"
+                          className="pp-btn !py-1 !px-2.5 text-[11px]"
                           onClick={() => {
                             setQueryMode("deep");
                             void fetchQuerylog({ mode: "deep" });
@@ -1182,14 +1143,14 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                         <div className="flex items-center justify-end gap-1.5 pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
                           <button
                             type="button"
-                            className="pp-btn pp-btn-sm"
+                            className="pp-btn !py-1 !px-2 text-[11px]"
                             onClick={() => void handleInspectDomain(row.domain)}
                           >
                             <Sparkles size={11} /> 查命中
                           </button>
                           <button
                             type="button"
-                            className="pp-btn pp-btn-sm"
+                            className="pp-btn pp-btn-primary !py-1 !px-2 text-[11px]"
                             onClick={() => onAddRule(row.domain)}
                           >
                             <Plus size={11} /> 加规则
@@ -1199,7 +1160,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                     );
                   })
                 )}
-              </div>}
+              </div>
             </div>
           )}
 
@@ -1213,7 +1174,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                     style={{ color: "var(--text-muted)" }}
                   />
-                  <input aria-label="搜索重写规则"
+                  <input
                     type="text"
                     className="pp-input w-full !pl-8 text-xs"
                     placeholder="筛选域名或解析目标..."
@@ -1221,7 +1182,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                     onChange={(e) => setRewriteSearch(e.target.value)}
                   />
                 </div>
-                <button type="button" className="pp-btn pp-btn-sm pp-btn-primary" onClick={openAddRewrite}>
+                <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={openAddRewrite}>
                   <Plus size={13} /> 新增重写
                 </button>
               </div>
@@ -1288,14 +1249,14 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  className="pp-btn pp-btn-sm whitespace-nowrap shrink-0"
+                                  className="pp-btn !py-1 !px-2 !gap-1 text-[11px] whitespace-nowrap shrink-0"
                                   onClick={() => openEditRewrite(item)}
                                 >
                                   <Pencil size={11} /> 编辑
                                 </button>
                                 <button
                                   type="button"
-                                  className="pp-btn pp-btn-sm pp-btn-danger whitespace-nowrap shrink-0"
+                                  className="pp-btn pp-btn-danger !py-1 !px-2 !gap-1 text-[11px] whitespace-nowrap shrink-0"
                                   onClick={() => setDeleteTarget(item)}
                                 >
                                   <Trash2 size={11} /> 删除
@@ -1316,7 +1277,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
       {/* Modal: Clear Cache Confirmation */}
       <Modal
-        busy={clearingCache} open={confirmClearCache}
+        open={confirmClearCache}
         title="确认清空 DNS 缓存"
         onClose={() => setConfirmClearCache(false)}
         maxWidth="max-w-md"
@@ -1326,7 +1287,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             清空 AdGuard Home 缓存后，后续 DNS 查询将重新向上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？
           </p>
           <div className="flex justify-end gap-2">
-            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setConfirmClearCache(false)}>
+            <button type="button" className="pp-btn" onClick={() => setConfirmClearCache(false)}>
               取消
             </button>
             <button
@@ -1343,7 +1304,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
       {/* Modal: Toggle Protection Confirmation */}
       <Modal
-        busy={updatingProtection} open={confirmProtectionNext !== null}
+        open={confirmProtectionNext !== null}
         title={confirmProtectionNext ? "确认开启过滤保护" : "确认关闭过滤保护"}
         onClose={() => setConfirmProtectionNext(null)}
         maxWidth="max-w-md"
@@ -1355,7 +1316,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
               : "关闭 AdGuard Home 过滤保护后，DNS 查询仍正常解析，但广告拦截与过滤规则将暂停生效。确定继续吗？"}
           </p>
           <div className="flex justify-end gap-2">
-            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setConfirmProtectionNext(null)}>
+            <button type="button" className="pp-btn" onClick={() => setConfirmProtectionNext(null)}>
               取消
             </button>
             <button
@@ -1372,15 +1333,15 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
       {/* Modal: Add / Edit Rewrite */}
       <Modal
-        busy={savingRewrite} open={rewriteModalOpen}
+        open={rewriteModalOpen}
         title={editingTarget ? "编辑内网域名重写" : "新增内网域名重写"}
         onClose={() => setRewriteModalOpen(false)}
         maxWidth="max-w-md"
       >
         <form onSubmit={handleSaveRewrite} className="space-y-3 text-xs">
           <div className="space-y-1">
-            <label htmlFor="dns-manager-formDomain" className="block font-medium">域名（支持通配符，如 *.lan.example）</label>
-            <input id="dns-manager-formDomain"
+            <label className="block font-medium">域名（支持通配符，如 *.lan.example）</label>
+            <input
               type="text"
               className="pp-input w-full mono"
               placeholder="service.home.arpa"
@@ -1390,11 +1351,11 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             />
           </div>
           <div className="space-y-1">
-            <label htmlFor="dns-manager-formAnswer" className="block font-medium">目标地址（IPv4 / IPv6 / CNAME 域名）</label>
-            <input id="dns-manager-formAnswer"
+            <label className="block font-medium">目标地址（IPv4 / IPv6 / CNAME 域名）</label>
+            <input
               type="text"
               className="pp-input w-full mono"
-              placeholder="192.0.2.50"
+              placeholder="192.168.1.50"
               value={formAnswer}
               onChange={(e) => setFormAnswer(e.target.value)}
               required
@@ -1409,7 +1370,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             <span>保存后立即启用此重写规则</span>
           </label>
           <div className="flex justify-end gap-2 pt-2">
-            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setRewriteModalOpen(false)}>
+            <button type="button" className="pp-btn" onClick={() => setRewriteModalOpen(false)}>
               取消
             </button>
             <button type="submit" className="pp-btn pp-btn-primary" disabled={savingRewrite}>
@@ -1421,7 +1382,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
       {/* Modal: Delete Rewrite Confirmation */}
       <Modal
-        busy={savingRewrite} open={deleteTarget !== null}
+        open={deleteTarget !== null}
         title="确认删除域名重写"
         onClose={() => setDeleteTarget(null)}
         maxWidth="max-w-md"
@@ -1439,7 +1400,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             </div>
           )}
           <div className="flex justify-end gap-2">
-            <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setDeleteTarget(null)}>
+            <button type="button" className="pp-btn" onClick={() => setDeleteTarget(null)}>
               取消
             </button>
             <button
@@ -1456,7 +1417,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
       {/* Modal: Domain Policy Match Simulation ("查命中") */}
       <Modal
-        dirty={false} open={simModalOpen}
+        open={simModalOpen}
         title={`策略命中模拟：${simDomain}`}
         onClose={() => setSimModalOpen(false)}
         maxWidth="max-w-lg"
@@ -1532,7 +1493,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
       {/* AdGuard Home Connection Settings Modal */}
       <Modal
-        busy={savingConfig || deletingConfig} open={configModalOpen}
+        open={configModalOpen}
         title="AdGuard Home 连接设置"
         onClose={() => {
           setConfigModalOpen(false);
@@ -1554,10 +1515,10 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
           <div className="space-y-3">
             <div>
-              <label htmlFor="dns-manager-cfgUrl-2" className="block mb-1 font-medium">AdGuard Home 地址</label>
-              <input id="dns-manager-cfgUrl-2"
+              <label className="block mb-1 font-medium">AdGuard Home 地址</label>
+              <input
                 className="pp-input w-full mono"
-                placeholder="http://192.0.2.3:3000"
+                placeholder="http://192.168.1.3 或 http://192.168.1.3:3000"
                 value={cfgUrl}
                 onChange={(e) => setCfgUrl(e.target.value)}
                 required
@@ -1566,8 +1527,8 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="dns-manager-cfgUsername-2" className="block mb-1 font-medium">用户名（可选）</label>
-                <input id="dns-manager-cfgUsername-2"
+                <label className="block mb-1 font-medium">用户名（可选）</label>
+                <input
                   className="pp-input w-full"
                   placeholder="例如：admin"
                   value={cfgUsername}
@@ -1575,12 +1536,12 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                 />
               </div>
               <div>
-                <label htmlFor="dns-manager-cfgTimeout-2" className="block mb-1 font-medium">请求超时（秒）</label>
-                <input id="dns-manager-cfgTimeout-2"
+                <label className="block mb-1 font-medium">请求超时（秒）</label>
+                <input
                   type="number"
                   min={1}
                   max={60}
-                  step="any"
+                  step={1}
                   className="pp-input w-full mono"
                   value={cfgTimeout}
                   onChange={(e) => setCfgTimeout(Number(e.target.value))}
@@ -1589,8 +1550,8 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             </div>
 
             <div>
-              <label htmlFor="dns-manager-cfgPassword-2" className="block mb-1 font-medium">密码</label>
-              <input id="dns-manager-cfgPassword-2"
+              <label className="block mb-1 font-medium">密码</label>
+              <input
                 type="password"
                 className="pp-input w-full mono"
                 placeholder={
@@ -1647,7 +1608,7 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
             className="text-[11px] leading-relaxed"
             style={{ color: "var(--text-muted)" }}
           >
-            凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+            🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
           </div>
 
           {confirmDisconnect ? (
@@ -1700,13 +1661,13 @@ export function DnsManager({ onAddRule, onOpenYaml, policyData = null, onPolicyU
                 </button>
               </div>
               <div className="flex items-center gap-2">
-                <button data-dialog-cancel type="button" className="pp-btn" onClick={() => setConfigModalOpen(false)}>
+                <button type="button" className="pp-btn" onClick={() => setConfigModalOpen(false)}>
                   取消
                 </button>
                 <button
                   type="submit"
                   className="pp-btn pp-btn-primary"
-                  disabled={savingConfig || !!configError || !cfgUrl.trim() || !cfgTimeout}
+                  disabled={savingConfig || !cfgUrl.trim()}
                 >
                   {savingConfig ? "保存中..." : "保存修改"}
                 </button>

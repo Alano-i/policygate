@@ -1,5 +1,3 @@
-import { useLiveFeed } from "../components/useLiveFeed";
-import { useCompactView } from "../components/useView";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
@@ -27,7 +25,6 @@ import {
 } from "../utils/format";
 
 interface ConnectionsProps {
-  enabled: boolean;
   onAddRule: (domainOrIp: string) => void;
 }
 
@@ -191,13 +188,10 @@ function RuleCell({
   );
 }
 
-export function Connections({ onAddRule, enabled }: ConnectionsProps) {
+export function Connections({ onAddRule }: ConnectionsProps) {
   const [snapshot, setSnapshot] = useState<ClashConnectionsSnapshot | null>(null);
   const [paused, setPaused] = useState(false);
-  const compact = useCompactView();
-  const [restart, setRestart] = useState(0);
-  const receivedFrame = useRef(false);
-  const [snapshotFailed, setSnapshotFailed] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState<string>("ALL");
   const [sortBy, setSortBy] = useState<SortKey>("newest");
@@ -212,72 +206,91 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const latestConnsRef = useRef<ClashConnectionItem[]>([]);
-
-  const applySnapshot = (data: ClashConnectionsSnapshot) => {
-    if (pausedRef.current) return;
-    const now = Date.now();
-    const conns = data.connections || [];
-    latestConnsRef.current = conns;
-    const nextPrev = new Map<string, { dl: number; ul: number; ts: number }>();
-    const nextSpeeds = new Map<string, { down: number; up: number }>();
-
-    for (const c of conns) {
-      const old = prevBytesRef.current.get(c.id);
-      if (old) {
-        const dt = Math.max(0.25, (now - old.ts) / 1000);
-        const down = Math.max(0, (c.download - old.dl) / dt);
-        const up = Math.max(0, (c.upload - old.ul) / dt);
-        nextSpeeds.set(c.id, { down, up });
-      } else {
-        nextSpeeds.set(c.id, { down: 0, up: 0 });
-      }
-      nextPrev.set(c.id, { dl: c.download, ul: c.upload, ts: now });
-    }
-    prevBytesRef.current = nextPrev;
-    setSpeeds(nextSpeeds);
-    setSnapshot(data);
-  };
-
-  const wsState = useLiveFeed(enabled ? buildClashWsUrl("connections") : null, raw => {
-    const data = JSON.parse(raw) as ClashConnectionsSnapshot;
-    if (!Array.isArray(data.connections) && data.connections !== null) return false;
-    receivedFrame.current = true;
-    applySnapshot(data);
-    setSnapshotFailed(false);
-    return true;
-  }, restart);
-  const wsConnected = wsState === "connected";
+  const enrichInFlightRef = useRef(false);
 
   useEffect(() => {
-    if (!enabled) {
-      setSnapshot(null);
-      latestConnsRef.current = [];
-      prevBytesRef.current.clear();
-      setEnrichmentMap({});
-      receivedFrame.current = false;
-      return;
-    }
-    if (receivedFrame.current) return;
-    const controller = new AbortController();
-    setSnapshotFailed(false);
-    void api.getClashConnections(controller.signal).then(data => {
-      if (!controller.signal.aborted && !receivedFrame.current) applySnapshot(data);
-    }).catch(() => {
-      if (!controller.signal.aborted && !receivedFrame.current) setSnapshotFailed(true);
-    });
-    return () => controller.abort();
-  }, [enabled, restart]);
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+    let closedByCleanup = false;
+
+    const applySnapshot = (data: ClashConnectionsSnapshot) => {
+      if (pausedRef.current) return;
+      const now = Date.now();
+      const conns = data.connections || [];
+      latestConnsRef.current = conns;
+      const nextPrev = new Map<string, { dl: number; ul: number; ts: number }>();
+      const nextSpeeds = new Map<string, { down: number; up: number }>();
+
+      for (const c of conns) {
+        const old = prevBytesRef.current.get(c.id);
+        if (old) {
+          const dt = Math.max(0.25, (now - old.ts) / 1000);
+          const down = Math.max(0, (c.download - old.dl) / dt);
+          const up = Math.max(0, (c.upload - old.ul) / dt);
+          nextSpeeds.set(c.id, { down, up });
+        } else {
+          nextSpeeds.set(c.id, { down: 0, up: 0 });
+        }
+        nextPrev.set(c.id, { dl: c.download, ul: c.upload, ts: now });
+      }
+      prevBytesRef.current = nextPrev;
+      setSpeeds(nextSpeeds);
+      setSnapshot(data);
+    };
+
+    const connect = () => {
+      if (closedByCleanup) return;
+      try {
+        ws = new WebSocket(buildClashWsUrl("connections"));
+      } catch {
+        return;
+      }
+      ws.onopen = () => {
+        if (!closedByCleanup) setWsConnected(true);
+      };
+      ws.onmessage = (ev) => {
+        if (closedByCleanup) return;
+        try {
+          const parsed = JSON.parse(ev.data) as ClashConnectionsSnapshot;
+          applySnapshot(parsed);
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (closedByCleanup) return;
+        setWsConnected(false);
+        retryTimer = window.setTimeout(connect, 2500);
+      };
+      ws.onerror = () => {
+        ws?.close();
+      };
+    };
+
+    // Initial HTTP snapshot so UI renders immediately before first WS tick
+    void api
+      .getClashConnections()
+      .then((snap) => {
+        if (!closedByCleanup) applySnapshot(snap);
+      })
+      .catch(() => {});
+
+    connect();
+    return () => {
+      closedByCleanup = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }, []);
 
   // Periodically enrich active connections with container labels & UniFi/manual device names
   useEffect(() => {
-    if (paused || !enabled || wsState === "disconnected") return;
-    const controller = new AbortController();
-    let inFlight = false;
+    let cancelled = false;
     const runEnrich = async () => {
-      if (inFlight) return;
+      if (enrichInFlightRef.current) return;
       const conns = latestConnsRef.current;
       if (!conns || conns.length === 0) return;
-      inFlight = true;
+      enrichInFlightRef.current = true;
       try {
         const payload = conns.slice(0, 300).map((c) => ({
           id: c.id,
@@ -287,8 +300,8 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
           destinationIP: c.metadata?.destinationIP || "",
           destinationPort: c.metadata?.destinationPort || "",
         }));
-        const res = await api.enrichConnections(payload, controller.signal);
-        if (!controller.signal.aborted && res?.results) {
+        const res = await api.enrichConnections(payload);
+        if (!cancelled && res?.results) {
           setEnrichmentMap((prev) => {
             const activeIds = new Set(conns.map((c) => c.id));
             const next: Record<string, ConnectionEnrichmentItem> = {};
@@ -304,18 +317,18 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
       } catch {
         // ignore transient enrichment errors
       } finally {
-        inFlight = false;
+        enrichInFlightRef.current = false;
       }
     };
 
     const initialTimer = window.setTimeout(() => void runEnrich(), 400);
     const interval = window.setInterval(() => void runEnrich(), 3000);
     return () => {
-      controller.abort();
+      cancelled = true;
       window.clearTimeout(initialTimer);
       window.clearInterval(interval);
     };
-  }, [paused, enabled, wsState]);
+  }, []);
 
   const enriched: EnrichedConn[] = useMemo(() => {
     const raw = snapshot?.connections || [];
@@ -449,13 +462,6 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
     }
   };
 
-  const stateText = !enabled ? "未启用网关" : wsState === "disconnected" ? "已断开" :
-    paused ? "已暂停" : wsConnected ? "实时流" : "连接中";
-  const emptyText = !enabled ? "网关未启用，请先配置网关" :
-    !snapshot ? (snapshotFailed ? "读取连接快照失败" : stateText) :
-    enriched.length ? "没有符合筛选条件的连接" :
-    wsState === "disconnected" ? "已断开，等待重新连接" : "当前没有活跃连接";
-
   return (
     <div className="space-y-3.5 sm:space-y-4">
       {/* Header */}
@@ -463,13 +469,13 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
         <div>
           <h2 className="text-lg sm:text-xl font-semibold m-0">实时连接</h2>
           <p className="text-xs mt-0.5 m-0" style={{ color: "var(--text-secondary)" }}>
-            {snapshot && <>{!wsConnected && "上次快照 · "}共 <span className="mono font-semibold">{enriched.length}</span> 条活跃连接（显示 {filtered.length} 条）· 累计 ↓{" "}
+            共 <span className="mono font-semibold">{enriched.length}</span> 条活跃连接（显示 {filtered.length} 条）· 累计 ↓{" "}
             <span className="mono">{formatBytes(snapshot?.downloadTotal)}</span> / ↑{" "}
-            <span className="mono">{formatBytes(snapshot?.uploadTotal)}</span></>}
+            <span className="mono">{formatBytes(snapshot?.uploadTotal)}</span>
           </p>
         </div>
 
-        <div className="pp-toolbar">
+        <div className="flex items-center gap-2">
           <span
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium"
             style={{
@@ -491,16 +497,16 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                 background: paused ? "var(--warning)" : wsConnected ? "var(--good)" : "var(--text-muted)",
               }}
             />
-            {stateText}
+            {paused ? "已暂停" : wsConnected ? "实时流" : "连接中"}
           </span>
 
-          <button disabled={!enabled} className="pp-btn pp-btn-sm" onClick={() => setPaused((p) => !p)}>
+          <button className="pp-btn text-xs" onClick={() => setPaused((p) => !p)}>
             {paused ? <Play size={13} /> : <Pause size={13} />}
             {paused ? "恢复" : "暂停"}
           </button>
 
           <button
-            className="pp-btn pp-btn-sm"
+            className="pp-btn pp-btn-danger text-xs"
             disabled={closingAll || enriched.length === 0}
             onClick={() => void handleCloseAll()}
           >
@@ -548,7 +554,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
               type="button"
               className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
               style={{
-                background: sourceFilter === "ALL" ? "var(--primary-fill)" : "var(--surface-2)",
+                background: sourceFilter === "ALL" ? "var(--accent)" : "var(--surface-2)",
                 color: sourceFilter === "ALL" ? "#ffffff" : "var(--text-secondary)",
                 fontWeight: sourceFilter === "ALL" ? 600 : 400,
               }}
@@ -565,7 +571,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
                   style={{
                     background: active
-                      ? "var(--primary-fill)"
+                      ? "var(--accent)"
                       : p.isContainer
                       ? "var(--accent-soft)"
                       : "var(--surface-2)",
@@ -588,15 +594,8 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
         )}
       </div>
 
-      {enabled && (snapshotFailed || wsState === "disconnected") && <div role="status" className="pp-notice pp-toolbar">
-        {snapshotFailed ? "读取连接快照失败" : "实时流已断开，正在重试"}{snapshot && "，当前显示上次快照"}
-        <button className="pp-btn pp-btn-sm" onClick={() => setRestart(n => n + 1)}>重新连接</button>
-      </div>}
-      {(enriched.length > 300 || sourcePills.length > 14) && <div className="pp-subtle pp-toolbar">
-        {enriched.length > 300 && <span>仅补全前 300 条连接的设备与容器信息。</span>}
-        {sourcePills.length > 14 && <span>仅显示前 14 / {sourcePills.length} 个来源，可搜索其余来源。</span>}
-      </div>}
-      {!compact ? <div className="pp-card overflow-hidden">
+      {/* Desktop Table (tightened fixed layout so + 加规则 & 断开 fit cleanly at 1280px with zero horizontal scroll) */}
+      <div className="hidden md:block pp-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full table-fixed text-left border-collapse text-xs">
             <thead>
@@ -718,7 +717,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                       </div>
                       <div className="truncate text-[10px]">
                         <span style={{ color: "var(--accent)" }}>↑{formatBytes(c.upload)}</span>
-                        {wsConnected && !paused && c.totalSpeed > 0 && (
+                        {c.totalSpeed > 0 && (
                           <span className="ml-1" style={{ color: "var(--text-muted)" }}>
                             · {formatSpeed(c.totalSpeed)}
                           </span>
@@ -735,7 +734,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                         {addTarget && (
                           <button
                             type="button"
-                            className="pp-btn pp-btn-sm"
+                            className="pp-btn !py-0.5 !px-1.5 text-[10px]"
                             style={{
                               borderColor: "var(--accent)",
                               color: "var(--accent)",
@@ -749,7 +748,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                         )}
                         <button
                           type="button"
-                          className="pp-btn pp-btn-icon"
+                          className="pp-btn !p-1 pp-btn-danger"
                           disabled={closingId === c.id}
                           onClick={() => void handleCloseOne(c.id)}
                           title="断开连接"
@@ -764,14 +763,17 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
               {filtered.length === 0 && (
                 <tr>
                   <td colSpan={7} className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                    {emptyText}
+                    {enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
-      </div> : <div className="space-y-2">
+      </div>
+
+      {/* Mobile Cards */}
+      <div className="md:hidden space-y-2">
         {filtered.map((c) => {
           const addTarget = (c.metadata?.host || c.metadata?.destinationIP || "").trim();
           return (
@@ -808,7 +810,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                   {addTarget && (
                     <button
                       type="button"
-                      className="pp-btn pp-btn-sm"
+                      className="pp-btn !py-1 !px-2 text-[11px]"
                       style={{
                         borderColor: "var(--accent)",
                         color: "var(--accent)",
@@ -821,7 +823,7 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
                   )}
                   <button
                     type="button"
-                    className="pp-btn pp-btn-icon"
+                    className="pp-btn !p-1 pp-btn-danger"
                     disabled={closingId === c.id}
                     onClick={() => void handleCloseOne(c.id)}
                   >
@@ -844,11 +846,11 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
               <div className="flex items-center justify-between text-[11px] mono pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
                 <span className="inline-flex items-center gap-1" style={{ color: "var(--good-ink)" }}>
                   <ArrowDown size={11} /> {formatBytes(c.download)}
-                  {wsConnected && !paused && c.downSpeed > 0 ? ` (${formatSpeed(c.downSpeed)})` : ""}
+                  {c.downSpeed > 0 ? ` (${formatSpeed(c.downSpeed)})` : ""}
                 </span>
                 <span className="inline-flex items-center gap-1" style={{ color: "var(--accent)" }}>
                   <ArrowUp size={11} /> {formatBytes(c.upload)}
-                  {wsConnected && !paused && c.upSpeed > 0 ? ` (${formatSpeed(c.upSpeed)})` : ""}
+                  {c.upSpeed > 0 ? ` (${formatSpeed(c.upSpeed)})` : ""}
                 </span>
               </div>
             </div>
@@ -856,10 +858,10 @@ export function Connections({ onAddRule, enabled }: ConnectionsProps) {
         })}
         {filtered.length === 0 && (
           <div className="pp-card p-8 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-            {emptyText}
+            {enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
           </div>
         )}
-      </div>}
+      </div>
     </div>
   );
 }

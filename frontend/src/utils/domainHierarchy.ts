@@ -164,8 +164,7 @@ const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
 
 export function normalizeDomainCandidateInput(raw: string): string {
   let s = (raw || "").trim().toLowerCase();
-  if (!s || /[\s,;，；]/.test(s) || s.includes("..")) return "";
-  if (!/^https?:\/\//.test(s) && s.includes("/")) return "";
+  if (!s) return "";
   s = s.replace(/^https?:\/\//i, "");
   s = s.split(/[/?#]/)[0] || "";
   // Reject IPv6 or port-containing bracketed hosts early
@@ -196,17 +195,14 @@ export function getDomainHierarchyCandidates(rawDomain: string): DomainHierarchy
     return [];
   }
 
-  const parts = cleaned.split(".");
+  const parts = cleaned.split(".").filter(Boolean);
   if (parts.length < 2) return [];
   if (parts.some((p) => !LABEL_RE.test(p))) return [];
   // Reject all-numeric last label (e.g. malformed IP)
   if (/^\d+$/.test(parts[parts.length - 1])) return [];
 
   const lastTwo = parts.length >= 2 ? `${parts[parts.length - 2]}.${parts[parts.length - 1]}` : "";
-  // This is deliberately not a complete suffix list. Never infer parents for unknown zones.
-  const knownMulti = MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo);
-  if (!knownMulti && !/^(com|org|net|edu|gov|mil|int|info|biz|io|app|dev|test|example)$/.test(parts[parts.length - 1])) return [];
-  const suffixLen = knownMulti ? 2 : 1;
+  const suffixLen = MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) ? 2 : 1;
   const minLabels = suffixLen + 1;
   if (parts.length < minLabels) {
     return [];
