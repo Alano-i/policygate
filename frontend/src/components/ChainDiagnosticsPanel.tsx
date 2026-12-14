@@ -6,13 +6,19 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  KeyRound,
   MinusCircle,
   RefreshCw,
   Stethoscope,
   X,
   XCircle,
 } from "lucide-react";
-import type { DiagnosticCheckItem, DiagnosticCheckStatus, DiagnosticsRunResponse } from "../types";
+import type {
+  DiagnosticCheckItem,
+  DiagnosticCheckStatus,
+  DiagnosticsRemoteAccessSummary,
+  DiagnosticsRunResponse,
+} from "../types";
 
 interface ChainDiagnosticsPanelProps {
   result: DiagnosticsRunResponse | null;
@@ -92,7 +98,124 @@ function formatReportText(res: DiagnosticsRunResponse): string {
       ``
     );
   }
+  if (res.remote_access && (res.remote_access.enabled || res.remote_access.emergency_disabled)) {
+    const ra = res.remote_access;
+    const certDays = ra.cached_probe?.cert_days_remaining;
+    lines.push(
+      `## [${statusMap[ra.status] || ra.status}] 远程接入缓存摘要（未发起外部探测）`,
+      `摘要：${ra.summary}`,
+      `网关生效：${ra.enabled ? `已生效 (${ra.endpoint_count} 端点 / ${ra.active_grant_count} 授权)` : "未启用"}${
+        typeof certDays === "number" ? ` · 证书剩余 ${certDays} 天` : ""
+      } · 公网未外部验证`,
+      ``
+    );
+  }
   return lines.join("\n");
+}
+
+function RemoteAccessCachedSummaryRow({ summary }: { summary: DiagnosticsRemoteAccessSummary }) {
+  const status: DiagnosticCheckStatus =
+    summary.status === "ok" ? "ok" : summary.status === "warn" ? "warn" : "skipped";
+  const meta = checkStatusMeta(status);
+  const certDays = summary.cached_probe?.cert_days_remaining;
+  const certStatus = String(summary.cached_probe?.cert_status || "").toLowerCase();
+
+  let certChip: { label: string; bg: string; fg: string } | null = null;
+  if (typeof certDays === "number") {
+    if (certDays <= 0 || certStatus === "expired" || certStatus === "invalid") {
+      certChip = {
+        label: certDays <= 0 ? "证书已过期" : "证书异常",
+        bg: "var(--critical-soft)",
+        fg: "var(--critical-ink)",
+      };
+    } else if (certDays <= 7 || certStatus === "expiring") {
+      certChip = {
+        label: `证书即将过期（剩余 ${certDays} 天）`,
+        bg: "var(--critical-soft)",
+        fg: "var(--critical-ink)",
+      };
+    } else if (certDays <= 30 || certStatus === "renew_soon") {
+      certChip = {
+        label: `证书临近续期（剩余 ${certDays} 天）`,
+        bg: "var(--warning-soft)",
+        fg: "var(--warning-ink)",
+      };
+    } else {
+      certChip = {
+        label: `证书剩余 ${certDays} 天`,
+        bg: "var(--good-soft)",
+        fg: "var(--good-ink)",
+      };
+    }
+  } else if (certStatus) {
+    certChip = {
+      label: `证书状态：${certStatus}`,
+      bg: certStatus === "ok" ? "var(--good-soft)" : "var(--warning-soft)",
+      fg: certStatus === "ok" ? "var(--good-ink)" : "var(--warning-ink)",
+    };
+  }
+
+  return (
+    <div
+      className="rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+      style={{
+        background: "var(--surface-2)",
+        border: `1px solid ${status === "warn" ? meta.border : "var(--border)"}`,
+      }}
+      data-testid="diag-remote-access-summary"
+    >
+      <div className="flex items-start gap-2 min-w-0 flex-1">
+        <span className="mt-0.5 shrink-0">
+          <KeyRound size={15} style={{ color: "var(--accent)" }} />
+        </span>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-semibold text-[13px]">远程接入（回家入站）缓存摘要</span>
+            <span
+              className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+              style={{ background: meta.bg, color: meta.fg }}
+            >
+              {meta.label}
+            </span>
+            <span
+              className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+              style={
+                summary.emergency_disabled
+                  ? { background: "var(--critical-soft)", color: "var(--critical-ink)" }
+                  : { background: "var(--good-soft)", color: "var(--good-ink)" }
+              }
+            >
+              {summary.emergency_disabled
+                ? "紧急停用隔离"
+                : `网关已生效 · ${summary.endpoint_count} 端点 · ${summary.active_grant_count} 授权`}
+            </span>
+            {certChip && (
+              <span
+                className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                style={{ background: certChip.bg, color: certChip.fg }}
+              >
+                {certChip.label}
+              </span>
+            )}
+            <span
+              className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+              style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+            >
+              公网未外部验证
+            </span>
+          </div>
+          <div className="text-xs leading-snug" style={{ color: "var(--text-secondary)" }}>
+            {summary.summary}
+          </div>
+        </div>
+      </div>
+
+      <div className="mono text-[10px] shrink-0 text-right" style={{ color: "var(--text-muted)" }}>
+        <div>仅读缓存 · 未自动发起外部探测</div>
+        {summary.fqdn && <div>{summary.fqdn}</div>}
+      </div>
+    </div>
+  );
 }
 
 function CheckCard({ item }: { item: DiagnosticCheckItem }) {
@@ -266,10 +389,16 @@ export function ChainDiagnosticsPanel({
       )}
 
       {result && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          {result.checks.map((item) => (
-            <CheckCard key={item.id} item={item} />
-          ))}
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {result.checks.map((item) => (
+              <CheckCard key={item.id} item={item} />
+            ))}
+          </div>
+          {result.remote_access &&
+            (result.remote_access.enabled || result.remote_access.emergency_disabled) && (
+              <RemoteAccessCachedSummaryRow summary={result.remote_access} />
+            )}
         </div>
       )}
     </div>

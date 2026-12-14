@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+import yaml
 
 from .device_id import validate_device_id
 
@@ -107,6 +108,17 @@ ERROR_CODE_MESSAGES: dict[str, str] = {
     "GW_SYNC_FAILED": "网关同步失败",
     "GW_NOT_READY": "网关进程未运行或未就绪，已拒绝确认生效",
     "REQUEST_VALIDATION_FAILED": "请求参数校验未通过",
+    "RA_QUIC_TAG_MISSING": "目标网关 sing-box 缺少 with_quic 编译标签，禁止启用 Hysteria2 远程接入",
+    "RA_CERT_MISSING": "受管远程接入 TLS 证书链或私钥文件缺失",
+    "RA_CERT_INVALID": "外部证书校验未通过（域名 SAN、扩展用途、证书链或有效期不符合要求）",
+    "RA_CERT_STAGED_MISMATCH": "候选证书代与当前草稿域名或源路径不匹配，请重新预检后再发布",
+    "RA_CERT_BINDING_REQUIRED": "模式 A 受管远程接入发布必须携带已通过预检的候选证书代绑定",
+    "RA_PORT_UNAVAILABLE": "受管远程接入监听端口已被占用或不可绑定",
+    "RA_LEGACY_TAKEOVER_MISMATCH": "存量入站接管标记与当前 overlay 中同名入站的类型或指纹不匹配，已拒绝静默删除，请重新确认",
+    "RA_CREDENTIAL_PROTOCOL_MISMATCH": "受管授权凭据格式与端点协议不兼容（VMess 必须为合法 UUIDv4）",
+    "RA_ENDPOINT_NOT_PUBLISHED": "目标端点尚未发布生效，无法执行自检探活",
+    "RA_CLIENT_INTEGRITY_FAILED": "客户端受管配置反向完整性校验未通过",
+    "RA_ACL_ASSERTION_FAILED": "受管网关 ACL 规则顺序或出站断言校验未通过",
 }
 
 _QUERY_SECRET_RE = re.compile(
@@ -546,6 +558,153 @@ def _endpoint_transport(protocol: str) -> str:
     return "udp" if protocol == "hysteria2" else "tcp"
 
 
+_UUID_CANONICAL_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def is_valid_uuid_str(value: Any) -> bool:
+    """Strictly verify canonical 36-char RFC 4122 UUID strings for VMess."""
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    if not _UUID_CANONICAL_RE.fullmatch(value):
+        return False
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return False
+    return str(parsed) == value.lower()
+
+
+def is_safe_client_secret(value: Any) -> bool:
+    """Verify Surge/Clash-safe secret characters (no control chars, CR/LF, comma, or '=')."""
+    if not isinstance(value, str) or not value:
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in {",", "=", "\r", "\n"} for ch in value)
+
+
+def is_credential_compatible_with_protocol(cred_doc: dict[str, Any] | None, protocol: str) -> bool:
+    """Verify an existing credential record is format- and protocol-compatible with the target endpoint protocol."""
+    if not isinstance(cred_doc, dict):
+        return False
+    secret = cred_doc.get("secret")
+    if not is_safe_client_secret(secret):
+        return False
+    proto = str(protocol or "").strip().lower()
+    stored_proto = str(cred_doc.get("protocol") or "").strip().lower()
+    if proto == "vmess":
+        if stored_proto and stored_proto != "vmess":
+            return False
+        return is_valid_uuid_str(secret)
+    if proto in {"trojan", "hysteria2"}:
+        if stored_proto == "vmess":
+            return False
+        return len(str(secret)) >= 16
+    return False
+
+
+def compute_overlay_inbound_fingerprint(ib: dict[str, Any]) -> str:
+    """Deterministic canonical SHA-256 fingerprint for a sing-box overlay inbound object."""
+    canonical_bytes = json.dumps(ib, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
+def evaluate_legacy_takeover_match(
+    overlay: dict[str, Any] | None,
+    takeover: RemoteAccessLegacyTakeover | None,
+) -> dict[str, Any]:
+    """Verify whether overlay's inbound matching takeover.source_tag has BOTH expected type (vmess) AND source_fingerprint.
+
+    Returns status in:
+    - "none": takeover not active/configured
+    - "absent": overlay has no inbound with takeover.source_tag (already removed)
+    - "matched": exact legacy vmess inbound matched by BOTH type and SHA-256 source_fingerprint
+    - "conflict": overlay has an inbound reusing source_tag with a different type or changed/missing fingerprint
+    """
+    if (
+        takeover is None
+        or not takeover.taken_over
+        or not takeover.suppress_legacy_inbound
+        or not takeover.source_tag
+    ):
+        return {"status": "none", "inbound": None, "reason": ""}
+
+    ov = overlay if isinstance(overlay, dict) else {}
+    inbounds = ov.get("inbounds") if isinstance(ov.get("inbounds"), list) else []
+    tag_hits = [
+        ib for ib in inbounds
+        if isinstance(ib, dict) and str(ib.get("tag") or "").strip() == takeover.source_tag
+    ]
+    if not tag_hits:
+        return {"status": "absent", "inbound": None, "reason": ""}
+
+    if len(tag_hits) > 1:
+        return {
+            "status": "conflict",
+            "inbound": tag_hits[0],
+            "reason": f"overlay 中存在多个同名入站 {takeover.source_tag}，拒绝静默删除，请重新确认",
+        }
+
+    ib = tag_hits[0]
+    ib_type = str(ib.get("type") or "").strip().lower()
+    if ib_type != "vmess":
+        return {
+            "status": "conflict",
+            "inbound": ib,
+            "reason": f"入站 {takeover.source_tag} 类型已变为 {ib_type or 'unknown'}（非原 vmess 入站），拒绝静默删除，请重新确认",
+        }
+
+    actual_fp = compute_overlay_inbound_fingerprint(ib)
+    if not takeover.source_fingerprint or actual_fp != takeover.source_fingerprint.lower():
+        return {
+            "status": "conflict",
+            "inbound": ib,
+            "reason": f"入站 {takeover.source_tag} 内容指纹已变更（与接管记录不匹配），拒绝静默删除，请重新确认",
+        }
+
+    return {"status": "matched", "inbound": ib, "reason": ""}
+
+
+def build_gateway_preflight_payload(
+    config: RemoteAccessConfigV1,
+    overlay: dict[str, Any] | None = None,
+    *,
+    stage_cert: bool = False,
+) -> dict[str, Any]:
+    """Construct strict /v1/remote-access/preflight payload (always stage-only; includes verified legacy_takeover)."""
+    payload: dict[str, Any] = {
+        "mode": config.mode,
+        "fqdn": config.fqdn,
+        "external_chain_relpath": config.cert_source.external_chain_relpath,
+        "external_key_relpath": config.cert_source.external_key_relpath,
+        "endpoints": [
+            {
+                "id": ep.id,
+                "protocol": ep.protocol,
+                "bind_address": ep.bind_address,
+                "listen_port": ep.listen_port,
+                "family": ep.family,
+            }
+            for ep in config.endpoints
+        ],
+        "install_cert": bool(stage_cert),
+    }
+    match = evaluate_legacy_takeover_match(overlay, config.legacy_takeover)
+    if match["status"] == "matched" and isinstance(match["inbound"], dict):
+        ib = match["inbound"]
+        raw_port = ib.get("listen_port")
+        payload["legacy_takeover"] = {
+            "taken_over": True,
+            "source_tag": config.legacy_takeover.source_tag,
+            "source_protocol": str(ib.get("type") or "vmess").strip().lower(),
+            "source_bind_address": str(ib.get("listen") or "").strip(),
+            "source_listen_port": int(raw_port) if isinstance(raw_port, int) and not isinstance(raw_port, bool) else 0,
+            "suppress_legacy_inbound": True,
+        }
+    return payload
+
+
 # ---------------- Strict Pydantic Data Contracts (extra="forbid") ----------------
 
 
@@ -707,6 +866,44 @@ class RemoteAccessGrant(BaseModel):
         return validate_expires_at(v)
 
 
+class RemoteAccessLegacyTakeover(BaseModel):
+    """Persisted smooth takeover marker for legacy unmanaged vmess-in inbound."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    taken_over: bool = False
+    source_tag: str = ""
+    source_fingerprint: str = ""
+    strategy: Literal["", "isomorphic_takeover", "parallel_migration"] = ""
+    taken_over_at: str | None = None
+    suppress_legacy_inbound: bool = True
+
+    @field_validator("source_tag")
+    @classmethod
+    def _v_source_tag(cls, v: str) -> str:
+        if v == "":
+            return ""
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", v):
+            raise ValueError("接管来源入站 tag 格式无效")
+        if is_reserved_inbound_tag(v):
+            raise ValueError("接管来源入站 tag 不能使用保留前缀 ra-")
+        return v
+
+    @field_validator("source_fingerprint")
+    @classmethod
+    def _v_fp(cls, v: str) -> str:
+        if v == "":
+            return ""
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", v):
+            raise ValueError("source_fingerprint 必须为 64 位 SHA-256 十六进制字符串")
+        return v.lower()
+
+    @field_validator("taken_over_at")
+    @classmethod
+    def _v_ts(cls, v: str | None) -> str | None:
+        return validate_expires_at(v)
+
+
 class RemoteAccessConfigV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -719,6 +916,7 @@ class RemoteAccessConfigV1(BaseModel):
     cert_source: RemoteAccessCertSource = Field(default_factory=RemoteAccessCertSource)
     endpoints: list[RemoteAccessEndpoint] = Field(default_factory=list)
     grants: list[RemoteAccessGrant] = Field(default_factory=list)
+    legacy_takeover: RemoteAccessLegacyTakeover = Field(default_factory=RemoteAccessLegacyTakeover)
 
     @field_validator("families")
     @classmethod
@@ -768,6 +966,28 @@ class RemoteAccessConfigV1(BaseModel):
         return self
 
 
+def has_missing_external_cert_source(config: RemoteAccessConfigV1) -> bool:
+    """Return True when Mode A is enabled but external certificate chain/key relative paths are incomplete."""
+    return bool(
+        config.enabled
+        and config.mode == "external"
+        and (
+            not config.cert_source.external_chain_relpath
+            or not config.cert_source.external_key_relpath
+        )
+    )
+
+
+def validate_mode_a_cert_source_required(config: RemoteAccessConfigV1) -> None:
+    """Enforce complete non-empty cert_source paths for enabled Mode A writes and publishes."""
+    if has_missing_external_cert_source(config):
+        raise RemoteAccessError(
+            "RA_CERT_MISSING",
+            "启用外部证书模式（Mode A）时必须完整配置 cert_source.external_chain_relpath 和 cert_source.external_key_relpath",
+            status_code=422,
+        )
+
+
 class RemoteAccessDraftUpdateRequest(BaseModel):
     """Strict PUT /api/remote-access payload (rejects unknown fields)."""
 
@@ -782,8 +1002,27 @@ class RemoteAccessDraftUpdateRequest(BaseModel):
     cert_source: RemoteAccessCertSource = Field(default_factory=RemoteAccessCertSource)
     endpoints: list[RemoteAccessEndpoint] = Field(default_factory=list)
     grants: list[RemoteAccessGrant] = Field(default_factory=list)
+    legacy_takeover: RemoteAccessLegacyTakeover | None = None
 
-    def to_config(self, revision: int) -> RemoteAccessConfigV1:
+    def to_config(
+        self,
+        revision: int,
+        *,
+        existing_takeover: RemoteAccessLegacyTakeover | None = None,
+    ) -> RemoteAccessConfigV1:
+        takeover = self.legacy_takeover
+        if takeover is None:
+            takeover = existing_takeover if existing_takeover is not None else RemoteAccessLegacyTakeover()
+        elif (
+            not takeover.taken_over
+            and existing_takeover is not None
+            and existing_takeover.taken_over
+            and existing_takeover.suppress_legacy_inbound
+            and not self.enabled
+        ):
+            # Disabling remote access MUST preserve the legacy takeover suppression marker
+            # so the old unmanaged vmess-in in the overlay never auto-resurrects!
+            takeover = existing_takeover
         return RemoteAccessConfigV1(
             schema_version=self.schema_version,
             revision=revision,
@@ -794,7 +1033,32 @@ class RemoteAccessDraftUpdateRequest(BaseModel):
             cert_source=self.cert_source,
             endpoints=list(self.endpoints),
             grants=list(self.grants),
+            legacy_takeover=takeover,
         )
+
+
+class RemoteAccessCheckRequest(BaseModel):
+    """Strict POST /api/remote-access/check payload (draft preflight NEVER mutates active cert)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    use_active: bool = False
+    install_cert: bool = False
+
+
+class RemoteAccessProbeRequest(BaseModel):
+    """SSRF-locked POST /api/remote-access/probe payload: strictly ONLY published endpoint_id."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint_id: str = Field(..., min_length=1, max_length=32)
+
+    @field_validator("endpoint_id")
+    @classmethod
+    def _v_ep_id(cls, v: str) -> str:
+        if not isinstance(v, str) or not _ID_RE.fullmatch(v):
+            raise ValueError("endpoint_id 格式无效")
+        return v
 
 
 class IssueDeviceTokenRequest(BaseModel):
@@ -894,12 +1158,22 @@ def validate_overlay_against_remote_access(
                     status_code=422,
                 )
 
-    # 4. Port conflicts against configured remote access endpoints
+    # 4. Legacy takeover type/fingerprint verification & port conflicts against configured remote access endpoints
     overlay_ports = collect_overlay_used_ports(overlay, include_defaults_if_empty=False)
     for cfg in ra_configs:
+        match = evaluate_legacy_takeover_match(overlay, cfg.legacy_takeover)
+        if match["status"] == "conflict":
+            raise RemoteAccessError(
+                "RA_LEGACY_TAKEOVER_MISMATCH",
+                match["reason"],
+                status_code=422,
+            )
+        takeover_tag = cfg.legacy_takeover.source_tag if match["status"] == "matched" else ""
         for ep in cfg.endpoints:
             if ep.listen_port in overlay_ports:
                 owner = overlay_ports[ep.listen_port]
+                if takeover_tag and owner == takeover_tag:
+                    continue
                 raise RemoteAccessError(
                     "RA_OVERLAY_CONFLICT",
                     f"网关 overlay 端口 {ep.listen_port} ({owner}) 与远程接入端点 {ep.id} 冲突",
@@ -915,7 +1189,19 @@ def validate_remote_access_against_overlay(
 ) -> None:
     """Validate that remote access endpoints do not collide with overlay or control/panel ports."""
     used = dict(DEFAULT_OVERLAY_PORTS)
-    used.update(collect_overlay_used_ports(overlay, include_defaults_if_empty=False))
+    overlay_ports = collect_overlay_used_ports(overlay, include_defaults_if_empty=False)
+    match = evaluate_legacy_takeover_match(overlay, config.legacy_takeover)
+    if match["status"] == "conflict":
+        raise RemoteAccessError(
+            "RA_LEGACY_TAKEOVER_MISMATCH",
+            match["reason"],
+            status_code=422,
+        )
+    takeover_tag = config.legacy_takeover.source_tag if match["status"] == "matched" else ""
+    for port, owner in overlay_ports.items():
+        if takeover_tag and owner == takeover_tag:
+            continue
+        used[port] = owner
     if extra_excluded_ports:
         used.update(extra_excluded_ports)
 
@@ -1005,6 +1291,7 @@ class RemoteAccessStore:
         self.intent_path = self.root / "intent.json"
         self.emergency_sentinel_path = self.root / "emergency_disable.token"
         self.base_fallback_dir = self.root / "base_fallback"
+        self.last_health_path = self.root / "last_health.json"
 
     def ensure_layout(self) -> None:
         with self.lock:
@@ -1175,6 +1462,8 @@ class RemoteAccessStore:
                     status_code=412,
                 )
 
+            validate_mode_a_cert_source_required(candidate)
+
             existing_by_id = {g.id: g for g in current.grants if g.id}
             ep_protocols = {ep.id: ep.protocol for ep in candidate.endpoints}
             rev = self.load_revocations()
@@ -1195,7 +1484,20 @@ class RemoteAccessStore:
                         )
 
                 protocol = ep_protocols.get(grant.endpoint_id, "trojan")
-                if not self._credential_path(cred_ref).is_file():
+                cred_path = self._credential_path(cred_ref)
+                existing_cred_doc = self._read_json_if_exists(cred_path) if cred_path.is_file() else None
+                if existing_cred_doc is None:
+                    self.provision_credential(
+                        grant_id=gid,
+                        opaque_user_id=opaque_uid,
+                        protocol=protocol,
+                        credential_ref=cred_ref,
+                    )
+                elif not is_credential_compatible_with_protocol(existing_cred_doc, protocol):
+                    # Endpoint switched protocol (e.g. Trojan -> VMess) or existing secret is incompatible:
+                    # preserve the old credential_ref file intact for active/rollback generations and
+                    # allocate a fresh credential_ref + protocol-valid secret (UUIDv4 for VMess, random password otherwise).
+                    cred_ref = f"cred-{secrets.token_hex(8)}"
                     self.provision_credential(
                         grant_id=gid,
                         opaque_user_id=opaque_uid,
@@ -1216,6 +1518,15 @@ class RemoteAccessStore:
                     )
                 )
 
+            takeover = candidate.legacy_takeover
+            if not takeover.taken_over and current.legacy_takeover.taken_over and current.legacy_takeover.suppress_legacy_inbound:
+                if not candidate.enabled:
+                    takeover = current.legacy_takeover
+            elif takeover.taken_over and not takeover.taken_over_at:
+                takeover = takeover.model_copy(
+                    update={"taken_over_at": datetime.now(timezone.utc).isoformat()}
+                )
+
             updated = RemoteAccessConfigV1(
                 schema_version=1,
                 revision=current.revision + 1,
@@ -1226,6 +1537,7 @@ class RemoteAccessStore:
                 cert_source=candidate.cert_source,
                 endpoints=list(candidate.endpoints),
                 grants=normalized_grants,
+                legacy_takeover=takeover,
             )
             atomic_write_private_json(self.draft_path, updated.model_dump(mode="json"))
             return updated
@@ -1374,6 +1686,7 @@ class RemoteAccessStore:
                 cert_source=draft.cert_source,
                 endpoints=list(draft.endpoints),
                 grants=list(draft.grants),
+                legacy_takeover=draft.legacy_takeover,
             )
             atomic_write_private_json(self.draft_path, next_draft.model_dump(mode="json"))
 
@@ -1405,6 +1718,7 @@ class RemoteAccessStore:
                 cert_source=active_cfg.cert_source,
                 endpoints=list(active_cfg.endpoints),
                 grants=list(active_cfg.grants),
+                legacy_takeover=active_cfg.legacy_takeover,
             )
             active_rec["config"] = disabled_active.model_dump(mode="json")
             active_rec["active_generation"] = ""
@@ -1483,8 +1797,10 @@ class RemoteAccessStore:
         opaque_user_id: str = "",
         protocol: str = "trojan",
     ) -> dict[str, Any]:
-        if not raw_secret or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_secret):
-            raise ValueError("凭据值无效")
+        if not is_safe_client_secret(raw_secret):
+            raise ValueError("凭据值无效或包含非法字符")
+        if str(protocol or "").strip().lower() == "vmess" and not is_valid_uuid_str(raw_secret):
+            raise ValueError("VMess 凭据必须为合法的 36 位 UUID")
         return self.provision_credential(
             grant_id=grant_id,
             opaque_user_id=opaque_user_id,
@@ -1492,6 +1808,190 @@ class RemoteAccessStore:
             credential_ref=credential_ref,
             secret_override=raw_secret,
         )
+
+    def get_credential_doc(self, credential_ref: str) -> dict[str, Any] | None:
+        """Read full credential metadata/secret strictly for internal compatibility checks & rendering."""
+        if not credential_ref:
+            return None
+        with self.lock:
+            try:
+                path = self._credential_path(credential_ref)
+                raw = self._read_json_if_exists(path)
+            except Exception:
+                return None
+            return raw if isinstance(raw, dict) else None
+
+    def get_credential_secret(self, credential_ref: str) -> str | None:
+        """Read raw credential secret strictly for in-memory rendering (NEVER return via API)."""
+        raw = self.get_credential_doc(credential_ref)
+        if not isinstance(raw, dict):
+            return None
+        secret = raw.get("secret")
+        if isinstance(secret, str) and secret:
+            return secret
+        return None
+
+    def build_render_materials(
+        self,
+        config: RemoteAccessConfigV1,
+        *,
+        cert_chain_path: str = "/secrets/tls/active/chain.pem",
+        cert_key_path: str = "/secrets/tls/active/key.pem",
+        protected_cidrs: Iterable[str] = (),
+    ) -> dict[str, Any] | None:
+        """Build strictly isolated render materials for singbox (server) and per-device clash/surge jobs.
+
+        - Returns None when disabled AND no legacy takeover suppression is active (guarantees 100% byte-identical baseline).
+        - Excludes disabled, revoked, or expired grants.
+        - Never emits any inbound listener that has zero valid active non-revoked users.
+        - Enforces protocol/credential format compatibility (VMess MUST have a valid RFC 4122 UUID).
+        - Passes strict (tag, type, source_fingerprint) legacy_strip_targets so reused tags are NEVER blindly deleted.
+        - Isolates per-device credentials strictly into `devices["<device_id>:<target>"]`.
+        """
+        strip_targets: list[dict[str, str]] = []
+        if (
+            config.legacy_takeover.taken_over
+            and config.legacy_takeover.suppress_legacy_inbound
+            and config.legacy_takeover.source_tag
+        ):
+            strip_targets.append(
+                {
+                    "tag": config.legacy_takeover.source_tag,
+                    "type": "vmess",
+                    "source_fingerprint": config.legacy_takeover.source_fingerprint,
+                }
+            )
+
+        if not config.enabled:
+            if strip_targets:
+                return {
+                    "server": {
+                        "enabled": False,
+                        "legacy_strip_targets": strip_targets,
+                    },
+                    "devices": {},
+                    "device_secrets": {},
+                    "all_secrets": {},
+                }
+            return None
+
+        with self.lock:
+            rev = self.load_revocations()
+            now = datetime.now(timezone.utc)
+            ep_by_id = {ep.id: ep for ep in config.endpoints}
+
+            # Map active, non-revoked, non-expired grants per endpoint
+            endpoint_users: dict[str, list[dict[str, str]]] = {}
+            devices_map: dict[str, dict[str, Any]] = {}
+            device_secrets: dict[str, set[str]] = {}
+            all_secrets: dict[str, str] = {}
+
+            for grant in config.grants:
+                if not grant.enabled:
+                    continue
+                if (
+                    grant.id in rev["grant_ids"]
+                    or grant.opaque_user_id in rev["opaque_user_ids"]
+                    or grant.credential_ref in rev["credential_refs"]
+                ):
+                    continue
+                exp = parse_utc_iso(grant.expires_at)
+                if exp is not None and exp <= now:
+                    continue
+                ep = ep_by_id.get(grant.endpoint_id)
+                if ep is None:
+                    continue
+                cred_doc = self.get_credential_doc(grant.credential_ref)
+                secret = str(cred_doc.get("secret") or "") if isinstance(cred_doc, dict) else ""
+                if not secret:
+                    continue
+
+                # Validate Surge-safe characters and protocol format compatibility (VMess MUST be valid UUID)
+                if not is_safe_client_secret(secret):
+                    raise RemoteAccessError(
+                        "RA_CREDENTIAL_PROTOCOL_MISMATCH",
+                        f"授权 {grant.id} 的凭据包含非法字符",
+                        status_code=422,
+                    )
+                if ep.protocol == "vmess" and not is_valid_uuid_str(secret):
+                    raise RemoteAccessError(
+                        "RA_CREDENTIAL_PROTOCOL_MISMATCH",
+                        f"授权 {grant.id} 指向 VMess 端点 {ep.id}，但凭据不是合法 UUID",
+                        status_code=422,
+                    )
+
+                uname = grant.opaque_user_id or grant.id
+                endpoint_users.setdefault(ep.id, []).append({"name": uname, "secret": secret})
+                all_secrets[secret] = grant.device_id
+
+                for tgt in grant.targets:
+                    dkey = f"{grant.device_id}:{tgt}"
+                    entry = devices_map.setdefault(
+                        dkey,
+                        {
+                            "device": grant.device_id,
+                            "fqdn": config.fqdn,
+                            "endpoints": [],
+                        },
+                    )
+                    entry["endpoints"].append(
+                        {
+                            "id": ep.id,
+                            "proxy_name": f"Home-{ep.id}",
+                            "protocol": ep.protocol,
+                            "port": int(ep.public_port or ep.listen_port),
+                            "family": ep.family,
+                            "scope": ep.scope,
+                            "lan_cidrs": list(ep.lan_cidrs),
+                            "secret": secret,
+                        }
+                    )
+                    device_secrets.setdefault(dkey, set()).add(secret)
+
+            server_endpoints: list[dict[str, Any]] = []
+            for ep in config.endpoints:
+                users = endpoint_users.get(ep.id) or []
+                if not users:
+                    # Zero valid non-revoked users -> NEVER emit inbound listener
+                    continue
+                server_endpoints.append(
+                    {
+                        "id": ep.id,
+                        "tag": ep.inbound_tag,
+                        "protocol": ep.protocol,
+                        "bind_address": ep.bind_address,
+                        "listen_port": ep.listen_port,
+                        "family": ep.family,
+                        "scope": ep.scope,
+                        "lan_cidrs": list(ep.lan_cidrs),
+                        "allowed_ports": list(ep.allowed_ports),
+                        "users": users,
+                    }
+                )
+
+            prot_list: list[str] = []
+            prot_seen: set[str] = set()
+            for c in protected_cidrs:
+                s = str(c or "").strip()
+                if s and s not in prot_seen:
+                    prot_seen.add(s)
+                    prot_list.append(s)
+
+            server_spec = {
+                "enabled": len(server_endpoints) > 0,
+                "fqdn": config.fqdn,
+                "cert_chain_path": cert_chain_path,
+                "cert_key_path": cert_key_path,
+                "protected_cidrs": prot_list,
+                "legacy_strip_targets": strip_targets,
+                "endpoints": server_endpoints,
+            }
+            return {
+                "server": server_spec,
+                "devices": devices_map,
+                "device_secrets": {k: sorted(v) for k, v in device_secrets.items()},
+                "all_secrets": all_secrets,
+            }
 
     def get_credential_meta(self, credential_ref: str) -> dict[str, Any]:
         if not credential_ref:
@@ -1826,6 +2326,7 @@ class RemoteAccessStore:
                     cert_source=draft.cert_source,
                     endpoints=list(draft.endpoints),
                     grants=list(draft.grants),
+                    legacy_takeover=draft.legacy_takeover,
                 )
                 atomic_write_private_json(self.draft_path, next_draft.model_dump(mode="json"), mode=0o600)
 
@@ -2246,7 +2747,68 @@ class RemoteAccessStore:
             "cert_source": config.cert_source.model_dump(mode="json"),
             "endpoints": [ep.model_dump(mode="json") for ep in config.endpoints],
             "grants": sanitized_grants,
+            "legacy_takeover": config.legacy_takeover.model_dump(mode="json"),
+            "needs_cert_source": has_missing_external_cert_source(config),
         }
+
+    def save_cached_health(self, summary: dict[str, Any]) -> None:
+        """Persist sanitized non-secret check/probe health summary for zero-network diagnostics attachment."""
+        with self.lock:
+            self.ensure_layout()
+            payload = dict(summary)
+            payload["cached_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_write_private_json(self.last_health_path, payload, mode=0o600)
+
+    def load_cached_health(self) -> dict[str, Any] | None:
+        with self.lock:
+            return self._read_json_if_exists(self.last_health_path)
+
+    def build_cached_diagnostics_summary(self) -> dict[str, Any]:
+        """Strictly read-only, zero-network summary of remote access health for /api/diagnostics/run."""
+        with self.lock:
+            active_rec = self.load_active_record()
+            active_cfg = RemoteAccessConfigV1.model_validate(active_rec["config"])
+            intent = self.load_intent() or {"status": "clean"}
+            cached = self.load_cached_health()
+            enabled = bool(active_cfg.enabled)
+            emergency = bool(active_rec.get("emergency_disabled", False))
+            intent_status = str(intent.get("status") or "clean")
+
+            if emergency:
+                status = "warn"
+                summary = "远程接入处于紧急停用隔离态，请恢复管理员认证后重新发布"
+            elif intent_status in {"pending", "gateway_applied", "uncertain"}:
+                status = "warn"
+                summary = "远程接入存在待对账发布意图，受影响设备订阅已锁定"
+            elif not enabled:
+                status = "disabled"
+                summary = "远程接入当前未启用（默认关闭）"
+            else:
+                cached_ok = cached.get("ok") if isinstance(cached, dict) else None
+                if cached_ok is True:
+                    status = "ok"
+                    summary = f"远程接入已生效（{len(active_cfg.endpoints)} 个端点，最近缓存自检通过；公网可达性需外网设备独立验证）"
+                elif cached_ok is False:
+                    status = "warn"
+                    summary = f"远程接入已启用，但最近缓存检查存在异常（{cached.get('error_code') or '待核实'}）"
+                else:
+                    status = "ok"
+                    summary = f"远程接入已生效（{len(active_cfg.endpoints)} 个端点，尚无缓存自检记录；未自动发起公网连接）"
+
+            return {
+                "enabled": enabled,
+                "status": status,
+                "summary": summary,
+                "mode": active_cfg.mode,
+                "fqdn": active_cfg.fqdn if enabled else "",
+                "active_generation": active_rec.get("active_generation") or "",
+                "endpoint_count": len(active_cfg.endpoints),
+                "active_grant_count": sum(1 for g in active_cfg.grants if g.enabled),
+                "emergency_disabled": emergency,
+                "intent_status": intent_status,
+                "cached_probe": cached,
+                "public_network_triggered": False,
+            }
 
     def build_sanitized_state(
         self,
@@ -2269,9 +2831,20 @@ class RemoteAccessStore:
                 probe_gateway=probe_gateway,
             )
             locked = self.is_admin_auth_locked(settings)
+            needs_cert_source = has_missing_external_cert_source(draft)
+            warnings: list[dict[str, str]] = []
+            if needs_cert_source:
+                warnings.append(
+                    {
+                        "code": "RA_CERT_MISSING",
+                        "message": "当前模式 A 远程接入草稿缺少外部证书链/私钥路径，请补填 cert_source 或停用后再发布",
+                    }
+                )
             return {
                 "draft": self._sanitize_config_view(draft),
                 "active": self._sanitize_config_view(active_cfg),
+                "needs_cert_source": needs_cert_source,
+                "warnings": warnings,
                 "active_generation": active_rec.get("active_generation") or "",
                 "activated_at": active_rec.get("activated_at"),
                 "migrated": bool(active_rec.get("migrated", False)),
@@ -2502,6 +3075,635 @@ def reconcile_pending_intent(store: Any, gateway_driver: Any) -> dict[str, Any]:
         # Case 3: Indeterminate -> keep locked until convergent recovery publish
         _cas_save("uncertain", "RA_GATEWAY_DIGEST_MISMATCH")
         return {"status": "uncertain", "reconciled": False, "error_code": "RA_PUBLISH_UNCERTAIN_LOCKED"}
+
+
+def _ip_literal_to_cidr(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if "/" in text:
+        try:
+            return str(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            return ""
+    host = text
+    if host.startswith("[") and "]" in host:
+        host = host[1 : host.index("]")]
+    elif ":" in host and host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return ""
+    if ip.is_unspecified:
+        return ""
+    return f"{ip.compressed}/{'128' if isinstance(ip, ipaddress.IPv6Address) else '32'}"
+
+
+def collect_protected_cidrs(
+    config: RemoteAccessConfigV1,
+    *,
+    singbox_overlay: dict[str, Any] | None = None,
+    runtime_settings: Any = None,
+) -> list[str]:
+    """Collect gateway bind, router management, and control-plane IP literals for ACL priority rejection."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        c = _ip_literal_to_cidr(val)
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+
+    for ep in config.endpoints:
+        _add(ep.bind_address)
+    for env_key in ("GATEWAY_PBR_GW", "GATEWAY_LAN_IP"):
+        _add(os.environ.get(env_key, ""))
+
+    if isinstance(singbox_overlay, dict):
+        for ib in singbox_overlay.get("inbounds") or []:
+            if isinstance(ib, dict):
+                _add(ib.get("listen"))
+        exp = singbox_overlay.get("experimental") if isinstance(singbox_overlay.get("experimental"), dict) else {}
+        capi = exp.get("clash_api") if isinstance(exp.get("clash_api"), dict) else {}
+        _add(capi.get("external_controller"))
+
+    if runtime_settings is not None:
+        for getter in ("gateway_api_url", "gateway_ctl_url"):
+            fn = getattr(runtime_settings, getter, None)
+            if callable(fn):
+                url = str(fn() or "").strip()
+                if "://" in url:
+                    hostport = url.split("://", 1)[1].split("/", 1)[0]
+                    _add(hostport)
+    return out
+
+
+def build_port_forwarding_guide(config: RemoteAccessConfigV1) -> dict[str, Any]:
+    """Generate copyable main-router port-forwarding rules, IPv6 firewall guidance, and management port warnings."""
+    rules: list[dict[str, Any]] = []
+    has_ipv6 = False
+    for ep in config.endpoints:
+        transport = "UDP" if ep.protocol == "hysteria2" else "TCP"
+        pub_port = int(ep.public_port or ep.listen_port)
+        if ep.family == "ipv6":
+            has_ipv6 = True
+            rule_text = f"IPv6 允许入站 {transport} → [{ep.bind_address}]:{ep.listen_port}"
+            note = "IPv6 通常为直接路由，只需在主路由/宿主防火墙允许入站至网关稳定全局 IPv6 地址与监听端口，无需 IPv4 DNAT。"
+        else:
+            rule_text = f"{transport} {pub_port} → {ep.bind_address}:{ep.listen_port}"
+            note = (
+                "外网公网端口与网关内部监听端口不同，请在主路由转发时分别填写外部端口与内部目标端口。"
+                if pub_port != ep.listen_port
+                else "在主路由配置固定端口转发至网关静态 LAN 地址。"
+            )
+        rules.append(
+            {
+                "endpoint_id": ep.id,
+                "protocol": ep.protocol,
+                "transport": transport,
+                "family": ep.family,
+                "public_port": pub_port,
+                "bind_address": ep.bind_address,
+                "listen_port": ep.listen_port,
+                "scope": ep.scope,
+                "rule_text": rule_text,
+                "note": note,
+            }
+        )
+
+    return {
+        "fqdn": config.fqdn,
+        "rules": rules,
+        "copyable_text": "\n".join(r["rule_text"] for r in rules),
+        "ipv6_guidance": (
+            "已启用 IPv6 端点：请确保网关使用稳定非临时全局 IPv6 地址，并在主路由防火墙仅放行对应协议与监听端口，不照搬 IPv4 DNAT。"
+            if has_ipv6 or "ipv6" in config.families
+            else "当前仅启用 IPv4 端点；若后续开启 IPv6，请在主路由防火墙按稳定全局地址单独放行入站。"
+        ),
+        "forbidden_management_ports": [53, 1053, 7890, 7895, 8080, 9095],
+        "security_warnings": [
+            "严禁向公网映射或放行管理面板 (8080)、DNS (53/1053)、透明代理 (7895)、mixed (7890)、Clash API (9095) 或 SSH / 控制通道端口。",
+            "请为网关 LAN 接口配置固定 DHCP 静态租约，避免 IP 变更导致转发失效。",
+            "建议在主路由/宿主防火墙按协议限速新建连接并限制 UDP 放大滥用；停用远程接入后请同步删除主路由端口映射。",
+        ],
+    }
+
+
+def inspect_client_overlay_conflicts(
+    config: RemoteAccessConfigV1,
+    client_overlay: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Inspect client-overlay.json for 🏠 Home fallback+DIRECT conflicts, proxy name clashes, and skip-proxy/ipv6 caveats."""
+    conflicts: list[dict[str, Any]] = []
+    ov = client_overlay if isinstance(client_overlay, dict) else {}
+
+    # 1. Inspect 🏠 Home group type & DIRECT fallback hazard
+    for grp in ov.get("groups") or []:
+        if not isinstance(grp, dict) or grp.get("id") != "🏠 Home":
+            continue
+        gtype = str(grp.get("type") or "select").strip().lower()
+        children = grp.get("children") if isinstance(grp.get("children"), list) else []
+        has_direct = any(str(c or "").strip().lower() in {"direct", "🎯 全球直连"} for c in children)
+        if gtype != "select" or has_direct:
+            conflicts.append(
+                {
+                    "code": "RA_CLIENT_HOME_GROUP_CONFLICT",
+                    "severity": "warning",
+                    "group": "🏠 Home",
+                    "existing_type": gtype,
+                    "has_direct": has_direct,
+                    "managed_group": "🏠 Home (Remote)",
+                    "message": (
+                        f"存量 client-overlay.json 中的「🏠 Home」为 {gtype}"
+                        + ("（含 DIRECT 回落）" if has_direct else "")
+                        + "；LAN Only 模式下外部测速会失败并可能误回落至 DIRECT。发布时将保留原组不静默覆盖，并新建独立安全 select 组「🏠 Home (Remote)」承接受管回家流量。"
+                    ),
+                    "recommendation": "建议将 client-overlay.json 中的「🏠 Home」一次性转换为 select 并移除 DIRECT（可保留 🏠 WG）。",
+                }
+            )
+
+    # 2. Check proxy name collisions against Home-<ep.id>
+    existing_names: set[str] = set()
+    nodes_obj = ov.get("nodes") if isinstance(ov.get("nodes"), dict) else {}
+    for item in nodes_obj.get("clash") or []:
+        if isinstance(item, dict) and item.get("name"):
+            existing_names.add(str(item["name"]))
+    for item in nodes_obj.get("surge") or []:
+        if isinstance(item, dict) and item.get("name"):
+            existing_names.add(str(item["name"]))
+    for ep in config.endpoints:
+        candidate_name = f"Home-{ep.id}"
+        if candidate_name in existing_names:
+            conflicts.append(
+                {
+                    "code": "RA_CLIENT_PROXY_NAME_CONFLICT",
+                    "severity": "warning",
+                    "proxy_name": candidate_name,
+                    "endpoint_id": ep.id,
+                    "message": f"存量 client-overlay.json 已存在同名节点「{candidate_name}」，发布时将自动避让重命名，不覆盖原有节点。",
+                }
+            )
+
+    # 3. Check Surge general_extra skip-proxy / ipv6=false overlaps
+    surge_extra = ov.get("surge") if isinstance(ov.get("surge"), dict) else {}
+    gen_extra = surge_extra.get("general_extra") if isinstance(surge_extra.get("general_extra"), dict) else {}
+    skip_proxy_raw = str(gen_extra.get("skip-proxy") or "")
+    has_ipv6_lan = any(":" in c for ep in config.endpoints for c in ep.lan_cidrs)
+    if has_ipv6_lan and str(gen_extra.get("ipv6", "false")).strip().lower() in {"false", "0", ""}:
+        conflicts.append(
+            {
+                "code": "RA_CLIENT_IPV6_DISABLED_HINT",
+                "severity": "info",
+                "message": "已配置 IPv6 内网网段，但客户端默认 ipv6=false；如需访问 IPv6 内网，请确认客户端启用 IPv6 开关。",
+            }
+        )
+    if skip_proxy_raw:
+        skip_tokens = [tok.strip() for tok in skip_proxy_raw.split(",") if tok.strip()]
+        overlapping: list[str] = []
+        for ep in config.endpoints:
+            for cidr_str in ep.lan_cidrs:
+                try:
+                    lan_net = ipaddress.ip_network(cidr_str, strict=False)
+                except ValueError:
+                    continue
+                for tok in skip_tokens:
+                    try:
+                        skip_net = ipaddress.ip_network(tok, strict=False)
+                    except ValueError:
+                        continue
+                    if lan_net.version == skip_net.version and lan_net.overlaps(skip_net):
+                        if cidr_str not in overlapping:
+                            overlapping.append(cidr_str)
+        if overlapping:
+            conflicts.append(
+                {
+                    "code": "RA_CLIENT_SKIP_PROXY_OVERLAP",
+                    "severity": "info",
+                    "overlapping_cidrs": overlapping,
+                    "message": f"Surge skip-proxy 覆盖了受管内网网段（{', '.join(overlapping[:4])}），使用系统代理访问时可能绕过回家隧道，请按需精细拆分 skip-proxy（切勿全量删除旁路）。",
+                }
+            )
+
+    return conflicts
+
+
+def inspect_legacy_vmess_inbound(
+    overlay: dict[str, Any] | None,
+    *,
+    overlay_filename: str = "",
+    takeover: RemoteAccessLegacyTakeover | None = None,
+) -> dict[str, Any]:
+    """Read-only sanitized inventory of unmanaged legacy vmess-in (or non-ra-* vmess) inbounds.
+
+    NEVER returns raw UUIDs, passwords, or raw inbound JSON.
+    """
+    ov = overlay if isinstance(overlay, dict) else {}
+    inbounds = ov.get("inbounds") if isinstance(ov.get("inbounds"), list) else []
+
+    found_items: list[dict[str, Any]] = []
+    for ib in inbounds:
+        if not isinstance(ib, dict):
+            continue
+        itype = str(ib.get("type") or "").strip().lower()
+        itag = str(ib.get("tag") or "").strip()
+        if itype != "vmess" or is_reserved_inbound_tag(itag):
+            continue
+
+        users = ib.get("users") if isinstance(ib.get("users"), list) else []
+        user_count = sum(1 for u in users if isinstance(u, dict))
+        has_nonzero_alter_id = any(
+            isinstance(u, dict)
+            and isinstance(u.get("alterId", u.get("alter_id", 0)), int)
+            and int(u.get("alterId", u.get("alter_id", 0)) or 0) != 0
+            for u in users
+        )
+
+        tls_cfg = ib.get("tls") if isinstance(ib.get("tls"), dict) else {}
+        tls_enabled = bool(tls_cfg.get("enabled", False))
+        cert_set = bool(str(tls_cfg.get("certificate_path") or "").strip())
+        key_set = bool(str(tls_cfg.get("key_path") or "").strip())
+
+        transport = ib.get("transport") if isinstance(ib.get("transport"), dict) else {}
+        transport_type = str(transport.get("type") or "").strip().lower()
+        has_transport = bool(transport_type)
+
+        has_legacy_sniff = any(
+            k in ib for k in ("sniff", "sniff_override_destination", "sniff_timeout", "domain_strategy")
+        )
+
+        # Deterministic non-reversible fingerprint (does not expose UUIDs)
+        source_fp = compute_overlay_inbound_fingerprint(ib)
+
+        reasons: list[str] = []
+        can_isomorphic = True
+        if not tls_enabled or not (cert_set and key_set):
+            can_isomorphic = False
+            reasons.append("缺少完整 TLS 证书链/私钥配置（明文或未启用 TLS 禁止同形接管）")
+        if has_transport:
+            can_isomorphic = False
+            reasons.append(f"使用了非纯 TCP 传输层 ({transport_type})，建议并行过渡至受管 TLS 入站")
+        if has_nonzero_alter_id:
+            can_isomorphic = False
+            reasons.append("检测到非零 alterId（非纯 AEAD），建议并行过渡并轮换凭据")
+        if user_count == 0:
+            can_isomorphic = False
+            reasons.append("未配置有效用户列表")
+        if has_legacy_sniff:
+            reasons.append("包含 sing-box 1.13+ 已移除的旧 sniff/domain_strategy 字段，接管后将自动清理")
+        if can_isomorphic and not reasons:
+            reasons.append("满足纯 TCP + TLS + AEAD (alterId=0) 条件，支持同形接管（建议同时轮换旧凭据）")
+
+        found_items.append(
+            {
+                "tag": itag or "vmess-in",
+                "type": "vmess",
+                "listen": str(ib.get("listen") or ""),
+                "listen_port": ib.get("listen_port") if isinstance(ib.get("listen_port"), int) else None,
+                "user_count": user_count,
+                "tls_enabled": tls_enabled,
+                "tls_cert_path_set": cert_set,
+                "tls_key_path_set": key_set,
+                "has_transport": has_transport,
+                "transport_type": transport_type or None,
+                "has_legacy_sniff": has_legacy_sniff,
+                "has_nonzero_alter_id": has_nonzero_alter_id,
+                "source_fingerprint": source_fp,
+                "strategy": "isomorphic_takeover" if can_isomorphic else "parallel_migration",
+                "strategy_reasons": reasons,
+            }
+        )
+
+    # Prioritize tag == "vmess-in" first
+    found_items.sort(key=lambda x: (0 if x["tag"] == "vmess-in" else 1, x["tag"]))
+
+    return {
+        "found": len(found_items) > 0,
+        "overlay_file": overlay_filename,
+        "inbounds": found_items,
+        "takeover_state": (
+            takeover.model_dump(mode="json")
+            if takeover is not None
+            else RemoteAccessLegacyTakeover().model_dump(mode="json")
+        ),
+    }
+
+
+def _parse_surge_sections(content: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    cur = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            cur = stripped[1:-1].strip()
+            sections.setdefault(cur, [])
+            continue
+        if cur:
+            sections.setdefault(cur, []).append(stripped)
+    return sections
+
+
+def verify_rendered_remote_access_integrity(
+    rendered: dict[str, str],
+    config: RemoteAccessConfigV1,
+    materials: dict[str, Any] | None,
+) -> list[str]:
+    """Reverse integrity verification of rendered sing-box, Clash, and Surge artifacts.
+
+    Verifies:
+    - Zero managed credentials in base clash/surge
+    - Zero cross-device credential leaks across device:*:* variants
+    - Correct managed proxy count, safe select 🏠 Home / 🏠 Home (Remote) group (no DIRECT),
+      anti-recursion & LAN rules before GEOIP/MATCH/FINAL, untouched MATCH/FINAL
+    - sing-box ACL ordering & outbound invariants when managed inbounds are active
+    """
+    errors: list[str] = []
+    if not materials or not isinstance(materials, dict):
+        return errors
+
+    all_secrets: dict[str, str] = materials.get("all_secrets") or {}
+    devices_spec: dict[str, dict[str, Any]] = materials.get("devices") or {}
+    server_spec: dict[str, Any] = materials.get("server") or {}
+
+    # 1. Base clash and surge MUST NEVER contain any managed credential
+    for base_tgt in ("clash", "surge"):
+        base_text = rendered.get(base_tgt) or ""
+        for sec in all_secrets:
+            if sec and sec in base_text:
+                errors.append(f"基础订阅 {base_tgt} 意外包含受管远程接入凭据")
+                break
+
+    # 2. Per-device reverse integrity & cross-device zero-leak check
+    for key, content in rendered.items():
+        if not key.startswith("device:"):
+            continue
+        _, dev_id, tgt = key.split(":", 2)
+        dkey = f"{dev_id}:{tgt}"
+        allowed_secrets = set((materials.get("device_secrets") or {}).get(dkey) or [])
+        for sec, owner_dev in all_secrets.items():
+            if sec and owner_dev != dev_id and sec in content:
+                errors.append(f"设备制品 {dkey} 检测到跨设备凭据串味")
+                break
+
+        dev_spec = devices_spec.get(dkey)
+        if not dev_spec or not dev_spec.get("endpoints"):
+            for sec in all_secrets:
+                if sec and sec in content:
+                    errors.append(f"未授权目标 {dkey} 意外包含受管远程接入凭据")
+                    break
+            continue
+
+        fqdn = str(dev_spec.get("fqdn") or "")
+        expected_eps = dev_spec["endpoints"]
+        expected_secrets = [str(ep["secret"]) for ep in expected_eps if ep.get("secret")]
+        expected_cidrs: list[str] = []
+        for ep in expected_eps:
+            for c in ep.get("lan_cidrs") or []:
+                if c not in expected_cidrs:
+                    expected_cidrs.append(c)
+
+        if tgt == "clash":
+            try:
+                doc = yaml.safe_load(content) or {}
+            except Exception:
+                errors.append(f"{dkey}: Clash YAML 反向解析失败")
+                continue
+            proxies = [p for p in (doc.get("proxies") or []) if isinstance(p, dict)]
+            matched_proxy_names = []
+            for p in proxies:
+                if str(p.get("server") or "") != fqdn:
+                    continue
+                ptype = str(p.get("type") or "").strip().lower()
+                psec = str(p.get("uuid") or "") if ptype == "vmess" else str(p.get("password") or "")
+                if psec in expected_secrets:
+                    if ptype == "vmess" and not is_valid_uuid_str(psec):
+                        errors.append(f"{dkey}: Clash VMess 节点包含非法 UUID")
+                    matched_proxy_names.append(str(p.get("name") or ""))
+            if len(matched_proxy_names) != len(expected_eps) or len(set(matched_proxy_names)) != len(expected_eps):
+                errors.append(f"{dkey}: 受管 Clash 节点数量或名称唯一性不匹配（期望 {len(expected_eps)}，实际 {len(matched_proxy_names)}）")
+            groups = [g for g in (doc.get("proxy-groups") or []) if isinstance(g, dict)]
+            safe_home_groups = [
+                g for g in groups
+                if str(g.get("name") or "").startswith("🏠 Home")
+                and str(g.get("type") or "") == "select"
+                and all(m in (g.get("proxies") or []) for m in matched_proxy_names)
+                and "DIRECT" not in (g.get("proxies") or [])
+            ]
+            if not safe_home_groups:
+                errors.append(f"{dkey}: 缺少包含受管节点且不含 DIRECT 的安全 select 回家策略组")
+            rules = [str(r) for r in (doc.get("rules") or [])]
+            anti_rec = f"DOMAIN,{fqdn},DIRECT"
+            if anti_rec not in rules:
+                errors.append(f"{dkey}: 缺少防递归直连规则 {anti_rec}")
+            match_idx = next((idx for idx, r in enumerate(rules) if r.startswith("MATCH,")), len(rules))
+            if match_idx < len(rules):
+                match_target = rules[match_idx].split(",", 1)[1].strip()
+                if match_target.startswith("🏠 Home") or match_target in matched_proxy_names:
+                    errors.append(f"{dkey}: 禁止修改默认 MATCH 出口指向受管回家组")
+            home_group_names = {str(g.get("name")) for g in safe_home_groups}
+            for cidr in expected_cidrs:
+                kind = "IP-CIDR6" if ":" in cidr else "IP-CIDR"
+                found_rule = any(
+                    r.startswith(f"{kind},{cidr},")
+                    and r.split(",")[2].strip() in home_group_names
+                    and idx < match_idx
+                    for idx, r in enumerate(rules)
+                )
+                if not found_rule:
+                    errors.append(f"{dkey}: 缺少指向安全回家组的 {kind} 规则 ({cidr})")
+        elif tgt == "surge":
+            sections = _parse_surge_sections(content)
+            proxy_lines = sections.get("Proxy") or []
+            matched_proxy_names = []
+            for ln in proxy_lines:
+                if "=" not in ln:
+                    continue
+                lhs, rhs = ln.split("=", 1)
+                if fqdn in rhs and any(sec in rhs for sec in expected_secrets):
+                    if rhs.strip().lower().startswith("vmess,"):
+                        m_user = re.search(r"(?:^|,)\s*username\s*=\s*([^,\s]+)", rhs)
+                        if not m_user or not is_valid_uuid_str(m_user.group(1).strip()):
+                            errors.append(f"{dkey}: Surge VMess 节点包含非法 UUID")
+                    matched_proxy_names.append(lhs.strip())
+            if len(matched_proxy_names) != len(expected_eps) or len(set(matched_proxy_names)) != len(expected_eps):
+                errors.append(f"{dkey}: 受管 Surge 节点数量或名称唯一性不匹配（期望 {len(expected_eps)}，实际 {len(matched_proxy_names)}）")
+            group_lines = sections.get("Proxy Group") or []
+            safe_home_names: set[str] = set()
+            for gln in group_lines:
+                if "=" not in gln:
+                    continue
+                gname, grhs = gln.split("=", 1)
+                gname = gname.strip()
+                parts = [p.strip() for p in grhs.split(",") if p.strip()]
+                if (
+                    gname.startswith("🏠 Home")
+                    and parts
+                    and parts[0].lower() == "select"
+                    and all(m in parts[1:] for m in matched_proxy_names)
+                    and "DIRECT" not in parts[1:]
+                ):
+                    safe_home_names.add(gname)
+            if not safe_home_names:
+                errors.append(f"{dkey}: Surge 缺少包含受管节点且不含 DIRECT 的安全 select 回家策略组")
+            rule_lines = sections.get("Rule") or []
+            anti_rec = f"DOMAIN,{fqdn},DIRECT"
+            if anti_rec not in rule_lines:
+                errors.append(f"{dkey}: Surge 缺少防递归直连规则 {anti_rec}")
+            final_idx = next((idx for idx, r in enumerate(rule_lines) if r.startswith("FINAL,")), len(rule_lines))
+            if final_idx < len(rule_lines):
+                final_target = rule_lines[final_idx].split(",", 1)[1].strip()
+                if final_target.startswith("🏠 Home") or final_target in matched_proxy_names:
+                    errors.append(f"{dkey}: 禁止修改 Surge 默认 FINAL 出口指向受管回家组")
+            for cidr in expected_cidrs:
+                kind = "IP-CIDR6" if ":" in cidr else "IP-CIDR"
+                found_rule = any(
+                    r.startswith(f"{kind},{cidr},")
+                    and r.split(",")[2].strip() in safe_home_names
+                    and idx < final_idx
+                    for idx, r in enumerate(rule_lines)
+                )
+                if not found_rule:
+                    errors.append(f"{dkey}: Surge 缺少指向安全回家组的 {kind} 规则 ({cidr})")
+
+    # 3. Server sing-box ACL invariants when enabled with active endpoints
+    if config.enabled and server_spec.get("enabled") and server_spec.get("endpoints"):
+        try:
+            sb = json.loads(rendered.get("singbox") or "{}")
+        except Exception:
+            errors.append("singbox JSON 反向解析失败")
+            return errors
+        outbounds = {
+            str(ob.get("tag")): ob
+            for ob in (sb.get("outbounds") or [])
+            if isinstance(ob, dict) and ob.get("tag")
+        }
+        ra_lan = outbounds.get("ra-lan")
+        if not ra_lan or ra_lan.get("type") != "direct" or ra_lan.get("routing_mark") != 16896:
+            errors.append("singbox 缺少合法的 ra-lan 出站 (routing_mark=16896)")
+        needs_exit = any(ep.get("scope") == "lan_direct_exit" for ep in server_spec["endpoints"])
+        ra_exit = outbounds.get("ra-exit")
+        if needs_exit:
+            if not ra_exit or ra_exit.get("type") != "direct" or ra_exit.get("routing_mark") != 33280:
+                errors.append("singbox 缺少合法的 ra-exit 出站 (routing_mark=33280)")
+        elif ra_exit is not None:
+            errors.append("singbox 仅内网模式下不应存在 ra-exit 出站")
+        rules = (sb.get("route") or {}).get("rules") or []
+        if len(rules) < 3 or rules[0].get("action") != "reject" or rules[1].get("action") != "reject":
+            errors.append("singbox 受管 ACL 前置阻断规则顺序异常")
+        for ib in sb.get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            itag = str(ib.get("tag") or "")
+            if is_reserved_inbound_tag(itag) and str(ib.get("type") or "").strip().lower() == "vmess":
+                for u in ib.get("users") or []:
+                    if not isinstance(u, dict) or not is_valid_uuid_str(u.get("uuid")):
+                        errors.append(f"singbox 受管 VMess 入站 {itag} 包含非法 UUID")
+                        break
+
+    return errors
+
+
+def classify_dns_answers_ssrf_safe(
+    fqdn: str,
+    raw_ipv4: Iterable[str],
+    raw_ipv6: Iterable[str],
+    *,
+    configured_families: Iterable[str],
+    endpoint_family: str,
+) -> dict[str, Any]:
+    """Classify DNS answers strictly without private/SSRF exceptions (normalizes IPv4-mapped IPv6)."""
+    v4_public: list[str] = []
+    v4_non_public: list[str] = []
+    v6_public: list[str] = []
+    v6_non_public: list[str] = []
+
+    def _is_strict_public(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if isinstance(addr, ipaddress.IPv4Address):
+            if addr in _METADATA_V4:
+                return False
+            if any(addr in net for net in _FORBIDDEN_V4_NETS):
+                return False
+            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved:
+                return False
+            # Also exclude CGNAT 100.64.0.0/10 & doc nets
+            if addr in ipaddress.ip_network("100.64.0.0/10"):
+                return False
+            return bool(addr.is_global)
+        if addr in _METADATA_V6 or any(addr in net for net in _FORBIDDEN_V6_NETS):
+            return False
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved:
+            return False
+        return bool(addr.is_global)
+
+    for raw in raw_ipv4:
+        try:
+            addr = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if isinstance(addr, ipaddress.IPv4Address):
+            bucket = v4_public if _is_strict_public(addr) else v4_non_public
+            if addr.compressed not in bucket:
+                bucket.append(addr.compressed)
+
+    for raw in raw_ipv6:
+        try:
+            addr = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv6Address):
+            if addr.ipv4_mapped is not None:
+                v4 = addr.ipv4_mapped
+                bucket = v4_public if _is_strict_public(v4) else v4_non_public
+                if v4.compressed not in bucket:
+                    bucket.append(v4.compressed)
+                continue
+            bucket = v6_public if _is_strict_public(addr) else v6_non_public
+            if addr.compressed not in bucket:
+                bucket.append(addr.compressed)
+
+    fams = set(configured_families)
+    has_non_public = bool(v4_non_public or v6_non_public)
+    ep_fam_ok = bool(v4_public) if endpoint_family == "ipv4" else bool(v6_public)
+    mixed_public_private = bool((v4_public and v4_non_public) or (v6_public and v6_non_public))
+    extra_unconfigured_v6 = bool(v6_public and "ipv6" not in fams)
+
+    if not (v4_public or v6_public or v4_non_public or v6_non_public):
+        status = "warn"
+        summary = f"域名 {fqdn} 未返回任何 A/AAAA 解析记录"
+    elif has_non_public:
+        status = "warn"
+        summary = f"域名 {fqdn} 解析包含非公网/私网/特殊地址，可能处于内网 DNS 劫持或双层 NAT/CGNAT"
+    elif not ep_fam_ok:
+        status = "warn"
+        summary = f"域名 {fqdn} 缺少端点地址族 ({endpoint_family}) 对应的公网解析记录"
+    elif extra_unconfigured_v6:
+        status = "warn"
+        summary = f"域名 {fqdn} 存在公网 AAAA 记录但未启用 IPv6 端点，双栈客户端可能优先尝试 IPv6 导致连接超时"
+    else:
+        status = "ok"
+        summary = f"域名 {fqdn} 公网解析与端点地址族 ({endpoint_family}) 一致（模式 A 无可信 WAN 源，仍需核对是否与主路由公网出口一致）"
+
+    return {
+        "fqdn": fqdn,
+        "status": status,
+        "summary": summary,
+        "resolved_ipv4": v4_public,
+        "resolved_ipv6": v6_public,
+        "non_public_ipv4": v4_non_public,
+        "non_public_ipv6": v6_non_public,
+        "has_private_or_special": has_non_public,
+        "mixed_public_private": mixed_public_private,
+        "family_consistent": ep_fam_ok and not has_non_public and not extra_unconfigured_v6,
+    }
 
 
 def run_local_emergency_disable_cli(secrets_dir: Path | None = None) -> dict[str, Any]:

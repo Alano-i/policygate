@@ -378,6 +378,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onTabChange={(nextNodesTab) => navigate({ tab: "nodes", nodesTab: nextNodesTab })}
                     autoOpenVpsModal={autoOpenVpsModal}
                     onConsumedVpsModal={() => setAutoOpenVpsModal(false)}
+                    onGoSettings={() => navigateTab("settings")}
                   />
                 )}
                 {tab === "publish" && status && (
@@ -387,6 +388,8 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                   <SystemSettings
                     onSettingsChanged={refreshAll}
                     onOpenWizard={() => setShowWizardManual(true)}
+                    onGoPublish={() => navigateTab("publish")}
+                    policyDevices={policyData?.policy?.devices}
                   />
                 )}
               </>

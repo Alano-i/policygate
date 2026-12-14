@@ -59,6 +59,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "gateway-ctl startup failed: %v\n", err)
 		os.Exit(1)
 	}
+	if sup.certManager != nil {
+		sup.certManager.StartWatcher()
+	}
 
 	srv := NewServer(cfg, sup, logs, dataplane, version)
 

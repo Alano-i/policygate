@@ -1384,6 +1384,9 @@ function resolveSingBoxCompat(compat) {
     if (Array.isArray(compat.tags)) {
       parsed.tags = compat.tags.slice();
     }
+    if (typeof compat.tags_known === "boolean") {
+      parsed.tags_known = compat.tags_known;
+    }
     if (compat.options && typeof compat.options === "object") {
       parsed.options = deepMerge({}, compat.options);
     }
@@ -1838,7 +1841,7 @@ function applySingBoxCompatAdapters(output, compat, degradations) {
   return output;
 }
 
-function generateSingBox(config, proxies, overlay, compat, renderMeta) {
+function generateSingBox(config, proxies, overlay, compat, renderMeta, remoteAccess) {
   var resolvedCompat = resolveSingBoxCompat(compat);
   var degradations = [];
   if (renderMeta && typeof renderMeta === "object") {
@@ -2404,7 +2407,710 @@ function generateSingBox(config, proxies, overlay, compat, renderMeta) {
     delete output.route.default_domain_resolver;
   }
 
-  return applySingBoxCompatAdapters(output, resolvedCompat, degradations);
+  var raServer =
+    remoteAccess && typeof remoteAccess === "object" ? remoteAccess : null;
+  if (
+    raServer &&
+    Array.isArray(raServer.legacy_strip_targets) &&
+    raServer.legacy_strip_targets.length > 0
+  ) {
+    stripLegacyTakeoverInbounds(output, raServer.legacy_strip_targets);
+  } else if (
+    raServer &&
+    Array.isArray(raServer.legacy_strip_tags) &&
+    raServer.legacy_strip_tags.length > 0
+  ) {
+    throw new Error("存量入站接管抑制必须同时提供类型与 source_fingerprint，已拒绝仅按 tag 静默删除");
+  }
+
+  var adapted = applySingBoxCompatAdapters(output, resolvedCompat, degradations);
+  if (raServer && raServer.enabled === true) {
+    applyManagedRemoteAccessSingBox(adapted, raServer, resolvedCompat, degradations);
+  }
+  return adapted;
+}
+
+var RA_LAN_OUTBOUND_TAG = "ra-lan";
+var RA_EXIT_OUTBOUND_TAG = "ra-exit";
+var RA_LAN_ROUTING_MARK = 16896;   // 0x4200 = 0x4000 | 0x0200 (preserves anti-loop bit)
+var RA_EXIT_ROUTING_MARK = 33280;  // 0x8200 = 0x8000 | 0x0200
+
+var RA_BASE_PROTECTED_CIDRS = [
+  "0.0.0.0/8",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+  "169.254.169.254/32",
+  "198.18.0.0/15",
+  "224.0.0.0/4",
+  "240.0.0.0/4",
+  "255.255.255.255/32",
+  "::/128",
+  "::1/128",
+  "::ffff:0:0/96",
+  "64:ff9b::/96",
+  "fe80::/10",
+  "ff00::/8",
+  "fd00:ec2::254/128",
+];
+
+var RA_NON_PUBLIC_V4_CIDRS = [
+  "0.0.0.0/8",
+  "10.0.0.0/8",
+  "100.64.0.0/10",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+  "172.16.0.0/12",
+  "192.0.0.0/24",
+  "192.0.2.0/24",
+  "192.88.99.0/24",
+  "192.168.0.0/16",
+  "198.18.0.0/15",
+  "198.51.100.0/24",
+  "203.0.113.0/24",
+  "224.0.0.0/4",
+  "240.0.0.0/4",
+];
+
+function isManagedRATag(tag) {
+  return typeof tag === "string" && tag.trim().toLowerCase().indexOf("ra-") === 0;
+}
+
+function parseIPv4ToUint32(ipStr) {
+  if (typeof ipStr !== "string") return null;
+  var parts = ipStr.trim().split(".");
+  if (parts.length !== 4) return null;
+  var acc = 0;
+  for (var i = 0; i < 4; i++) {
+    if (!/^\d{1,3}$/.test(parts[i])) return null;
+    var octet = Number(parts[i]);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null;
+    acc = acc * 256 + octet;
+  }
+  return acc;
+}
+
+function uint32ToIPv4(num) {
+  var n = Math.floor(num);
+  return (
+    Math.floor(n / 16777216) +
+    "." +
+    (Math.floor(n / 65536) & 255) +
+    "." +
+    (Math.floor(n / 256) & 255) +
+    "." +
+    (n & 255)
+  );
+}
+
+function parseIPv4CidrInterval(raw) {
+  if (typeof raw !== "string") return null;
+  var trimmed = raw.trim();
+  if (!trimmed || trimmed.indexOf(":") !== -1) return null;
+  var slash = trimmed.indexOf("/");
+  var ipPart = slash === -1 ? trimmed : trimmed.slice(0, slash);
+  var prefix = slash === -1 ? 32 : Number(trimmed.slice(slash + 1));
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
+  var base = parseIPv4ToUint32(ipPart);
+  if (base === null) return null;
+  if (prefix === 0) return [0, 4294967295];
+  var size = Math.pow(2, 32 - prefix);
+  var start = Math.floor(base / size) * size;
+  return [start, start + size - 1];
+}
+
+function trailingZerosUint32(n) {
+  if (n === 0) return 32;
+  var u = n >>> 0;
+  var count = 0;
+  while ((u & 1) === 0 && count < 32) {
+    u = u >>> 1;
+    count++;
+  }
+  return count;
+}
+
+function computePublicUnicastV4Cidrs(extraExcludedCidrs) {
+  var intervals = [];
+  var allExcluded = RA_NON_PUBLIC_V4_CIDRS.concat(
+    Array.isArray(extraExcludedCidrs) ? extraExcludedCidrs : []
+  );
+  allExcluded.forEach(function (entry) {
+    var iv = parseIPv4CidrInterval(entry);
+    if (iv) intervals.push(iv);
+  });
+  intervals.sort(function (a, b) {
+    return a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1];
+  });
+
+  var merged = [];
+  intervals.forEach(function (iv) {
+    if (merged.length === 0) {
+      merged.push([iv[0], iv[1]]);
+      return;
+    }
+    var last = merged[merged.length - 1];
+    if (iv[0] <= last[1] + 1) {
+      if (iv[1] > last[1]) last[1] = iv[1];
+    } else {
+      merged.push([iv[0], iv[1]]);
+    }
+  });
+
+  var allowedIntervals = [];
+  var cursor = 0;
+  merged.forEach(function (iv) {
+    if (cursor < iv[0]) {
+      allowedIntervals.push([cursor, iv[0] - 1]);
+    }
+    if (iv[1] + 1 > cursor) {
+      cursor = iv[1] + 1;
+    }
+  });
+  if (cursor <= 4294967295) {
+    allowedIntervals.push([cursor, 4294967295]);
+  }
+
+  var cidrs = [];
+  allowedIntervals.forEach(function (iv) {
+    var lo = iv[0];
+    var hi = iv[1];
+    while (lo <= hi) {
+      var maxAlign = lo === 0 ? 32 : trailingZerosUint32(lo);
+      var remain = hi - lo + 1;
+      var maxSpan = Math.floor(Math.log(remain) / Math.LN2);
+      var shift = Math.min(maxAlign, maxSpan);
+      if (shift > 31) shift = 31; // Never emit 0.0.0.0/0
+      var blockSize = Math.pow(2, shift);
+      while (lo + blockSize - 1 > hi && shift > 0) {
+        shift--;
+        blockSize = Math.pow(2, shift);
+      }
+      cidrs.push(uint32ToIPv4(lo) + "/" + (32 - shift));
+      lo += blockSize;
+    }
+  });
+  return cidrs;
+}
+
+function ipLiteralToHostCidr(ipStr) {
+  if (typeof ipStr !== "string") return "";
+  var trimmed = ipStr.trim();
+  if (!trimmed) return "";
+  if (trimmed.indexOf("/") !== -1) return trimmed;
+  if (trimmed.indexOf(":") !== -1) return trimmed + "/128";
+  if (parseIPv4ToUint32(trimmed) !== null) return trimmed + "/32";
+  return "";
+}
+
+var RA_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var RA_SHA256_RE = /^[0-9a-f]{64}$/i;
+
+function isValidUUID(value) {
+  return typeof value === "string" && value.length === 36 && RA_UUID_RE.test(value);
+}
+
+function canonicalJSONString(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map(function (item) {
+      return item === undefined ? "null" : canonicalJSONString(item);
+    }).join(",") + "]";
+  }
+  var keys = Object.keys(value).filter(function (k) {
+    return value[k] !== undefined;
+  }).sort();
+  return "{" + keys.map(function (k) {
+    return JSON.stringify(k) + ":" + canonicalJSONString(value[k]);
+  }).join(",") + "}";
+}
+
+function sha256HexUtf8(text) {
+  if (typeof __pgSha256Hex === "function") {
+    return String(__pgSha256Hex(text)).toLowerCase();
+  }
+  if (typeof require === "function") {
+    var nodeCrypto = require("crypto");
+    return nodeCrypto.createHash("sha256").update(String(text), "utf8").digest("hex").toLowerCase();
+  }
+  throw new Error("当前运行环境不支持 SHA-256 指纹校验，拒绝执行存量入站接管抑制");
+}
+
+function stripLegacyTakeoverInbounds(output, stripTargets) {
+  var targetsByTag = Object.create(null);
+  stripTargets.forEach(function (entry) {
+    if (!entry || typeof entry !== "object") return;
+    var tag = typeof entry.tag === "string" ? entry.tag.trim() : "";
+    if (!tag) return;
+    targetsByTag[tag] = {
+      type: typeof entry.type === "string" ? entry.type.trim().toLowerCase() : "vmess",
+      source_fingerprint:
+        typeof entry.source_fingerprint === "string"
+          ? entry.source_fingerprint.trim().toLowerCase()
+          : "",
+    };
+  });
+  if (Object.keys(targetsByTag).length === 0) return;
+
+  var actuallyStrippedTags = Object.create(null);
+  if (Array.isArray(output.inbounds)) {
+    var keptInbounds = [];
+    output.inbounds.forEach(function (ib) {
+      if (!ib || typeof ib !== "object") {
+        keptInbounds.push(ib);
+        return;
+      }
+      var t = typeof ib.tag === "string" ? ib.tag.trim() : "";
+      var spec = targetsByTag[t];
+      if (!spec) {
+        keptInbounds.push(ib);
+        return;
+      }
+      var actualType = typeof ib.type === "string" ? ib.type.trim().toLowerCase() : "";
+      if (!spec.type || actualType !== spec.type) {
+        throw new Error(
+          "接管标记与现有入站 " + t + " 的类型不匹配（期望 " + spec.type + "，实际 " + (actualType || "unknown") + "），已拒绝静默删除，请重新确认"
+        );
+      }
+      if (!RA_SHA256_RE.test(spec.source_fingerprint)) {
+        throw new Error(
+          "接管标记缺少合法的 source_fingerprint，已拒绝按 tag 静默删除入站 " + t + "，请重新确认"
+        );
+      }
+      var actualFp = sha256HexUtf8(canonicalJSONString(ib));
+      if (actualFp !== spec.source_fingerprint) {
+        throw new Error(
+          "接管标记与现有入站 " + t + " 的内容指纹不匹配，已拒绝静默删除，请重新确认"
+        );
+      }
+      actuallyStrippedTags[t] = true;
+    });
+    output.inbounds = keptInbounds;
+  }
+
+  if (Object.keys(actuallyStrippedTags).length === 0) return;
+
+  if (output.route && Array.isArray(output.route.rules)) {
+    output.route.rules = output.route.rules.filter(function (rule) {
+      if (!rule || typeof rule !== "object" || rule.inbound === undefined) return true;
+      if (typeof rule.inbound === "string") {
+        return !actuallyStrippedTags[rule.inbound.trim()];
+      }
+      if (Array.isArray(rule.inbound)) {
+        var kept = rule.inbound.filter(function (x) {
+          return typeof x !== "string" || !actuallyStrippedTags[x.trim()];
+        });
+        if (kept.length === 0) return false;
+        rule.inbound = kept;
+      }
+      return true;
+    });
+  }
+}
+
+function buildManagedInboundObject(ep, certChainPath, certKeyPath) {
+  var proto = String(ep.protocol || "").trim().toLowerCase();
+  if (proto !== "trojan" && proto !== "vmess" && proto !== "hysteria2") {
+    throw new Error("不支持的受管远程接入协议: " + proto);
+  }
+  var tag = String(ep.tag || "").trim();
+  if (!isManagedRATag(tag)) {
+    throw new Error("受管远程接入入站 tag 必须以 ra- 开头: " + tag);
+  }
+  var listen = String(ep.bind_address || "").trim();
+  if (!listen || listen === "0.0.0.0" || listen === "::" || listen === "*") {
+    throw new Error("受管远程接入入站禁止通配绑定地址: " + tag);
+  }
+  var listenPort = Number(ep.listen_port);
+  if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+    throw new Error("受管远程接入入站端口无效: " + tag);
+  }
+  if (!certChainPath || !certKeyPath) {
+    throw new Error("受管远程接入入站缺少 TLS 证书链或私钥路径: " + tag);
+  }
+
+  var users = [];
+  (Array.isArray(ep.users) ? ep.users : []).forEach(function (u) {
+    if (!u || typeof u !== "object") return;
+    var uname = String(u.name || "").trim();
+    var secret = String(u.secret || "").trim();
+    if (!uname || !secret) return;
+    if (proto === "vmess") {
+      if (!isValidUUID(secret)) {
+        throw new Error("受管 VMess 入站凭据必须为合法的 36 位 UUID (" + tag + ")");
+      }
+      users.push({ name: uname, uuid: secret, alterId: 0 });
+    } else {
+      users.push({ name: uname, password: secret });
+    }
+  });
+  if (users.length === 0) {
+    return null;
+  }
+
+  // Strict sing-box 1.12.25 & 1.14.9 intersection:
+  // - Always TLS enabled with certificate_path & key_path
+  // - Never emit removed legacy sniff / sniff_override_destination / sniff_timeout / domain_strategy
+  // - Never emit trojan fallback / fallback_for_alpn
+  // - Never emit hysteria2 masquerade / obfs / bandwidth / v1.14-only QUIC fields
+  return {
+    type: proto,
+    tag: tag,
+    listen: listen,
+    listen_port: listenPort,
+    users: users,
+    tls: {
+      enabled: true,
+      certificate_path: certChainPath,
+      key_path: certKeyPath,
+    },
+  };
+}
+
+function scopeNormalSniffRules(output, normalInboundTags) {
+  if (!output.route || !Array.isArray(output.route.rules)) return;
+  var scoped = [];
+  output.route.rules.forEach(function (rule) {
+    if (!rule || typeof rule !== "object" || rule.action !== "sniff") {
+      scoped.push(rule);
+      return;
+    }
+    var cloned = deepMerge({}, rule);
+    if (cloned.inbound === undefined || cloned.inbound === null) {
+      if (normalInboundTags.length === 0) {
+        return; // Drop unscoped sniff rule when no normal inbounds exist so ra-* is never sniffed
+      }
+      cloned.inbound = normalInboundTags.slice();
+      scoped.push(cloned);
+      return;
+    }
+    var refs = Array.isArray(cloned.inbound) ? cloned.inbound : [cloned.inbound];
+    var nonRa = refs.filter(function (t) {
+      return typeof t === "string" && t.trim() && !isManagedRATag(t);
+    });
+    if (nonRa.length === 0) {
+      return;
+    }
+    cloned.inbound = nonRa;
+    scoped.push(cloned);
+  });
+  output.route.rules = scoped;
+}
+
+function assertManagedSingBoxACL(output, activeManagedSpecs, aclCount) {
+  if (!output || !Array.isArray(output.inbounds) || !Array.isArray(output.outbounds) || !output.route || !Array.isArray(output.route.rules)) {
+    throw new Error("受管远程接入后置校验失败：sing-box 结构不完整");
+  }
+  var outboundMap = Object.create(null);
+  output.outbounds.forEach(function (ob) {
+    if (ob && ob.tag) outboundMap[ob.tag] = ob;
+  });
+  var raLan = outboundMap[RA_LAN_OUTBOUND_TAG];
+  if (!raLan || raLan.type !== "direct" || raLan.routing_mark !== RA_LAN_ROUTING_MARK) {
+    throw new Error("受管远程接入后置校验失败：缺少合法的 ra-lan 直连出站或 routing_mark 异常");
+  }
+  var needsExit = activeManagedSpecs.some(function (ep) { return ep.scope === "lan_direct_exit"; });
+  var raExit = outboundMap[RA_EXIT_OUTBOUND_TAG];
+  if (needsExit) {
+    if (!raExit || raExit.type !== "direct" || raExit.routing_mark !== RA_EXIT_ROUTING_MARK) {
+      throw new Error("受管远程接入后置校验失败：缺少合法的 ra-exit 直连出站或 routing_mark 异常");
+    }
+  } else if (raExit) {
+    throw new Error("受管远程接入后置校验失败：仅内网模式禁止生成 ra-exit 出站");
+  }
+
+  var forbiddenInboundFields = [
+    "sniff",
+    "sniff_override_destination",
+    "sniff_timeout",
+    "domain_strategy",
+    "udp_disable_domain_unmapping",
+    "fallback",
+    "fallback_for_alpn",
+    "masquerade",
+    "obfs",
+  ];
+  var activeTags = activeManagedSpecs.map(function (ep) { return ep.tag; });
+  var foundRaInbounds = Object.create(null);
+  output.inbounds.forEach(function (ib) {
+    if (!ib || !isManagedRATag(ib.tag)) return;
+    foundRaInbounds[ib.tag] = ib;
+    if (!Array.isArray(ib.users) || ib.users.length === 0) {
+      throw new Error("受管远程接入后置校验失败：禁止空用户入站 " + ib.tag);
+    }
+    if (!ib.tls || ib.tls.enabled !== true || !ib.tls.certificate_path || !ib.tls.key_path) {
+      throw new Error("受管远程接入后置校验失败：入站缺少完整 TLS 证书路径 " + ib.tag);
+    }
+    forbiddenInboundFields.forEach(function (field) {
+      if (Object.prototype.hasOwnProperty.call(ib, field)) {
+        throw new Error("受管远程接入后置校验失败：入站包含禁用字段 " + field + " (" + ib.tag + ")");
+      }
+    });
+  });
+  activeTags.forEach(function (tag) {
+    if (!foundRaInbounds[tag]) {
+      throw new Error("受管远程接入后置校验失败：受管入站缺失 " + tag);
+    }
+  });
+
+  if (aclCount < 3 || output.route.rules.length < aclCount) {
+    throw new Error("受管远程接入后置校验失败：ACL 规则集被截断");
+  }
+  var aclRules = output.route.rules.slice(0, aclCount);
+  if (aclRules[0].action !== "reject" || !Array.isArray(aclRules[0].ip_cidr) || aclRules[0].ip_cidr.length === 0) {
+    throw new Error("受管远程接入后置校验失败：第 1 条规则必须阻断受保护地址");
+  }
+  if (aclRules[1].action !== "reject" || !Array.isArray(aclRules[1].domain_regex) || aclRules[1].domain_regex.indexOf(".+") === -1) {
+    throw new Error("受管远程接入后置校验失败：第 2 条规则必须阻断未验证域名目标");
+  }
+  var catchAll = aclRules[aclRules.length - 1];
+  if (
+    catchAll.action !== "reject" ||
+    !Array.isArray(catchAll.inbound) ||
+    !activeTags.every(function (t) { return catchAll.inbound.indexOf(t) !== -1; })
+  ) {
+    throw new Error("受管远程接入后置校验失败：末尾缺少覆盖全部受管入站的兜底 reject 规则");
+  }
+  aclRules.forEach(function (rule) {
+    if (rule.outbound !== undefined) {
+      if (rule.outbound !== RA_LAN_OUTBOUND_TAG && rule.outbound !== RA_EXIT_OUTBOUND_TAG) {
+        throw new Error("受管远程接入后置校验失败：受管规则禁止路由至非受管出站 " + rule.outbound);
+      }
+      if (!outboundMap[rule.outbound]) {
+        throw new Error("受管远程接入后置校验失败：引用了不存在的出站 " + rule.outbound);
+      }
+      if (rule.outbound === RA_EXIT_OUTBOUND_TAG) {
+        if (!Array.isArray(rule.ip_cidr) || rule.ip_cidr.length === 0 || rule.ip_cidr.indexOf("0.0.0.0/0") !== -1 || rule.ip_cidr.indexOf("::/0") !== -1) {
+          throw new Error("受管远程接入后置校验失败：ra-exit 禁止使用裸 0.0.0.0/0 或空前缀集");
+        }
+      }
+    }
+  });
+
+  // Verify no rule AFTER the ACL block is an unscoped sniff or touches ra-* tags
+  output.route.rules.slice(aclCount).forEach(function (rule) {
+    if (!rule || typeof rule !== "object") return;
+    if (rule.action === "sniff") {
+      if (!rule.inbound || (Array.isArray(rule.inbound) && rule.inbound.length === 0)) {
+        throw new Error("受管远程接入后置校验失败：检测到未限定入站的 sniff 规则");
+      }
+      var sRefs = Array.isArray(rule.inbound) ? rule.inbound : [rule.inbound];
+      if (sRefs.some(isManagedRATag)) {
+        throw new Error("受管远程接入后置校验失败：sniff 规则禁止作用于受管入站");
+      }
+    }
+    if (isManagedRATag(rule.outbound)) {
+      throw new Error("受管远程接入后置校验失败：普通路由规则禁止引用受管出站 " + rule.outbound);
+    }
+  });
+}
+
+function applyManagedRemoteAccessSingBox(output, raServer, resolvedCompat, degradations) {
+  var rawEndpoints = Array.isArray(raServer.endpoints) ? raServer.endpoints : [];
+  if (rawEndpoints.length === 0) {
+    return;
+  }
+
+  var certChainPath = typeof raServer.cert_chain_path === "string" ? raServer.cert_chain_path.trim() : "";
+  var certKeyPath = typeof raServer.cert_key_path === "string" ? raServer.cert_key_path.trim() : "";
+
+  var existingInbounds = Array.isArray(output.inbounds) ? output.inbounds : [];
+  var normalInboundTags = [];
+  var existingTags = Object.create(null);
+  existingInbounds.forEach(function (ib) {
+    if (!ib || typeof ib !== "object") return;
+    var t = typeof ib.tag === "string" ? ib.tag.trim() : "";
+    if (!t) return;
+    if (isManagedRATag(t)) {
+      throw new Error("普通网关 overlay 禁止包含受管保留入站标签: " + t);
+    }
+    existingTags[t] = true;
+    normalInboundTags.push(t);
+  });
+
+  var compatTags = Array.isArray(resolvedCompat && resolvedCompat.tags)
+    ? resolvedCompat.tags.map(function (t) { return String(t || "").trim().toLowerCase(); })
+    : [];
+  var tagsKnown = Boolean(
+    (resolvedCompat && resolvedCompat.tags_known === true) || compatTags.length > 0
+  );
+  var hasQuicTag = compatTags.indexOf("with_quic") !== -1;
+
+  var activeManagedSpecs = [];
+  var managedInbounds = [];
+  rawEndpoints.forEach(function (ep) {
+    if (!ep || typeof ep !== "object") return;
+    var ib = buildManagedInboundObject(ep, certChainPath, certKeyPath);
+    if (!ib) {
+      // Zero valid non-revoked users -> NEVER emit inbound listener
+      return;
+    }
+    if (existingTags[ib.tag]) {
+      throw new Error("受管远程接入入站 tag 重复冲突: " + ib.tag);
+    }
+    if (ib.type === "hysteria2" && tagsKnown && !hasQuicTag) {
+      if (Array.isArray(degradations)) {
+        degradations.push({
+          capability_id: "remote_access_hysteria2_quic",
+          action: "block_with_warning",
+          target: ib.tag,
+          message:
+            "目标网关 sing-box 缺少编译标签 with_quic，禁止启用 Hysteria2 受管远程接入入站 (" +
+            ib.tag +
+            ")",
+        });
+      }
+    }
+    existingTags[ib.tag] = true;
+    managedInbounds.push(ib);
+    activeManagedSpecs.push({
+      id: String(ep.id || ""),
+      tag: ib.tag,
+      protocol: ib.type,
+      bind_address: ib.listen,
+      listen_port: ib.listen_port,
+      family: String(ep.family || "ipv4"),
+      scope: ep.scope === "lan_direct_exit" ? "lan_direct_exit" : "lan_only",
+      lan_cidrs: Array.isArray(ep.lan_cidrs) ? ep.lan_cidrs.slice() : [],
+      allowed_ports: Array.isArray(ep.allowed_ports) ? ep.allowed_ports.slice() : [],
+      users: ib.users.map(function (u) { return u.name; }),
+    });
+  });
+
+  if (managedInbounds.length === 0) {
+    return;
+  }
+
+  // Scope any normal/adapter-generated sniff rules strictly to non-ra-* inbounds
+  scopeNormalSniffRules(output, normalInboundTags);
+
+  output.inbounds = existingInbounds.concat(managedInbounds);
+
+  // Append dedicated direct outbounds with anti-loop preserving routing_mark
+  var hasExitEndpoint = activeManagedSpecs.some(function (ep) {
+    return ep.scope === "lan_direct_exit";
+  });
+  output.outbounds = Array.isArray(output.outbounds) ? output.outbounds : [];
+  output.outbounds.push({
+    type: "direct",
+    tag: RA_LAN_OUTBOUND_TAG,
+    routing_mark: RA_LAN_ROUTING_MARK,
+  });
+  if (hasExitEndpoint) {
+    output.outbounds.push({
+      type: "direct",
+      tag: RA_EXIT_OUTBOUND_TAG,
+      routing_mark: RA_EXIT_ROUTING_MARK,
+    });
+  }
+
+  // Assemble protected addresses set (bind addresses + router/mgmt addresses + loopback/link-local/metadata/reserved/multicast)
+  var protectedCidrs = [];
+  var protectedSeen = Object.create(null);
+  function addProtected(raw) {
+    var c = ipLiteralToHostCidr(raw);
+    if (c && !protectedSeen[c]) {
+      protectedSeen[c] = true;
+      protectedCidrs.push(c);
+    }
+  }
+  activeManagedSpecs.forEach(function (ep) {
+    addProtected(ep.bind_address);
+  });
+  if (Array.isArray(raServer.protected_cidrs)) {
+    raServer.protected_cidrs.forEach(addProtected);
+  }
+  RA_BASE_PROTECTED_CIDRS.forEach(addProtected);
+
+  var allRaTags = activeManagedSpecs.map(function (ep) { return ep.tag; });
+  var aclRules = [];
+
+  // Rule 1: Priority reject protected addresses (gateway bind, router/mgmt, loopback, link-local, metadata, reserved/multicast)
+  aclRules.push({
+    inbound: allRaTags.slice(),
+    ip_cidr: protectedCidrs,
+    action: "reject",
+  });
+
+  // Rule 2: Reject unverified domain targets (prevent DNS rebinding; Phase 1B enforces IP-literal destination decisions)
+  aclRules.push({
+    inbound: allRaTags.slice(),
+    domain_regex: [".+"],
+    action: "reject",
+  });
+
+  // Rule 3: Per-endpoint authorized LAN CIDR allow rules (separate ip_version 4 / 6)
+  activeManagedSpecs.forEach(function (ep) {
+    var v4Cidrs = [];
+    var v6Cidrs = [];
+    ep.lan_cidrs.forEach(function (c) {
+      if (typeof c !== "string" || !c.trim()) return;
+      if (c.indexOf(":") !== -1) v6Cidrs.push(c.trim());
+      else v4Cidrs.push(c.trim());
+    });
+    var ports = ep.allowed_ports.filter(function (p) {
+      return Number.isInteger(p) && p >= 1 && p <= 65535;
+    });
+
+    if (v4Cidrs.length > 0) {
+      var r4 = {
+        inbound: [ep.tag],
+        auth_user: ep.users.slice(),
+        ip_version: 4,
+        ip_cidr: v4Cidrs,
+        action: "route",
+        outbound: RA_LAN_OUTBOUND_TAG,
+      };
+      if (ports.length > 0) r4.port = ports.slice();
+      aclRules.push(r4);
+    }
+    if (v6Cidrs.length > 0) {
+      var r6 = {
+        inbound: [ep.tag],
+        auth_user: ep.users.slice(),
+        ip_version: 6,
+        ip_cidr: v6Cidrs,
+        action: "route",
+        outbound: RA_LAN_OUTBOUND_TAG,
+      };
+      if (ports.length > 0) r6.port = ports.slice();
+      aclRules.push(r6);
+    }
+  });
+
+  // Rule 4: Per-endpoint lan_direct_exit rules (reject private first, then strict public unicast IPv4 prefixes -> ra-exit)
+  if (hasExitEndpoint) {
+    activeManagedSpecs.forEach(function (ep) {
+      if (ep.scope !== "lan_direct_exit") return;
+      aclRules.push({
+        inbound: [ep.tag],
+        ip_is_private: true,
+        action: "reject",
+      });
+      var publicV4 = computePublicUnicastV4Cidrs(protectedCidrs);
+      aclRules.push({
+        inbound: [ep.tag],
+        auth_user: ep.users.slice(),
+        ip_version: 4,
+        ip_cidr: publicV4,
+        action: "route",
+        outbound: RA_EXIT_OUTBOUND_TAG,
+      });
+    });
+  }
+
+  // Rule 5: Permanent catch-all reject for all managed inbounds
+  aclRules.push({
+    inbound: allRaTags.slice(),
+    action: "reject",
+  });
+
+  output.route = output.route || {};
+  output.route.rules = aclRules.concat(Array.isArray(output.route.rules) ? output.route.rules : []);
+
+  // Mandatory post-generation integrity & ordering assertion
+  assertManagedSingBoxACL(output, activeManagedSpecs, aclRules.length);
 }
 
 function parseSingSSPluginOpts(pluginName, optsStr) {
@@ -2681,6 +3387,32 @@ function overlayRuleToPolicyLine(rule) {
     return (
       "IP-CIDR," +
       rule.cidr +
+      "," +
+      rule.outbound +
+      (rule.no_resolve ? ",no-resolve" : "")
+    );
+  }
+  return "";
+}
+
+function managedRemoteAccessRuleToPolicyLine(rule) {
+  if (!rule || !rule.type || !rule.outbound) {
+    return "";
+  }
+  if (rule.type === "domain" && rule.value) {
+    return "DOMAIN," + rule.value + "," + rule.outbound;
+  }
+  if (rule.type === "domain-suffix" && rule.value) {
+    return "DOMAIN-SUFFIX," + rule.value + "," + rule.outbound;
+  }
+  if ((rule.type === "ip-cidr" || rule.type === "ip-cidr6") && rule.cidr) {
+    var cidr = String(rule.cidr).trim();
+    var ruleKind =
+      rule.type === "ip-cidr6" || cidr.indexOf(":") !== -1 ? "IP-CIDR6" : "IP-CIDR";
+    return (
+      ruleKind +
+      "," +
+      cidr +
       "," +
       rule.outbound +
       (rule.no_resolve ? ",no-resolve" : "")
@@ -3002,12 +3734,26 @@ function generateClash(config, proxies, clientOverlay) {
   });
 
   var rules = [];
+  var raRulesPrepend = Array.isArray(overlay._ra_rules_prepend)
+    ? overlay._ra_rules_prepend
+    : [];
+  var seenManagedClashRules = Object.create(null);
+  raRulesPrepend.forEach(function (rule) {
+    if (!rule || !rule.outbound || !finalClashKnown[rule.outbound]) {
+      return;
+    }
+    var line = managedRemoteAccessRuleToPolicyLine(rule);
+    if (line && !seenManagedClashRules[line]) {
+      seenManagedClashRules[line] = true;
+      rules.push(line);
+    }
+  });
   overlayRulesPrepend.forEach(function (rule) {
     if (!rule || !rule.outbound || !finalClashKnown[rule.outbound]) {
       return;
     }
     var line = overlayRuleToPolicyLine(rule);
-    if (line) {
+    if (line && !(raRulesPrepend.length > 0 && seenManagedClashRules[line])) {
       rules.push(line);
     }
   });
@@ -3563,15 +4309,28 @@ function generateSurge(config, proxies, clientOverlay) {
   lines.push("");
 
   lines.push("[Rule]");
+  var raSurgeRulesPrepend = Array.isArray(overlay._ra_rules_prepend)
+    ? overlay._ra_rules_prepend
+    : [];
+  var seenManagedSurgeRules = Object.create(null);
+  raSurgeRulesPrepend.forEach(function (rule) {
+    var line = managedRemoteAccessRuleToPolicyLine(rule);
+    if (line && !seenManagedSurgeRules[line]) {
+      seenManagedSurgeRules[line] = true;
+      lines.push(line);
+    }
+  });
   (Array.isArray(surgeExtra.extra_rules_prepend)
     ? surgeExtra.extra_rules_prepend
     : []
   ).forEach(function (line) {
-    lines.push(line);
+    if (line && !(raSurgeRulesPrepend.length > 0 && seenManagedSurgeRules[line])) {
+      lines.push(line);
+    }
   });
   overlayRulesPrepend.forEach(function (rule) {
     var line = overlayRuleToPolicyLine(rule);
-    if (line) {
+    if (line && !(raSurgeRulesPrepend.length > 0 && seenManagedSurgeRules[line])) {
       lines.push(line);
     }
   });
@@ -3737,6 +4496,446 @@ function applyHomeWG(overlay, homeWg, device) {
   return o;
 }
 
+var HOME_GROUP_NAME = "🏠 Home";
+var HOME_SAFE_FALLBACK_GROUP_NAME = "🏠 Home (Remote)";
+
+function isSafeClientSecret(value) {
+  if (typeof value !== "string" || !value) return false;
+  for (var i = 0; i < value.length; i++) {
+    var code = value.charCodeAt(i);
+    var ch = value.charAt(i);
+    if (code < 0x20 || code === 0x7f || ch === "," || ch === "\r" || ch === "\n" || ch === "=") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSafeClientToken(value) {
+  if (typeof value !== "string" || !value.trim()) return false;
+  for (var i = 0; i < value.length; i++) {
+    var code = value.charCodeAt(i);
+    var ch = value.charAt(i);
+    if (code < 0x20 || code === 0x7f || ch === "," || ch === "\r" || ch === "\n") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildManagedClashProxy(ep, fqdn, name) {
+  var proto = String(ep.protocol || "").trim().toLowerCase();
+  var port = Number(ep.port);
+  var secret = String(ep.secret || "");
+  if (!isSafeClientSecret(secret)) {
+    throw new Error("受管客户端凭据包含非法字符");
+  }
+  if (proto === "trojan") {
+    return {
+      name: name,
+      type: "trojan",
+      server: fqdn,
+      port: port,
+      password: secret,
+      sni: fqdn,
+      "skip-cert-verify": false,
+      udp: true,
+    };
+  }
+  if (proto === "vmess") {
+    if (!isValidUUID(secret)) {
+      throw new Error("受管 Clash VMess 客户端凭据必须为合法的 36 位 UUID");
+    }
+    return {
+      name: name,
+      type: "vmess",
+      server: fqdn,
+      port: port,
+      uuid: secret,
+      alterId: 0,
+      cipher: "auto",
+      tls: true,
+      servername: fqdn,
+      "skip-cert-verify": false,
+      udp: true,
+    };
+  }
+  if (proto === "hysteria2") {
+    return {
+      name: name,
+      type: "hysteria2",
+      server: fqdn,
+      port: port,
+      password: secret,
+      sni: fqdn,
+      "skip-cert-verify": false,
+      udp: true,
+    };
+  }
+  throw new Error("不支持的受管客户端协议: " + proto);
+}
+
+function buildManagedSurgeProxyLine(ep, fqdn, name) {
+  var proto = String(ep.protocol || "").trim().toLowerCase();
+  var port = String(Number(ep.port));
+  var secret = String(ep.secret || "");
+  if (!isSafeClientSecret(secret)) {
+    throw new Error("受管 Surge 客户端凭据包含非法字符（禁止逗号、等号、换行或控制字符）");
+  }
+  if (!isSafeClientToken(name) || !isSafeClientToken(fqdn)) {
+    throw new Error("受管 Surge 客户端节点名或域名包含非法字符");
+  }
+  if (proto === "trojan") {
+    return (
+      name +
+      " = trojan, " +
+      fqdn +
+      ", " +
+      port +
+      ", password=" +
+      secret +
+      ", sni=" +
+      fqdn +
+      ", skip-cert-verify=false"
+    );
+  }
+  if (proto === "vmess") {
+    if (!isValidUUID(secret)) {
+      throw new Error("受管 Surge VMess 客户端凭据必须为合法的 36 位 UUID");
+    }
+    return (
+      name +
+      " = vmess, " +
+      fqdn +
+      ", " +
+      port +
+      ", username=" +
+      secret +
+      ", vmess-aead=true, tls=true, sni=" +
+      fqdn +
+      ", skip-cert-verify=false"
+    );
+  }
+  if (proto === "hysteria2") {
+    return (
+      name +
+      " = hysteria2, " +
+      fqdn +
+      ", " +
+      port +
+      ", password=" +
+      secret +
+      ", sni=" +
+      fqdn +
+      ", skip-cert-verify=false"
+    );
+  }
+  throw new Error("不支持的受管 Surge 客户端协议: " + proto);
+}
+
+function dedupStringList(items) {
+  var out = [];
+  var seen = Object.create(null);
+  (Array.isArray(items) ? items : []).forEach(function (v) {
+    if (typeof v === "string" && v && !seen[v]) {
+      seen[v] = true;
+      out.push(v);
+    }
+  });
+  return out;
+}
+
+function isExactSameClashProxy(a, b) {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  return canonicalJSONString(a) === canonicalJSONString(b);
+}
+
+function allocateUniqueManagedProxyName(baseName, takenMap) {
+  var candidate = baseName + " (Managed)";
+  var idx = 2;
+  while (takenMap[candidate]) {
+    candidate = baseName + " (Managed " + idx + ")";
+    idx++;
+  }
+  return candidate;
+}
+
+function applyRemoteAccessClient(overlay, raClient, target, renderMeta, mainProxies) {
+  var o = JSON.parse(JSON.stringify(overlay || {}));
+  if (!raClient || typeof raClient !== "object") return o;
+  var endpoints = Array.isArray(raClient.endpoints) ? raClient.endpoints : [];
+  if (endpoints.length === 0) return o;
+  var fqdn = typeof raClient.fqdn === "string" ? raClient.fqdn.trim() : "";
+  if (!fqdn) return o;
+
+  var tgt = String(target || "").trim().toLowerCase();
+  if (tgt !== "clash" && tgt !== "surge") return o;
+
+  var conflicts = [];
+  if (renderMeta && typeof renderMeta === "object") {
+    if (!Array.isArray(renderMeta.remote_access_conflicts)) {
+      renderMeta.remote_access_conflicts = [];
+    }
+    conflicts = renderMeta.remote_access_conflicts;
+  }
+
+  o.nodes = o.nodes && typeof o.nodes === "object" ? o.nodes : {};
+  o.nodes.clash = Array.isArray(o.nodes.clash) ? o.nodes.clash : [];
+  o.nodes.surge = Array.isArray(o.nodes.surge) ? o.nodes.surge : [];
+  o.groups = Array.isArray(o.groups) ? o.groups : [];
+  o.rules_prepend = Array.isArray(o.rules_prepend) ? o.rules_prepend : [];
+
+  // Index ALL existing proxy names (both mainProxies from nodes.json and overlay nodes)
+  // so a same-name user proxy (even with same server/port but different credentials!) is NEVER overwritten or skipped.
+  var existingProxies = Object.create(null);
+  if (Array.isArray(mainProxies)) {
+    mainProxies.forEach(function (mp) {
+      if (mp && typeof mp === "object" && typeof mp.tag === "string" && mp.tag.trim()) {
+        existingProxies[mp.tag.trim()] = { source: "main_proxy", raw: mp };
+      }
+    });
+  }
+  if (tgt === "clash") {
+    o.nodes.clash.forEach(function (p) {
+      if (p && p.name) {
+        existingProxies[p.name] = { source: "overlay", proxy: p };
+      }
+    });
+  } else {
+    var extraProxies =
+      o.surge && Array.isArray(o.surge.extra_proxies) ? o.surge.extra_proxies : [];
+    extraProxies.forEach(function (line) {
+      var meta = parseSurgeProxyLineMeta(line);
+      if (meta && meta.name) existingProxies[meta.name] = { source: "overlay", line: String(line).trim() };
+    });
+    o.nodes.surge.forEach(function (n) {
+      if (n && n.name) existingProxies[n.name] = { source: "overlay", line: String(n.line || "").trim() };
+    });
+  }
+
+  var hasHomeWG = Boolean(existingProxies[HOME_WG_NAME]);
+  var injectedProxyNames = [];
+  var allLanCidrs = [];
+  var seenLanCidrs = Object.create(null);
+
+  endpoints.forEach(function (ep) {
+    if (!ep || typeof ep !== "object") return;
+    var baseName =
+      typeof ep.proxy_name === "string" && ep.proxy_name.trim()
+        ? ep.proxy_name.trim()
+        : "Home-" + String(ep.id || ep.protocol || "ra");
+    var finalName = baseName;
+    var existing = existingProxies[finalName];
+
+    if (tgt === "clash") {
+      var candidateProxy = buildManagedClashProxy(ep, fqdn, baseName);
+      var exactSame =
+        existing &&
+        existing.source === "overlay" &&
+        isExactSameClashProxy(existing.proxy, candidateProxy);
+      if (existing && !exactSame) {
+        finalName = allocateUniqueManagedProxyName(baseName, existingProxies);
+        candidateProxy = buildManagedClashProxy(ep, fqdn, finalName);
+        conflicts.push({
+          code: "RA_CLIENT_PROXY_NAME_CONFLICT",
+          severity: "warning",
+          target: tgt,
+          device: String(raClient.device || ""),
+          proxy_name: baseName,
+          resolved_name: finalName,
+          message:
+            "存量配置中已存在同名节点「" +
+            baseName +
+            "」，已保留原节点并将受管回家节点命名为「" +
+            finalName +
+            "」",
+        });
+      }
+      if (!exactSame) {
+        o.nodes.clash.push(candidateProxy);
+      }
+      existingProxies[finalName] = { source: "managed", proxy: candidateProxy };
+    } else {
+      var candidateLine = buildManagedSurgeProxyLine(ep, fqdn, baseName);
+      var exactSameSurge =
+        existing &&
+        existing.source === "overlay" &&
+        existing.line === candidateLine;
+      if (existing && !exactSameSurge) {
+        finalName = allocateUniqueManagedProxyName(baseName, existingProxies);
+        candidateLine = buildManagedSurgeProxyLine(ep, fqdn, finalName);
+        conflicts.push({
+          code: "RA_CLIENT_PROXY_NAME_CONFLICT",
+          severity: "warning",
+          target: tgt,
+          device: String(raClient.device || ""),
+          proxy_name: baseName,
+          resolved_name: finalName,
+          message:
+            "存量配置中已存在同名节点「" +
+            baseName +
+            "」，已保留原节点并将受管回家节点命名为「" +
+            finalName +
+            "」",
+        });
+      }
+      if (!exactSameSurge) {
+        o.nodes.surge.push({ name: finalName, line: candidateLine });
+      }
+      existingProxies[finalName] = { source: "managed", line: candidateLine };
+    }
+    injectedProxyNames.push(finalName);
+
+    (Array.isArray(ep.lan_cidrs) ? ep.lan_cidrs : []).forEach(function (cidr) {
+      if (typeof cidr === "string" && cidr.trim() && !seenLanCidrs[cidr.trim()]) {
+        seenLanCidrs[cidr.trim()] = true;
+        allLanCidrs.push(cidr.trim());
+      }
+    });
+  });
+
+  if (injectedProxyNames.length === 0) return o;
+
+  // Inspect existing 🏠 Home group across overlay.groups, group_overrides.surge, and surge.extra_groups
+  var existingHomeGroup = null;
+  for (var i = 0; i < o.groups.length; i++) {
+    if (o.groups[i] && o.groups[i].id === HOME_GROUP_NAME) {
+      existingHomeGroup = o.groups[i];
+      break;
+    }
+  }
+  var surgeOverrideHome =
+    tgt === "surge" &&
+    o.group_overrides &&
+    o.group_overrides.surge &&
+    o.group_overrides.surge[HOME_GROUP_NAME]
+      ? o.group_overrides.surge[HOME_GROUP_NAME]
+      : null;
+
+  var surgeExtraHomeMeta = null;
+  if (tgt === "surge" && o.surge && Array.isArray(o.surge.extra_groups)) {
+    for (var j = 0; j < o.surge.extra_groups.length; j++) {
+      var gm = parseSurgeGroupLineMeta(o.surge.extra_groups[j]);
+      if (gm && gm.id === HOME_GROUP_NAME) {
+        surgeExtraHomeMeta = gm;
+        break;
+      }
+    }
+  }
+
+  function listHasDirect(arr) {
+    return (Array.isArray(arr) ? arr : []).some(function (c) {
+      var low = String(c || "").trim().toLowerCase();
+      return low === "direct" || low === "🎯 全球直连";
+    });
+  }
+
+  var targetHomeGroup = HOME_GROUP_NAME;
+  var managedMembers = dedupStringList(
+    injectedProxyNames.concat(hasHomeWG ? [HOME_WG_NAME] : [])
+  );
+
+  if (!existingHomeGroup && !surgeExtraHomeMeta) {
+    // Missing 🏠 Home group -> create select group with qualified members only
+    o.groups.push({
+      id: HOME_GROUP_NAME,
+      type: "select",
+      children: managedMembers,
+    });
+  } else {
+    var existingType = existingHomeGroup
+      ? String(existingHomeGroup.type || "select").trim().toLowerCase()
+      : String(surgeExtraHomeMeta.groupType || "select").trim().toLowerCase();
+    var existingChildren = existingHomeGroup
+      ? Array.isArray(existingHomeGroup.children)
+        ? existingHomeGroup.children.slice()
+        : []
+      : Array.isArray(surgeExtraHomeMeta.children)
+        ? surgeExtraHomeMeta.children.slice()
+        : [];
+    var overrideChildren =
+      surgeOverrideHome && Array.isArray(surgeOverrideHome.children)
+        ? surgeOverrideHome.children.slice()
+        : [];
+    var hasDirect =
+      listHasDirect(existingChildren) || listHasDirect(overrideChildren);
+    var isConflict =
+      existingType !== "select" || hasDirect || Boolean(surgeExtraHomeMeta);
+
+    if (!isConflict && existingHomeGroup) {
+      // Safe select 🏠 Home without DIRECT -> stably deduplicate & merge (preserving 🏠 WG)
+      existingHomeGroup.children = dedupStringList(
+        injectedProxyNames
+          .concat(existingChildren)
+          .concat(hasHomeWG ? [HOME_WG_NAME] : [])
+      );
+      if (surgeOverrideHome && Array.isArray(surgeOverrideHome.children)) {
+        surgeOverrideHome.children = dedupStringList(
+          injectedProxyNames
+            .concat(surgeOverrideHome.children)
+            .concat(hasHomeWG ? [HOME_WG_NAME] : [])
+        );
+      }
+    } else {
+      // Conflict (e.g. fallback with DIRECT or non-select 🏠 Home):
+      // NEVER silently overwrite existing 🏠 Home or fall back to DIRECT; route managed LAN rules
+      // through an independent safe select group and report structured conflict for preview/check.
+      var existingGroupIds = Object.create(null);
+      o.groups.forEach(function (g) {
+        if (g && g.id) existingGroupIds[g.id] = true;
+      });
+      targetHomeGroup = HOME_SAFE_FALLBACK_GROUP_NAME;
+      var gIdx = 2;
+      while (existingGroupIds[targetHomeGroup]) {
+        targetHomeGroup = HOME_SAFE_FALLBACK_GROUP_NAME + " " + gIdx;
+        gIdx++;
+      }
+      o.groups.push({
+        id: targetHomeGroup,
+        type: "select",
+        children: managedMembers,
+      });
+      conflicts.push({
+        code: "RA_CLIENT_HOME_GROUP_CONFLICT",
+        severity: "warning",
+        target: tgt,
+        device: String(raClient.device || ""),
+        group: HOME_GROUP_NAME,
+        existing_type: existingType,
+        has_direct: hasDirect,
+        managed_group: targetHomeGroup,
+        message:
+          "存量 client-overlay 中的「" +
+          HOME_GROUP_NAME +
+          "」策略组为 " +
+          existingType +
+          (hasDirect ? "（含 DIRECT 回落）" : "") +
+          "，与受管远程接入安全策略冲突；已保留原组不静默覆盖，并创建独立安全 select 组「" +
+          targetHomeGroup +
+          "」承接回家流量",
+        recommendation:
+          "建议将 client-overlay.json 中的「🏠 Home」改为 select 并移除 DIRECT（可保留 🏠 WG）后重新发布",
+      });
+    }
+  }
+
+  // Build prepended anti-recursion & LAN CIDR rules (placed before general private direct rules)
+  var raPrepend = [
+    { type: "domain", value: fqdn, outbound: "DIRECT" },
+  ];
+  allLanCidrs.forEach(function (cidr) {
+    raPrepend.push({
+      type: cidr.indexOf(":") !== -1 ? "ip-cidr6" : "ip-cidr",
+      cidr: cidr,
+      outbound: targetHomeGroup,
+      no_resolve: true,
+    });
+  });
+  o._ra_rules_prepend = raPrepend;
+
+  return o;
+}
+
 async function operator(input) {
   var args = typeof $arguments !== "undefined" ? $arguments : {};
   var target = detectTarget(input, args);
@@ -3795,6 +4994,10 @@ if (typeof module !== "undefined" && module.exports) {
     resolveSingBoxCompat: resolveSingBoxCompat,
     generateClash: generateClash,
     generateSurge: generateSurge,
+    applyHomeWG: applyHomeWG,
+    applyRemoteAccessClient: applyRemoteAccessClient,
+    computePublicUnicastV4Cidrs: computePublicUnicastV4Cidrs,
+    overlayRuleToPolicyLine: overlayRuleToPolicyLine,
     resolveRulesetURL: resolveRulesetURL,
     getRuleTag: getRuleTag,
     buildOutbounds: buildOutbounds,

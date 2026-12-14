@@ -19,7 +19,7 @@ import (
 
 const (
 	raInboundPrefix   = "ra-"
-	raContractVersion = "phase1a"
+	raContractVersion = "phase1b"
 )
 
 var (
@@ -52,6 +52,10 @@ type RemoteAccessStatusResponse struct {
 	RevokedUserCount             int                     `json:"revoked_user_count"`
 	ErrorCode                    string                  `json:"error_code"`
 	SingBoxRunning               bool                    `json:"singbox_running"`
+	SingBoxTags                  []string                `json:"singbox_tags"`
+	InstalledChainPath           string                  `json:"installed_chain_path,omitempty"`
+	InstalledKeyPath             string                  `json:"installed_key_path,omitempty"`
+	CertStatus                   *CertStatusSummary      `json:"cert_status,omitempty"`
 	OS                           string                  `json:"os"`
 }
 
@@ -131,7 +135,7 @@ func extractManagedInboundUsers(doc map[string]any) []string {
 	return users
 }
 
-func extractManagedInboundSummaries(raw []byte) []ManagedInboundSummary {
+func extractAllInboundSummaries(raw []byte) []ManagedInboundSummary {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return []ManagedInboundSummary{}
@@ -140,16 +144,13 @@ func extractManagedInboundSummaries(raw []byte) []ManagedInboundSummary {
 	if !ok {
 		return []ManagedInboundSummary{}
 	}
-	summaries := make([]ManagedInboundSummary, 0)
+	summaries := make([]ManagedInboundSummary, 0, len(inbounds))
 	for _, item := range inbounds {
 		ib, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
 		tag := strings.TrimSpace(asString(ib["tag"]))
-		if !isReservedRAInboundTag(tag) {
-			continue
-		}
 		port, _ := asPort(ib["listen_port"])
 		userCount := 0
 		if rawUsers, ok := ib["users"].([]any); ok {
@@ -162,6 +163,18 @@ func extractManagedInboundSummaries(raw []byte) []ManagedInboundSummary {
 			ListenPort: port,
 			UserCount:  userCount,
 		})
+	}
+	return summaries
+}
+
+func extractManagedInboundSummaries(raw []byte) []ManagedInboundSummary {
+	all := extractAllInboundSummaries(raw)
+	summaries := make([]ManagedInboundSummary, 0)
+	for _, item := range all {
+		if !isReservedRAInboundTag(item.Tag) {
+			continue
+		}
+		summaries = append(summaries, item)
 	}
 	return summaries
 }
@@ -488,6 +501,7 @@ func (s *Supervisor) commitLoadedMetadata(clearErrCode bool) {
 	s.committedGeneration = s.activeGeneration
 	s.committedAppliedAt = s.appliedAt
 	s.committedListeners = append([]ManagedInboundSummary(nil), s.raListeners...)
+	s.committedAllListeners = append([]ManagedInboundSummary(nil), s.allListeners...)
 	if clearErrCode {
 		s.raErrorCode = ""
 	}
@@ -503,6 +517,7 @@ func (s *Supervisor) commitAppliedMetadata(generation, appliedAt string, clearEr
 	s.committedGeneration = generation
 	s.committedAppliedAt = appliedAt
 	s.committedListeners = append([]ManagedInboundSummary(nil), s.raListeners...)
+	s.committedAllListeners = append([]ManagedInboundSummary(nil), s.allListeners...)
 	if clearErrCode {
 		s.raErrorCode = ""
 	}
@@ -518,6 +533,7 @@ func (s *Supervisor) commitAppliedAndFinish(generation, appliedAt string, clearE
 	s.committedGeneration = generation
 	s.committedAppliedAt = appliedAt
 	s.committedListeners = append([]ManagedInboundSummary(nil), s.raListeners...)
+	s.committedAllListeners = append([]ManagedInboundSummary(nil), s.allListeners...)
 	if clearErrCode {
 		s.raErrorCode = ""
 	}
@@ -562,10 +578,19 @@ func (s *Supervisor) RemoteAccessStatusSnapshot() RemoteAccessStatusResponse {
 	listeners := append([]ManagedInboundSummary(nil), s.committedListeners...)
 	raErrCode := s.raErrorCode
 	revCount := len(s.revokedUsers)
+	sbTags := append([]string(nil), s.versionInfo.Tags...)
 	s.mu.Unlock()
 
 	if listeners == nil {
 		listeners = []ManagedInboundSummary{}
+	}
+	if sbTags == nil {
+		sbTags = []string{}
+	}
+	var certSummary *CertStatusSummary
+	if s.certManager != nil {
+		cs := s.certManager.StatusSummary()
+		certSummary = &cs
 	}
 	ready := running && !stopped && !shuttingDown && !applyInProgress && raErrCode == ""
 	return RemoteAccessStatusResponse{
@@ -583,6 +608,10 @@ func (s *Supervisor) RemoteAccessStatusSnapshot() RemoteAccessStatusResponse {
 		RevokedUserCount:             revCount,
 		ErrorCode:                    raErrCode,
 		SingBoxRunning:               running,
+		SingBoxTags:                  sbTags,
+		InstalledChainPath:           s.cfg.TLSActiveChainPath(),
+		InstalledKeyPath:             s.cfg.TLSActiveKeyPath(),
+		CertStatus:                   certSummary,
 		OS:                           runtime.GOOS,
 	}
 }

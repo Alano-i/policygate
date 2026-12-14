@@ -79,14 +79,16 @@ type Supervisor struct {
 	commitSHA        string
 	activeGeneration string
 	appliedAt        string
-	raListeners      []ManagedInboundSummary
+	raListeners           []ManagedInboundSummary
+	allListeners          []ManagedInboundSummary
 	// Committed status fields are updated ONLY after startup or restartAndProbe succeeds,
 	// so /v1/remote-access/status never exposes an unprobed candidate generation/SHA.
-	committedSHA256     string
-	committedCommitSHA  string
-	committedGeneration string
-	committedAppliedAt  string
-	committedListeners  []ManagedInboundSummary
+	committedSHA256       string
+	committedCommitSHA    string
+	committedGeneration   string
+	committedAppliedAt    string
+	committedListeners    []ManagedInboundSummary
+	committedAllListeners []ManagedInboundSummary
 	// In-memory running process snapshot captured on every spawnLockedStart and cleared on exit,
 	// so live revocation eviction never relies solely on potentially deleted or mutated disk files.
 	runningHasManagedInbounds bool
@@ -99,11 +101,12 @@ type Supervisor struct {
 	clashInfo           clashAPIInfo
 	lastApply           *LastApplyStatus
 	versionInfo         SingBoxVersionInfo
+	certManager         *CertManager
 }
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {
 	life, cancel := context.WithCancel(context.Background())
-	return &Supervisor{
+	sup := &Supervisor{
 		lifecycle: life,
 		cancel:    cancel,
 		cfg:       cfg,
@@ -113,6 +116,8 @@ func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Super
 			Timeout: 1500 * time.Millisecond,
 		},
 	}
+	sup.certManager = NewCertManager(sup)
+	return sup
 }
 
 // Initialize resolves sing-box version metadata, loads persisted commit SHA, and determines startup config.
@@ -121,6 +126,11 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 
 	if err := os.MkdirAll(filepath.Dir(s.cfg.ConfigPath), 0o750); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
+	}
+
+	// Reconcile any interrupted certificate/config apply transaction BEFORE opening ConfigPath.
+	if s.certManager != nil {
+		s.certManager.ReloadPersistedState()
 	}
 
 	targetPath, err := s.resolveStartupConfigPath()
@@ -212,7 +222,13 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 	}
 	sum := sha256.Sum256(raw)
 	overlay, clashInfo := ParseConfigOverlay(raw)
-	listeners := extractManagedInboundSummaries(raw)
+	allListeners := extractAllInboundSummaries(raw)
+	listeners := make([]ManagedInboundSummary, 0)
+	for _, item := range allListeners {
+		if isReservedRAInboundTag(item.Tag) {
+			listeners = append(listeners, item)
+		}
+	}
 	var doc map[string]any
 	var extraSecrets []string
 	if json.Unmarshal(raw, &doc) == nil && doc != nil {
@@ -234,6 +250,7 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 	s.activeGeneration = gen
 	s.appliedAt = appliedAt
 	s.raListeners = listeners
+	s.allListeners = allListeners
 	s.activePath = path
 	s.activeSHA256 = hex.EncodeToString(sum[:])
 	s.overlay = overlay
@@ -526,6 +543,9 @@ func (s *Supervisor) BeginShutdown() {
 
 func (s *Supervisor) Shutdown(_ context.Context) {
 	s.BeginShutdown()
+	if s.certManager != nil {
+		s.certManager.WaitWatcherStopped()
+	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.stopCurrent(s.cfg.StopGraceTimeout)

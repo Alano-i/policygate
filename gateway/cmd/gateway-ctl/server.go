@@ -63,6 +63,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)
 	s.mux.HandleFunc("/v1/info", s.handleInfo)
 	s.mux.HandleFunc("/v1/remote-access/status", s.handleRemoteAccessStatus)
+	s.mux.HandleFunc("/v1/remote-access/preflight", s.handleRemoteAccessPreflight)
+	s.mux.HandleFunc("/v1/remote-access/probe", s.handleRemoteAccessProbe)
+	s.mux.HandleFunc("/v1/remote-access/cert-refresh", s.handleRemoteAccessCertRefresh)
 	s.mux.HandleFunc("/v1/validate", s.handleValidate)
 	s.mux.HandleFunc("/v1/config/check", s.handleValidate)
 	s.mux.HandleFunc("/v1/apply", s.handleApply)
@@ -116,6 +119,88 @@ func (s *Server) handleRemoteAccessStatus(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, s.supervisor.RemoteAccessStatusSnapshot())
 }
 
+func (s *Server) decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	limit := s.cfg.MaxRequestBytes
+	if limit <= 0 {
+		limit = defaultMaxRequestBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+func (s *Server) handleRemoteAccessPreflight(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access preflight requires local Unix domain socket transport",
+		})
+		return
+	}
+	var req RemoteAccessPreflightRequest
+	if err := s.decodeStrictJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	res := s.supervisor.certManager.Preflight(r.Context(), req)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRemoteAccessProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access probe requires local Unix domain socket transport",
+		})
+		return
+	}
+	var req RemoteAccessProbeRequest
+	if err := s.decodeStrictJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	res, status := s.supervisor.certManager.ProbeEndpoint(r.Context(), req.EndpointID)
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleRemoteAccessCertRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access cert-refresh requires local Unix domain socket transport",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	res := s.supervisor.certManager.RefreshOnce(r.Context(), true)
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeMethodNotAllowed(w, http.MethodPost)
@@ -130,7 +215,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if req.SubstituteMissingCerts != nil {
 		subCerts = *req.SubstituteMissingCerts
 	}
-	res := s.supervisor.ValidateConfigWithOptions(r.Context(), req.ConfigJSON, subCerts, req.ManagedRemoteAccess, req.RevokedUsers)
+	res := s.supervisor.ValidateConfigWithBinding(r.Context(), req.ConfigJSON, subCerts, req.ManagedRemoteAccess, req.RevokedUsers, req.CertBinding)
 	writeJSON(w, http.StatusOK, res)
 }
 

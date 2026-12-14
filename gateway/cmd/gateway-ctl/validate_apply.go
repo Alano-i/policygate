@@ -28,10 +28,11 @@ var (
 )
 
 type ValidateRequest struct {
-	ConfigJSON             string   `json:"config_json"`
-	SubstituteMissingCerts *bool    `json:"substitute_missing_certs,omitempty"`
-	ManagedRemoteAccess    bool     `json:"managed_remote_access,omitempty"`
-	RevokedUsers           []string `json:"revoked_users,omitempty"`
+	ConfigJSON             string                   `json:"config_json"`
+	SubstituteMissingCerts *bool                    `json:"substitute_missing_certs,omitempty"`
+	ManagedRemoteAccess    bool                     `json:"managed_remote_access,omitempty"`
+	RevokedUsers           []string                 `json:"revoked_users,omitempty"`
+	CertBinding            *RemoteAccessCertBinding `json:"cert_binding,omitempty"`
 }
 
 type ValidateResponse struct {
@@ -44,13 +45,14 @@ type ValidateResponse struct {
 }
 
 type ApplyRequest struct {
-	ConfigJSON           string   `json:"config_json"`
-	CommitSHA            string   `json:"commit_sha"`
-	VerifyTimeoutSec     int      `json:"verify_timeout_sec"`
-	Generation           string   `json:"generation,omitempty"`
-	ExpectedActiveSHA256 string   `json:"expected_active_sha256,omitempty"`
-	ManagedRemoteAccess  bool     `json:"managed_remote_access,omitempty"`
-	RevokedUsers         []string `json:"revoked_users,omitempty"`
+	ConfigJSON           string                   `json:"config_json"`
+	CommitSHA            string                   `json:"commit_sha"`
+	VerifyTimeoutSec     int                      `json:"verify_timeout_sec"`
+	Generation           string                   `json:"generation,omitempty"`
+	ExpectedActiveSHA256 string                   `json:"expected_active_sha256,omitempty"`
+	ManagedRemoteAccess  bool                     `json:"managed_remote_access,omitempty"`
+	RevokedUsers         []string                 `json:"revoked_users,omitempty"`
+	CertBinding          *RemoteAccessCertBinding `json:"cert_binding,omitempty"`
 }
 
 type ApplyResponse struct {
@@ -106,6 +108,79 @@ func (s *Supervisor) ValidateConfigWithOptions(
 	managedRemoteAccess bool,
 	extraRevokedUsers []string,
 ) ValidateResponse {
+	return s.ValidateConfigWithBinding(ctx, rawJSON, substituteMissingCerts, managedRemoteAccess, extraRevokedUsers, nil)
+}
+
+func hasManagedTLSUsingActiveCertPaths(doc map[string]any, activeChainPath, activeKeyPath string) bool {
+	if activeChainPath == "" && activeKeyPath == "" {
+		return false
+	}
+	inbounds, ok := doc["inbounds"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range inbounds {
+		ib, ok := item.(map[string]any)
+		if !ok || !isReservedRAInboundTag(asString(ib["tag"])) {
+			continue
+		}
+		tlsCfg, ok := ib["tls"].(map[string]any)
+		if !ok {
+			continue
+		}
+		enabled, _ := tlsCfg["enabled"].(bool)
+		if !enabled {
+			continue
+		}
+		cp := strings.TrimSpace(asString(tlsCfg["certificate_path"]))
+		kp := strings.TrimSpace(asString(tlsCfg["key_path"]))
+		if (activeChainPath != "" && cp == activeChainPath) || (activeKeyPath != "" && kp == activeKeyPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func rewriteManagedInboundCertPathsForValidation(doc map[string]any, activeChainPath, activeKeyPath, stagedChainPath, stagedKeyPath string) bool {
+	inbounds, ok := doc["inbounds"].([]any)
+	if !ok {
+		return false
+	}
+	rewrote := false
+	for _, item := range inbounds {
+		ib, ok := item.(map[string]any)
+		if !ok || !isReservedRAInboundTag(asString(ib["tag"])) {
+			continue
+		}
+		tlsCfg, ok := ib["tls"].(map[string]any)
+		if !ok {
+			continue
+		}
+		enabled, _ := tlsCfg["enabled"].(bool)
+		if !enabled {
+			continue
+		}
+		cp := strings.TrimSpace(asString(tlsCfg["certificate_path"]))
+		kp := strings.TrimSpace(asString(tlsCfg["key_path"]))
+		if cp == activeChainPath && kp == activeKeyPath {
+			tlsCfg["certificate_path"] = stagedChainPath
+			tlsCfg["key_path"] = stagedKeyPath
+			rewrote = true
+		}
+	}
+	return rewrote
+}
+
+// ValidateConfigWithBinding validates candidate sing-box JSON, optionally substituting active TLS paths
+// ONLY inside the private temp validation copy with the verified staged certificate generation files.
+func (s *Supervisor) ValidateConfigWithBinding(
+	ctx context.Context,
+	rawJSON string,
+	substituteMissingCerts bool,
+	managedRemoteAccess bool,
+	extraRevokedUsers []string,
+	certBinding *RemoteAccessCertBinding,
+) ValidateResponse {
 	start := time.Now()
 	ver := s.versionInfo.Version
 	if ver == "" {
@@ -137,16 +212,71 @@ func (s *Supervisor) ValidateConfigWithOptions(
 	// Candidate credentials live only for this check, including diagnostic output.
 	redact := s.logs.scopedRedactor(validationSecrets(parsed))
 
-	// Phase 1A Guard: force-disable substitute_missing_certs whenever managed or containing ra-* inbounds.
+	payloadBytes := []byte(rawJSON)
+
+	// Phase 1A/1B Guard: force-disable substitute_missing_certs whenever managed or containing ra-* inbounds,
+	// verify staged cert binding (without mutating active/), verify certificate files exist, and enforce with_quic.
 	isManaged := managedRemoteAccess || hasManagedRemoteAccessInbound(parsed)
 	if isManaged {
 		substituteMissingCerts = false
+		usesActiveCertPaths := hasManagedTLSUsingActiveCertPaths(parsed, s.cfg.TLSActiveChainPath(), s.cfg.TLSActiveKeyPath())
+		if certBinding != nil && strings.TrimSpace(certBinding.Generation) == "" {
+			errMsg := "cert_binding.generation must not be empty when cert_binding is supplied"
+			resp.ErrorCode = "RA_CERT_BINDING_REQUIRED"
+			resp.Error = &errMsg
+			resp.DurationMS = time.Since(start).Milliseconds()
+			return resp
+		}
+		if certBinding != nil && strings.TrimSpace(certBinding.Generation) != "" && s.certManager != nil {
+			stagedChain, stagedKey, errCode, bindErr := s.certManager.stagedCertPathsForValidation(certBinding)
+			if bindErr != nil {
+				errMsg := redact(bindErr.Error())
+				if errCode == "" {
+					errCode = "RA_CERT_STAGED_MISMATCH"
+				}
+				resp.ErrorCode = errCode
+				resp.Error = &errMsg
+				resp.DurationMS = time.Since(start).Milliseconds()
+				return resp
+			}
+			if rewriteManagedInboundCertPathsForValidation(
+				parsed,
+				s.cfg.TLSActiveChainPath(),
+				s.cfg.TLSActiveKeyPath(),
+				stagedChain,
+				stagedKey,
+			) {
+				if reEncoded, mErr := json.Marshal(parsed); mErr == nil {
+					payloadBytes = reEncoded
+				}
+			}
+		} else if managedRemoteAccess && usesActiveCertPaths {
+			// Mode A active certificate paths require an explicit cert_binding on validate/apply
+			// so an old domain's active certificate can never be silently reused for a new domain.
+			errMsg := "managed Mode A TLS inbound requires an explicit staged cert_binding"
+			resp.ErrorCode = "RA_CERT_BINDING_REQUIRED"
+			resp.Error = &errMsg
+			resp.DurationMS = time.Since(start).Milliseconds()
+			return resp
+		}
 		if certErr := validateManagedInboundCertPaths(parsed); certErr != nil {
 			errMsg := "managed remote-access inbound certificate or key missing"
 			resp.ErrorCode = "RA_CERT_MISSING"
 			resp.Error = &errMsg
 			resp.DurationMS = time.Since(start).Milliseconds()
 			return resp
+		}
+		if hasManagedHysteria2Inbound(parsed) {
+			s.mu.Lock()
+			sbTags := append([]string(nil), s.versionInfo.Tags...)
+			s.mu.Unlock()
+			if len(sbTags) > 0 && !hasBuildTagInList(sbTags, "with_quic") {
+				errMsg := "gateway sing-box binary is missing required with_quic build tag for Hysteria2"
+				resp.ErrorCode = "RA_QUIC_TAG_MISSING"
+				resp.Error = &errMsg
+				resp.DurationMS = time.Since(start).Milliseconds()
+				return resp
+			}
 		}
 	}
 
@@ -180,7 +310,6 @@ func (s *Supervisor) ValidateConfigWithOptions(
 	}
 	defer os.RemoveAll(tmpDir)
 
-	payloadBytes := []byte(rawJSON)
 	if substituteMissingCerts {
 		subCount, updatedBytes, subErr := substituteMissingInboundCerts(parsed, tmpDir)
 		if subErr != nil {
@@ -341,9 +470,9 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		s.mu.Unlock()
 	}
 
-	// Step 1: Pre-validate candidate configuration. If revocations were persisted and pre-check fails,
-	// immediately enforce revocations against any running process so revoked users cannot stay online.
-	valRes := s.ValidateConfigWithOptions(ctx, rawJSON, false, req.ManagedRemoteAccess, req.RevokedUsers)
+	// Step 1: Pre-validate candidate configuration (with optional bound staged cert generation, never mutating active/).
+	// If revocations were persisted and pre-check fails, immediately enforce revocations against any running process.
+	valRes := s.ValidateConfigWithBinding(ctx, rawJSON, false, req.ManagedRemoteAccess, req.RevokedUsers, req.CertBinding)
 	if !valRes.OK {
 		if len(persistedRevoked) > 0 {
 			s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
@@ -373,6 +502,7 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	// Steps 2–3: verify a recoverable snapshot before replacing any active bytes.
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
+	hadConfigFile := fileExists(s.cfg.ConfigPath)
 	backup, err := s.backupActive(ctx)
 	if err != nil || ctx.Err() != nil {
 		if err == nil {
@@ -390,19 +520,68 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		return ApplyResponse{ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), ErrorCode: errCode, Error: &msg}, 500
 	}
 
-	// Steps 4–5: write candidate bytes, restart and probe. Persist generation metadata and
-	// publish committed status ONLY after restartAndProbe fully succeeds.
+	// Steps 4–5: Activate bound staged certificate (if any), write candidate bytes, restart and probe.
+	// Decouple from caller HTTP/UDS request ctx once entering disk mutation + process restart critical section.
+	opCtx, opCancel := context.WithTimeout(s.lifecycle, verifyTimeout+15*time.Second)
+	defer opCancel()
+
+	var certSnap *CertActivationSnapshot
+	var parsedCand map[string]any
+	_ = json.Unmarshal([]byte(rawJSON), &parsedCand)
+	needsCertActivation := req.ManagedRemoteAccess && s.certManager != nil && (req.CertBinding != nil || hasManagedTLSUsingActiveCertPaths(parsedCand, s.cfg.TLSActiveChainPath(), s.cfg.TLSActiveKeyPath()))
+	if needsCertActivation {
+		if req.CertBinding == nil || strings.TrimSpace(req.CertBinding.Generation) == "" || strings.TrimSpace(req.CertBinding.FQDN) == "" {
+			msg := "managed Mode A apply with active TLS certificate paths requires cert_binding with generation and fqdn"
+			s.logs.Append("agent", "error", msg)
+			return ApplyResponse{
+				OK:           false,
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "RA_CERT_BINDING_REQUIRED",
+				Error:        &msg,
+			}, 422
+		}
+		var certErrCode string
+		var certErr error
+		certSnap, certErrCode, certErr = s.certManager.PrepareApplyCertActivation(req.CertBinding, backup, hadConfigFile)
+		if certErr != nil {
+			if certErrCode == "" {
+				certErrCode = "RA_CERT_INSTALL_FAILED"
+			}
+			msg := s.logs.Redact(fmt.Sprintf("failed to activate staged certificate: %v", certErr))
+			s.logs.Append("agent", "error", msg)
+			status := 500
+			if certErrCode == "RA_CERT_STAGED_MISMATCH" || certErrCode == "RA_CERT_MISSING" || certErrCode == "RA_CERT_BINDING_REQUIRED" {
+				status = 422
+			}
+			return ApplyResponse{
+				OK:           false,
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    certErrCode,
+				Error:        &msg,
+			}, status
+		}
+	}
+
 	appliedAt := time.Now().UTC().Format(time.RFC3339)
 	candBytes := []byte(rawJSON)
 	probeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: candBytes, commit: commitSHA})
 	if probeErr != nil && len(persistedRevoked) > 0 {
-		s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
+		s.enforceRevocationsOnRunningProcess(opCtx, persistedRevoked, verifyTimeout)
 	}
 	if probeErr == nil {
-		probeErr = s.restartAndProbe(ctx, s.cfg.ConfigPath, verifyTimeout)
+		probeErr = s.restartAndProbe(opCtx, s.cfg.ConfigPath, verifyTimeout)
 	}
 	if probeErr == nil {
 		probeErr = writeGenerationMeta(s.cfg.GenerationMetaPath(), candBytes, generation, appliedAt)
+	}
+	if probeErr == nil && certSnap != nil && s.certManager != nil {
+		probeErr = s.certManager.CommitApplyCertActivation(certSnap)
 	}
 	if probeErr == nil {
 		s.commitAppliedAndFinish(generation, appliedAt, true)
@@ -421,28 +600,39 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		}, 200
 	}
 
-	// Step 6: Automatic rollback to LKG on runtime crash or readiness timeout (never resurrecting revoked users).
+	// Step 6: Automatic dual rollback (certificate + LKG config) on runtime crash, probe failure, or commit error.
 	s.logs.Append("agent", "error", fmt.Sprintf("candidate config failed readiness probe (%v); initiating automatic rollback to LKG", probeErr))
 	rolledBack := false
 	rollbackNote := ""
 	errCode := "RA_GATEWAY_APPLY_FAILED"
 
+	certRollbackOK := true
+	if certSnap != nil && s.certManager != nil {
+		certRollbackOK = s.certManager.RollbackApplyCertActivation(certSnap)
+		if !certRollbackOK {
+			rollbackNote = "; active certificate rollback incomplete"
+			s.logs.Append("agent", "error", "RA_CERT_ROLLBACK_FAILED: certificate rollback incomplete during /v1/apply auto-rollback")
+		}
+	}
+
 	if backup != nil {
 		revoked, revErr := loadPersistedRevocations(s.cfg.RevocationsPath())
 		if revErr != nil {
 			errCode = "RA_REVOCATIONS_UNREADABLE"
-			rollbackNote = "; revocations file unreadable during auto-rollback; blocking managed inbounds"
+			rollbackNote += "; revocations file unreadable during auto-rollback; blocking managed inbounds"
 			s.logs.Append("agent", "error", "RA_REVOCATIONS_UNREADABLE: refused to restore managed inbounds during auto-rollback")
 			s.mu.Lock()
 			s.raErrorCode = errCode
 			s.mu.Unlock()
 			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
 				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
-				_ = s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false)
+				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil && certRollbackOK && certSnap != nil && s.certManager != nil {
+					_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+				}
 			}
 		} else if hits := findRevokedUsersInRaw(backup.raw, revoked, req.RevokedUsers); len(hits) > 0 {
 			errCode = "RA_LKG_CONTAINS_REVOKED_USER"
-			rollbackNote = "; LKG blocked because it contains revoked remote-access user"
+			rollbackNote += "; LKG blocked because it contains revoked remote-access user"
 			s.logs.Append("agent", "error", "RA_LKG_CONTAINS_REVOKED_USER: refused to resurrect revoked user during auto-rollback")
 			s.mu.Lock()
 			s.raErrorCode = errCode
@@ -450,17 +640,33 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			// Safe degradation: strip ra-* inbounds from backup so base gateway can recover without revoked user.
 			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
 				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
-				_ = s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false)
+				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil && certRollbackOK && certSnap != nil && s.certManager != nil {
+					_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+				}
 			}
 		} else if err := s.restoreSnapshot(*backup, s.cfg.VerifyTimeout, false); err != nil {
-			rollbackNote = fmt.Sprintf("; LKG recovery failed: %v", err)
+			rollbackNote += fmt.Sprintf("; LKG recovery failed: %v", err)
 			s.logs.Append("agent", "error", rollbackNote)
 		} else {
-			rolledBack = true
-			s.logs.Append("agent", "warn", fmt.Sprintf("automatic rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
+			certFinalized := true
+			if certSnap != nil && s.certManager != nil {
+				if certRollbackOK {
+					certFinalized = s.certManager.FinalizeApplyCertRollback(certSnap, backup.raw, backup.generation)
+				} else {
+					certFinalized = false
+				}
+			}
+			rolledBack = certRollbackOK && certFinalized
+			if !rolledBack {
+				errCode = "RA_CERT_ROLLBACK_FAILED"
+				if certRollbackOK && !certFinalized {
+					rollbackNote += "; rollback consistency verification or intent cleanup failed"
+				}
+			}
+			s.logs.Append("agent", "warn", fmt.Sprintf("automatic rollback to LKG succeeded (pid=%d, cert_ok=%v, finalized=%v)", s.CurrentPID(), certRollbackOK, certFinalized))
 		}
 	} else {
-		rollbackNote = "; no LKG backup existed"
+		rollbackNote += "; no LKG backup existed"
 		s.logs.Append("agent", "error", rollbackNote)
 	}
 

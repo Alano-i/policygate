@@ -51,17 +51,23 @@ class Renderer:
         home_wg: dict[str, Any] | None = None,
         device: str = "",
         compat: dict[str, Any] | str | None = None,
+        remote_access: dict[str, Any] | None = None,
     ) -> str:
+        norm_target = target.lower()
+        norm_device = validate_device_id(device) if device else ""
         payload: dict[str, Any] = {
-            "target": target.lower(),
+            "target": norm_target,
             "config": rules_json,
             "proxies": proxies,
             "overlay": overlay or {},
             "home_wg": home_wg,
-            "device": validate_device_id(device) if device else "",
+            "device": norm_device,
         }
         if compat is not None:
             payload["compat"] = compat
+        # Strict isolation: base clash/surge (no device) NEVER receive managed remote_access material
+        if remote_access is not None and (norm_target == "singbox" or bool(norm_device)):
+            payload["remote_access"] = remote_access
         res = self._invoke(payload)
         _check_blocking(res.get("meta") or {})
         return str(res["content"])
@@ -75,8 +81,20 @@ class Renderer:
         home_wg: dict[str, Any] | None,
         devices: dict[str, Any] | None = None,
         singbox_compat: dict[str, Any] | str | None = None,
+        remote_access_materials: dict[str, Any] | None = None,
     ) -> tuple[dict[str, str], dict[str, Any]]:
         """Render base singbox/clash/surge plus per-device variants and return `(results, meta)`."""
+        ra_server = (
+            remote_access_materials.get("server")
+            if isinstance(remote_access_materials, dict)
+            else None
+        )
+        ra_devices = (
+            remote_access_materials.get("devices")
+            if isinstance(remote_access_materials, dict) and isinstance(remote_access_materials.get("devices"), dict)
+            else {}
+        )
+
         singbox_job: dict[str, Any] = {
             "id": "singbox",
             "target": "singbox",
@@ -86,6 +104,10 @@ class Renderer:
         }
         if singbox_compat is not None:
             singbox_job["compat"] = singbox_compat
+        if isinstance(ra_server, dict) and ra_server:
+            singbox_job["remote_access"] = ra_server
+
+        # Base clash & surge jobs NEVER receive remote_access material
         batch: list[dict[str, Any]] = [
             singbox_job,
             {
@@ -115,7 +137,7 @@ class Renderer:
                 if key in seen_device_jobs:
                     continue
                 seen_device_jobs.add(key)
-                batch.append({
+                dev_job: dict[str, Any] = {
                     "id": f"device:{key[0]}:{tgt}",
                     "target": tgt,
                     "config": rules_json,
@@ -123,7 +145,11 @@ class Renderer:
                     "overlay": client_overlay or {},
                     "home_wg": home_wg,
                     "device": key[0],
-                })
+                }
+                dev_ra = ra_devices.get(f"{key[0]}:{tgt}")
+                if isinstance(dev_ra, dict) and dev_ra:
+                    dev_job["remote_access"] = dev_ra
+                batch.append(dev_job)
 
         res = self._invoke({"batch": batch})
         rendered = {k: str(v) for k, v in res["results"].items()}
@@ -140,6 +166,7 @@ class Renderer:
         home_wg: dict[str, Any] | None,
         devices: dict[str, Any] | None = None,
         singbox_compat: dict[str, Any] | str | None = None,
+        remote_access_materials: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         """Render base singbox/clash/surge plus all per-device variants in one fast Node.js call."""
         rendered, _meta = self.render_all_with_meta(
@@ -150,6 +177,7 @@ class Renderer:
             home_wg=home_wg,
             devices=devices,
             singbox_compat=singbox_compat,
+            remote_access_materials=remote_access_materials,
         )
         _check_blocking(_meta)
         return rendered

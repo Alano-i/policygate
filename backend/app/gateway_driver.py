@@ -1199,6 +1199,66 @@ class NativeAgentDriver(GatewayDriver):
             "error_code": "GW_UNREACHABLE",
         }
 
+    def preflight_remote_access(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """UDS+Bearer preflight check against gateway-ctl (/v1/remote-access/preflight)."""
+        if self.deployment_mode == "client_only":
+            return {"ok": False, "error_code": "RA_CLIENT_ONLY_UNSUPPORTED"}
+        if not self.is_uds_transport:
+            return {"ok": False, "error_code": "RA_UDS_TRANSPORT_REQUIRED"}
+        status, data, _err = self._request_control(
+            "POST",
+            "/v1/remote-access/preflight",
+            json_body=payload,
+            timeout=10.0,
+        )
+        if status == 200 and isinstance(data, dict):
+            return dict(data)
+        if status == 404:
+            return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
+        if status in (401, 403):
+            return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_AUTH_FAILED")}
+        return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
+
+    def probe_remote_access_endpoint(self, endpoint_id: str) -> dict[str, Any]:
+        """UDS+Bearer SSRF-locked local TLS/SNI probe for a published endpoint (/v1/remote-access/probe)."""
+        if self.deployment_mode == "client_only":
+            return {"ok": False, "handshake_ok": False, "error_code": "RA_CLIENT_ONLY_UNSUPPORTED"}
+        if not self.is_uds_transport:
+            return {"ok": False, "handshake_ok": False, "error_code": "RA_UDS_TRANSPORT_REQUIRED"}
+        status, data, _err = self._request_control(
+            "POST",
+            "/v1/remote-access/probe",
+            json_body={"endpoint_id": str(endpoint_id).strip()},
+            timeout=10.0,
+        )
+        if status in (200, 400, 404) and isinstance(data, dict):
+            return dict(data)
+        if status in (401, 403):
+            return {
+                "ok": False,
+                "handshake_ok": False,
+                "error_code": str((data or {}).get("error_code") or "GW_AUTH_FAILED"),
+            }
+        return {"ok": False, "handshake_ok": False, "error_code": "GW_UNREACHABLE"}
+
+    def refresh_remote_access_cert(self) -> dict[str, Any]:
+        """UDS+Bearer trigger for manual Mode A certificate check & hot reload."""
+        if self.deployment_mode == "client_only":
+            return {"ok": False, "error_code": "RA_CLIENT_ONLY_UNSUPPORTED"}
+        if not self.is_uds_transport:
+            return {"ok": False, "error_code": "RA_UDS_TRANSPORT_REQUIRED"}
+        status, data, _err = self._request_control(
+            "POST",
+            "/v1/remote-access/cert-refresh",
+            json_body={},
+            timeout=20.0,
+        )
+        if status == 200 and isinstance(data, dict):
+            return dict(data)
+        if status == 404:
+            return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
+        return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
+
     def get_gateway_health(self) -> dict[str, Any]:
         if not self.control_available:
             return {
@@ -1280,6 +1340,7 @@ class NativeAgentDriver(GatewayDriver):
         *,
         managed_remote_access: bool = False,
         revoked_users: list[str] | None = None,
+        cert_binding: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         self.last_validate_warnings = []
         if self.deployment_mode == "client_only":
@@ -1292,6 +1353,8 @@ class NativeAgentDriver(GatewayDriver):
             body["managed_remote_access"] = True
         if revoked_users:
             body["revoked_users"] = list(revoked_users)
+        if cert_binding:
+            body["cert_binding"] = dict(cert_binding)
 
         status, data, err = self._request_control(
             "POST",
@@ -1329,6 +1392,7 @@ class NativeAgentDriver(GatewayDriver):
         expected_active_sha256: str = "",
         managed_remote_access: bool = False,
         revoked_users: list[str] | None = None,
+        cert_binding: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.deployment_mode == "client_only":
             return {
@@ -1372,6 +1436,8 @@ class NativeAgentDriver(GatewayDriver):
             body["managed_remote_access"] = True
         if revoked_users:
             body["revoked_users"] = list(revoked_users)
+        if cert_binding:
+            body["cert_binding"] = dict(cert_binding)
 
         status, data, err = self._request_control(
             "POST",

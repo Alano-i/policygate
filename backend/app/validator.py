@@ -26,16 +26,22 @@ from .gateway_driver import GatewayDriver, NativeAgentDriver, create_gateway_dri
 from .kernel_capabilities import KernelCapabilityResolver, parse_singbox_version_output
 from .remote_access import (
     ERROR_CODE_MESSAGES,
+    RemoteAccessConfigV1,
     RemoteAccessError,
+    build_gateway_preflight_payload,
+    collect_protected_cidrs,
     ensure_private_dir,
     format_short_error,
     gateway_status_is_ready,
+    inspect_client_overlay_conflicts,
     reconcile_pending_intent,
     sanitize_sensitive_text,
     strip_managed_inbounds_from_singbox_json,
     validate_grants_against_policy,
+    validate_mode_a_cert_source_required,
     validate_overlay_against_remote_access,
     validate_remote_access_against_overlay,
+    verify_rendered_remote_access_integrity,
 )
 from .renderer import Renderer
 from .store import PolicyStore, canonicalize_policy_yaml
@@ -395,6 +401,7 @@ def _validate_singbox_detailed(
     proxies: list[dict[str, Any]] | None = None,
     managed_remote_access: bool = False,
     revoked_users: list[str] | None = None,
+    cert_binding: dict[str, Any] | None = None,
     known_secrets: Iterable[str] = (),
 ) -> tuple[str, str, list[str]]:
     """Target-first sing-box JSON validation. Returns (status: ok|skipped|error, detail, warnings)."""
@@ -469,11 +476,13 @@ def _validate_singbox_detailed(
 
         try:
             if managed_remote_access and isinstance(driver, NativeAgentDriver):
-                r_status, r_detail = driver.validate_remote_config(
-                    content,
-                    managed_remote_access=True,
-                    revoked_users=revoked_users,
-                )
+                val_kwargs: dict[str, Any] = {
+                    "managed_remote_access": True,
+                    "revoked_users": revoked_users,
+                }
+                if cert_binding is not None:
+                    val_kwargs["cert_binding"] = cert_binding
+                r_status, r_detail = driver.validate_remote_config(content, **val_kwargs)
             else:
                 r_status, r_detail = driver.validate_remote_config(content)
             remote_warnings = getattr(driver, "last_validate_warnings", None)
@@ -1204,6 +1213,26 @@ def _verify_managed_dispatch_outcome(
     return outcome
 
 
+def _singbox_has_managed_tls_inbound(raw_json: str) -> bool:
+    try:
+        doc = json.loads(raw_json)
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    for ib in doc.get("inbounds") or []:
+        if not isinstance(ib, dict):
+            continue
+        tag = str(ib.get("tag") or "").strip().lower()
+        if not tag.startswith("ra-"):
+            continue
+        tls_cfg = ib.get("tls")
+        if isinstance(tls_cfg, dict) and tls_cfg.get("enabled") is True:
+            if str(tls_cfg.get("certificate_path") or "").strip() and str(tls_cfg.get("key_path") or "").strip():
+                return True
+    return False
+
+
 def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: GatewayDriver,
                       runtime: Any, *, preflight: bool = False) -> dict[str, Any]:
     """Caller holds publish_lock across verification, apply and recording the acknowledgement."""
@@ -1211,6 +1240,7 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
 
     # Atomically read the single consistent reapply baseline under live_lock + ra_store.lock
     # so no concurrent revocation or emergency-disable can slip between reading revoked_users and revocation_version!
+    active_ra_cfg: RemoteAccessConfigV1 | None = None
     with store.live_lock:
         with ra_store.lock:
             gate_snap = capture_publish_gate_snapshot(store)
@@ -1232,11 +1262,19 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
             except RemoteAccessError as exc:
                 raise ValueError(format_short_error(exc.code)) from exc
 
+            active_ra_overlay: dict[str, Any] | None = None
             if ra_strict:
                 if not isinstance(driver, NativeAgentDriver) or driver.deployment_mode == "client_only":
                     raise ValueError(format_short_error("RA_NATIVE_DRIVER_REQUIRED"))
                 if not driver.is_uds_transport:
                     raise ValueError(format_short_error("RA_UDS_TRANSPORT_REQUIRED"))
+                # Strictly load the SAME-GENERATION active remote-access config (NEVER draft!)
+                active_rec = ra_store.load_active_record()
+                if is_private and gen and str(active_rec.get("active_generation") or "") != gen:
+                    raise ValueError("线上私密制品代与活动指针不一致，请重新发布")
+                active_ra_cfg = RemoteAccessConfigV1.model_validate(active_rec.get("config") or {})
+                if active_ra_cfg.legacy_takeover.taken_over:
+                    active_ra_overlay = store.load_singbox_overlay()
             if is_private and gen and ra_store.check_generation_revocations(gen, "singbox"):
                 raise ValueError(format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT"))
             config = store.verified_artifact("singbox")
@@ -1256,32 +1294,77 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
     if not driver.control_available:
         raise ValueError("未配置网关控制通道")
     expected_sha = hashlib.sha256(config.encode("utf-8")).hexdigest()
+    has_managed_tls = _singbox_has_managed_tls_inbound(config)
+    reapply_cert_binding: dict[str, Any] | None = None
     err_code_override = ""
     compensation_code = ""
     eviction_needed = False
     eviction_confirmed = False
     try:
+        # Mode A reapply with rendered managed TLS listeners: stage a fresh cert_binding strictly from
+        # the SAME-GENERATION active config (NEVER draft) and pass the same binding to BOTH /v1/validate and /v1/apply.
+        if (
+            ra_strict
+            and isinstance(driver, NativeAgentDriver)
+            and active_ra_cfg is not None
+            and active_ra_cfg.enabled
+            and active_ra_cfg.mode == "external"
+            and has_managed_tls
+        ):
+            _check_generation(driver, runtime)
+            gw_ra_st = driver.get_remote_access_status() if hasattr(driver, "get_remote_access_status") else {}
+            if not isinstance(gw_ra_st, dict) or not gw_ra_st.get("ok"):
+                err_c = str((gw_ra_st or {}).get("error_code") or "GW_UNREACHABLE") if isinstance(gw_ra_st, dict) else "GW_UNREACHABLE"
+                raise ValueError(format_short_error(err_c))
+            if gw_ra_st.get("contract_version") != "phase1a":
+                if (
+                    not active_ra_cfg.cert_source.external_chain_relpath
+                    or not active_ra_cfg.cert_source.external_key_relpath
+                ):
+                    raise ValueError(format_short_error("RA_CERT_MISSING"))
+                if not hasattr(driver, "preflight_remote_access"):
+                    raise ValueError(format_short_error("RA_GATEWAY_CAPABILITY_MISSING"))
+                pf_payload = build_gateway_preflight_payload(active_ra_cfg, active_ra_overlay, stage_cert=True)
+                pf_res = driver.preflight_remote_access(pf_payload)
+                if not isinstance(pf_res, dict) or not pf_res.get("ok"):
+                    pf_code = str((pf_res or {}).get("error_code") or "RA_CERT_INVALID")
+                    raise ValueError(format_short_error(pf_code))
+                staged_cert_gen = str(pf_res.get("cert_generation") or "").strip()
+                if not staged_cert_gen:
+                    raise ValueError(format_short_error("RA_CERT_BINDING_REQUIRED"))
+                reapply_cert_binding = {
+                    "mode": active_ra_cfg.mode,
+                    "generation": staged_cert_gen,
+                    "fqdn": active_ra_cfg.fqdn,
+                    "external_chain_relpath": active_ra_cfg.cert_source.external_chain_relpath,
+                    "external_key_relpath": active_ra_cfg.cert_source.external_key_relpath,
+                }
+
         if preflight:
             _check_generation(driver, runtime)
             if ra_strict and isinstance(driver, NativeAgentDriver):
-                status, detail = driver.validate_remote_config(
-                    config,
-                    managed_remote_access=True,
-                    revoked_users=revoked_users,
-                )
+                val_kwargs: dict[str, Any] = {
+                    "managed_remote_access": True,
+                    "revoked_users": revoked_users,
+                }
+                if reapply_cert_binding is not None:
+                    val_kwargs["cert_binding"] = reapply_cert_binding
+                status, detail = driver.validate_remote_config(config, **val_kwargs)
             else:
                 status, detail = driver.validate_remote_config(config)
             if status != "ok":
                 raise ValueError(format_short_error("VAL_SINGBOX_FAILED") if ra_strict else detail)
         _check_generation(driver, runtime)
         if ra_strict and isinstance(driver, NativeAgentDriver):
-            res = driver.apply_config_detailed(
-                config,
-                commit_sha=manifest["commit_sha"],
-                generation=gen,
-                managed_remote_access=True,
-                revoked_users=revoked_users,
-            )
+            apply_kwargs: dict[str, Any] = {
+                "commit_sha": manifest["commit_sha"],
+                "generation": gen,
+                "managed_remote_access": True,
+                "revoked_users": revoked_users,
+            }
+            if reapply_cert_binding is not None:
+                apply_kwargs["cert_binding"] = reapply_cert_binding
+            res = driver.apply_config_detailed(config, **apply_kwargs)
             outcome = _verify_managed_dispatch_outcome(
                 store,
                 driver,
@@ -1598,6 +1681,7 @@ async def run_validation_pipeline(
     ra_gateway_tx = bool(ra_managed or ra_transitioning_off or ra_emergency_disabled or convergent_recovery)
 
     # Managed Remote Access strict pre-flight gates (no offline bypass, no check_router=false, no skip reload)
+    gw_ra_status: dict[str, Any] = {}
     if ra_gateway_tx:
         caps = ra_store.evaluate_capabilities(
             settings=settings,
@@ -1647,6 +1731,7 @@ async def run_validation_pipeline(
         try:
             validate_overlay_against_remote_access(sb_overlay, [ra_cfg])
             if ra_cfg.enabled:
+                validate_mode_a_cert_source_required(ra_cfg)
                 validate_remote_access_against_overlay(ra_cfg, sb_overlay)
                 validate_grants_against_policy(ra_cfg, draft_policy)
         except RemoteAccessError as exc:
@@ -1721,6 +1806,39 @@ async def run_validation_pipeline(
         **({"driver": driver, "overlay": sb_overlay} if isinstance(resolver, KernelCapabilityResolver) else {}),
     )
     singbox_compat = resolver.build_generator_compat(kernel_snapshot)
+    if isinstance(singbox_compat, dict):
+        singbox_compat = dict(singbox_compat)
+        singbox_compat.setdefault("tags_known", bool(kernel_snapshot.get("tags_known", False)))
+
+    # Strong with_quic gate whenever Hysteria2 managed remote access endpoint is enabled
+    if ra_cfg.enabled and any(ep.protocol == "hysteria2" for ep in ra_cfg.endpoints):
+        eff_tags = {
+            str(t).strip().lower()
+            for t in (
+                (gw_ra_status.get("singbox_tags") or [])
+                or (kernel_snapshot.get("tags") or [])
+            )
+            if str(t).strip()
+        }
+        tags_verified = bool(gw_ra_status.get("singbox_tags")) or bool(kernel_snapshot.get("tags_known", False))
+        if not tags_verified or "with_quic" not in eff_tags:
+            err_msg = format_short_error("RA_QUIC_TAG_MISSING")
+            all_errors.append(err_msg)
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(0, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": "RA_QUIC_TAG_MISSING",
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                },
+            )
+            return
 
     # ---------------- Step 1: Compile ----------------
     yield _emit_step(0, "running", "正在编译 policy.yaml ...")
@@ -1803,6 +1921,165 @@ async def run_validation_pipeline(
 
     degradations: list[dict[str, Any]] = []
     blocking_degradations: list[str] = []
+    ra_conflicts: list[dict[str, Any]] = []
+    gw_preflight: dict[str, Any] | None = None
+    ra_cert_binding: dict[str, Any] | None = None
+    if ra_cfg.enabled and ra_gateway_tx and ra_cfg.mode == "external":
+        if not ra_cfg.cert_source.external_chain_relpath or not ra_cfg.cert_source.external_key_relpath:
+            err_msg = format_short_error("RA_CERT_MISSING")
+            all_errors.append(err_msg)
+            yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(1, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": "RA_CERT_MISSING",
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                    "target_kernel": target_kernel,
+                    "degradations": degradations,
+                    "remote_access_conflicts": ra_conflicts,
+                },
+            )
+            return
+        if gw_ra_status.get("contract_version") == "phase1b":
+            if not hasattr(driver, "preflight_remote_access"):
+                err_msg = format_short_error("RA_GATEWAY_CAPABILITY_MISSING")
+                all_errors.append(err_msg)
+                yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+                yield _emit_step(1, "error", err_msg)
+                yield (
+                    "result",
+                    {
+                        "passed": False,
+                        "applied": False,
+                        "error_code": "RA_GATEWAY_CAPABILITY_MISSING",
+                        "steps": steps_state,
+                        "errors": all_errors,
+                        "warnings": all_warnings,
+                        "diff": None,
+                        "target_kernel": target_kernel,
+                        "degradations": degradations,
+                        "remote_access_conflicts": ra_conflicts,
+                    },
+                )
+                return
+            pf_payload = build_gateway_preflight_payload(ra_cfg, sb_overlay, stage_cert=True)
+            gw_preflight = await asyncio.to_thread(driver.preflight_remote_access, pf_payload)
+            if not isinstance(gw_preflight, dict) or not gw_preflight.get("ok"):
+                pf_code = str((gw_preflight or {}).get("error_code") or "RA_CERT_INVALID")
+                err_msg = format_short_error(pf_code)
+                all_errors.append(err_msg)
+                yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+                yield _emit_step(1, "error", err_msg)
+                yield (
+                    "result",
+                    {
+                        "passed": False,
+                        "applied": False,
+                        "error_code": pf_code,
+                        "steps": steps_state,
+                        "errors": all_errors,
+                        "warnings": all_warnings,
+                        "diff": None,
+                        "target_kernel": target_kernel,
+                        "degradations": degradations,
+                        "remote_access_conflicts": ra_conflicts,
+                    },
+                )
+                return
+            staged_cert_gen = str(gw_preflight.get("cert_generation") or "").strip()
+            if staged_cert_gen:
+                ra_cert_binding = {
+                    "mode": ra_cfg.mode,
+                    "generation": staged_cert_gen,
+                    "fqdn": ra_cfg.fqdn,
+                    "external_chain_relpath": ra_cfg.cert_source.external_chain_relpath,
+                    "external_key_relpath": ra_cfg.cert_source.external_key_relpath,
+                }
+
+    cert_chain_path = (
+        str((gw_preflight or {}).get("installed_chain_path") or gw_ra_status.get("installed_chain_path") or "").strip()
+        or "/secrets/tls/active/chain.pem"
+    )
+    cert_key_path = (
+        str((gw_preflight or {}).get("installed_key_path") or gw_ra_status.get("installed_key_path") or "").strip()
+        or "/secrets/tls/active/key.pem"
+    )
+    protected_cidrs = collect_protected_cidrs(
+        ra_cfg,
+        singbox_overlay=sb_overlay,
+        runtime_settings=runtime,
+    ) if ra_cfg.enabled else []
+    try:
+        ra_materials = ra_store.build_render_materials(
+            ra_cfg,
+            cert_chain_path=cert_chain_path,
+            cert_key_path=cert_key_path,
+            protected_cidrs=protected_cidrs,
+        )
+    except RemoteAccessError as exc:
+        err_msg = format_short_error(exc.code)
+        all_errors.append(err_msg)
+        yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+        yield _emit_step(1, "error", err_msg)
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "error_code": exc.code,
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": None,
+                "target_kernel": target_kernel,
+                "degradations": degradations,
+                "remote_access_conflicts": ra_conflicts,
+            },
+        )
+        return
+
+    has_rendered_ra_listeners = bool(
+        isinstance(ra_materials, dict)
+        and isinstance(ra_materials.get("server"), dict)
+        and ra_materials["server"].get("endpoints")
+    )
+    if (
+        ra_cfg.enabled
+        and ra_gateway_tx
+        and ra_cfg.mode == "external"
+        and gw_ra_status.get("contract_version") == "phase1b"
+        and has_rendered_ra_listeners
+        and ra_cert_binding is None
+    ):
+        err_msg = format_short_error("RA_CERT_BINDING_REQUIRED")
+        all_errors.append(err_msg)
+        yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+        yield _emit_step(1, "error", err_msg)
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "error_code": "RA_CERT_BINDING_REQUIRED",
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": None,
+                "target_kernel": target_kernel,
+                "degradations": degradations,
+                "remote_access_conflicts": ra_conflicts,
+            },
+        )
+        return
+    render_kwargs: dict[str, Any] = {"singbox_compat": singbox_compat}
+    if ra_materials is not None:
+        render_kwargs["remote_access_materials"] = ra_materials
     try:
         if hasattr(renderer, "render_all_with_meta"):
             rendered, render_meta = await asyncio.to_thread(
@@ -1813,11 +2090,14 @@ async def run_validation_pipeline(
                 client_overlay,
                 home_wg,
                 devices,
-                singbox_compat=singbox_compat,
+                **render_kwargs,
             )
             raw_degs = render_meta.get("degradations") if isinstance(render_meta, dict) else None
             if isinstance(raw_degs, list):
                 degradations = [d for d in raw_degs if isinstance(d, dict)]
+            raw_ra_conflicts = render_meta.get("remote_access_conflicts") if isinstance(render_meta, dict) else None
+            if isinstance(raw_ra_conflicts, list):
+                ra_conflicts = [c for c in raw_ra_conflicts if isinstance(c, dict)]
         else:
             rendered = await asyncio.to_thread(
                 renderer.render_all,
@@ -1827,7 +2107,7 @@ async def run_validation_pipeline(
                 client_overlay,
                 home_wg,
                 devices,
-                singbox_compat=singbox_compat,
+                **render_kwargs,
             )
     except Exception as exc:
         safe_exc = format_short_error("VAL_RENDER_FAILED") if ra_private_isolation else f"渲染失败: {sanitize_sensitive_text(exc, known_secrets)}"
@@ -1845,9 +2125,26 @@ async def run_validation_pipeline(
                 "diff": None,
                 "target_kernel": target_kernel,
                 "degradations": degradations,
+                "remote_access_conflicts": ra_conflicts,
             },
         )
         return
+
+    if ra_cfg.enabled:
+        seen_conflict_keys: set[tuple[str, str, str]] = {
+            (str(c.get("code") or ""), str(c.get("group") or ""), str(c.get("proxy_name") or ""))
+            for c in ra_conflicts
+        }
+        for extra_c in inspect_client_overlay_conflicts(ra_cfg, client_overlay):
+            ckey = (str(extra_c.get("code") or ""), str(extra_c.get("group") or ""), str(extra_c.get("proxy_name") or ""))
+            if ckey not in seen_conflict_keys:
+                seen_conflict_keys.add(ckey)
+                ra_conflicts.append(extra_c)
+        for conflict in ra_conflicts:
+            c_msg = sanitize_sensitive_text(str(conflict.get("message") or conflict.get("code") or ""), known_secrets)
+            if c_msg and c_msg not in all_warnings:
+                all_warnings.append(f"[远程接入冲突提示] {c_msg}")
+                yield ("log", {"step": 2, "level": "warn", "message": f"⚠️ [远程接入冲突提示] {c_msg}"})
 
     for deg in degradations:
         deg_msg = str(deg.get("message") or deg.get("capability_id") or "特性已降级").strip()
@@ -1936,6 +2233,15 @@ async def run_validation_pipeline(
         all_errors.append(rev_err)
         yield ("log", {"step": 3, "level": "error", "message": f"[sing-box] {rev_err}"})
 
+    if ra_materials is not None:
+        integrity_errors = verify_rendered_remote_access_integrity(rendered, ra_cfg, ra_materials)
+        if integrity_errors:
+            val_failed = True
+            for i_err in integrity_errors:
+                safe_ie = format_short_error("RA_CLIENT_INTEGRITY_FAILED", sanitize_sensitive_text(i_err, known_secrets))
+                all_errors.append(safe_ie)
+                yield ("log", {"step": 3, "level": "error", "message": f"[远程接入完整性] {safe_ie}"})
+
     sb_status, sb_detail, sb_warns = await asyncio.to_thread(
         _validate_singbox_detailed,
         rendered["singbox"],
@@ -1946,6 +2252,7 @@ async def run_validation_pipeline(
         proxies=proxies,
         managed_remote_access=ra_gateway_tx,
         revoked_users=revoked_users_list,
+        cert_binding=ra_cert_binding,
         known_secrets=known_secrets,
     )
     sb_detail = sanitize_sensitive_text(sb_detail, known_secrets)
@@ -2067,6 +2374,7 @@ async def run_validation_pipeline(
                 "diff": diff,
                 "target_kernel": target_kernel,
                 "degradations": degradations,
+                "remote_access_conflicts": ra_conflicts,
             },
         )
         return
@@ -2090,6 +2398,7 @@ async def run_validation_pipeline(
                 "diff": diff,
                 "target_kernel": target_kernel,
                 "degradations": degradations,
+                "remote_access_conflicts": ra_conflicts,
             },
         )
         return
@@ -2112,6 +2421,7 @@ async def run_validation_pipeline(
                 "diff": diff,
                 "target_kernel": target_kernel,
                 "degradations": degradations,
+                "remote_access_conflicts": ra_conflicts,
             },
         )
         return
@@ -2228,15 +2538,17 @@ async def run_validation_pipeline(
                         intent["last_error_code"] = err_code
                         ra_store.save_intent(intent)
 
-                # Step 5.3: Apply to gateway FIRST using real gateway pre-state CAS, then run unified post-guard
-                apply_res = driver.apply_config_detailed(
-                    rendered["singbox"],
-                    commit_sha=f"ra:{gen}",
-                    generation=gen,
-                    expected_active_sha256=gw_prev_sha,
-                    managed_remote_access=True,
-                    revoked_users=ra_store.revoked_user_ids(),
-                )
+                # Step 5.3: Apply to gateway FIRST using real gateway pre-state CAS + bound staged cert generation
+                apply_kwargs: dict[str, Any] = {
+                    "commit_sha": f"ra:{gen}",
+                    "generation": gen,
+                    "expected_active_sha256": gw_prev_sha,
+                    "managed_remote_access": True,
+                    "revoked_users": ra_store.revoked_user_ids(),
+                }
+                if ra_cert_binding is not None:
+                    apply_kwargs["cert_binding"] = ra_cert_binding
+                apply_res = driver.apply_config_detailed(rendered["singbox"], **apply_kwargs)
                 outcome = _verify_managed_dispatch_outcome(
                     store,
                     driver,
@@ -2504,5 +2816,6 @@ async def run_validation_pipeline(
             "diff": diff,
             "target_kernel": target_kernel,
             "degradations": degradations,
+            "remote_access_conflicts": ra_conflicts,
         },
     )

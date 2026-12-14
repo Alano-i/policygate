@@ -10,7 +10,11 @@ from fastapi.responses import StreamingResponse
 
 from ..compiler import analyze_conflicts, compile_policy
 from ..models import PublishApplyRequest, PublishPreviewRequest, RollbackRequest
-from ..remote_access import ERROR_CODE_MESSAGES, format_short_error
+from ..remote_access import (
+    ERROR_CODE_MESSAGES,
+    collect_protected_cidrs,
+    format_short_error,
+)
 from ..validator import compute_structured_diff, gateway_status, run_validation_pipeline, sync_live_gateway
 
 router = APIRouter(tags=["publish"])
@@ -145,10 +149,25 @@ def get_publish_diff(request: Request) -> dict[str, Any]:
     # stays policy-only until the first complete preview or publish.
     if compiled.ok and manifest and manifest.get("singbox_compat"):
         try:
+            sb_ov = store.load_singbox_overlay()
+            ra_draft = store.remote_access.load_draft()
+            ra_mats = store.remote_access.build_render_materials(
+                ra_draft,
+                protected_cidrs=collect_protected_cidrs(
+                    ra_draft,
+                    singbox_overlay=sb_ov,
+                    runtime_settings=getattr(request.app.state, "runtime_settings", None),
+                ) if ra_draft.enabled else (),
+            )
+            r_kwargs: dict[str, Any] = {
+                "singbox_compat": request.app.state.kernel_capabilities.build_generator_compat(),
+            }
+            if ra_mats is not None:
+                r_kwargs["remote_access_materials"] = ra_mats
             rendered, _ = request.app.state.renderer.render_all_with_meta(
-                compiled.rules_json, store.get_enabled_outbounds(), store.load_singbox_overlay(),
+                compiled.rules_json, store.get_enabled_outbounds(), sb_ov,
                 store.load_client_overlay(), store.load_home_wg(), draft_policy.get("devices"),
-                singbox_compat=request.app.state.kernel_capabilities.build_generator_compat(),
+                **r_kwargs,
             )
         except RuntimeError as exc:
             compiled.errors.append(str(exc))

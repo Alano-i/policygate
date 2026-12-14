@@ -10,12 +10,14 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  KeyRound,
   ListFilter,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Server,
+  Settings,
   Shield,
   Trash2,
   Tv,
@@ -47,6 +49,7 @@ interface NodesManagerProps {
   onTabChange?: (tab: "subscriptions" | "manual") => void;
   autoOpenVpsModal?: boolean;
   onConsumedVpsModal?: () => void;
+  onGoSettings?: () => void;
 }
 
 const DEFAULT_EXCLUDE_REGEX =
@@ -189,6 +192,7 @@ export function NodesManager({
   onTabChange,
   autoOpenVpsModal = false,
   onConsumedVpsModal,
+  onGoSettings,
 }: NodesManagerProps) {
   const defaultTab: "subscriptions" | "manual" =
     data.nodes.length === 0 ? "subscriptions" : "manual";
@@ -1395,37 +1399,124 @@ export function NodesManager({
       )}
 
       {/* Client Subscription Links Section (always visible below active tab) */}
-      <div className="pp-card p-4 space-y-3">
+      <div className="pp-card p-4 space-y-3" data-testid="subscription-links-card">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
-            <Shield size={15} style={{ color: "var(--accent)" }} /> 客户端订阅链接
-          </h3>
-          <button className="pp-btn text-xs" onClick={() => loadLinks(!revealed)}>
-            {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
-            {revealed ? "隐藏令牌" : "显示真实令牌"}
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
+              <Shield size={15} style={{ color: "var(--accent)" }} /> 客户端订阅链接
+            </h3>
+            {subLinks?.remote_access_enabled && (
+              <span
+                className="pp-chip text-[11px] font-medium"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                远程接入已启用
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {subLinks?.remote_access_enabled && (
+              <button
+                type="button"
+                className="pp-btn text-xs"
+                onClick={() => {
+                  if (onGoSettings) onGoSettings();
+                  else window.location.assign("/settings");
+                }}
+                data-testid="nodes-go-settings-tokens-btn"
+              >
+                <Settings size={13} /> 前往系统设置管理令牌
+              </button>
+            )}
+            <button className="pp-btn text-xs" onClick={() => loadLinks(!revealed)}>
+              {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
+              {revealed ? "隐藏令牌" : "显示真实令牌"}
+            </button>
+          </div>
         </div>
+
+        {subLinks?.remote_access_enabled && (
+          <div
+            className="rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
+            style={{ background: "var(--accent-soft)", border: "1px solid var(--border)", color: "var(--text-primary)" }}
+            data-testid="nodes-ra-enabled-banner"
+          >
+            <span>
+              远程接入已启用：已隐藏通用网关 <span className="mono">sing-box</span> 订阅链接；已授权设备须使用专属设备令牌拉取，明文令牌仅在系统设置签发时单次展示。
+            </span>
+          </div>
+        )}
 
         {subLinks && (
           <div className="space-y-2">
-            {subLinks.links.map((item) => (
-              <div
-                key={item.label}
-                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs"
-                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-              >
-                <div className="min-w-0">
-                  <div className="font-medium">{item.label}</div>
-                  <div className="mono truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                    {item.url}
+            {(subLinks.remote_access_enabled
+              ? subLinks.links.filter((item) => item.target !== "singbox")
+              : subLinks.links
+            ).map((item) => {
+              const isDeviceTokenRow = Boolean(item.requires_device_token);
+              const activeCount = item.active_token_count ?? 0;
+              return (
+                <div
+                  key={`${item.label}-${item.device}-${item.target}`}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  data-testid={isDeviceTokenRow ? `nodes-device-link-${item.device}-${item.target}` : undefined}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-medium">{item.label}</span>
+                      {isDeviceTokenRow && (
+                        <>
+                          <span
+                            className="pp-chip text-[10px] font-semibold"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            需专属令牌
+                          </span>
+                          {item.has_active_token && activeCount > 0 ? (
+                            <span
+                              className="pp-chip text-[10px] font-semibold"
+                              style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
+                            >
+                              已签发 {activeCount} 枚令牌
+                            </span>
+                          ) : (
+                            <span
+                              className="pp-chip text-[10px] font-semibold"
+                              style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                            >
+                              尚未签发令牌
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <div className="mono truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                      {item.url}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    {isDeviceTokenRow ? (
+                      <button
+                        type="button"
+                        className="pp-btn pp-btn-primary !py-1 !px-2.5 text-xs shrink-0"
+                        onClick={() => {
+                          if (onGoSettings) onGoSettings();
+                          else window.location.assign("/settings");
+                        }}
+                      >
+                        <KeyRound size={12} /> 前往系统设置管理令牌
+                      </button>
+                    ) : (
+                      <button className="pp-btn !py-1 !px-2.5 text-xs shrink-0" onClick={() => copyText(item.url)}>
+                        {copiedUrl === item.url ? <Check size={12} /> : <Copy size={12} />}
+                        {copiedUrl === item.url ? "已复制" : "复制"}
+                      </button>
+                    )}
                   </div>
                 </div>
-                <button className="pp-btn !py-1 !px-2.5 text-xs shrink-0" onClick={() => copyText(item.url)}>
-                  {copiedUrl === item.url ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedUrl === item.url ? "已复制" : "复制"}
-                </button>
-              </div>
-            ))}
+              );
+            })}
             {subLinks.legacy_url && (
               <div
                 className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs"

@@ -327,10 +327,22 @@ export interface NodesResponse {
   };
 }
 
+export interface SubscriptionLinkItem {
+  label: string;
+  target: string;
+  device: string;
+  url: string;
+  grant_id?: string;
+  requires_device_token?: boolean;
+  has_active_token?: boolean;
+  active_token_count?: number;
+}
+
 export interface SubscriptionLinksResponse {
   revealed: boolean;
+  remote_access_enabled?: boolean;
   meta: NodesResponse["subscription"];
-  links: { label: string; target: string; device: string; url: string }[];
+  links: SubscriptionLinkItem[];
   legacy_url: string;
 }
 
@@ -535,6 +547,8 @@ export interface FeatureFlags {
   setup_completed?: boolean;
   needs_setup?: boolean;
   gateway_kernel?: GatewayKernelSummary | null;
+  remote_access_enabled?: boolean;
+  remote_access_locked?: boolean;
 }
 
 export interface GatewaySync {
@@ -1198,6 +1212,40 @@ export interface DiagnosticCheckItem {
   details: Record<string, unknown>;
 }
 
+export interface DiagnosticsRemoteAccessCachedProbe {
+  source?: string;
+  endpoint_id?: string;
+  ok?: boolean;
+  error_code?: string;
+  cert_leaf_sha256?: string | null;
+  cert_status?: string | null;
+  cert_days_remaining?: number | null;
+  quic_supported?: boolean | null;
+  conflict_count?: number;
+  local_status?: string;
+  dns_status?: string;
+  public_status?: string;
+  device_auth_status?: string;
+  leaf_sha256?: string;
+  matches_disk?: boolean;
+  cached_at?: string;
+}
+
+export interface DiagnosticsRemoteAccessSummary {
+  enabled: boolean;
+  status: "ok" | "warn" | "disabled" | string;
+  summary: string;
+  mode: RemoteAccessMode | string;
+  fqdn: string;
+  active_generation: string;
+  endpoint_count: number;
+  active_grant_count: number;
+  emergency_disabled: boolean;
+  intent_status: string;
+  cached_probe: DiagnosticsRemoteAccessCachedProbe | null;
+  public_network_triggered: boolean;
+}
+
 export interface DiagnosticsRunResponse {
   status: "ok" | "warn" | "error";
   checked_at: string;
@@ -1205,6 +1253,7 @@ export interface DiagnosticsRunResponse {
   driver: string;
   deployment_mode?: DeploymentMode;
   checks: DiagnosticCheckItem[];
+  remote_access?: DiagnosticsRemoteAccessSummary | null;
 }
 
 // ---------------- Setup Wizard & Hot-Reloadable System Settings ----------------
@@ -1378,4 +1427,429 @@ export interface UniFiTestResponse {
   device_count: number;
   latency_ms: number;
   error: string | null;
+}
+
+// ---------------- Managed Remote Access (Phase 1A/1B) ----------------
+
+export type RemoteAccessMode = "external" | "managed";
+export type RemoteAccessProtocol = "trojan" | "vmess" | "hysteria2";
+export type RemoteAccessFamily = "ipv4" | "ipv6";
+export type RemoteAccessScope = "lan_only" | "lan_direct_exit";
+export type RemoteAccessTarget = "clash" | "surge";
+
+export interface RemoteAccessCertSource {
+  external_chain_relpath: string;
+  external_key_relpath: string;
+  provider?: "" | "cloudflare" | "alidns" | "tencentcloud";
+  zone?: string;
+  record_id?: string;
+  account_ref?: string;
+  environment?: "staging" | "production";
+}
+
+export interface RemoteAccessEndpoint {
+  id: string;
+  protocol: RemoteAccessProtocol;
+  bind_address: string;
+  listen_port: number;
+  public_port: number | null;
+  family: RemoteAccessFamily;
+  scope: RemoteAccessScope;
+  lan_cidrs: string[];
+  allowed_ports: number[];
+}
+
+export interface RemoteAccessGrantView {
+  id: string;
+  device_id: string;
+  targets: RemoteAccessTarget[];
+  endpoint_id: string;
+  opaque_user_id: string;
+  enabled: boolean;
+  revoked: boolean;
+  expires_at: string | null;
+  has_credential: boolean;
+  credential_fingerprint_short: string | null;
+  active_token_count: number;
+}
+
+export interface RemoteAccessGrantInput {
+  id: string;
+  device_id: string;
+  targets: RemoteAccessTarget[];
+  endpoint_id: string;
+  opaque_user_id: string;
+  credential_ref?: string;
+  enabled: boolean;
+  expires_at: string | null;
+}
+
+export interface RemoteAccessLegacyTakeover {
+  taken_over: boolean;
+  source_tag: string;
+  source_fingerprint: string;
+  strategy: "" | "isomorphic_takeover" | "parallel_migration";
+  taken_over_at: string | null;
+  suppress_legacy_inbound: boolean;
+}
+
+export interface RemoteAccessConfigView {
+  schema_version: 1;
+  revision: number;
+  enabled: boolean;
+  mode: RemoteAccessMode;
+  fqdn: string;
+  families: RemoteAccessFamily[];
+  cert_source: RemoteAccessCertSource;
+  endpoints: RemoteAccessEndpoint[];
+  grants: RemoteAccessGrantView[];
+  legacy_takeover: RemoteAccessLegacyTakeover;
+  needs_cert_source: boolean;
+}
+
+export interface RemoteAccessBlockingReason {
+  code: string;
+  message: string;
+}
+
+export interface RemoteAccessCertStatusSummary {
+  configured: boolean;
+  generation?: string;
+  fqdn?: string;
+  leaf_sha256?: string;
+  not_before?: string;
+  not_after?: string;
+  days_remaining: number;
+  status: string;
+  installed_chain_path?: string;
+  installed_key_path?: string;
+  last_reload_mode?: string;
+  last_reload_at?: string;
+  verification_status?: string;
+  last_error_code?: string;
+  consecutive_failures?: number;
+  backoff_until?: string;
+}
+
+export interface RemoteAccessManagedInboundSummary {
+  tag: string;
+  type: string;
+  listen: string;
+  listen_port: number;
+  user_count: number;
+}
+
+export interface RemoteAccessGatewayStatus {
+  ok: boolean;
+  contract_version?: string;
+  managed_remote_access_supported?: boolean;
+  ready?: boolean;
+  apply_in_progress?: boolean;
+  generation?: string;
+  active_sha256?: string;
+  commit_sha?: string;
+  applied_at?: string;
+  managed_enabled?: boolean;
+  listeners?: RemoteAccessManagedInboundSummary[];
+  revoked_user_count?: number;
+  error_code?: string;
+  singbox_running?: boolean;
+  singbox_tags?: string[];
+  installed_chain_path?: string;
+  installed_key_path?: string;
+  cert_status?: RemoteAccessCertStatusSummary | null;
+  os?: string;
+}
+
+export interface RemoteAccessCapabilities {
+  ready_to_enable: boolean;
+  admin_auth_configured: boolean;
+  driver_is_native_agent: boolean;
+  gateway_driver: string;
+  deployment_mode: DeploymentMode | string;
+  deployment_mode_supported: boolean;
+  transport_is_uds: boolean;
+  panel_platform: string;
+  is_linux: boolean;
+  blocking_reasons: RemoteAccessBlockingReason[];
+  gateway_status: RemoteAccessGatewayStatus | null;
+}
+
+export interface RemoteAccessTokenRecord {
+  token_id: string;
+  grant_id: string;
+  device_id: string;
+  target: RemoteAccessTarget;
+  generation_policy: string;
+  created_at: string | null;
+  expires_at: string | null;
+  revoked: boolean;
+  revoked_at: string | null;
+}
+
+export interface RemoteAccessRevocationsSummary {
+  opaque_user_ids: number;
+  credential_refs: number;
+  token_ids: number;
+  grant_ids: number;
+}
+
+export interface RemoteAccessIntentSummary {
+  status: string;
+  generation: string;
+  updated_at: string | null;
+}
+
+export interface RemoteAccessStateResponse {
+  draft: RemoteAccessConfigView;
+  active: RemoteAccessConfigView;
+  needs_cert_source: boolean;
+  warnings: RemoteAccessBlockingReason[];
+  active_generation: string;
+  activated_at: string | null;
+  migrated: boolean;
+  emergency_disabled: boolean;
+  capabilities: RemoteAccessCapabilities;
+  tokens: RemoteAccessTokenRecord[];
+  revocations_summary: RemoteAccessRevocationsSummary;
+  intent: RemoteAccessIntentSummary;
+  locked: boolean;
+  lock_code: string | null;
+  etag?: string;
+}
+
+export interface RemoteAccessDraftUpdateRequest {
+  schema_version: 1;
+  expected_revision?: number;
+  enabled: boolean;
+  mode: RemoteAccessMode;
+  fqdn: string;
+  families: RemoteAccessFamily[];
+  cert_source: RemoteAccessCertSource;
+  endpoints: RemoteAccessEndpoint[];
+  grants: RemoteAccessGrantInput[];
+  legacy_takeover?: RemoteAccessLegacyTakeover | null;
+}
+
+export interface RemoteAccessCertValidationResult {
+  valid: boolean;
+  error_code?: string;
+  error?: string;
+  leaf_sha256?: string;
+  bundle_sha256?: string;
+  subject_cn?: string;
+  san_dns?: string[];
+  chain_length?: number;
+  not_before?: string;
+  not_after?: string;
+  days_remaining: number;
+  status: "ok" | "renew_soon" | "expiring" | "expired" | "invalid" | string;
+}
+
+export interface RemoteAccessPreflightPortResult {
+  endpoint_id: string;
+  tag: string;
+  protocol: RemoteAccessProtocol | string;
+  transport: string;
+  bind_address: string;
+  listen_port: number;
+  available: boolean;
+  owned_by_ra: boolean;
+  owned_by_legacy_takeover?: boolean;
+  error_code?: string;
+  detail?: string;
+}
+
+export interface RemoteAccessGatewayPreflight {
+  ok: boolean;
+  error_code?: string;
+  error?: string;
+  singbox_version?: string;
+  singbox_tags?: string[];
+  quic_supported?: boolean;
+  quic_required?: boolean;
+  cert_source_dir?: string;
+  cert?: RemoteAccessCertValidationResult | null;
+  staged?: boolean;
+  staged_chain_path?: string;
+  staged_key_path?: string;
+  installed_chain_path?: string;
+  installed_key_path?: string;
+  cert_generation?: string;
+  ports?: RemoteAccessPreflightPortResult[];
+}
+
+export interface RemoteAccessClientOverlayConflict {
+  code: string;
+  severity: "warning" | "info" | "error" | string;
+  message: string;
+  recommendation?: string;
+  group?: string;
+  existing_type?: string;
+  has_direct?: boolean;
+  managed_group?: string;
+  proxy_name?: string;
+  endpoint_id?: string;
+  overlapping_cidrs?: string[];
+}
+
+export interface RemoteAccessPortForwardingRule {
+  endpoint_id: string;
+  protocol: RemoteAccessProtocol | string;
+  transport: "TCP" | "UDP" | string;
+  family: RemoteAccessFamily | string;
+  public_port: number;
+  bind_address: string;
+  listen_port: number;
+  scope: RemoteAccessScope | string;
+  rule_text: string;
+  note: string;
+}
+
+export interface RemoteAccessPortForwardingGuide {
+  fqdn: string;
+  rules: RemoteAccessPortForwardingRule[];
+  copyable_text: string;
+  ipv6_guidance: string;
+  forbidden_management_ports: number[];
+  security_warnings: string[];
+}
+
+export interface RemoteAccessLegacyInboundSummary {
+  tag: string;
+  type: string;
+  listen: string;
+  listen_port: number | null;
+  user_count: number;
+  tls_enabled: boolean;
+  tls_cert_path_set: boolean;
+  tls_key_path_set: boolean;
+  has_transport: boolean;
+  transport_type: string | null;
+  has_legacy_sniff: boolean;
+  has_nonzero_alter_id: boolean;
+  source_fingerprint: string;
+  strategy: "isomorphic_takeover" | "parallel_migration";
+  strategy_reasons: string[];
+}
+
+export interface RemoteAccessLegacyImportResponse {
+  found: boolean;
+  overlay_file: string;
+  inbounds: RemoteAccessLegacyInboundSummary[];
+  takeover_state: RemoteAccessLegacyTakeover;
+}
+
+export interface RemoteAccessCheckRequest {
+  use_active?: boolean;
+  install_cert?: boolean;
+}
+
+export interface RemoteAccessCheckResponse {
+  ok: boolean;
+  error_code: string;
+  checked_at: string;
+  capabilities: RemoteAccessCapabilities;
+  config_errors: RemoteAccessBlockingReason[];
+  gateway_preflight: RemoteAccessGatewayPreflight | null;
+  client_overlay_conflicts: RemoteAccessClientOverlayConflict[];
+  legacy_inventory: RemoteAccessLegacyImportResponse;
+  port_forwarding_guide: RemoteAccessPortForwardingGuide;
+}
+
+export interface RemoteAccessProbeLocalTier {
+  tier: "local_config" | string;
+  status: "ok" | "warn" | "error";
+  handshake_ok: boolean;
+  leaf_sha256: string;
+  disk_leaf_sha256: string;
+  matches_disk: boolean;
+  tls_version: string;
+  latency_ms: number;
+  error_code: string;
+  summary: string;
+}
+
+export interface RemoteAccessProbeDnsTier {
+  tier: "dns_and_wan" | string;
+  fqdn: string;
+  status: "ok" | "warn" | "error";
+  summary: string;
+  resolved_ipv4: string[];
+  resolved_ipv6: string[];
+  non_public_ipv4: string[];
+  non_public_ipv6: string[];
+  has_private_or_special: boolean;
+  mixed_public_private: boolean;
+  family_consistent: boolean;
+  dns_error?: string;
+}
+
+export interface RemoteAccessProbePublicTier {
+  tier: "public_transport" | string;
+  status: "unverified_externally" | string;
+  verified_externally: false;
+  loopback_spoofing_forbidden: true;
+  reason: string;
+  summary: string;
+}
+
+export interface RemoteAccessProbeDeviceAuthTier {
+  tier: "device_auth" | string;
+  status: "ok" | "warn";
+  active_generation: string;
+  active_grant_count: number;
+  active_token_count: number;
+  authorized_devices: string[];
+  summary: string;
+}
+
+export interface RemoteAccessProbeResponse {
+  ok: boolean;
+  endpoint_id: string;
+  tag: string;
+  protocol: RemoteAccessProtocol | string;
+  fqdn: string;
+  probed_at: string;
+  tiers: {
+    local_config: RemoteAccessProbeLocalTier;
+    dns_and_wan: RemoteAccessProbeDnsTier;
+    public_transport: RemoteAccessProbePublicTier;
+    device_auth: RemoteAccessProbeDeviceAuthTier;
+  };
+}
+
+export interface IssueRemoteAccessTokenRequest {
+  target: RemoteAccessTarget;
+  expires_in_days?: number;
+  generation_policy?: string;
+}
+
+export interface RemoteAccessIssuedTokenResponse {
+  token_id: string;
+  token: string;
+  grant_id: string;
+  device_id: string;
+  target: RemoteAccessTarget;
+  generation_policy: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface RemoteAccessRevokeGrantResponse {
+  ok: boolean;
+  grant_id: string;
+  opaque_user_id: string;
+  revoked_token_count: number;
+  revoked_at: string;
+}
+
+export interface RemoteAccessRevokeTokenResponse {
+  ok: boolean;
+  token_id: string;
+  grant_id: string;
+  device_id: string;
+  target: RemoteAccessTarget;
+  revoked: boolean;
+  revoked_at: string;
 }

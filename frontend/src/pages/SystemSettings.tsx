@@ -23,10 +23,12 @@ import { api } from "../api/client";
 import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
+import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { useToast } from "../components/ToastProvider";
 import type {
   ConnAgentEntry,
   DeploymentMode,
+  DeviceConfig,
   GatewayAccessType,
   GatewayCapabilitiesResponse,
   GatewayDriverKind,
@@ -58,6 +60,8 @@ import {
 interface SystemSettingsProps {
   onSettingsChanged: () => void | Promise<void>;
   onOpenWizard: () => void;
+  onGoPublish?: () => void;
+  policyDevices?: Record<string, DeviceConfig>;
 }
 
 function SourceBadge({ source }: { source?: SettingSource }) {
@@ -72,10 +76,16 @@ function SourceBadge({ source }: { source?: SettingSource }) {
   );
 }
 
-export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettingsProps) {
+export function SystemSettings({
+  onSettingsChanged,
+  onOpenWizard,
+  onGoPublish,
+  policyDevices,
+}: SystemSettingsProps) {
   const { flash } = useToast();
   const [loading, setLoading] = useState(true);
   const [sources, setSources] = useState<Record<string, SettingSource>>({});
+  const [raRefreshSignal, setRaRefreshSignal] = useState(0);
 
   // Section 1: Basic & Mode
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>("pbr_router");
@@ -301,6 +311,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
         sub_base_url: subBaseUrl.trim(),
       });
       applyRuntimeSettings(updated);
+      setRaRefreshSignal((n) => n + 1);
       await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
       flash("ok", "基础运行模式与面板访问地址已保存并即时生效");
     } catch (ex) {
@@ -506,6 +517,7 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
       setClearGatewaySecret(false);
       setGatewayCtlToken("");
       setClearGatewayCtlToken(false);
+      setRaRefreshSignal((n) => n + 1);
       await Promise.all([fetchKernelCapabilities(true), onSettingsChanged()]);
       flash(
         "ok",
@@ -1265,6 +1277,17 @@ export function SystemSettings({ onSettingsChanged, onOpenWizard }: SystemSettin
           onFieldsChange={handleOverlayFieldsChange}
           onNativeDetected={handleNativeOverlayDetected}
           onSaveOverlay={handleSaveOverlay}
+        />
+
+        {/* Managed Remote Access (Phase 1B Mode A) */}
+        <RemoteAccessCard
+          kernelCaps={kernelCaps}
+          subBaseUrl={subBaseUrl}
+          gatewayHostHint={gatewayHost}
+          policyDevices={policyDevices}
+          refreshSignal={raRefreshSignal}
+          onSettingsChanged={onSettingsChanged}
+          onGoPublish={onGoPublish}
         />
       </section>
 

@@ -843,6 +843,13 @@ async def run_chain_diagnostics(
     else:
         overall = "ok"
 
+    cached_ra: dict[str, Any] | None = None
+    if store is not None and hasattr(store, "remote_access"):
+        try:
+            cached_ra = store.remote_access.build_cached_diagnostics_summary()
+        except Exception:
+            cached_ra = None
+
     return {
         "status": overall,
         "checked_at": datetime.now(timezone.utc).isoformat(),
@@ -850,4 +857,5 @@ async def run_chain_diagnostics(
         "driver": gateway_driver.driver_name,
         "deployment_mode": deployment_mode,
         "checks": checks,
+        "remote_access": cached_ra,
     }

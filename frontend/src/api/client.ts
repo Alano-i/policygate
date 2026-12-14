@@ -26,6 +26,7 @@ import type {
   GeositePreviewResponse,
   HistoryCommit,
   IPTVStatus,
+  IssueRemoteAccessTokenRequest,
   NodesResponse,
   OverlayPreset,
   PipelineLog,
@@ -35,6 +36,15 @@ import type {
   PolicyResponse,
   ProbeRulesetResponse,
   QuotaForecastResponse,
+  RemoteAccessCheckRequest,
+  RemoteAccessCheckResponse,
+  RemoteAccessDraftUpdateRequest,
+  RemoteAccessIssuedTokenResponse,
+  RemoteAccessLegacyImportResponse,
+  RemoteAccessProbeResponse,
+  RemoteAccessRevokeGrantResponse,
+  RemoteAccessRevokeTokenResponse,
+  RemoteAccessStateResponse,
   RulesetIndexStatus,
   RulesetSearchResponse,
   RuntimeOverview,
@@ -66,6 +76,52 @@ export interface AuthStatus {
   authenticated: boolean;
 }
 
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  detail: string;
+  emergencyDisablePath?: string;
+  payload?: unknown;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      code?: string;
+      detail?: string;
+      emergencyDisablePath?: string;
+      payload?: unknown;
+    }
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status;
+    this.code = opts.code || "";
+    this.detail = opts.detail || message;
+    this.emergencyDisablePath = opts.emergencyDisablePath;
+    this.payload = opts.payload;
+  }
+}
+
+const REMOTE_ACCESS_CSRF_HEADERS: Record<string, string> = {
+  "X-PolicyGate-CSRF": "1",
+};
+
+function parseRevisionFromEtag(etag: string | null | undefined, fallback?: number): number | undefined {
+  if (!etag) return fallback;
+  const cleaned = etag.trim().replace(/^W\//, "").replace(/^"|"$/g, "").trim();
+  if (/^\d+$/.test(cleaned)) {
+    return Number(cleaned);
+  }
+  return fallback;
+}
+
+function formatIfMatch(expectedRevision: number | string): string {
+  const raw = String(expectedRevision).trim();
+  const cleaned = raw.replace(/^W\//, "").replace(/^"|"$/g, "").trim();
+  return `"${cleaned}"`;
+}
+
 // A rejected WebSocket handshake does not expose the HTTP status to the browser.
 export async function recheckSession() {
   const status = await api.authStatus();
@@ -82,7 +138,57 @@ async function adminFetch(path: string, init: RequestInit) {
   return res;
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  let msg = `HTTP ${res.status}`;
+  let code = "";
+  let detailText = "";
+  let emergencyDisablePath: string | undefined;
+  let parsedPayload: unknown;
+
+  try {
+    const err = await res.json();
+    parsedPayload = err;
+    if (err && typeof err === "object") {
+      const top = err as Record<string, unknown>;
+      const rawDetail = top.detail;
+      if (typeof rawDetail === "string") {
+        detailText = rawDetail;
+        code = typeof top.code === "string" ? top.code : "";
+        msg = detailText;
+      } else if (rawDetail && typeof rawDetail === "object") {
+        const dObj = rawDetail as Record<string, unknown>;
+        code = typeof dObj.code === "string" ? dObj.code : typeof top.code === "string" ? top.code : "";
+        detailText =
+          typeof dObj.detail === "string"
+            ? dObj.detail
+            : typeof dObj.message === "string"
+            ? dObj.message
+            : JSON.stringify(dObj);
+        if (typeof dObj.emergency_disable_path === "string") {
+          emergencyDisablePath = dObj.emergency_disable_path;
+        }
+        msg = code && detailText ? `[${code}] ${detailText}` : detailText || code || `HTTP ${res.status}`;
+      } else {
+        code = typeof top.code === "string" ? top.code : "";
+        msg = JSON.stringify(err);
+        detailText = msg;
+      }
+    }
+  } catch {
+    msg = (await res.text()) || `HTTP ${res.status}`;
+    detailText = msg;
+  }
+
+  return new ApiError(msg, {
+    status: res.status,
+    code,
+    detail: detailText || msg,
+    emergencyDisablePath,
+    payload: parsedPayload,
+  });
+}
+
+async function reqWithResponse<T>(path: string, init?: RequestInit): Promise<{ data: T; res: Response }> {
   const res = await adminFetch(path, {
     ...init,
     headers: {
@@ -91,21 +197,19 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail || err);
-    } catch {
-      msg = await res.text();
-    }
-    throw new Error(msg);
+    throw await parseErrorResponse(res);
   }
   if (res.status === 204) {
-    return undefined as T;
+    return { data: undefined as T, res };
   }
   const text = await res.text();
-  if (!text) return undefined as T;
-  return JSON.parse(text) as T;
+  if (!text) return { data: undefined as T, res };
+  return { data: JSON.parse(text) as T, res };
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const { data } = await reqWithResponse<T>(path, init);
+  return data;
 }
 
 export const api = {
@@ -541,6 +645,74 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // Managed Remote Access (Phase 1A/1B)
+  getRemoteAccess: async (probeGateway = false): Promise<RemoteAccessStateResponse> => {
+    const query = probeGateway ? "?probe_gateway=true" : "";
+    const { data, res } = await reqWithResponse<RemoteAccessStateResponse>(`/api/remote-access${query}`);
+    const etag = res.headers.get("ETag") || `"${data.draft.revision}"`;
+    return { ...data, etag };
+  },
+  updateRemoteAccess: async (
+    payload: RemoteAccessDraftUpdateRequest,
+    expectedRevision: number | string
+  ): Promise<RemoteAccessStateResponse> => {
+    const revNum =
+      typeof expectedRevision === "number"
+        ? expectedRevision
+        : parseRevisionFromEtag(expectedRevision, payload.expected_revision);
+    const bodyPayload: RemoteAccessDraftUpdateRequest = {
+      ...payload,
+      ...(revNum !== undefined ? { expected_revision: revNum } : {}),
+    };
+    const { data, res } = await reqWithResponse<RemoteAccessStateResponse>("/api/remote-access", {
+      method: "PUT",
+      headers: {
+        ...REMOTE_ACCESS_CSRF_HEADERS,
+        "If-Match": formatIfMatch(expectedRevision),
+      },
+      body: JSON.stringify(bodyPayload),
+    });
+    const etag = res.headers.get("ETag") || `"${data.draft.revision}"`;
+    return { ...data, etag };
+  },
+  checkRemoteAccess: (payload: RemoteAccessCheckRequest = {}) =>
+    req<RemoteAccessCheckResponse>("/api/remote-access/check", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  probeRemoteAccess: (endpointId: string) =>
+    req<RemoteAccessProbeResponse>("/api/remote-access/probe", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({ endpoint_id: endpointId }),
+    }),
+  issueRemoteAccessToken: (grantId: string, payload: IssueRemoteAccessTokenRequest) =>
+    req<RemoteAccessIssuedTokenResponse>(
+      `/api/remote-access/grants/${encodeURIComponent(grantId)}/tokens`,
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify(payload),
+      }
+    ),
+  revokeRemoteAccessGrant: (grantId: string, reason = "manual_revoke") =>
+    req<RemoteAccessRevokeGrantResponse>(
+      `/api/remote-access/grants/${encodeURIComponent(grantId)}/revoke`,
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify({ reason }),
+      }
+    ),
+  revokeRemoteAccessToken: (tokenId: string) =>
+    req<RemoteAccessRevokeTokenResponse>(`/api/remote-access/tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+    }),
+  getLegacyRemoteAccessImport: () =>
+    req<RemoteAccessLegacyImportResponse>("/api/remote-access/legacy-import"),
 };
 
 export interface SSEHandlers {

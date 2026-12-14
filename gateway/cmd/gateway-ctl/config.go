@@ -16,6 +16,7 @@ const (
 	defaultTokenFile        = "/run/secrets/gateway-ctl/token"
 	defaultConfigPath       = "/var/lib/policygate-gateway/config.json"
 	defaultBootstrapConfig  = "/etc/policygate-gateway/bootstrap-config.json"
+	defaultCertSourceDir    = "/run/policygate-cert-source"
 	defaultSingBoxBin       = "/usr/local/bin/sing-box"
 	defaultDataplaneScript  = "/usr/local/libexec/policygate-dataplane.sh"
 	defaultNetworkMode      = "pbr_return"
@@ -37,22 +38,26 @@ type Config struct {
 	TokenFile        string
 	PrevToken        string
 	PrevTokenFile    string
-	ConfigPath       string
-	BootstrapConfig  string
-	SingBoxBin       string
-	DataplaneScript  string
-	NetworkMode      string
-	ProxyEngine      string
-	LANIface         string
-	TransitIface     string
-	TunIface         string
-	ClashProbeURL    string
-	MaxRequestBytes  int64
-	ValidateTimeout  time.Duration
-	StopGraceTimeout time.Duration
-	VerifyTimeout    time.Duration
-	StabilityWindow  time.Duration
-	ProbeInterval    time.Duration
+	ConfigPath          string
+	BootstrapConfig     string
+	SecretsDir          string
+	CertSourceDir       string
+	SingBoxBin          string
+	DataplaneScript     string
+	NetworkMode         string
+	ProxyEngine         string
+	LANIface            string
+	TransitIface        string
+	TunIface            string
+	ClashProbeURL       string
+	MaxRequestBytes     int64
+	ValidateTimeout     time.Duration
+	StopGraceTimeout    time.Duration
+	VerifyTimeout       time.Duration
+	StabilityWindow     time.Duration
+	ProbeInterval       time.Duration
+	CertPollInterval    time.Duration
+	CertHotReloadWindow time.Duration
 }
 
 // LoadConfig reads gateway-ctl configuration from environment variables.
@@ -106,22 +111,26 @@ func LoadConfig() Config {
 		TokenFile:        tokenFile,
 		PrevToken:        prevToken,
 		PrevTokenFile:    prevFile,
-		ConfigPath:       envOrDefault("GATEWAY_CONFIG_PATH", defaultConfigPath),
-		BootstrapConfig:  envOrDefault("GATEWAY_BOOTSTRAP_CONFIG", defaultBootstrapConfig),
-		SingBoxBin:       envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
-		DataplaneScript:  envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
-		NetworkMode:      strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
-		ProxyEngine:      strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
-		LANIface:         strings.TrimSpace(os.Getenv("GATEWAY_LAN_IFACE")),
-		TransitIface:     strings.TrimSpace(os.Getenv("GATEWAY_TRANSIT_IFACE")),
-		TunIface:         envOrDefault("GATEWAY_TUN_IFACE", defaultTunIface),
-		ClashProbeURL:    strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
-		MaxRequestBytes:  defaultMaxRequestBytes,
-		ValidateTimeout:  defaultValidateTimeout,
-		StopGraceTimeout: defaultStopGraceTimeout,
-		VerifyTimeout:    verifyTimeout,
-		StabilityWindow:  stabilityWindow,
-		ProbeInterval:    probeInterval,
+		ConfigPath:          envOrDefault("GATEWAY_CONFIG_PATH", defaultConfigPath),
+		BootstrapConfig:     envOrDefault("GATEWAY_BOOTSTRAP_CONFIG", defaultBootstrapConfig),
+		SecretsDir:          strings.TrimSpace(os.Getenv("SECRETS_DIR")),
+		CertSourceDir:       envOrDefault("GATEWAY_CERT_SOURCE_DIR", defaultCertSourceDir),
+		SingBoxBin:          envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
+		DataplaneScript:     envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
+		NetworkMode:         strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
+		ProxyEngine:         strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
+		LANIface:            strings.TrimSpace(os.Getenv("GATEWAY_LAN_IFACE")),
+		TransitIface:        strings.TrimSpace(os.Getenv("GATEWAY_TRANSIT_IFACE")),
+		TunIface:            envOrDefault("GATEWAY_TUN_IFACE", defaultTunIface),
+		ClashProbeURL:       strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
+		MaxRequestBytes:     defaultMaxRequestBytes,
+		ValidateTimeout:     defaultValidateTimeout,
+		StopGraceTimeout:    defaultStopGraceTimeout,
+		VerifyTimeout:       verifyTimeout,
+		StabilityWindow:     stabilityWindow,
+		ProbeInterval:       probeInterval,
+		CertPollInterval:    60 * time.Second,
+		CertHotReloadWindow: 1500 * time.Millisecond,
 	}
 }
 
@@ -194,6 +203,79 @@ func (c Config) PrivateTempRoot() string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(c.ConfigPath), "tmp")
+}
+
+// EffectiveSecretsDir returns SECRETS_DIR when configured, or falls back to the directory of ConfigPath.
+func (c Config) EffectiveSecretsDir() string {
+	if s := strings.TrimSpace(c.SecretsDir); s != "" {
+		return s
+	}
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Dir(c.ConfigPath)
+}
+
+// EffectiveCertSourceDir returns the controlled read-only root directory for Mode A external certificates.
+func (c Config) EffectiveCertSourceDir() string {
+	if d := strings.TrimSpace(c.CertSourceDir); d != "" {
+		return d
+	}
+	return defaultCertSourceDir
+}
+
+// TLSBaseDir returns SECRETS_DIR/tls where private certificate generations and active copies live.
+func (c Config) TLSBaseDir() string {
+	base := c.EffectiveSecretsDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "tls")
+}
+
+// TLSActiveDir returns SECRETS_DIR/tls/active holding fixed runtime certificate paths for sing-box.
+func (c Config) TLSActiveDir() string {
+	base := c.TLSBaseDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "active")
+}
+
+// TLSActiveChainPath returns the fixed runtime certificate chain path installed for sing-box.
+func (c Config) TLSActiveChainPath() string {
+	dir := c.TLSActiveDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "chain.pem")
+}
+
+// TLSActiveKeyPath returns the fixed runtime private key path installed for sing-box.
+func (c Config) TLSActiveKeyPath() string {
+	dir := c.TLSActiveDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "key.pem")
+}
+
+// TLSCurrentPointerPath returns SECRETS_DIR/tls/current.json.
+func (c Config) TLSCurrentPointerPath() string {
+	base := c.TLSBaseDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "current.json")
+}
+
+// TLSWatchConfigPath returns SECRETS_DIR/tls/watch_config.json.
+func (c Config) TLSWatchConfigPath() string {
+	base := c.TLSBaseDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "watch_config.json")
 }
 
 // Tokens returns all currently accepted Bearer tokens (primary + optional previous for rotation).

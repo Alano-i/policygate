@@ -10,6 +10,8 @@
 #   0x0002 / table 101 / pref 1100 : TUN fallback policy routing (side_router only)
 #   0x0200 (dec 512)               : sing-box outbound anti-loop mark (route.default_mark)
 #   0x1000 / table 90  / pref 2000 : PBR symmetric return routing (pbr_return only)
+#   0x4200 (0x4000 | 0x0200)       : Managed Remote Access LAN-only direct outbound (`ra-lan`)
+#   0x8200 (0x8000 | 0x0200)       : Managed Remote Access direct public exit (`ra-exit`)
 set -eu
 export LC_ALL=C
 
@@ -41,6 +43,21 @@ BYPASS_MARK="0x0200"
 PBR_TABLE="${PBR_RETURN_TABLE:-${PBR_TABLE:-90}}"
 PBR_MARK="0x1000"
 PBR_PREF="${PBR_PREF:-2000}"
+
+# Optional Managed Remote Access per-packet secondary ACL (disabled by default; zero impact when off)
+RA_ACL_ENABLED="${GATEWAY_RA_ACL_ENABLED:-0}"
+RA_LAN_MARK="0x4200"
+RA_EXIT_MARK="0x8200"
+RA_MARK_MASK="0xc000"
+RA_LAN_CIDRS_V4="${GATEWAY_RA_LAN_CIDRS_V4:-}"
+RA_LAN_CIDRS_V6="${GATEWAY_RA_LAN_CIDRS_V6:-}"
+RA_LAN_PORTS="${GATEWAY_RA_LAN_PORTS:-}"
+RA_LAN_OIFACE="${GATEWAY_RA_LAN_OIFACE:-}"
+RA_EXIT_ENABLED="${GATEWAY_RA_EXIT_ENABLED:-0}"
+RA_EXIT_CIDRS_V4="${GATEWAY_RA_EXIT_CIDRS_V4:-}"
+RA_WAN_OIFACE="${GATEWAY_RA_WAN_OIFACE:-}"
+RA_PROTECTED_V4="${GATEWAY_RA_PROTECTED_V4:-0.0.0.0/8,127.0.0.0/8,169.254.0.0/16,169.254.169.254/32,198.18.0.0/15,224.0.0.0/4,240.0.0.0/4,255.255.255.255/32}"
+RA_PROTECTED_V6="${GATEWAY_RA_PROTECTED_V6:-::/128,::1/128,::ffff:0:0/96,64:ff9b::/96,fe80::/10,ff00::/8,fd00:ec2::254/128}"
 
 is_truthy() {
   case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
@@ -211,7 +228,14 @@ validate_tables() {
   fi
 }
 
+clear_ra_acl() {
+  delete_optional nft delete table inet policygate_ra_acl
+}
+
 clear_rules() {
+  if is_truthy "$RA_ACL_ENABLED"; then
+    clear_ra_acl
+  fi
   case "$MODE:$ENGINE" in
     none:*) return 0 ;;
     side_router:tun)
@@ -425,12 +449,159 @@ table inet policygate_tun {
 ${dns_bypass_tun}
         fib daddr type { local, broadcast, anycast, multicast } return
         ip daddr { ${bypass_cidrs_nft} } return
-        meta mark set meta mark | $TUN_MARK counter
+        meta nfproto ipv4 meta mark set meta mark | $TUN_MARK counter
     }
 }
 EOF
 
   log_info "applied engine=tun mode=${MODE} lan_iface=${LAN_IFACE} tun_iface=${TUN_IFACE} table=${TUN_TABLE}"
+}
+
+validate_nft_cidr_list() {
+  label="$1"
+  raw="$2"
+  old_ifs="$IFS"
+  IFS=", "
+  for item in $raw; do
+    [ -n "$item" ] || continue
+    case "$item" in
+      *[!0-9a-fA-F.:/]*)
+        IFS="$old_ifs"
+        log_err "invalid CIDR in ${label}: ${item}"
+        exit 1
+        ;;
+      0.0.0.0/0|::/0)
+        IFS="$old_ifs"
+        log_err "default route CIDR forbidden in ${label}: ${item}"
+        exit 1
+        ;;
+    esac
+  done
+  IFS="$old_ifs"
+}
+
+validate_nft_port_list() {
+  label="$1"
+  raw="$2"
+  old_ifs="$IFS"
+  IFS=", "
+  for p in $raw; do
+    [ -n "$p" ] || continue
+    case "$p" in
+      ""|*[!0-9]*)
+        IFS="$old_ifs"
+        log_err "invalid port in ${label}: ${p}"
+        exit 1
+        ;;
+    esac
+    if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+      IFS="$old_ifs"
+      log_err "port out of range in ${label}: ${p}"
+      exit 1
+    fi
+  done
+  IFS="$old_ifs"
+}
+
+validate_nft_iface() {
+  label="$1"
+  iface="$2"
+  [ -n "$iface" ] || return 0
+  case "$iface" in
+    *[!a-zA-Z0-9_.:-]*)
+      log_err "invalid interface name in ${label}: ${iface}"
+      exit 1
+      ;;
+  esac
+}
+
+apply_ra_acl() {
+  is_truthy "$RA_ACL_ENABLED" || return 0
+
+  prot_v4_raw="$RA_PROTECTED_V4"
+  if [ -n "$LAN_IP" ]; then
+    prot_v4_raw="${prot_v4_raw},${LAN_IP}/32"
+  fi
+  if [ -n "$PBR_GW" ]; then
+    prot_v4_raw="${prot_v4_raw},${PBR_GW}/32"
+  fi
+
+  validate_nft_cidr_list "GATEWAY_RA_PROTECTED_V4" "$prot_v4_raw"
+  validate_nft_cidr_list "GATEWAY_RA_PROTECTED_V6" "$RA_PROTECTED_V6"
+  validate_nft_cidr_list "GATEWAY_RA_LAN_CIDRS_V4" "$RA_LAN_CIDRS_V4"
+  validate_nft_cidr_list "GATEWAY_RA_LAN_CIDRS_V6" "$RA_LAN_CIDRS_V6"
+  validate_nft_cidr_list "GATEWAY_RA_EXIT_CIDRS_V4" "$RA_EXIT_CIDRS_V4"
+  validate_nft_port_list "GATEWAY_RA_LAN_PORTS" "$RA_LAN_PORTS"
+  validate_nft_iface "GATEWAY_RA_LAN_OIFACE" "$RA_LAN_OIFACE"
+  validate_nft_iface "GATEWAY_RA_WAN_OIFACE" "$RA_WAN_OIFACE"
+
+  prot_v4_nft="$(format_bypass_cidrs "$prot_v4_raw")"
+  prot_v6_nft="$(format_bypass_cidrs "$RA_PROTECTED_V6")"
+  lan_v4_nft="$(format_bypass_cidrs "$RA_LAN_CIDRS_V4")"
+  lan_v6_nft="$(format_bypass_cidrs "$RA_LAN_CIDRS_V6")"
+  ports_nft="$(format_bypass_cidrs "$RA_LAN_PORTS")"
+
+  lan_oif_expr=""
+  if [ -n "$RA_LAN_OIFACE" ]; then
+    lan_oif_expr="oifname \"${RA_LAN_OIFACE}\" "
+  fi
+  port_expr=""
+  if [ -n "$ports_nft" ]; then
+    port_expr="th dport { ${ports_nft} } "
+  fi
+
+  ra_lan_rules=""
+  if [ -n "$lan_v4_nft" ]; then
+    ra_lan_rules="${ra_lan_rules}        meta mark & ${RA_LAN_MARK} == ${RA_LAN_MARK} ${lan_oif_expr}meta l4proto { tcp, udp } ip daddr { ${lan_v4_nft} } ${port_expr}counter accept
+"
+  fi
+  if [ -n "$lan_v6_nft" ]; then
+    ra_lan_rules="${ra_lan_rules}        meta mark & ${RA_LAN_MARK} == ${RA_LAN_MARK} ${lan_oif_expr}meta l4proto { tcp, udp } ip6 daddr { ${lan_v6_nft} } ${port_expr}counter accept
+"
+  fi
+  ra_lan_rules="${ra_lan_rules}        meta mark & ${RA_LAN_MARK} == ${RA_LAN_MARK} counter drop"
+
+  wan_oif_expr=""
+  if [ -n "$RA_WAN_OIFACE" ]; then
+    wan_oif_expr="oifname \"${RA_WAN_OIFACE}\" "
+  fi
+
+  ra_exit_rules=""
+  if is_truthy "$RA_EXIT_ENABLED"; then
+    exit_non_public="10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24"
+    exit_v4_nft="$(format_bypass_cidrs "$RA_EXIT_CIDRS_V4")"
+    ra_exit_rules="        meta mark & ${RA_EXIT_MARK} == ${RA_EXIT_MARK} ip daddr { ${exit_non_public} } counter drop
+"
+    if [ -n "$exit_v4_nft" ]; then
+      ra_exit_rules="${ra_exit_rules}        meta mark & ${RA_EXIT_MARK} == ${RA_EXIT_MARK} ${wan_oif_expr}meta l4proto { tcp, udp } ip daddr { ${exit_v4_nft} } counter accept
+"
+    else
+      ra_exit_rules="${ra_exit_rules}        meta mark & ${RA_EXIT_MARK} == ${RA_EXIT_MARK} ${wan_oif_expr}meta nfproto ipv4 meta l4proto { tcp, udp } counter accept
+"
+    fi
+    ra_exit_rules="${ra_exit_rules}        meta mark & ${RA_EXIT_MARK} == ${RA_EXIT_MARK} counter drop"
+  else
+    ra_exit_rules="        meta mark & ${RA_EXIT_MARK} == ${RA_EXIT_MARK} counter drop"
+  fi
+
+  nft -f - <<EOF
+table inet policygate_ra_acl
+delete table inet policygate_ra_acl
+table inet policygate_ra_acl {
+    chain output {
+        type filter hook output priority 5; policy accept;
+        meta mark & ${RA_MARK_MASK} == 0 return
+        fib daddr type { local, broadcast, anycast, multicast } counter drop
+        ip daddr { ${prot_v4_nft} } counter drop
+        ip6 daddr { ${prot_v6_nft} } counter drop
+${ra_lan_rules}
+${ra_exit_rules}
+        meta mark & ${RA_MARK_MASK} != 0 counter drop
+    }
+}
+EOF
+
+  log_info "applied inet policygate_ra_acl (lan_v4=$([ -n "$lan_v4_nft" ] && echo yes || echo no) lan_v6=$([ -n "$lan_v6_nft" ] && echo yes || echo no) exit=${RA_EXIT_ENABLED})"
 }
 
 show_status() {
@@ -445,6 +616,7 @@ show_status() {
   nft list table inet policygate_pbr 2>/dev/null || true
   nft list table inet policygate_tproxy 2>/dev/null || true
   nft list table inet policygate_tun 2>/dev/null || true
+  nft list table inet policygate_ra_acl 2>/dev/null || true
 }
 
 validate_tables
@@ -453,6 +625,7 @@ case "${1:-apply}" in
     validate_inputs
     if [ "$MODE" = "none" ]; then
       log_info "mode=none: skipping dataplane setup"
+      apply_ra_acl
       exit 0
     fi
     apply_sysctls
@@ -461,6 +634,16 @@ case "${1:-apply}" in
     else
       apply_tun_routes
     fi
+    apply_ra_acl
+    ;;
+  ra-acl-apply)
+    RA_ACL_ENABLED="1"
+    apply_ra_acl
+    ;;
+  ra-acl-clear)
+    clear_ra_acl
+    [ "$cleanup_failed" = 0 ] || exit 1
+    log_info "cleared PolicyGate remote-access ACL rules"
     ;;
   tun-route)
     [ "$MODE:$ENGINE" = side_router:tun ] || { log_err "tun-route requires side_router:tun"; exit 1; }
@@ -476,7 +659,7 @@ case "${1:-apply}" in
     show_status
     ;;
   *)
-    log_err "usage: $0 {apply|tun-route|clear|status}"
+    log_err "usage: $0 {apply|ra-acl-apply|ra-acl-clear|tun-route|clear|status}"
     exit 1
     ;;
 esac
