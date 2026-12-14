@@ -195,6 +195,56 @@ def get_subscription_links(
         token_val = tok_placeholder
         legacy_val = legacy_placeholder if masked_meta["legacy_enabled"] else ""
 
+    if store.is_remote_access_enabled():
+        from datetime import datetime, timezone
+        from ..remote_access import parse_utc_iso
+
+        active_cfg = store.remote_access.load_active()
+        rev = store.remote_access.load_revocations()
+        now = datetime.now(timezone.utc)
+        links = [
+            {"label": "Mihomo (Clash 基础)", "target": "clash", "device": "", "url": f"{base}/sub?token={token_val}&target=clash"},
+            {"label": "Surge (基础)", "target": "surge", "device": "", "url": f"{base}/sub?token={token_val}&target=surge"},
+        ]
+        seen_device_targets: set[tuple[str, str]] = set()
+        for grant in active_cfg.grants:
+            if not grant.enabled:
+                continue
+            if (
+                grant.id in rev["grant_ids"]
+                or grant.opaque_user_id in rev["opaque_user_ids"]
+                or grant.credential_ref in rev["credential_refs"]
+            ):
+                continue
+            grant_exp = parse_utc_iso(grant.expires_at)
+            if grant_exp is not None and grant_exp <= now:
+                continue
+            dev_meta = devices.get(grant.device_id) if isinstance(devices, dict) else {}
+            dev_label = dev_meta.get("name", grant.device_id) if isinstance(dev_meta, dict) else grant.device_id
+            for tgt in grant.targets:
+                key = (grant.device_id, tgt)
+                if key in seen_device_targets:
+                    continue
+                seen_device_targets.add(key)
+                active_tok_count = store.remote_access.count_active_tokens_for_device(grant.device_id, tgt)
+                links.append({
+                    "label": f"{dev_label} · {tgt}（专属设备令牌）",
+                    "target": tgt,
+                    "device": grant.device_id,
+                    "grant_id": grant.id,
+                    "requires_device_token": True,
+                    "has_active_token": active_tok_count > 0,
+                    "active_token_count": active_tok_count,
+                    "url": f"{base}/sub?token=<DEVICE_TOKEN>&target={tgt}&device={grant.device_id}",
+                })
+        return {
+            "revealed": reveal,
+            "remote_access_enabled": True,
+            "meta": masked_meta,
+            "links": links,
+            "legacy_url": "",
+        }
+
     links = [
         {"label": "sing-box (代理网关)", "target": "singbox", "device": "", "url": f"{base}/sub?token={token_val}&target=singbox"},
         {"label": "Mihomo (Clash 通用)", "target": "clash", "device": "", "url": f"{base}/sub?token={token_val}&target=clash"},

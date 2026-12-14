@@ -24,6 +24,7 @@ from typing import Any
 import yaml
 
 from .device_id import device_published, validate_device_id
+from .remote_access import RemoteAccessStore, _fsync_dir
 
 DEFAULT_STARTER_POLICY = """version: 1
 
@@ -125,8 +126,11 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            stream.flush()
             os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -208,6 +212,7 @@ class PolicyStore:
         self.client_overlay_path = self.secrets_dir / "client-overlay.json"
         self.home_wg_path = self.secrets_dir / "home-wg.json"
         self.tokens_path = self.secrets_dir / "tokens.json"
+        self.remote_access = RemoteAccessStore(self.secrets_dir)
 
         self._bootstrap()
 
@@ -452,12 +457,74 @@ class PolicyStore:
             return False
         return self.compute_nodes_fingerprint() != live_fp
 
+    def is_remote_access_enabled(self) -> bool:
+        return self.remote_access.is_active_enabled()
+
+    def is_private_artifacts_active(self) -> bool:
+        return self.remote_access.is_active_enabled() or self.remote_access.is_draft_enabled() or self.remote_access.is_migrated()
+
+    def collect_known_secrets(
+        self,
+        *,
+        proxies: list[dict[str, Any]] | None = None,
+        singbox_overlay: dict[str, Any] | None = None,
+        home_wg: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Collect all known secret values strictly for in-memory redaction (never persisted/logged)."""
+        found: list[str] = []
+        try:
+            found.extend(self.remote_access.collect_all_secrets())
+        except Exception:
+            pass
+        try:
+            toks = self.load_tokens_raw()
+            for entry in toks.get("tokens") or []:
+                if isinstance(entry, dict) and entry.get("token"):
+                    found.append(str(entry["token"]))
+            if toks.get("legacy_prefix"):
+                found.append(str(toks["legacy_prefix"]))
+        except Exception:
+            pass
+        try:
+            wg = home_wg if home_wg is not None else self.load_home_wg()
+            for dev in (wg.get("devices") or {}).values():
+                if isinstance(dev, dict) and dev.get("private_key"):
+                    found.append(str(dev["private_key"]))
+        except Exception:
+            pass
+        try:
+            ov = singbox_overlay if singbox_overlay is not None else self.load_singbox_overlay()
+            exp = ov.get("experimental") if isinstance(ov, dict) else None
+            capi = exp.get("clash_api") if isinstance(exp, dict) else None
+            if isinstance(capi, dict) and capi.get("secret"):
+                found.append(str(capi["secret"]))
+        except Exception:
+            pass
+        try:
+            outbounds = proxies if proxies is not None else [
+                r.get("outbound") for r in self.load_nodes() if isinstance(r, dict)
+            ]
+            for ob in outbounds:
+                if isinstance(ob, dict):
+                    for key in ("password", "uuid"):
+                        if ob.get(key):
+                            found.append(str(ob[key]))
+        except Exception:
+            pass
+        return [s for s in found if s and len(s) >= 4]
+
     def is_draft_dirty(self) -> bool:
         live_yaml = self.read_live_yaml()
         if live_yaml is None:
             return True
         if self.is_nodes_dirty():
             return True
+        if self.remote_access.draft_path.exists():
+            try:
+                if self.remote_access.load_draft().model_dump(mode="json") != self.remote_access.load_active().model_dump(mode="json"):
+                    return True
+            except Exception:
+                return True
         try:
             draft_raw = self.read_draft_yaml()
             draft_obj = yaml.safe_load(draft_raw)
@@ -482,14 +549,26 @@ class PolicyStore:
                 out[key] = content
         return out
 
+    @_locked
     def get_live_rendered(self, target: str, device: str = "") -> str | None:
         if device:
             device = validate_device_id(device)
+        manifest = self.load_live_manifest() or {}
+        tgt = target.lower()
+        if manifest.get("artifact_storage") == "private":
+            gen = str(manifest.get("private_generation") or "")
+            active_rec = self.remote_access.load_active_record()
+            if not gen or active_rec.get("emergency_disabled") or active_rec.get("active_generation") != gen:
+                return None
+            if device and not device_published(manifest, device, tgt):
+                return None
+            return self.remote_access.read_generation_artifact(
+                gen, tgt, device, verify_digest=False, check_revocations=True,
+            )
         rendered_dir = self.live_dir / "rendered"
         if not rendered_dir.is_dir():
             return None
-        tgt = target.lower()
-        if device and not device_published(self.load_live_manifest() or {}, device, tgt):
+        if device and not device_published(manifest, device, tgt):
             return None
         if device and tgt in {"clash", "surge"}:
             try:
@@ -510,8 +589,34 @@ class PolicyStore:
     @_locked
     def verified_artifact(self, target: str, device: str = "") -> str | None:
         manifest = self.load_live_manifest() or {}
-        content = self.get_live_rendered(target, device)
-        key = f"device:{device}:{target}" if device and target != "singbox" else target
+        tgt = target.lower()
+        if device:
+            device = validate_device_id(device)
+        if manifest.get("artifact_storage") == "private":
+            gen = str(manifest.get("private_generation") or "")
+            active_rec = self.remote_access.load_active_record()
+            if not gen or active_rec.get("emergency_disabled") or active_rec.get("active_generation") != gen:
+                return None
+            if device and not device_published(manifest, device, tgt):
+                return None
+            return self.remote_access.read_generation_artifact(
+                gen, tgt, device, verify_digest=True, check_revocations=True,
+            )
+        if (
+            not device
+            and tgt in {"clash", "surge"}
+            and self.remote_access.is_private_isolation_active()
+            and not self.remote_access.is_emergency_disabled()
+            and not self.remote_access.has_pending_or_uncertain_intent()
+        ):
+            fb = self.remote_access.read_base_fallback(
+                tgt,
+                expected_commit_sha=str(manifest.get("commit_sha") or ""),
+            )
+            if fb is not None:
+                return fb
+        content = self.get_live_rendered(tgt, device)
+        key = f"device:{device}:{tgt}" if device and tgt != "singbox" else tgt
         digest = (manifest.get("digests") or {}).get(key)
         if not digest:
             return content if "digests" not in manifest else None
@@ -525,6 +630,94 @@ class PolicyStore:
         if content is None or hashlib.sha256(content.encode()).hexdigest() != digest:
             return None
         return content
+
+    @_locked
+    def commit_private_live_atomic(
+        self,
+        policy_yaml: str,
+        rules_json: dict[str, Any],
+        generation_index: dict[str, Any],
+        commit_message: str,
+        *,
+        nodes_fingerprint: str | None = None,
+        singbox_compat: dict[str, Any] | None = None,
+        target_kernel: dict[str, Any] | None = None,
+        degradations: list[dict[str, Any]] | None = None,
+        remote_access_meta: dict[str, Any] | None = None,
+        gateway_sync: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Commit non-sensitive policy/rules/manifest to DATA_DIR/live while all secret artifacts stay in SECRETS_DIR."""
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        published_at = datetime.now(timezone.utc).isoformat()
+        generation = str(generation_index["generation"])
+
+        # 1. Backup ONLY non-sensitive metadata from existing live/ (never copy legacy rendered/ or artifacts/)
+        backup_name = ""
+        if self.live_dir.exists():
+            self.backups_dir.mkdir(mode=0o700, exist_ok=True)
+            backup_name = f"live-{ts}-{uuid.uuid4().hex[:6]}"
+            pending = self.backups_dir / f".tmp-{backup_name}"
+            pending.mkdir(mode=0o700)
+            for safe_name in ("policy.yaml", "rules.json", "manifest.json"):
+                src = self.live_dir / safe_name
+                if src.is_file() and not src.is_symlink():
+                    _atomic_write_bytes(pending / safe_name, src.read_bytes(), 0o600)
+            os.replace(pending, self.backups_dir / backup_name)
+            _fsync_dir(self.backups_dir)
+            backups = sorted(self.backups_dir.iterdir(), key=lambda p: p.name)
+            for old in backups[:-20]:
+                shutil.rmtree(old, ignore_errors=True)
+
+        # 2. Stage non-sensitive live directory (ZERO rendered/ or artifacts/ bytes in DATA_DIR!)
+        stage_dir = self.data_dir / f"live.tmp-{ts}-{uuid.uuid4().hex[:6]}"
+        stage_dir.mkdir(mode=0o700)
+        _atomic_write_text(stage_dir / "policy.yaml", policy_yaml, 0o600)
+        _atomic_write_json(stage_dir / "rules.json", rules_json, 0o600)
+
+        # 3. Commit validated policy.yaml ONLY to DATA_DIR/.git
+        commit_sha = self.git_commit_policy(commit_message, policy_yaml)
+        manifest: dict[str, Any] = {
+            "commit_sha": commit_sha,
+            "short_sha": commit_sha[:7],
+            "published_at": published_at,
+            "message": commit_message,
+            "backup": backup_name,
+            "artifact_storage": "private",
+            "private_generation": generation,
+            "nodes_fingerprint": nodes_fingerprint or self.compute_nodes_fingerprint(),
+            "sizes": dict(generation_index.get("sizes") or {}),
+            "device_sizes": dict(generation_index.get("device_sizes") or {}),
+        }
+        if isinstance(remote_access_meta, dict) and remote_access_meta:
+            manifest["remote_access"] = dict(remote_access_meta)
+        if isinstance(singbox_compat, dict) and singbox_compat:
+            manifest["singbox_compat"] = singbox_compat
+        if isinstance(target_kernel, dict) and target_kernel:
+            manifest["target_kernel"] = target_kernel
+        if isinstance(degradations, list) and degradations:
+            manifest["degradations"] = degradations
+        if isinstance(gateway_sync, dict) and gateway_sync:
+            sync_copy = dict(gateway_sync)
+            sync_copy["sha"] = commit_sha
+            manifest["gateway_sync"] = sync_copy
+        _atomic_write_json(stage_dir / "manifest.json", manifest, 0o600)
+
+        # 4. Atomic swap
+        old_live_tmp = self.data_dir / f"live.old-{uuid.uuid4().hex[:8]}"
+        if self.live_dir.exists():
+            os.replace(self.live_dir, old_live_tmp)
+        try:
+            os.replace(stage_dir, self.live_dir)
+            _fsync_dir(self.data_dir)
+        except Exception:
+            if old_live_tmp.exists() and not self.live_dir.exists():
+                os.replace(old_live_tmp, self.live_dir)
+            raise
+        finally:
+            if old_live_tmp.exists():
+                shutil.rmtree(old_live_tmp, ignore_errors=True)
+
+        return manifest
 
     @_locked
     def record_gateway_sync(self, sync: dict[str, Any]) -> None:
@@ -547,6 +740,10 @@ class PolicyStore:
         degradations: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Backup existing live/, commit policy.yaml in DATA_DIR git, and atomically swap live/."""
+        if self.remote_access.is_private_isolation_active():
+            raise ValueError(
+                "远程接入已启用/迁移或存在未决发布，禁止通过公开路径写入 live/rendered 或 live/artifacts"
+            )
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         published_at = datetime.now(timezone.utc).isoformat()
 

@@ -42,6 +42,11 @@ from ..kernel_capabilities import (
     parse_clash_api_singbox_version,
     parse_singbox_version_output,
 )
+from ..remote_access import (
+    ERROR_CODE_MESSAGES,
+    RemoteAccessError,
+    validate_overlay_against_remote_access,
+)
 from ..runtime_settings import (
     DEFAULT_GATEWAY_CTL_SOCKET,
     RuntimeSettingsStore,
@@ -529,6 +534,56 @@ def get_setup_status(request: Request) -> dict[str, Any]:
     )
 
 
+def _guard_remote_access_driver_change(request: Request, raw_patch: dict[str, Any]) -> None:
+    store = request.app.state.store
+    settings = request.app.state.settings
+    rt = _get_rt(request)
+    ra_store = store.remote_access
+
+    touches_driver = any(
+        k in raw_patch and raw_patch[k] is not None
+        for k in ("deployment_mode", "gateway_driver", "gateway_ctl_socket", "gateway_ctl_url")
+    )
+    if not touches_driver:
+        return
+
+    if ra_store.is_admin_auth_locked(settings):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "RA_ADMIN_AUTH_MISSING",
+                "detail": ERROR_CODE_MESSAGES["RA_ADMIN_AUTH_MISSING"],
+            },
+        )
+
+    if not ra_store.is_ever_enabled_or_active():
+        return
+
+    next_mode = raw_patch.get("deployment_mode") or rt.deployment_mode()
+    next_driver = raw_patch.get("gateway_driver")
+    if next_driver is None or next_driver == "":
+        next_driver = rt.effective_gateway_driver()
+    next_url = (
+        str(raw_patch["gateway_ctl_url"] or "").strip()
+        if ("gateway_ctl_url" in raw_patch and raw_patch["gateway_ctl_url"] is not None)
+        else rt.gateway_ctl_url()
+    )
+    if "gateway_ctl_socket" in raw_patch and raw_patch["gateway_ctl_socket"] is not None:
+        next_socket = str(raw_patch["gateway_ctl_socket"] or "").strip()
+    elif rt._has_explicit_ctl_socket(rt.load_panel_data()):
+        next_socket = rt.gateway_ctl_socket()
+    else:
+        next_socket = "" if next_url else DEFAULT_GATEWAY_CTL_SOCKET
+    if next_mode == "client_only" or next_driver != "native_agent" or not next_socket or not next_socket.startswith("/"):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "RA_DRIVER_SWITCH_BLOCKED",
+                "detail": ERROR_CODE_MESSAGES["RA_DRIVER_SWITCH_BLOCKED"],
+            },
+        )
+
+
 @router.post("/api/setup/complete")
 def post_setup_complete(payload: SetupCompleteRequest, request: Request) -> dict[str, Any]:
     rt = _get_rt(request)
@@ -539,6 +594,7 @@ def post_setup_complete(payload: SetupCompleteRequest, request: Request) -> dict
         patch["gateway_driver"] = payload.gateway_driver
     if payload.sub_base_url is not None:
         patch["sub_base_url"] = payload.sub_base_url
+    _guard_remote_access_driver_change(request, patch)
     try:
         rt.update(patch)
     except ValueError as exc:
@@ -569,6 +625,7 @@ def get_runtime_settings(request: Request) -> dict[str, Any]:
 def put_runtime_settings(payload: RuntimeSettingsUpdateRequest, request: Request) -> dict[str, Any]:
     rt = _get_rt(request)
     raw_patch = payload.model_dump(exclude_unset=True)
+    _guard_remote_access_driver_change(request, raw_patch)
     if "conn_agents" in raw_patch and raw_patch["conn_agents"] is not None:
         raw_patch["conn_agents"] = [
             {"name": item["name"], "url": item["url"]} for item in raw_patch["conn_agents"]
@@ -927,6 +984,12 @@ def put_gateway_overlay(payload: GatewayOverlayUpdateRequest, request: Request) 
         raise HTTPException(422, "Clash API 监听非回环地址时必须设置非空密钥")
     exp["clash_api"] = capi
     overlay["experimental"] = exp
+
+    try:
+        ra_configs = [store.remote_access.load_draft(), store.remote_access.load_active()]
+        validate_overlay_against_remote_access(overlay, ra_configs)
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
 
     _atomic_write_json(store.singbox_overlay_path, overlay, mode=0o600)
 

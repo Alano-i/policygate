@@ -34,6 +34,7 @@ def _make_auto_publish_callback(app_state: Any):
             check_router=control_enabled,
             reload_gateway=control_enabled,
             gateway_driver=gateway_driver,
+            use_active_remote_access=True,
         ):
             if ev == "result":
                 final_result = data

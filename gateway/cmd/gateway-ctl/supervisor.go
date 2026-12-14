@@ -74,13 +74,31 @@ type Supervisor struct {
 	stopped            bool
 	shuttingDown       bool
 
-	activePath   string
-	activeSHA256 string
-	commitSHA    string
-	overlay      ConfigOverlaySummary
-	clashInfo    clashAPIInfo
-	lastApply    *LastApplyStatus
-	versionInfo  SingBoxVersionInfo
+	activePath       string
+	activeSHA256     string
+	commitSHA        string
+	activeGeneration string
+	appliedAt        string
+	raListeners      []ManagedInboundSummary
+	// Committed status fields are updated ONLY after startup or restartAndProbe succeeds,
+	// so /v1/remote-access/status never exposes an unprobed candidate generation/SHA.
+	committedSHA256     string
+	committedCommitSHA  string
+	committedGeneration string
+	committedAppliedAt  string
+	committedListeners  []ManagedInboundSummary
+	// In-memory running process snapshot captured on every spawnLockedStart and cleared on exit,
+	// so live revocation eviction never relies solely on potentially deleted or mutated disk files.
+	runningHasManagedInbounds bool
+	runningManagedUsers       []string
+	runningConfigSHA256       string
+	applyInProgress           bool
+	raErrorCode               string
+	revokedUsers        map[string]string
+	overlay             ConfigOverlaySummary
+	clashInfo           clashAPIInfo
+	lastApply           *LastApplyStatus
+	versionInfo         SingBoxVersionInfo
 }
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {
@@ -109,8 +127,17 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := s.loadConfigMetadata(targetPath); err != nil {
+	safePath, degraded, err := s.enforceRevocationGuardOnPath(targetPath)
+	if err != nil {
 		return err
+	}
+	if err := s.loadConfigMetadata(safePath); err != nil {
+		return err
+	}
+	if degraded {
+		s.commitAppliedMetadata("", "", false)
+	} else {
+		s.commitLoadedMetadata(false)
 	}
 	return nil
 }
@@ -185,16 +212,28 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 	}
 	sum := sha256.Sum256(raw)
 	overlay, clashInfo := ParseConfigOverlay(raw)
+	listeners := extractManagedInboundSummaries(raw)
+	var doc map[string]any
+	var extraSecrets []string
+	if json.Unmarshal(raw, &doc) == nil && doc != nil {
+		extraSecrets = extractManagedInboundSecrets(doc)
+	}
 	commit := ""
+	gen := ""
+	appliedAt := ""
 	if path == s.cfg.ConfigPath {
 		commit, err = readCommit(s.cfg.CommitMetaPath(), raw)
 		if err != nil {
 			return err
 		}
+		gen, appliedAt = readGenerationMeta(s.cfg.GenerationMetaPath(), raw)
 	}
 	s.mu.Lock()
-	s.logs.rotateSecrets(clashInfo.Secret, s.clashInfo.Secret)
+	s.logs.rotateSecrets(clashInfo.Secret, s.clashInfo.Secret, extraSecrets...)
 	s.commitSHA = commit
+	s.activeGeneration = gen
+	s.appliedAt = appliedAt
+	s.raListeners = listeners
 	s.activePath = path
 	s.activeSHA256 = hex.EncodeToString(sum[:])
 	s.overlay = overlay
@@ -225,12 +264,25 @@ func (s *Supervisor) Start() error {
 		if err != nil {
 			return err
 		}
-		if err := s.loadConfigMetadata(cfgPath); err != nil {
+	}
+	safePath, degraded, err := s.enforceRevocationGuardOnPath(cfgPath)
+	if err != nil {
+		return err
+	}
+	if degraded || safePath != cfgPath || s.currentActiveSHA256() == "" {
+		if err := s.loadConfigMetadata(safePath); err != nil {
 			return err
 		}
 	}
-
-	return s.spawnLockedStart(s.lifecycle, cfgPath)
+	if err := s.spawnLockedStart(s.lifecycle, safePath); err != nil {
+		return err
+	}
+	if degraded {
+		s.commitAppliedMetadata("", "", false)
+	} else {
+		s.commitLoadedMetadata(false)
+	}
+	return nil
 }
 
 func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error {
@@ -240,6 +292,23 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error
 	if s.lifecycle.Err() != nil {
 		return ErrShuttingDown
 	}
+	launchRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return fmt.Errorf("read launch config %s: %w", cfgPath, err)
+	}
+	launchSum := sha256.Sum256(launchRaw)
+	launchSHA := hex.EncodeToString(launchSum[:])
+	launchHasManaged, parseErr := hasManagedInboundInRaw(launchRaw)
+	var launchUsers []string
+	if parseErr == nil && launchHasManaged {
+		var launchDoc map[string]any
+		if json.Unmarshal(launchRaw, &launchDoc) == nil && launchDoc != nil {
+			launchUsers = extractManagedInboundUsers(launchDoc)
+		}
+	} else if parseErr != nil {
+		launchHasManaged = true
+	}
+
 	cmd := exec.Command(s.cfg.SingBoxBin, "run", "-c", cfgPath)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -269,6 +338,9 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error
 	s.doneCh = doneCh
 	s.pid = pid
 	s.running = true
+	s.runningHasManagedInbounds = launchHasManaged
+	s.runningManagedUsers = launchUsers
+	s.runningConfigSHA256 = launchSHA
 	s.startedAt = time.Now()
 	s.mu.Unlock()
 
@@ -338,6 +410,9 @@ func (s *Supervisor) watchChild(cmd *exec.Cmd, doneCh chan struct{}, pid int, ge
 	if s.generation == generation && s.cmd == cmd {
 		s.running = false
 		s.pid = 0
+		s.runningHasManagedInbounds = false
+		s.runningManagedUsers = nil
+		s.runningConfigSHA256 = ""
 		if time.Since(s.startedAt) > 15*time.Second {
 			s.consecutiveCrashes = 0
 		}
@@ -386,12 +461,23 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 	s.mu.Unlock()
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
-	if err := s.loadConfigMetadata(path); err != nil {
+	safePath, degraded, err := s.enforceRevocationGuardOnPath(path)
+	if err != nil {
+		s.logs.Append("agent", "error", fmt.Sprintf("restart blocked by revocation guard: %v", err))
+		return
+	}
+	if err := s.loadConfigMetadata(safePath); err != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("failed to reload restart config: %v", err))
 		return
 	}
-	if err := s.spawnLockedStart(s.lifecycle, path); err != nil {
+	if err := s.spawnLockedStart(s.lifecycle, safePath); err != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("failed to restart sing-box: %v", err))
+		return
+	}
+	if degraded {
+		s.commitAppliedMetadata("", "", false)
+	} else {
+		s.commitLoadedMetadata(false)
 	}
 }
 

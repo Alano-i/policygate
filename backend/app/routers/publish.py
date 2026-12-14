@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 
 from ..compiler import analyze_conflicts, compile_policy
 from ..models import PublishApplyRequest, PublishPreviewRequest, RollbackRequest
+from ..remote_access import ERROR_CODE_MESSAGES, format_short_error
 from ..validator import compute_structured_diff, gateway_status, run_validation_pipeline, sync_live_gateway
 
 router = APIRouter(tags=["publish"])
@@ -17,6 +18,19 @@ router = APIRouter(tags=["publish"])
 
 def _sse_pack(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _guard_publish_not_locked(request: Request) -> None:
+    store = request.app.state.store
+    settings = request.app.state.settings
+    if store.remote_access.is_admin_auth_locked(settings):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "RA_ADMIN_AUTH_MISSING",
+                "detail": ERROR_CODE_MESSAGES["RA_ADMIN_AUTH_MISSING"],
+            },
+        )
 
 
 def build_features_flags(request: Request) -> dict[str, Any]:
@@ -73,6 +87,8 @@ def build_features_flags(request: Request) -> dict[str, Any]:
         "setup_completed": bool(setup_status.get("setup_completed", False)),
         "needs_setup": bool(setup_status.get("needs_setup", False)),
         "gateway_kernel": gateway_kernel,
+        "remote_access_enabled": store.is_remote_access_enabled(),
+        "remote_access_locked": store.remote_access.is_admin_auth_locked(settings),
     }
 
 
@@ -117,6 +133,7 @@ def get_system_status(request: Request) -> dict[str, Any]:
 
 @router.get("/api/publish/diff")
 def get_publish_diff(request: Request) -> dict[str, Any]:
+    _guard_publish_not_locked(request)
     store = request.app.state.store
     draft_yaml = store.read_draft_yaml()
     draft_policy = yaml.safe_load(draft_yaml) or {}
@@ -160,14 +177,41 @@ def get_publish_diff(request: Request) -> dict[str, Any]:
 
 @router.post("/api/publish/reapply")
 def reapply_live(request: Request, sha: str) -> dict[str, Any]:
+    _guard_publish_not_locked(request)
     store = request.app.state.store
     current = request.app.state.gateway_driver
     driver = current.frozen()
     with store.publish_lock:
+        # Unconditionally block reapply before ANY public/private branch whenever an unfinished
+        # remote-access intent or emergency-disable lock exists.
+        if store.remote_access.has_pending_or_uncertain_intent():
+            raise HTTPException(409, format_short_error("RA_PUBLISH_UNCERTAIN_LOCKED"))
+        cur_intent = store.remote_access.load_intent() or {}
+        if store.remote_access.is_emergency_disabled() or cur_intent.get("status") == "emergency_superseded":
+            raise HTTPException(409, format_short_error("RA_EMERGENCY_DISABLED_LOCKED"))
         manifest = store.load_live_manifest()
         if not manifest or manifest["commit_sha"] != sha:
             raise HTTPException(409, "线上版本已变更，请刷新后重试")
-        if not manifest.get("digests", {}).get("singbox"):
+        is_private = manifest.get("artifact_storage") == "private"
+        ra_involved = bool(
+            is_private
+            or store.is_remote_access_enabled()
+            or store.remote_access.is_private_isolation_active()
+        )
+        if ra_involved:
+            if driver.driver_name != "native_agent" or driver.deployment_mode == "client_only":
+                raise HTTPException(409, format_short_error("RA_NATIVE_DRIVER_REQUIRED"))
+            if not getattr(driver, "is_uds_transport", False):
+                raise HTTPException(409, format_short_error("RA_UDS_TRANSPORT_REQUIRED"))
+        if is_private:
+            gen = str(manifest.get("private_generation") or "")
+            if not gen or not store.remote_access.load_generation_index(gen):
+                raise HTTPException(409, "私密制品代目录缺失，请重新发布")
+            if store.remote_access.load_active_record().get("active_generation") != gen:
+                raise HTTPException(409, "线上私密制品代与活动指针不一致，请重新发布")
+            if store.remote_access.check_generation_revocations(gen, "singbox"):
+                raise HTTPException(409, format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT"))
+        elif not manifest.get("digests", {}).get("singbox"):
             raise HTTPException(409, "旧版制品没有校验摘要，请先重新发布")
         try:
             return sync_live_gateway(store, manifest, driver, current.runtime_settings, preflight=True)
@@ -177,6 +221,7 @@ def reapply_live(request: Request, sha: str) -> dict[str, Any]:
 
 @router.post("/api/publish/preview")
 async def publish_preview(payload: PublishPreviewRequest, request: Request) -> StreamingResponse:
+    _guard_publish_not_locked(request)
     store = request.app.state.store
     renderer = request.app.state.renderer
     settings = request.app.state.settings
@@ -205,6 +250,7 @@ async def publish_preview(payload: PublishPreviewRequest, request: Request) -> S
 
 @router.post("/api/publish/apply")
 async def publish_apply(payload: PublishApplyRequest, request: Request) -> StreamingResponse:
+    _guard_publish_not_locked(request)
     store = request.app.state.store
     renderer = request.app.state.renderer
     settings = request.app.state.settings
@@ -269,6 +315,8 @@ def get_history_commit(sha: str, request: Request) -> dict[str, Any]:
 
 @router.post("/api/history/{sha}/rollback")
 async def rollback_history(sha: str, payload: RollbackRequest, request: Request) -> dict[str, Any]:
+    if payload.auto_publish:
+        _guard_publish_not_locked(request)
     store = request.app.state.store
     renderer = request.app.state.renderer
     settings = request.app.state.settings
@@ -304,6 +352,7 @@ async def rollback_history(sha: str, payload: RollbackRequest, request: Request)
         reload_gateway=payload.effective_reload_gateway,
         gateway_driver=gateway_driver,
         kernel_capabilities=kernel_capabilities,
+        use_active_remote_access=True,
     ):
         if ev == "result":
             final_result = data

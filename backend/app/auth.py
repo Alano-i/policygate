@@ -18,16 +18,52 @@ def _secure(conn: HTTPConnection) -> bool:
     ).split(",")[0].strip().lower() == "https"
 
 
-def _same_origin(conn: HTTPConnection) -> bool:
-    origin = conn.headers.get("origin")
-    if not origin:
-        return True
+def _same_origin_url(conn: HTTPConnection, raw_url: str) -> bool:
     try:
-        parsed = urlsplit(origin)
-        return (parsed.scheme == ("https" if _secure(conn) else "http")
-                and parsed.netloc.lower() == conn.headers.get("host", "").lower())
+        parsed = urlsplit(raw_url)
+        expected_scheme = "https" if _secure(conn) else "http"
+        return (
+            parsed.scheme.lower() == expected_scheme
+            and parsed.netloc.lower() == conn.headers.get("host", "").lower()
+        )
     except ValueError:
         return False
+
+
+def _same_origin(conn: HTTPConnection) -> bool:
+    origin = conn.headers.get("origin")
+    if origin:
+        return _same_origin_url(conn, origin)
+    referer = conn.headers.get("referer")
+    if referer:
+        return _same_origin_url(conn, referer)
+    return True
+
+
+def has_explicit_token_header(conn: HTTPConnection) -> bool:
+    auth = conn.headers.get("authorization", "")
+    supplied = conn.headers.get("x-admin-token", "").strip()
+    return bool(supplied or auth.lower().startswith("bearer "))
+
+
+def verify_write_same_origin(conn: HTTPConnection, *, require_csrf_on_cookie: bool = False) -> bool:
+    """Verify Origin/Referer same-origin on mutating requests when admin auth is enabled."""
+    origin = conn.headers.get("origin")
+    referer = conn.headers.get("referer")
+    if origin:
+        if not _same_origin_url(conn, origin):
+            return False
+    elif referer:
+        if not _same_origin_url(conn, referer):
+            return False
+    elif require_csrf_on_cookie and not has_explicit_token_header(conn):
+        csrf_hdr = (
+            conn.headers.get("x-policygate-csrf", "").strip()
+            or conn.headers.get("x-requested-with", "").strip()
+        )
+        if not csrf_hdr:
+            return False
+    return True
 
 
 def _signed(token: str, expiry: str) -> str:
@@ -35,7 +71,17 @@ def _signed(token: str, expiry: str) -> str:
     return f"{expiry}.{signature.hex()}"
 
 
+def is_fail_closed_locked(conn: HTTPConnection) -> bool:
+    store = getattr(conn.app.state, "store", None)
+    settings = getattr(conn.app.state, "settings", None)
+    if store is None or settings is None or not hasattr(store, "remote_access"):
+        return False
+    return bool(store.remote_access.is_admin_auth_locked(settings))
+
+
 def authenticated(conn: HTTPConnection) -> bool:
+    if is_fail_closed_locked(conn):
+        return False
     token = conn.app.state.settings.admin_auth_token
     if not token:
         return True

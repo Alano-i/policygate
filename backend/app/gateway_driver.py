@@ -25,6 +25,7 @@ import httpx
 import websockets
 
 from .config import Settings
+from .remote_access import sanitize_sensitive_text
 from .runtime_settings import (
     DEFAULT_GATEWAY_CTL_SOCKET,
     DEFAULT_GATEWAY_LOCAL_CHECK_URL,
@@ -1044,6 +1045,10 @@ class NativeAgentDriver(GatewayDriver):
         return not bool(self.control_socket)
 
     @property
+    def is_uds_transport(self) -> bool:
+        return bool(self.control_socket) and not self._use_http_control()
+
+    @property
     def control_available(self) -> bool:
         return self.deployment_mode != "client_only" and bool(self.control_socket or self.control_url)
 
@@ -1153,7 +1158,46 @@ class NativeAgentDriver(GatewayDriver):
         base = super().metadata()
         base["control_endpoint"] = self.control_endpoint
         base["control_token_configured"] = bool(self._resolve_control_token())
+        base["is_uds_transport"] = self.is_uds_transport
         return base
+
+    def get_remote_access_status(self) -> dict[str, Any]:
+        """Read-only UDS+Bearer capability & active generation query against gateway-ctl."""
+        if self.deployment_mode == "client_only":
+            return {
+                "ok": False,
+                "managed_remote_access_supported": False,
+                "error_code": "RA_CLIENT_ONLY_UNSUPPORTED",
+            }
+        if not self.is_uds_transport:
+            return {
+                "ok": False,
+                "managed_remote_access_supported": False,
+                "error_code": "RA_UDS_TRANSPORT_REQUIRED",
+            }
+        status, data, _err = self._request_control("GET", "/v1/remote-access/status", timeout=6.0)
+        if status == 200 and isinstance(data, dict):
+            res = dict(data)
+            res.setdefault("ok", True)
+            return res
+        if status == 404:
+            return {
+                "ok": False,
+                "managed_remote_access_supported": False,
+                "error_code": "RA_GATEWAY_CAPABILITY_MISSING",
+            }
+        if status in (401, 403):
+            code = str((data or {}).get("error_code") or "GW_AUTH_FAILED")
+            return {
+                "ok": False,
+                "managed_remote_access_supported": False,
+                "error_code": code,
+            }
+        return {
+            "ok": False,
+            "managed_remote_access_supported": False,
+            "error_code": "GW_UNREACHABLE",
+        }
 
     def get_gateway_health(self) -> dict[str, Any]:
         if not self.control_available:
@@ -1230,17 +1274,29 @@ class NativeAgentDriver(GatewayDriver):
             "error": None,
         }
 
-    def validate_remote_config(self, singbox_json: str) -> tuple[str, str]:
+    def validate_remote_config(
+        self,
+        singbox_json: str,
+        *,
+        managed_remote_access: bool = False,
+        revoked_users: list[str] | None = None,
+    ) -> tuple[str, str]:
         self.last_validate_warnings = []
         if self.deployment_mode == "client_only":
             return "skipped", "当前为纯客户端订阅模式，跳过原生网关 sing-box 校验"
         if not self.control_available:
             return "skipped", "未配置 gateway-ctl 控制口，跳过原生网关 sing-box 校验"
 
+        body: dict[str, Any] = {"config_json": singbox_json, "substitute_missing_certs": False}
+        if managed_remote_access:
+            body["managed_remote_access"] = True
+        if revoked_users:
+            body["revoked_users"] = list(revoked_users)
+
         status, data, err = self._request_control(
             "POST",
             "/v1/validate",
-            json_body={"config_json": singbox_json, "substitute_missing_certs": False},
+            json_body=body,
             timeout=max(20.0, self.request_timeout),
         )
         if status in (401, 403):
@@ -1248,44 +1304,206 @@ class NativeAgentDriver(GatewayDriver):
         if status == 200 and data is not None:
             raw_warns = data.get("warnings")
             if isinstance(raw_warns, list):
-                self.last_validate_warnings = [str(w).strip() for w in raw_warns if str(w).strip()]
+                self.last_validate_warnings = [
+                    sanitize_sensitive_text(str(w).strip()) for w in raw_warns if str(w).strip()
+                ]
             if data.get("ok"):
                 ver = str(data.get("singbox_version") or "").strip()
                 ver_label = f"sing-box {ver}" if ver and ver != "unknown" else "sing-box"
                 return "ok", f"原生网关 {ver_label} 校验通过"
-            detail = err or "未知校验错误"
+            err_code = str(data.get("error_code") or "").strip()
+            if managed_remote_access:
+                return "error", f"[{err_code or 'VAL_SINGBOX_FAILED'}] 原生网关受管配置校验未通过"
+            detail = sanitize_sensitive_text(err or "未知校验错误")
             return "error", f"原生网关 sing-box 校验失败: {detail}"
-        return "error", f"原生网关校验请求失败: {err or f'HTTP {status}'}"
+        if managed_remote_access:
+            return "error", "[VAL_SINGBOX_FAILED] 原生网关校验请求失败"
+        return "error", f"原生网关校验请求失败: {sanitize_sensitive_text(err or f'HTTP {status}')}"
 
-    def apply_config(self, singbox_json: str, *, commit_sha: str = "") -> tuple[bool, str]:
+    def apply_config_detailed(
+        self,
+        singbox_json: str,
+        *,
+        commit_sha: str = "",
+        generation: str = "",
+        expected_active_sha256: str = "",
+        managed_remote_access: bool = False,
+        revoked_users: list[str] | None = None,
+    ) -> dict[str, Any]:
         if self.deployment_mode == "client_only":
-            return False, "当前为纯客户端订阅模式，跳过原生网关配置下发"
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": False,
+                "status_code": 0,
+                "active_sha256": "",
+                "generation": "",
+                "applied_at": None,
+                "pid": None,
+                "error_code": "RA_CLIENT_ONLY_UNSUPPORTED",
+                "detail": "当前为纯客户端订阅模式，跳过原生网关配置下发",
+                "transport_uncertain": False,
+            }
         if not self.control_available:
-            return False, "未配置 gateway-ctl 控制口，跳过原生网关配置下发"
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": False,
+                "status_code": 0,
+                "active_sha256": "",
+                "generation": "",
+                "applied_at": None,
+                "pid": None,
+                "error_code": "GW_UNREACHABLE",
+                "detail": "未配置 gateway-ctl 控制口，跳过原生网关配置下发",
+                "transport_uncertain": False,
+            }
+
+        body: dict[str, Any] = {
+            "config_json": singbox_json,
+            "commit_sha": commit_sha,
+            "verify_timeout_sec": 10,
+        }
+        if generation:
+            body["generation"] = generation
+        if expected_active_sha256:
+            body["expected_active_sha256"] = expected_active_sha256
+        if managed_remote_access:
+            body["managed_remote_access"] = True
+        if revoked_users:
+            body["revoked_users"] = list(revoked_users)
 
         status, data, err = self._request_control(
             "POST",
             "/v1/apply",
-            json_body={
-                "config_json": singbox_json,
-                "commit_sha": commit_sha,
-                "verify_timeout_sec": 10,
-            },
+            json_body=body,
             timeout=max(25.0, self.request_timeout),
         )
+        safe_err = sanitize_sensitive_text(err)
+        err_code = str((data or {}).get("error_code") or "").strip()
+        active_sha = str((data or {}).get("active_sha256") or "").strip()
+        resp_gen = str((data or {}).get("generation") or "").strip()
+        applied_at = (data or {}).get("applied_at")
+        pid = (data or {}).get("pid")
+        rolled_back = bool((data or {}).get("rolled_back", False))
+
+        if status == 0:
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": False,
+                "status_code": 0,
+                "active_sha256": "",
+                "generation": "",
+                "applied_at": None,
+                "pid": None,
+                "error_code": "GW_TRANSPORT_UNCERTAIN",
+                "detail": "原生网关响应中断或超时，状态待对账" if managed_remote_access else f"原生网关配置应用失败：{safe_err or 'HTTP 0'}",
+                "transport_uncertain": True,
+            }
         if status in (401, 403):
-            return False, "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）"
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": False,
+                "status_code": status,
+                "active_sha256": active_sha,
+                "generation": resp_gen,
+                "applied_at": applied_at,
+                "pid": pid,
+                "error_code": err_code or "GW_AUTH_FAILED",
+                "detail": "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）",
+                "transport_uncertain": False,
+            }
         if status == 409:
-            return False, "原生网关正在执行另一次配置应用，请稍后重试（409 Conflict）"
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": False,
+                "status_code": 409,
+                "active_sha256": active_sha,
+                "generation": resp_gen,
+                "applied_at": applied_at,
+                "pid": pid,
+                "error_code": err_code or "GW_CONFLICT",
+                "detail": "原生网关正在执行另一次配置应用，请稍后重试（409 Conflict）",
+                "transport_uncertain": False,
+            }
         if status == 422:
-            return False, f"原生网关预检未通过，线上进程保持运行：{err or 'sing-box check failed'}"
+            detail_422 = (
+                f"[{err_code or 'VAL_SINGBOX_FAILED'}] 原生网关预检未通过，线上进程保持运行"
+                if managed_remote_access
+                else f"原生网关预检未通过，线上进程保持运行：{safe_err or 'sing-box check failed'}"
+            )
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": False,
+                "status_code": 422,
+                "active_sha256": active_sha,
+                "generation": resp_gen,
+                "applied_at": applied_at,
+                "pid": pid,
+                "error_code": err_code or "VAL_SINGBOX_FAILED",
+                "detail": detail_422,
+                "transport_uncertain": False,
+            }
         if status == 200 and data is not None and data.get("ok"):
-            pid = data.get("pid")
             pid_note = f"（PID {pid}）" if pid else ""
-            return True, f"原生网关已原子应用配置并探活通过{pid_note}"
-        if data is not None and data.get("rolled_back"):
-            return False, f"原生网关新配置探活失败，已自动回滚至 LKG：{err or 'runtime verification failed'}"
-        return False, f"原生网关配置应用失败：{err or f'HTTP {status}'}"
+            return {
+                "ok": True,
+                "applied": bool(data.get("applied", True)),
+                "rolled_back": rolled_back,
+                "status_code": 200,
+                "active_sha256": active_sha,
+                "generation": resp_gen,
+                "applied_at": applied_at,
+                "pid": pid,
+                "error_code": "",
+                "detail": f"原生网关已原子应用配置并探活通过{pid_note}",
+                "transport_uncertain": False,
+            }
+        if rolled_back:
+            detail_rb = (
+                f"[{err_code or 'RA_GATEWAY_APPLY_FAILED'}] 原生网关新配置探活失败，已自动回滚至 LKG"
+                if managed_remote_access
+                else f"原生网关新配置探活失败，已自动回滚至 LKG：{safe_err or 'runtime verification failed'}"
+            )
+            return {
+                "ok": False,
+                "applied": False,
+                "rolled_back": True,
+                "status_code": status,
+                "active_sha256": active_sha,
+                "generation": resp_gen,
+                "applied_at": applied_at,
+                "pid": pid,
+                "error_code": err_code or "RA_GATEWAY_APPLY_FAILED",
+                "detail": detail_rb,
+                "transport_uncertain": False,
+            }
+        detail_fail = (
+            f"[{err_code or 'RA_GATEWAY_APPLY_FAILED'}] 原生网关配置应用失败"
+            if managed_remote_access
+            else f"原生网关配置应用失败：{safe_err or f'HTTP {status}'}"
+        )
+        return {
+            "ok": False,
+            "applied": False,
+            "rolled_back": False,
+            "status_code": status,
+            "active_sha256": active_sha,
+            "generation": resp_gen,
+            "applied_at": applied_at,
+            "pid": pid,
+            "error_code": err_code or "RA_GATEWAY_APPLY_FAILED",
+            "detail": detail_fail,
+            "transport_uncertain": False,
+        }
+
+    def apply_config(self, singbox_json: str, *, commit_sha: str = "") -> tuple[bool, str]:
+        res = self.apply_config_detailed(singbox_json, commit_sha=commit_sha)
+        return bool(res["ok"]), str(res["detail"])
 
     def reload_gateway(self) -> tuple[bool, str]:
         if self.deployment_mode == "client_only":

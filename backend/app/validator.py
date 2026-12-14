@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import difflib
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
-import tempfile
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Iterable, Iterator
 
 import httpx
 import yaml
@@ -19,6 +24,19 @@ from .compiler import analyze_conflicts, compile_policy
 from .config import Settings
 from .gateway_driver import GatewayDriver, NativeAgentDriver, create_gateway_driver, redact_secrets
 from .kernel_capabilities import KernelCapabilityResolver, parse_singbox_version_output
+from .remote_access import (
+    ERROR_CODE_MESSAGES,
+    RemoteAccessError,
+    ensure_private_dir,
+    format_short_error,
+    gateway_status_is_ready,
+    reconcile_pending_intent,
+    sanitize_sensitive_text,
+    strip_managed_inbounds_from_singbox_json,
+    validate_grants_against_policy,
+    validate_overlay_against_remote_access,
+    validate_remote_access_against_overlay,
+)
 from .renderer import Renderer
 from .store import PolicyStore, canonicalize_policy_yaml
 
@@ -239,8 +257,31 @@ async def _check_remote_urls(checks: list[tuple[str, str]]) -> list[tuple[str, s
     return results
 
 
+@contextlib.contextmanager
+def private_validation_tempdir(secrets_dir: Path, prefix: str) -> Iterator[Path]:
+    """Create a 0700 temp directory inside SECRETS_DIR/tmp/ (never /tmp) and always clean up."""
+    tmp_root = ensure_private_dir(Path(secrets_dir).resolve() / "tmp", 0o700)
+    td = tmp_root / f"{prefix}{uuid.uuid4().hex}"
+    os.mkdir(td, 0o700)
+    os.chmod(td, 0o700)
+    try:
+        yield td
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _write_private_temp_text(path: Path, text: str) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("临时校验路径不安全")
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o600)
+
+
 def _generate_ephemeral_tls_pair(td: Path, singbox_bin: str) -> tuple[Path, Path]:
-    """Generate a throwaway self-signed cert/key pair inside temp dir for offline sing-box check."""
+    """Generate a throwaway self-signed cert/key pair inside private temp dir for offline sing-box check."""
     cert_path = td / "ephemeral.crt"
     key_path = td / "ephemeral.key"
     proc = subprocess.run(
@@ -254,8 +295,8 @@ def _generate_ephemeral_tls_pair(td: Path, singbox_bin: str) -> tuple[Path, Path
         m_key = re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----", out)
         m_crt = re.search(r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----", out)
         if m_key and m_crt:
-            key_path.write_text(m_key.group(0) + "\n", encoding="utf-8")
-            cert_path.write_text(m_crt.group(0) + "\n", encoding="utf-8")
+            _write_private_temp_text(key_path, m_key.group(0) + "\n")
+            _write_private_temp_text(cert_path, m_crt.group(0) + "\n")
             return cert_path, key_path
     # Fallback to openssl if available
     subprocess.run(
@@ -269,6 +310,9 @@ def _generate_ephemeral_tls_pair(td: Path, singbox_bin: str) -> tuple[Path, Path
         timeout=15,
         check=True,
     )
+    for p in (key_path, cert_path):
+        if p.is_file():
+            os.chmod(p, 0o600)
     return cert_path, key_path
 
 
@@ -349,6 +393,9 @@ def _validate_singbox_detailed(
     gateway_info: dict[str, Any] | None = None,
     target_kernel: dict[str, Any] | None = None,
     proxies: list[dict[str, Any]] | None = None,
+    managed_remote_access: bool = False,
+    revoked_users: list[str] | None = None,
+    known_secrets: Iterable[str] = (),
 ) -> tuple[str, str, list[str]]:
     """Target-first sing-box JSON validation. Returns (status: ok|skipped|error, detail, warnings)."""
     warnings: list[str] = []
@@ -356,13 +403,33 @@ def _validate_singbox_detailed(
         parsed = json.loads(content)
         if (not isinstance(parsed, dict) or not isinstance(parsed.get("outbounds"), list)
                 or not isinstance(parsed.get("route"), dict)):
-            return "error", "sing-box JSON 缺少 outbounds 或 route 字段或字段类型错误", warnings
+            return "error", (
+                format_short_error("VAL_SINGBOX_FAILED")
+                if managed_remote_access
+                else "sing-box JSON 缺少 outbounds 或 route 字段或字段类型错误"
+            ), warnings
         if not all(isinstance(outbound, dict) for outbound in parsed["outbounds"]):
-            return "error", "sing-box JSON outbounds 各项必须是对象", warnings
+            return "error", (
+                format_short_error("VAL_SINGBOX_FAILED")
+                if managed_remote_access
+                else "sing-box JSON outbounds 各项必须是对象"
+            ), warnings
     except Exception as exc:
-        return "error", f"sing-box JSON 解析失败: {exc}", warnings
+        if managed_remote_access:
+            return "error", format_short_error("VAL_SINGBOX_FAILED"), warnings
+        return "error", f"sing-box JSON 解析失败: {sanitize_sensitive_text(exc, known_secrets)}", warnings
 
     driver = gateway_driver or create_gateway_driver(settings) if check_router else None
+
+    if managed_remote_access:
+        if (
+            not check_router
+            or driver is None
+            or driver.driver_name != "native_agent"
+            or not driver.control_available
+            or not getattr(driver, "is_uds_transport", False)
+        ):
+            return "error", format_short_error("RA_GATEWAY_CHECK_REQUIRED"), warnings
 
     target_ver = ""
     target_tags: list[str] = []
@@ -401,19 +468,32 @@ def _validate_singbox_detailed(
             )
 
         try:
-            r_status, r_detail = driver.validate_remote_config(content)
+            if managed_remote_access and isinstance(driver, NativeAgentDriver):
+                r_status, r_detail = driver.validate_remote_config(
+                    content,
+                    managed_remote_access=True,
+                    revoked_users=revoked_users,
+                )
+            else:
+                r_status, r_detail = driver.validate_remote_config(content)
             remote_warnings = getattr(driver, "last_validate_warnings", None)
             if isinstance(remote_warnings, list):
                 for rw in remote_warnings:
-                    rw_text = str(rw or "").strip()
+                    rw_text = sanitize_sensitive_text(str(rw or "").strip(), known_secrets)
                     if rw_text and rw_text not in warnings:
                         warnings.append(f"目标网关校验告警：{rw_text}")
             if r_status == "ok":
-                return "ok", r_detail, warnings
+                return "ok", sanitize_sensitive_text(r_detail, known_secrets), warnings
             if r_status == "error":
-                return "error", r_detail, warnings
+                if managed_remote_access:
+                    return "error", format_short_error("VAL_SINGBOX_FAILED"), warnings
+                return "error", sanitize_sensitive_text(r_detail, known_secrets), warnings
+            if managed_remote_access:
+                return "error", format_short_error("RA_GATEWAY_CHECK_REQUIRED"), warnings
         except Exception as exc:
-            return "error", f"原生网关远端校验失败（{exc}）", warnings
+            if managed_remote_access:
+                return "error", format_short_error("VAL_SINGBOX_FAILED"), warnings
+            return "error", f"原生网关远端校验失败（{sanitize_sensitive_text(exc, known_secrets)}）", warnings
 
     # Non-native driver: check known build tags & target-first when target kernel differs from local binary
     if target_tags:
@@ -439,8 +519,7 @@ def _validate_singbox_detailed(
 
     local_msg: str | None = None
     if settings.has_singbox() and not skip_local_for_version_mismatch:
-        with tempfile.TemporaryDirectory(prefix="pp-singbox-") as td:
-            td_path = Path(td)
+        with private_validation_tempdir(settings.secrets_dir, "pp-singbox-") as td_path:
             check_obj = json.loads(content)
             substituted_certs = 0
             ephemeral_pair: tuple[Path, Path] | None = None
@@ -464,7 +543,7 @@ def _validate_singbox_detailed(
                     substituted_certs += 1
 
             cfg = td_path / "config.json"
-            cfg.write_text(json.dumps(check_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_private_temp_text(cfg, json.dumps(check_obj, ensure_ascii=False, indent=2))
             proc = subprocess.run(
                 [settings.singbox_bin, "check", "-c", str(cfg)],
                 capture_output=True,
@@ -472,7 +551,8 @@ def _validate_singbox_detailed(
                 timeout=20,
             )
             if proc.returncode != 0:
-                return "error", f"sing-box check 失败: {(proc.stderr or proc.stdout).strip()}", warnings
+                safe_out = sanitize_sensitive_text((proc.stderr or proc.stdout).strip(), known_secrets)
+                return "error", f"sing-box check 失败: {safe_out}", warnings
             ver_proc = subprocess.run([settings.singbox_bin, "version"], capture_output=True, text=True, timeout=5)
             ver = ver_proc.stdout.splitlines()[0].strip() if ver_proc.returncode == 0 and ver_proc.stdout else "sing-box"
             suffix = f"（{substituted_certs} 个路由器证书路径已用临时自签证书替代校验）" if substituted_certs else ""
@@ -483,18 +563,21 @@ def _validate_singbox_detailed(
         if driver.control_available:
             try:
                 r_status, r_detail = driver.validate_remote_config(content)
+                safe_r = sanitize_sensitive_text(r_detail, known_secrets)
                 if r_status == "ok":
-                    return "ok", (f"{local_msg} + {r_detail}" if local_msg else r_detail), warnings
+                    return "ok", (f"{local_msg} + {safe_r}" if local_msg else safe_r), warnings
                 if r_status == "error":
-                    return "error", r_detail, warnings
+                    return "error", safe_r, warnings
             except NotImplementedError as exc:
+                safe_exc = sanitize_sensitive_text(exc, known_secrets)
                 if local_msg:
-                    return "ok", f"{local_msg}（远端校验暂未启用：{exc}）", warnings
-                return "skipped", f"远端校验暂未启用：{exc}", warnings
+                    return "ok", f"{local_msg}（远端校验暂未启用：{safe_exc}）", warnings
+                return "skipped", f"远端校验暂未启用：{safe_exc}", warnings
             except Exception as exc:
+                safe_exc = sanitize_sensitive_text(exc, known_secrets)
                 if local_msg:
-                    return "error", f"网关远端校验失败（{exc}）", warnings
-                return "skipped", f"网关远端不可达（{exc}），已降级为 JSON 结构校验", warnings
+                    return "error", f"网关远端校验失败（{safe_exc}）", warnings
+                return "skipped", f"网关远端不可达（{safe_exc}），已降级为 JSON 结构校验", warnings
 
     if local_msg:
         return "ok", local_msg, warnings
@@ -518,31 +601,48 @@ def _validate_singbox(
     return status, detail
 
 
-def _validate_clash(content: str, settings: Settings, expect_wg_ip: str | None = None) -> tuple[str, str]:
-    """Validate Clash YAML + optional mihomo -t + optional WG injection."""
+def _validate_clash(
+    content: str,
+    settings: Settings,
+    expect_wg_ip: str | None = None,
+    *,
+    known_secrets: Iterable[str] = (),
+    strict_sanitized_errors: bool = False,
+) -> tuple[str, str]:
+    """Validate Clash YAML + optional mihomo -t in SECRETS_DIR/tmp/ (0700/0600) + optional WG injection."""
     try:
         parsed = yaml.safe_load(content)
         if not isinstance(parsed, dict) or "proxies" not in parsed or "proxy-groups" not in parsed or "rules" not in parsed:
-            return "error", "Clash YAML 缺少 proxies / proxy-groups / rules"
+            return "error", (
+                format_short_error("VAL_CLASH_FAILED")
+                if strict_sanitized_errors
+                else "Clash YAML 缺少 proxies / proxy-groups / rules"
+            )
     except Exception as exc:
-        return "error", f"Clash YAML 解析失败: {exc}"
+        if strict_sanitized_errors:
+            return "error", format_short_error("VAL_CLASH_FAILED")
+        return "error", f"Clash YAML 解析失败: {sanitize_sensitive_text(exc, known_secrets)}"
 
     wg_info = ""
     if expect_wg_ip is not None:
         wg_nodes = [p for p in (parsed.get("proxies") or []) if isinstance(p, dict) and p.get("name") == "🏠 WG"]
         if not wg_nodes:
-            return "error", "缺少 🏠 WG WireGuard 节点"
+            return "error", format_short_error("VAL_CLASH_FAILED") if strict_sanitized_errors else "缺少 🏠 WG WireGuard 节点"
         actual_ip = str(wg_nodes[0].get("ip", ""))
         if expect_wg_ip and actual_ip != expect_wg_ip:
-            return "error", f"🏠 WG IP 不匹配：期望 {expect_wg_ip}，实际 {actual_ip}"
+            return "error", (
+                format_short_error("VAL_CLASH_FAILED")
+                if strict_sanitized_errors
+                else f"🏠 WG IP 不匹配：期望 {expect_wg_ip}，实际 {actual_ip}"
+            )
         wg_info = f" · 🏠 WG={actual_ip}"
 
     if settings.has_mihomo():
-        with tempfile.TemporaryDirectory(prefix="pp-mh-") as td:
-            cfg = Path(td) / "config.yaml"
-            cfg.write_text(content, encoding="utf-8")
+        with private_validation_tempdir(settings.secrets_dir, "pp-mh-") as td:
+            cfg = td / "config.yaml"
+            _write_private_temp_text(cfg, content)
             proc = subprocess.run(
-                [settings.mihomo_bin, "-t", "-d", td],
+                [settings.mihomo_bin, "-t", "-d", str(td)],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -550,7 +650,10 @@ def _validate_clash(content: str, settings: Settings, expect_wg_ip: str | None =
             out = (proc.stdout or "") + "\n" + (proc.stderr or "")
             if proc.returncode == 0 and "test is successful" in out:
                 return "ok", f"mihomo -t 通过{wg_info}"
-            return "error", f"mihomo -t 失败: {out.strip()[-400:]}"
+            if strict_sanitized_errors:
+                return "error", format_short_error("VAL_CLASH_FAILED")
+            safe_tail = sanitize_sensitive_text(out.strip()[-400:], known_secrets)
+            return "error", f"mihomo -t 失败: {safe_tail}"
 
     return "skipped", f"mihomo 二进制未安装，已完成 YAML 结构校验{wg_info}"
 
@@ -708,38 +811,633 @@ def _check_generation(driver: GatewayDriver, runtime: Any) -> None:
         raise ValueError("网关设置已更改，已中止下发，请重新预演")
 
 
+@dataclass(frozen=True)
+class PublishGateSnapshot:
+    """Frozen pre-lock snapshot verified identically by _verify_publish_gate_in_lock across ALL publish/reapply paths."""
+
+    live_sha: str
+    artifact_storage: str
+    active_generation: str
+    private_isolation: bool
+    intent_id: str
+    intent_status: str
+    emergency_disabled: bool
+    revocation_version: int
+
+
+@dataclass
+class ManagedDispatchOutcome:
+    """Unified post-guard result for every managed gateway /v1/apply exit (success, failure, not-ready, uncertain)."""
+
+    confirmed_ready: bool
+    error_code: str = ""
+    applied_at: str | None = None
+    inflight_revocation: bool = False
+    inflight_emergency: bool = False
+    matched_pre_state_ready: bool = False
+    compensation_confirmed: bool = False
+    compensation_error: str = ""
+
+
+def capture_publish_gate_snapshot(store: PolicyStore) -> PublishGateSnapshot:
+    """Atomically capture the baseline live/isolation/intent/revocation tuple under live_lock + ra_store.lock."""
+    ra_store = store.remote_access
+    with store.live_lock:
+        with ra_store.lock:
+            manifest = store.load_live_manifest() or {}
+            active_rec = ra_store.load_active_record()
+            intent = ra_store.load_intent() or {}
+            return PublishGateSnapshot(
+                live_sha=str(manifest.get("commit_sha") or ""),
+                artifact_storage=str(manifest.get("artifact_storage") or "public"),
+                active_generation=str(active_rec.get("active_generation") or ""),
+                private_isolation=bool(ra_store.is_private_isolation_active()),
+                intent_id=str(intent.get("intent_id") or ""),
+                intent_status=str(intent.get("status") or "clean"),
+                emergency_disabled=bool(active_rec.get("emergency_disabled", False)),
+                revocation_version=ra_store.revocation_version(),
+            )
+
+
+def _verify_publish_gate_in_lock(
+    store: PolicyStore,
+    snapshot: PublishGateSnapshot,
+    *,
+    live_manifest_sha: str | None = None,
+    use_active_remote_access: bool = False,
+    allow_convergent_recovery: bool = False,
+    allow_emergency_recovery: bool = False,
+    ra_private_isolation_planned: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any]]:
+    """Unified publish lock-entry gate called inside store.publish_lock across ALL publish/reapply/auto-refresh paths.
+
+    1. Background tasks (use_active_remote_access=True) and non-recovery paths NEVER hijack, overwrite,
+       or clear any pending/gateway_applied/uncertain/emergency_superseded intent or bypass emergency_disabled.
+    2. Frozen baseline (live_sha, artifact_storage, active_generation, isolation, intent_id, intent_status,
+       emergency_disabled, revocation_version) must strictly match current on-disk state.
+    """
+    ra_store = store.remote_access
+    manifest = store.load_live_manifest()
+    cur_live_sha = str((manifest or {}).get("commit_sha") or "")
+    cur_artifact_storage = str((manifest or {}).get("artifact_storage") or "public")
+    cur_active_rec = ra_store.load_active_record()
+    cur_active_gen = str(cur_active_rec.get("active_generation") or "")
+    cur_private_isolation = bool(ra_store.is_private_isolation_active())
+    cur_emergency = bool(cur_active_rec.get("emergency_disabled", False))
+    cur_intent = ra_store.load_intent() or {}
+    cur_intent_id = str(cur_intent.get("intent_id") or "")
+    cur_intent_status = str(cur_intent.get("status") or "clean")
+    cur_rev_ver = ra_store.revocation_version()
+
+    if cur_emergency and (use_active_remote_access or not allow_emergency_recovery):
+        raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED")
+    if cur_intent_status in {"pending", "gateway_applied", "uncertain"}:
+        if use_active_remote_access or not (allow_convergent_recovery or allow_emergency_recovery):
+            raise RemoteAccessError("RA_PUBLISH_UNCERTAIN_LOCKED")
+    if cur_intent_status == "emergency_superseded":
+        if use_active_remote_access or not (allow_emergency_recovery or allow_convergent_recovery):
+            raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED")
+
+    if (
+        cur_live_sha != snapshot.live_sha
+        or (live_manifest_sha is not None and cur_live_sha != live_manifest_sha)
+        or cur_artifact_storage != snapshot.artifact_storage
+        or cur_active_gen != snapshot.active_generation
+        or (cur_private_isolation and not ra_private_isolation_planned)
+        or cur_intent_id != snapshot.intent_id
+        or cur_intent_status != snapshot.intent_status
+        or cur_emergency != snapshot.emergency_disabled
+        or cur_rev_ver != snapshot.revocation_version
+    ):
+        if cur_intent_status in {"pending", "gateway_applied", "uncertain"} and use_active_remote_access:
+            raise RemoteAccessError("RA_PUBLISH_UNCERTAIN_LOCKED")
+        raise ValueError("线上版本、远程接入隔离、撤销或发布意图状态已变更，请重新预演")
+
+    return manifest, cur_active_rec, cur_intent
+
+
+def _find_confirmed_singbox_for_compensation(
+    ra_store: Any,
+    gw_sha: str,
+    *,
+    allow_active_rollback_on_just_applied: bool = False,
+    exclude_generation: str = "",
+    confirmed_generation: str = "",
+) -> str | None:
+    """Locate a CONFIRMED (never uncommitted) sing-box config from panel's committed active generation.
+
+    1. Only trusts panel's confirmed active generation (`active.json` or the pre-transaction
+       confirmed `confirmed_generation` when a concurrent `emergency_disable()` cleared `active_generation`)
+       — NEVER scans arbitrary uncommitted staged directories in generations/.
+    2. Returns confirmed active sing-box if its verified SHA-256 matches `gw_sha` exactly, OR
+       when our own `/v1/apply` JUST applied `gw_sha` (`allow_active_rollback_on_just_applied=True`)
+       so compensation rolls gateway back off the uncommitted candidate onto confirmed active policy.
+    3. Never returns any uncommitted candidate config.
+    """
+    target_sha = str(gw_sha or "").strip().lower()
+    if not target_sha:
+        return None
+    active_rec = ra_store.load_active_record()
+    candidate_confirmed_gens: list[str] = []
+    for gid in (str(active_rec.get("active_generation") or ""), str(confirmed_generation or "")):
+        if gid and gid != exclude_generation and gid not in candidate_confirmed_gens:
+            candidate_confirmed_gens.append(gid)
+    if not candidate_confirmed_gens:
+        return None
+    fallback_raw: str | None = None
+    for gid in candidate_confirmed_gens:
+        raw = ra_store.read_generation_artifact(
+            gid, "singbox", verify_digest=True, check_revocations=False,
+        )
+        if not raw:
+            continue
+        if fallback_raw is None:
+            fallback_raw = raw
+        if hashlib.sha256(raw.encode("utf-8")).hexdigest().lower() == target_sha:
+            return raw
+    if allow_active_rollback_on_just_applied and fallback_raw is not None:
+        return fallback_raw
+    return None
+
+
+def _push_best_effort_gateway_revocation_eviction(
+    driver: NativeAgentDriver,
+    ra_store: Any,
+    *,
+    label: str = "revoke-evict",
+    exclude_generation: str = "",
+    just_applied_sha: str = "",
+    confirmed_generation: str = "",
+) -> tuple[bool, str]:
+    """CAS-protected revocation eviction using ONLY a confirmed panel config (NEVER an uncommitted candidate).
+
+    Queries gateway /v1/remote-access/status for exact `gw_sha`. Only sends a stripped confirmed config
+    with strict `expected_active_sha256=gw_sha` + latest `revoked_users`. If `gw_sha` cannot be matched
+    to a confirmed generation (e.g. gateway drifted and CAS returned 409), refuses to push any uncommitted
+    candidate and returns `(False, "CAS_MISMATCH_NEEDS_RECONCILE")`.
+    """
+    try:
+        gw_st = driver.get_remote_access_status()
+    except Exception:
+        return False, "CAS_MISMATCH_NEEDS_RECONCILE"
+    if not isinstance(gw_st, dict) or not gw_st.get("ok"):
+        return False, "CAS_MISMATCH_NEEDS_RECONCILE"
+    gw_sha = str(gw_st.get("active_sha256") or "").strip()
+    if not gw_sha:
+        return False, "CAS_MISMATCH_NEEDS_RECONCILE"
+
+    just_applied_match = bool(just_applied_sha and gw_sha.lower() == just_applied_sha.lower())
+    confirmed_sb = _find_confirmed_singbox_for_compensation(
+        ra_store,
+        gw_sha,
+        allow_active_rollback_on_just_applied=just_applied_match,
+        exclude_generation=exclude_generation,
+        confirmed_generation=confirmed_generation,
+    )
+    if confirmed_sb is None:
+        return False, "CAS_MISMATCH_NEEDS_RECONCILE"
+
+    try:
+        stripped_sb = strip_managed_inbounds_from_singbox_json(confirmed_sb)
+        evict_res = driver.apply_config_detailed(
+            stripped_sb,
+            commit_sha=f"ra:{label}",
+            generation="",
+            expected_active_sha256=gw_sha,
+            managed_remote_access=True,
+            revoked_users=ra_store.revoked_user_ids(),
+        )
+        if evict_res.get("ok") and evict_res.get("applied"):
+            evict_sha = hashlib.sha256(stripped_sb.encode("utf-8")).hexdigest()
+            if str(evict_res.get("active_sha256") or "").lower() != evict_sha:
+                return False, "RA_GATEWAY_DIGEST_MISMATCH"
+            try:
+                evict_post = driver.get_remote_access_status()
+            except Exception:
+                return False, "GW_UNREACHABLE"
+            if not gateway_status_is_ready(evict_post):
+                return False, "GW_NOT_READY"
+            if str(evict_post.get("active_sha256") or "").lower() != evict_sha:
+                return False, "RA_GATEWAY_DIGEST_MISMATCH"
+            return True, ""
+        if evict_res.get("status_code") == 409 or evict_res.get("error_code") == "RA_EXPECTED_SHA_MISMATCH":
+            return False, "CAS_MISMATCH_NEEDS_RECONCILE"
+        return False, str(evict_res.get("error_code") or "RA_GATEWAY_APPLY_FAILED")
+    except Exception:
+        return False, "CAS_MISMATCH_NEEDS_RECONCILE"
+
+
+def _persist_reapply_uncertain_lock(
+    store: PolicyStore,
+    *,
+    confirmed_generation: str,
+    base_rev_version: int,
+    reason: str,
+) -> bool:
+    """Atomically persist an independent 'uncertain' recovery intent when reapply eviction is unconfirmed.
+
+    Preserves higher-priority emergency_disabled / emergency_superseded without downgrading.
+    Structured so reconcile_pending_intent never unlocks to 'clean' or 'aborted' until an explicit
+    convergent recovery publish confirms latest revocations on the gateway.
+    """
+    ra_store = store.remote_access
+    with store.live_lock:
+        with ra_store.lock:
+            cur_intent = ra_store.load_intent() or {}
+            if ra_store.is_emergency_disabled() or cur_intent.get("status") == "emergency_superseded":
+                return False
+            cur_rev_version = ra_store.revocation_version()
+            err_reason = reason or "CAS_MISMATCH_NEEDS_RECONCILE"
+            ra_store.save_intent(
+                {
+                    "intent_id": f"reapply-evict-{uuid.uuid4().hex[:12]}",
+                    "status": "uncertain",
+                    "source": "reapply_eviction_unconfirmed",
+                    "generation": "",
+                    "candidate_sha256": "",
+                    "previous_active_generation": confirmed_generation,
+                    "previous_active_sha256": "",
+                    "gateway_previous_generation": "",
+                    "gateway_previous_sha256": "",
+                    "gateway_first_managed": False,
+                    "convergent_recovery": True,
+                    "revocation_version": cur_rev_version,
+                    "base_revocation_version": base_rev_version,
+                    "reason": err_reason,
+                    "last_error_code": err_reason,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            return True
+
+
+def _verify_managed_dispatch_outcome(
+    store: PolicyStore,
+    driver: NativeAgentDriver,
+    *,
+    apply_res: dict[str, Any],
+    candidate_sha256: str,
+    expected_generation: str,
+    base_rev_version: int,
+    base_emergency_disabled: bool,
+    rendered_singbox: str,
+    ra_cfg: Any = None,
+    gw_prev_sha: str = "",
+    gw_prev_gen: str = "",
+    gw_first_managed: bool = False,
+    confirmed_generation: str = "",
+    is_reapply: bool = False,
+) -> ManagedDispatchOutcome:
+    """Unified post-guard for EVERY managed /v1/apply exit (success, not-ready, digest mismatch, uncertain, failure).
+
+    1. Enforces gateway_status_is_ready() before confirming new-generation success OR unlocking to 'aborted'
+       (ONLY pre-mutation 400/409/422 rejections with verified ready pre-state may unlock; 500 / rolled_back=false /
+       not-ready / stopped ALWAYS keep 'uncertain' locked).
+    2. Unconditionally re-checks revocation_version & concurrent emergency-disable on ALL exits and triggers
+       CAS-protected compensation using ONLY confirmed old config (never clearing CAS or pushing uncommitted candidates).
+    """
+    ra_store = store.remote_access
+    outcome = ManagedDispatchOutcome(confirmed_ready=False)
+
+    if apply_res.get("ok") and apply_res.get("applied"):
+        if apply_res.get("active_sha256") == candidate_sha256 and (
+            not expected_generation or apply_res.get("generation") == expected_generation
+        ):
+            try:
+                gw_post = driver.get_remote_access_status()
+            except Exception:
+                gw_post = {"ok": False, "ready": False}
+            if (
+                gateway_status_is_ready(gw_post)
+                and str(gw_post.get("active_sha256") or "") == candidate_sha256
+                and (not expected_generation or str(gw_post.get("generation") or "") == expected_generation)
+            ):
+                outcome.confirmed_ready = True
+                outcome.applied_at = apply_res.get("applied_at") or gw_post.get("applied_at")
+            else:
+                outcome.error_code = "GW_NOT_READY" if is_reapply else "RA_PUBLISH_UNCERTAIN_LOCKED"
+        else:
+            outcome.error_code = "RA_GATEWAY_DIGEST_MISMATCH"
+    elif apply_res.get("transport_uncertain"):
+        try:
+            gw_st = driver.get_remote_access_status()
+        except Exception:
+            gw_st = {"ok": False, "ready": False}
+        gw_sha = str(gw_st.get("active_sha256") or "")
+        gw_gen = str(gw_st.get("generation") or "")
+        gw_ready = gateway_status_is_ready(gw_st)
+        if gw_ready and gw_sha == candidate_sha256 and (not expected_generation or gw_gen == expected_generation):
+            outcome.confirmed_ready = True
+            outcome.applied_at = gw_st.get("applied_at")
+        elif gw_ready and (
+            (bool(gw_prev_sha) and gw_sha == gw_prev_sha and gw_gen == gw_prev_gen and gw_gen != expected_generation)
+            or (gw_first_managed and gw_gen == "" and gw_sha == gw_prev_sha)
+        ):
+            outcome.matched_pre_state_ready = True
+            outcome.error_code = "RA_GATEWAY_APPLY_FAILED"
+        else:
+            outcome.error_code = "GW_NOT_READY" if is_reapply else "RA_PUBLISH_UNCERTAIN_LOCKED"
+    else:
+        outcome.error_code = str(apply_res.get("error_code") or "RA_GATEWAY_APPLY_FAILED")
+        status_code = int(apply_res.get("status_code") or 0)
+        # Only allow unlocking to 'aborted' when gateway explicitly rejected at a pre-mutation gate
+        # (400/409/422, NEVER 500 or failed rollback) AND live status proves gateway_status_is_ready()
+        # with active_sha256 & generation still matching the recorded pre-state!
+        if status_code in {400, 409, 422} and not is_reapply:
+            try:
+                gw_st = driver.get_remote_access_status()
+            except Exception:
+                gw_st = {"ok": False, "ready": False}
+            gw_sha = str(gw_st.get("active_sha256") or "")
+            gw_gen = str(gw_st.get("generation") or "")
+            if gateway_status_is_ready(gw_st) and (
+                (bool(gw_prev_sha) and gw_sha == gw_prev_sha and gw_gen == gw_prev_gen and gw_gen != expected_generation)
+                or (gw_first_managed and gw_gen == "" and gw_sha == gw_prev_sha)
+            ):
+                outcome.matched_pre_state_ready = True
+
+    # ALL-EXIT in-flight revocation & emergency-disable re-check (never skipped on early not-ready or error exits!)
+    with ra_store.lock:
+        inflight_emergency = bool(not base_emergency_disabled and ra_store.is_emergency_disabled())
+        inflight_revocation = bool(
+            ra_store.revocation_version() != base_rev_version
+            or (ra_cfg is not None and ra_cfg.enabled and ra_store.check_config_for_revoked_users(ra_cfg))
+            or ra_store.check_singbox_json_for_revoked_users(rendered_singbox)
+        )
+    just_applied_sha = (
+        candidate_sha256
+        if (apply_res.get("ok") and apply_res.get("applied") and apply_res.get("active_sha256") == candidate_sha256)
+        else ""
+    )
+    exclude_gen = "" if is_reapply else expected_generation
+    if inflight_emergency:
+        outcome.confirmed_ready = False
+        outcome.inflight_emergency = True
+        outcome.error_code = "RA_EMERGENCY_DISABLED_LOCKED"
+        ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+            driver,
+            ra_store,
+            label=f"emergency-evict-{expected_generation or 'reapply'}",
+            exclude_generation=exclude_gen,
+            just_applied_sha=just_applied_sha,
+            confirmed_generation=confirmed_generation,
+        )
+        outcome.compensation_confirmed = ev_ok
+        if comp_err:
+            outcome.compensation_error = comp_err
+    elif inflight_revocation:
+        outcome.confirmed_ready = False
+        outcome.inflight_revocation = True
+        outcome.error_code = "RA_REVOKED_CREDENTIAL_IN_ARTIFACT"
+        ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+            driver,
+            ra_store,
+            label=f"revoke-evict-{expected_generation or 'reapply'}",
+            exclude_generation=exclude_gen,
+            just_applied_sha=just_applied_sha,
+            confirmed_generation=confirmed_generation,
+        )
+        outcome.compensation_confirmed = ev_ok
+        if comp_err:
+            outcome.compensation_error = comp_err
+
+    return outcome
+
+
 def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: GatewayDriver,
                       runtime: Any, *, preflight: bool = False) -> dict[str, Any]:
     """Caller holds publish_lock across verification, apply and recording the acknowledgement."""
-    config = store.verified_artifact("singbox")
-    if not config or (store.load_live_manifest() or {}).get("commit_sha") != manifest["commit_sha"]:
-        raise ValueError("线上网关制品缺失、已变更或摘要校验失败")
+    ra_store = store.remote_access
+
+    # Atomically read the single consistent reapply baseline under live_lock + ra_store.lock
+    # so no concurrent revocation or emergency-disable can slip between reading revoked_users and revocation_version!
+    with store.live_lock:
+        with ra_store.lock:
+            gate_snap = capture_publish_gate_snapshot(store)
+            is_private = manifest.get("artifact_storage") == "private"
+            gen = str(manifest.get("private_generation") or "")
+            ra_active = store.is_remote_access_enabled()
+            ra_strict = bool(is_private or ra_active or ra_store.is_private_isolation_active())
+
+            try:
+                _verify_publish_gate_in_lock(
+                    store,
+                    gate_snap,
+                    live_manifest_sha=str(manifest.get("commit_sha") or ""),
+                    use_active_remote_access=False,
+                    allow_convergent_recovery=False,
+                    allow_emergency_recovery=False,
+                    ra_private_isolation_planned=ra_strict,
+                )
+            except RemoteAccessError as exc:
+                raise ValueError(format_short_error(exc.code)) from exc
+
+            if ra_strict:
+                if not isinstance(driver, NativeAgentDriver) or driver.deployment_mode == "client_only":
+                    raise ValueError(format_short_error("RA_NATIVE_DRIVER_REQUIRED"))
+                if not driver.is_uds_transport:
+                    raise ValueError(format_short_error("RA_UDS_TRANSPORT_REQUIRED"))
+            if is_private and gen and ra_store.check_generation_revocations(gen, "singbox"):
+                raise ValueError(format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT"))
+            config = store.verified_artifact("singbox")
+            if not config or (store.load_live_manifest() or {}).get("commit_sha") != manifest["commit_sha"]:
+                raise ValueError("线上网关制品缺失、已变更或摘要校验失败")
+            if ra_store.check_singbox_json_for_revoked_users(config):
+                raise ValueError(format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT"))
+            revoked_users = ra_store.revoked_user_ids()
+            base_rev_version = gate_snap.revocation_version
+            base_emergency = gate_snap.emergency_disabled
+            # Defense-in-depth against same-thread re-entrant mutation while building the baseline snapshot
+            if not base_emergency and ra_store.is_emergency_disabled():
+                raise ValueError(format_short_error("RA_EMERGENCY_DISABLED_LOCKED"))
+            if ra_store.revocation_version() != base_rev_version:
+                raise ValueError(format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT"))
+
     if not driver.control_available:
         raise ValueError("未配置网关控制通道")
+    expected_sha = hashlib.sha256(config.encode("utf-8")).hexdigest()
+    err_code_override = ""
+    compensation_code = ""
+    eviction_needed = False
+    eviction_confirmed = False
     try:
         if preflight:
             _check_generation(driver, runtime)
-            status, detail = driver.validate_remote_config(config)
+            if ra_strict and isinstance(driver, NativeAgentDriver):
+                status, detail = driver.validate_remote_config(
+                    config,
+                    managed_remote_access=True,
+                    revoked_users=revoked_users,
+                )
+            else:
+                status, detail = driver.validate_remote_config(config)
             if status != "ok":
-                raise ValueError(detail)
+                raise ValueError(format_short_error("VAL_SINGBOX_FAILED") if ra_strict else detail)
         _check_generation(driver, runtime)
-        if hasattr(driver, "apply_config"):
+        if ra_strict and isinstance(driver, NativeAgentDriver):
+            res = driver.apply_config_detailed(
+                config,
+                commit_sha=manifest["commit_sha"],
+                generation=gen,
+                managed_remote_access=True,
+                revoked_users=revoked_users,
+            )
+            outcome = _verify_managed_dispatch_outcome(
+                store,
+                driver,
+                apply_res=res,
+                candidate_sha256=expected_sha,
+                expected_generation=gen,
+                base_rev_version=base_rev_version,
+                base_emergency_disabled=base_emergency,
+                rendered_singbox=config,
+                confirmed_generation=gen,
+                is_reapply=True,
+            )
+            if outcome.inflight_revocation or outcome.inflight_emergency:
+                eviction_needed = True
+                eviction_confirmed = outcome.compensation_confirmed
+            if outcome.compensation_error:
+                compensation_code = outcome.compensation_error
+            if outcome.confirmed_ready:
+                ok, detail = True, str(res.get("detail") or "ok")
+            else:
+                ok = False
+                err_code_override = outcome.error_code or "GW_SYNC_FAILED"
+                detail = format_short_error(err_code_override, compensation_code)
+        elif hasattr(driver, "apply_config"):
             ok, detail = driver.apply_config(config, commit_sha=manifest["commit_sha"])
         else:
             ok, detail = driver.reload_gateway()
     except ValueError:
+        if ra_strict and isinstance(driver, NativeAgentDriver) and (
+            ra_store.revocation_version() != base_rev_version
+            or (not base_emergency and ra_store.is_emergency_disabled())
+        ):
+            ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+                driver, ra_store, label="reapply-exc-evict", confirmed_generation=gen
+            )
+            if not ev_ok:
+                _persist_reapply_uncertain_lock(
+                    store,
+                    confirmed_generation=gen,
+                    base_rev_version=base_rev_version,
+                    reason=comp_err or "CAS_MISMATCH_NEEDS_RECONCILE",
+                )
         raise
     except Exception as exc:
-        ok, detail = False, f"网关下发失败：{exc}"
-    if not ok and isinstance(driver, GatewayDriver):
-        token = driver._resolve_control_token() if isinstance(driver, NativeAgentDriver) else ""
-        detail = redact_secrets(detail, token, driver.get_clash_secret())
+        if ra_strict and isinstance(driver, NativeAgentDriver) and (
+            ra_store.revocation_version() != base_rev_version
+            or (not base_emergency and ra_store.is_emergency_disabled())
+        ):
+            ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+                driver, ra_store, label="reapply-exc-evict", confirmed_generation=gen
+            )
+            eviction_needed = True
+            eviction_confirmed = ev_ok
+            err_code_override = (
+                "RA_EMERGENCY_DISABLED_LOCKED"
+                if (not base_emergency and ra_store.is_emergency_disabled())
+                else "RA_REVOKED_CREDENTIAL_IN_ARTIFACT"
+            )
+            compensation_code = comp_err
+        ok, detail = False, (
+            format_short_error(err_code_override or "GW_SYNC_FAILED", compensation_code)
+            if ra_strict
+            else f"网关下发失败：{exc}"
+        )
+
+    # Final atomic re-check under live_lock + ra_store.lock right before recording ok=True
+    if ra_strict and ok:
+        late_conflict_code = ""
+        with store.live_lock:
+            with ra_store.lock:
+                if not base_emergency and ra_store.is_emergency_disabled():
+                    late_conflict_code = "RA_EMERGENCY_DISABLED_LOCKED"
+                elif ra_store.has_pending_or_uncertain_intent():
+                    late_conflict_code = "RA_PUBLISH_UNCERTAIN_LOCKED"
+                elif (
+                    ra_store.revocation_version() != base_rev_version
+                    or (is_private and gen and ra_store.check_generation_revocations(gen, "singbox"))
+                    or ra_store.check_singbox_json_for_revoked_users(config)
+                ):
+                    late_conflict_code = "RA_REVOKED_CREDENTIAL_IN_ARTIFACT"
+                elif (store.load_live_manifest() or {}).get("commit_sha") != manifest["commit_sha"]:
+                    late_conflict_code = "GW_SYNC_FAILED"
+                else:
+                    sync = {
+                        "endpoint": _gateway_endpoint(driver),
+                        "driver": driver.driver_name, "sha": manifest["commit_sha"], "ok": True,
+                        "applied_at": datetime.now(timezone.utc).isoformat(),
+                        "error": None,
+                    }
+                    store.record_gateway_sync(sync)
+                    manifest["gateway_sync"] = sync
+                    return sync
+        ok = False
+        err_code_override = late_conflict_code
+        eviction_needed = True
+        eviction_confirmed = False
+        if isinstance(driver, NativeAgentDriver):
+            ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+                driver,
+                ra_store,
+                label="reapply-late-evict",
+                just_applied_sha=expected_sha,
+                confirmed_generation=gen,
+            )
+            eviction_confirmed = ev_ok
+            if comp_err:
+                compensation_code = comp_err
+
+    if ra_strict and not ok:
+        if not eviction_needed and isinstance(driver, NativeAgentDriver) and (
+            ra_store.revocation_version() != base_rev_version
+            or (not base_emergency and ra_store.is_emergency_disabled())
+        ):
+            ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+                driver, ra_store, label="reapply-tail-evict", confirmed_generation=gen
+            )
+            eviction_needed = True
+            eviction_confirmed = ev_ok
+            if not err_code_override or err_code_override == "GW_SYNC_FAILED":
+                err_code_override = (
+                    "RA_EMERGENCY_DISABLED_LOCKED"
+                    if (not base_emergency and ra_store.is_emergency_disabled())
+                    else "RA_REVOKED_CREDENTIAL_IN_ARTIFACT"
+                )
+            if comp_err:
+                compensation_code = comp_err
+        if eviction_needed and not eviction_confirmed:
+            _persist_reapply_uncertain_lock(
+                store,
+                confirmed_generation=gen,
+                base_rev_version=base_rev_version,
+                reason=compensation_code or err_code_override or "CAS_MISMATCH_NEEDS_RECONCILE",
+            )
+
+    if not ok:
+        extra_secrets = store.collect_known_secrets()
+        if isinstance(driver, GatewayDriver):
+            token = driver._resolve_control_token() if isinstance(driver, NativeAgentDriver) else ""
+            if token:
+                extra_secrets.append(token)
+            clash_sec = driver.get_clash_secret()
+            if clash_sec:
+                extra_secrets.append(clash_sec)
+        detail = sanitize_sensitive_text(redact_secrets(detail, *extra_secrets), extra_secrets)
+        if ra_strict:
+            detail = format_short_error(err_code_override or "GW_SYNC_FAILED", compensation_code)
     sync = {
         "endpoint": _gateway_endpoint(driver),
         "driver": driver.driver_name, "sha": manifest["commit_sha"], "ok": ok,
         "applied_at": datetime.now(timezone.utc).isoformat() if ok else None,
         "error": None if ok else detail,
     }
+    if ra_strict and not ok:
+        sync["error_code"] = err_code_override or "GW_SYNC_FAILED"
+        if compensation_code:
+            sync["compensation_code"] = compensation_code
     store.record_gateway_sync(sync)
     manifest["gateway_sync"] = sync
     return sync
@@ -758,6 +1456,7 @@ async def run_validation_pipeline(
     reload_gateway: bool | None = None,
     gateway_driver: GatewayDriver | None = None,
     kernel_capabilities: Any = None,
+    use_active_remote_access: bool = False,
 ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """Stream SSE events for the 5-step compile -> render -> validate -> diff -> (publish) pipeline."""
     should_reload_gateway = reload_gateway if reload_gateway is not None else reload_momo
@@ -776,6 +1475,26 @@ async def run_validation_pipeline(
         steps_state[idx]["detail"] = detail
         return ("step", dict(steps_state[idx]))
 
+    # Fail-Closed gate when remote access was enabled/active but ADMIN_TOKEN is missing
+    if store.remote_access.is_admin_auth_locked(settings):
+        err_msg = format_short_error("RA_ADMIN_AUTH_MISSING")
+        all_errors.append(err_msg)
+        yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+        yield _emit_step(0, "error", err_msg)
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "error_code": "RA_ADMIN_AUTH_MISSING",
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": None,
+            },
+        )
+        return
+
     # Capture every input before yielding control to the SSE client.
     snapshot = store.snapshot()
     draft_yaml, draft_policy = snapshot.raw, snapshot.policy
@@ -786,6 +1505,213 @@ async def run_validation_pipeline(
     runtime = getattr(driver, "runtime_settings", None)
     if isinstance(driver, GatewayDriver):
         driver = driver.frozen(sb_overlay)
+
+    # Freeze baseline live/isolation/generation/intent/revocation tuple BEFORE yielding to SSE client.
+    gate_snapshot = capture_publish_gate_snapshot(store)
+    ra_store = store.remote_access
+    ra_active_rec = ra_store.load_active_record()
+    ra_active_cfg = ra_store.load_active()
+    ra_cfg = ra_active_cfg if use_active_remote_access else ra_store.load_draft()
+    ra_emergency_disabled = bool(ra_active_rec.get("emergency_disabled", False))
+    ra_has_pending_intent = bool(ra_store.has_pending_or_uncertain_intent())
+    ra_managed = bool(ra_cfg.enabled)
+    ra_transitioning_off = bool(ra_active_cfg.enabled and not ra_cfg.enabled)
+    ra_private_isolation = bool(ra_managed or ra_active_cfg.enabled or ra_store.is_private_isolation_active())
+
+    known_secrets = store.collect_known_secrets(
+        proxies=proxies,
+        singbox_overlay=sb_overlay,
+        home_wg=home_wg,
+    )
+    if settings.admin_auth_token:
+        known_secrets.append(settings.admin_auth_token)
+    if isinstance(driver, NativeAgentDriver):
+        ctl_tok = driver._resolve_control_token()
+        if ctl_tok:
+            known_secrets.append(ctl_tok)
+    if isinstance(driver, GatewayDriver):
+        clash_sec = driver.get_clash_secret()
+        if clash_sec:
+            known_secrets.append(clash_sec)
+
+    # Unified pre-branch security gates (apply BEFORE any public/private branch even when draft is disabled!)
+    if (ra_emergency_disabled or gate_snapshot.intent_status == "emergency_superseded") and use_active_remote_access:
+        err_msg = format_short_error("RA_EMERGENCY_DISABLED_LOCKED")
+        all_errors.append(err_msg)
+        yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+        yield _emit_step(0, "error", err_msg)
+        yield (
+            "result",
+            {
+                "passed": False,
+                "applied": False,
+                "error_code": "RA_EMERGENCY_DISABLED_LOCKED",
+                "steps": steps_state,
+                "errors": all_errors,
+                "warnings": all_warnings,
+                "diff": None,
+            },
+        )
+        return
+
+    convergent_recovery = False
+    if ra_has_pending_intent and not ra_emergency_disabled:
+        reconcile_res = await asyncio.to_thread(reconcile_pending_intent, store, driver)
+        # Refresh frozen snapshot after reconciliation committed or aborted an undelivered intent
+        gate_snapshot = capture_publish_gate_snapshot(store)
+        ra_active_rec = ra_store.load_active_record()
+        ra_active_cfg = ra_store.load_active()
+        ra_cfg = ra_active_cfg if use_active_remote_access else ra_store.load_draft()
+        ra_managed = bool(ra_cfg.enabled)
+        ra_transitioning_off = bool(ra_active_cfg.enabled and not ra_cfg.enabled)
+        ra_has_pending_intent = bool(ra_store.has_pending_or_uncertain_intent())
+        ra_private_isolation = bool(ra_managed or ra_active_cfg.enabled or ra_store.is_private_isolation_active())
+
+        if reconcile_res.get("status") == "uncertain" or ra_has_pending_intent:
+            # Allow manual convergent recovery publish (never background auto-publish/rollback) to break
+            # uncertain + revoke deadlocks using a clean, revocation-free candidate pushed to the gateway.
+            if use_active_remote_access:
+                err_msg = format_short_error("RA_PUBLISH_UNCERTAIN_LOCKED")
+                all_errors.append(err_msg)
+                yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+                yield _emit_step(0, "error", err_msg)
+                yield (
+                    "result",
+                    {
+                        "passed": False,
+                        "applied": False,
+                        "error_code": "RA_PUBLISH_UNCERTAIN_LOCKED",
+                        "steps": steps_state,
+                        "errors": all_errors,
+                        "warnings": all_warnings,
+                        "diff": None,
+                    },
+                )
+                return
+            convergent_recovery = True
+            recovery_warn = "检测到上次受管发布处于待对账状态（uncertain），本次将执行受控收敛恢复发布以强制同步最新撤销表与洁净配置"
+            all_warnings.append(recovery_warn)
+            yield ("log", {"step": 1, "level": "warn", "message": f"⚠️ {recovery_warn}"})
+
+    # Any enabled RA, transition-off, emergency-disable recovery, or convergent recovery MUST use
+    # Path A (same-host UDS gateway-first transaction; offline publish can never clear emergency/uncertain locks).
+    ra_gateway_tx = bool(ra_managed or ra_transitioning_off or ra_emergency_disabled or convergent_recovery)
+
+    # Managed Remote Access strict pre-flight gates (no offline bypass, no check_router=false, no skip reload)
+    if ra_gateway_tx:
+        caps = ra_store.evaluate_capabilities(
+            settings=settings,
+            runtime_settings=runtime,
+            gateway_driver=driver,
+            probe_gateway=False,
+        )
+        if not caps["ready_to_enable"]:
+            first_block = caps["blocking_reasons"][0]
+            err_msg = format_short_error(first_block["code"])
+            all_errors.append(err_msg)
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(0, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": first_block["code"],
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                },
+            )
+            return
+
+        if not check_router or (apply and not should_reload_gateway):
+            err_msg = format_short_error("RA_GATEWAY_CHECK_REQUIRED")
+            all_errors.append(err_msg)
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(0, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": "RA_GATEWAY_CHECK_REQUIRED",
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                },
+            )
+            return
+
+        try:
+            validate_overlay_against_remote_access(sb_overlay, [ra_cfg])
+            if ra_cfg.enabled:
+                validate_remote_access_against_overlay(ra_cfg, sb_overlay)
+                validate_grants_against_policy(ra_cfg, draft_policy)
+        except RemoteAccessError as exc:
+            err_msg = format_short_error(exc.code)
+            all_errors.append(err_msg)
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(0, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": exc.code,
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                },
+            )
+            return
+
+        if ra_cfg.enabled and ra_store.check_config_for_revoked_users(ra_cfg):
+            err_msg = format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT")
+            all_errors.append(err_msg)
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(0, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": "RA_REVOKED_CREDENTIAL_IN_ARTIFACT",
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                },
+            )
+            return
+
+        gw_ra_status = (
+            await asyncio.to_thread(driver.get_remote_access_status)
+            if hasattr(driver, "get_remote_access_status")
+            else {"ok": False, "managed_remote_access_supported": False}
+        )
+        if not gw_ra_status.get("ok") or not gw_ra_status.get("managed_remote_access_supported"):
+            code = "RA_GATEWAY_CAPABILITY_MISSING"
+            err_msg = format_short_error(code)
+            all_errors.append(err_msg)
+            yield ("log", {"step": 1, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(0, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": code,
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                },
+            )
+            return
+
     resolver = kernel_capabilities or KernelCapabilityResolver(
         settings, runtime, lambda: gateway_driver or driver, data_dir=store.data_dir,
     )
@@ -904,9 +1830,10 @@ async def run_validation_pipeline(
                 singbox_compat=singbox_compat,
             )
     except Exception as exc:
-        all_errors.append(f"渲染失败: {exc}")
-        yield ("log", {"step": 2, "level": "error", "message": f"❌ 渲染失败: {exc}"})
-        yield _emit_step(1, "error", str(exc))
+        safe_exc = format_short_error("VAL_RENDER_FAILED") if ra_private_isolation else f"渲染失败: {sanitize_sensitive_text(exc, known_secrets)}"
+        all_errors.append(safe_exc)
+        yield ("log", {"step": 2, "level": "error", "message": f"❌ {safe_exc}"})
+        yield _emit_step(1, "error", safe_exc)
         yield (
             "result",
             {
@@ -1002,6 +1929,13 @@ async def run_validation_pipeline(
     yield _emit_step(2, "running", "正在校验 sing-box / Clash / Surge 及设备配置 ...")
     val_failed = bool(blocking_degradations)
 
+    revoked_users_list = ra_store.revoked_user_ids()
+    if ra_store.check_singbox_json_for_revoked_users(rendered["singbox"]):
+        val_failed = True
+        rev_err = format_short_error("RA_REVOKED_CREDENTIAL_IN_ARTIFACT")
+        all_errors.append(rev_err)
+        yield ("log", {"step": 3, "level": "error", "message": f"[sing-box] {rev_err}"})
+
     sb_status, sb_detail, sb_warns = await asyncio.to_thread(
         _validate_singbox_detailed,
         rendered["singbox"],
@@ -1010,26 +1944,41 @@ async def run_validation_pipeline(
         driver,
         target_kernel=target_kernel,
         proxies=proxies,
+        managed_remote_access=ra_gateway_tx,
+        revoked_users=revoked_users_list,
+        known_secrets=known_secrets,
     )
+    sb_detail = sanitize_sensitive_text(sb_detail, known_secrets)
     yield ("log", {"step": 3, "level": "ok" if sb_status == "ok" else ("warn" if sb_status == "skipped" else "error"), "message": f"[sing-box] {sb_detail}"})
     for sbw in sb_warns:
-        all_warnings.append(sbw)
-        yield ("log", {"step": 3, "level": "warn", "message": f"⚠️ {sbw}"})
+        clean_sbw = sanitize_sensitive_text(sbw, known_secrets)
+        all_warnings.append(clean_sbw)
+        yield ("log", {"step": 3, "level": "warn", "message": f"⚠️ {clean_sbw}"})
     if sb_status == "error":
         val_failed = True
         all_errors.append(sb_detail)
 
-    cl_status, cl_detail = await asyncio.to_thread(_validate_clash, rendered["clash"], settings, None)
+    cl_status, cl_detail = await asyncio.to_thread(
+        _validate_clash,
+        rendered["clash"],
+        settings,
+        None,
+        known_secrets=known_secrets,
+        strict_sanitized_errors=ra_private_isolation,
+    )
+    cl_detail = sanitize_sensitive_text(cl_detail, known_secrets)
     yield ("log", {"step": 3, "level": "ok" if cl_status == "ok" else ("warn" if cl_status == "skipped" else "error"), "message": f"[Clash] {cl_detail}"})
     if cl_status == "error":
         val_failed = True
         all_errors.append(cl_detail)
 
     sg_status, sg_detail, sg_warns = _validate_surge(rendered["surge"], None)
+    sg_detail = format_short_error("VAL_SURGE_FAILED") if (sg_status == "error" and ra_private_isolation) else sanitize_sensitive_text(sg_detail, known_secrets)
     yield ("log", {"step": 3, "level": "ok" if sg_status == "ok" else "error", "message": f"[Surge] {sg_detail}"})
     for sw in sg_warns:
-        all_warnings.append(f"Surge {sw}")
-        yield ("log", {"step": 3, "level": "warn", "message": f"⚠️ Surge {sw}"})
+        clean_sw = sanitize_sensitive_text(sw, known_secrets)
+        all_warnings.append(f"Surge {clean_sw}")
+        yield ("log", {"step": 3, "level": "warn", "message": f"⚠️ Surge {clean_sw}"})
     if sg_status == "error":
         val_failed = True
         all_errors.append(sg_detail)
@@ -1041,9 +1990,19 @@ async def run_validation_pipeline(
         dev_wg = wg_devices.get(dev_id)
         expect_ip = dev_wg.get("ip") if isinstance(dev_wg, dict) else None
         if tgt == "clash":
-            st, det = await asyncio.to_thread(_validate_clash, rendered[key], settings, expect_ip)
+            st, det = await asyncio.to_thread(
+                _validate_clash,
+                rendered[key],
+                settings,
+                expect_ip,
+                known_secrets=known_secrets,
+                strict_sanitized_errors=ra_private_isolation,
+            )
         else:
             st, det, _ = _validate_surge(rendered[key], expect_ip)
+            if st == "error" and ra_private_isolation:
+                det = format_short_error("VAL_SURGE_FAILED")
+        det = sanitize_sensitive_text(det, known_secrets)
         lvl = "ok" if st == "ok" else ("warn" if st == "skipped" else "error")
         yield ("log", {"step": 3, "level": lvl, "message": f"[{dev_id} ({tgt})] {det}"})
         if st == "error":
@@ -1074,6 +2033,12 @@ async def run_validation_pipeline(
         live_rendered=live_rendered_map,
         nodes_changed=bool(live_manifest and live_manifest.get("nodes_fingerprint", nodes_fingerprint) != nodes_fingerprint),
     )
+    ra_config_changed = ra_cfg.model_dump(mode="json") != ra_active_cfg.model_dump(mode="json")
+    storage_migrating = bool(ra_private_isolation and (not live_manifest or live_manifest.get("artifact_storage") != "private"))
+    emergency_recovering = bool(ra_active_rec.get("emergency_disabled", False))
+    if ra_config_changed or storage_migrating or convergent_recovery or emergency_recovering:
+        diff["has_changes"] = True
+        diff["remote_access_changed"] = True
     diff.update(gateway_status(live_manifest, driver))
     if not diff["has_changes"]:
         diff_summary = "与线上一致"
@@ -1156,9 +2121,310 @@ async def run_validation_pipeline(
     def publish_and_sync() -> tuple[dict[str, Any], dict[str, Any] | None]:
         with store.publish_lock:
             _check_generation(driver, runtime)
-            manifest = store.load_live_manifest()
-            if (manifest or {}).get("commit_sha") != (live_manifest or {}).get("commit_sha"):
-                raise ValueError("线上版本已变更，请重新预演")
+            # Unified publish lock-entry gate across ALL paths (Path A, Path B, Path C, auto-refresh, rollback):
+            # verifies frozen snapshot consistency AND forbids background tasks from hijacking/overwriting uncertain intents!
+            manifest, cur_active_rec, prior_intent = _verify_publish_gate_in_lock(
+                store,
+                gate_snapshot,
+                live_manifest_sha=str((live_manifest or {}).get("commit_sha") or ""),
+                use_active_remote_access=use_active_remote_access,
+                allow_convergent_recovery=bool(convergent_recovery and not use_active_remote_access),
+                allow_emergency_recovery=bool(ra_emergency_disabled and not use_active_remote_access),
+                ra_private_isolation_planned=ra_private_isolation,
+            )
+
+            # Path A: Gateway-First Managed / Recovery Remote Access Transaction
+            if ra_gateway_tx:
+                current_src_cfg = ra_store.load_active() if use_active_remote_access else ra_store.load_draft()
+                if current_src_cfg.revision != ra_cfg.revision:
+                    raise RemoteAccessError("RA_REVISION_CONFLICT")
+                if (ra_cfg.enabled and ra_store.check_config_for_revoked_users(ra_cfg)) or ra_store.check_singbox_json_for_revoked_users(rendered["singbox"]):
+                    raise RemoteAccessError("RA_REVOKED_CREDENTIAL_IN_ARTIFACT")
+
+                # Preserve any existing uncertain/pending intent so failed recovery attempts NEVER clear the lock!
+                had_prior_uncertain_lock = (
+                    isinstance(prior_intent, dict)
+                    and prior_intent.get("status") in {"pending", "gateway_applied", "uncertain"}
+                )
+                prior_intent_snapshot = copy.deepcopy(prior_intent) if had_prior_uncertain_lock else None
+                base_rev_version = ra_store.revocation_version()
+
+                commit_msg = (message or "").strip() or summarize_diff_commit_message(diff)
+                gen = ra_store.new_generation_id()
+                candidate_sha256 = hashlib.sha256(rendered["singbox"].encode("utf-8")).hexdigest()
+                prev_active_gen = str(cur_active_rec.get("active_generation") or "")
+                prev_active_sha = str(cur_active_rec.get("active_sha256") or "")
+
+                # Query REAL gateway pre-state inside publish_lock before writing intent.json!
+                assert isinstance(driver, NativeAgentDriver)
+                gw_pre = driver.get_remote_access_status()
+                if not gw_pre.get("ok") or not gw_pre.get("managed_remote_access_supported"):
+                    raise RemoteAccessError("RA_GATEWAY_CAPABILITY_MISSING")
+                if gw_pre.get("apply_in_progress"):
+                    raise RemoteAccessError("RA_PUBLISH_UNCERTAIN_LOCKED")
+                gw_prev_sha = str(gw_pre.get("active_sha256") or "")
+                gw_prev_gen = str(gw_pre.get("generation") or "")
+                gw_first_managed = gw_prev_gen == ""
+
+                # Before flipping ever_enabled=True for the first time, atomically snapshot verified public
+                # base Clash/Surge artifacts ONLY (NEVER singbox or device variants) into SECRETS_DIR/remote-access/base_fallback/
+                # so an explicit 422 rejection never breaks general Clash/Surge subscriptions.
+                with store.live_lock:
+                    with ra_store.lock:
+                        if not ra_store.is_migrated() and manifest and manifest.get("artifact_storage") != "private":
+                            fb_artifacts: dict[str, str] = {}
+                            for base_tgt in ("clash", "surge"):
+                                base_text = store.verified_artifact(base_tgt)
+                                if base_text:
+                                    fb_artifacts[base_tgt] = base_text
+                            if fb_artifacts:
+                                ra_store.capture_base_fallback(
+                                    str(manifest.get("commit_sha") or ""),
+                                    str(manifest.get("short_sha") or ""),
+                                    fb_artifacts,
+                                )
+                        ra_store.mark_ever_enabled()
+
+                # Step 5.1: Stage immutable candidate generation strictly in SECRETS_DIR/remote-access/generations/<gen>/
+                gen_index = ra_store.stage_generation(gen, rendered, config=ra_cfg)
+
+                # Step 5.2: Persist durable intent with REAL gateway pre-state & revocation version BEFORE invoking /v1/apply
+                intent = ra_store.save_intent(
+                    {
+                        "intent_id": f"intent-{uuid.uuid4().hex[:12]}",
+                        "status": "pending",
+                        "generation": gen,
+                        "candidate_sha256": candidate_sha256,
+                        "previous_active_generation": prev_active_gen,
+                        "previous_active_sha256": prev_active_sha,
+                        "gateway_previous_generation": gw_prev_gen,
+                        "gateway_previous_sha256": gw_prev_sha,
+                        "gateway_first_managed": gw_first_managed,
+                        "convergent_recovery": convergent_recovery,
+                        "prior_uncertain_intent": prior_intent_snapshot,
+                        "base_revocation_version": base_rev_version,
+                        "remote_access_revision": ra_cfg.revision,
+                        "remote_access_enabled": bool(ra_cfg.enabled),
+                        "candidate_config": ra_cfg.model_dump(mode="json"),
+                        "policy_yaml": draft_yaml,
+                        "rules_json": compiled.rules_json,
+                        "commit_message": commit_msg,
+                        "nodes_fingerprint": nodes_fingerprint,
+                        "singbox_compat": singbox_compat,
+                        "target_kernel": target_kernel,
+                        "degradations": degradations,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+
+                def _preserve_prior_or_abort(err_code: str) -> None:
+                    if had_prior_uncertain_lock and isinstance(prior_intent_snapshot, dict):
+                        restored = copy.deepcopy(prior_intent_snapshot)
+                        restored["status"] = "uncertain"
+                        restored["last_recovery_error"] = err_code
+                        ra_store.save_intent(restored)
+                    else:
+                        intent["status"] = "aborted"
+                        intent["last_error_code"] = err_code
+                        ra_store.save_intent(intent)
+
+                # Step 5.3: Apply to gateway FIRST using real gateway pre-state CAS, then run unified post-guard
+                apply_res = driver.apply_config_detailed(
+                    rendered["singbox"],
+                    commit_sha=f"ra:{gen}",
+                    generation=gen,
+                    expected_active_sha256=gw_prev_sha,
+                    managed_remote_access=True,
+                    revoked_users=ra_store.revoked_user_ids(),
+                )
+                outcome = _verify_managed_dispatch_outcome(
+                    store,
+                    driver,
+                    apply_res=apply_res,
+                    candidate_sha256=candidate_sha256,
+                    expected_generation=gen,
+                    base_rev_version=base_rev_version,
+                    base_emergency_disabled=ra_emergency_disabled,
+                    rendered_singbox=rendered["singbox"],
+                    ra_cfg=ra_cfg,
+                    gw_prev_sha=gw_prev_sha,
+                    gw_prev_gen=gw_prev_gen,
+                    gw_first_managed=gw_first_managed,
+                    confirmed_generation=prev_active_gen,
+                    is_reapply=False,
+                )
+
+                if not outcome.confirmed_ready:
+                    comp_suffix = outcome.compensation_error or ""
+                    if outcome.inflight_emergency:
+                        intent["status"] = "emergency_superseded"
+                        intent["last_error_code"] = comp_suffix or "RA_EMERGENCY_DISABLED_LOCKED"
+                        ra_store.save_intent(intent)
+                        raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED", comp_suffix or None)
+                    if outcome.inflight_revocation:
+                        intent["status"] = "uncertain"
+                        intent["last_error_code"] = comp_suffix or "RA_REVOKED_CREDENTIAL_IN_ARTIFACT"
+                        ra_store.save_intent(intent)
+                        raise RemoteAccessError("RA_REVOKED_CREDENTIAL_IN_ARTIFACT", comp_suffix or None)
+                    if outcome.matched_pre_state_ready:
+                        _preserve_prior_or_abort(outcome.error_code or "RA_GATEWAY_APPLY_FAILED")
+                        raise RemoteAccessError("RA_GATEWAY_APPLY_FAILED")
+                    intent["status"] = "uncertain"
+                    intent["last_error_code"] = outcome.error_code or "RA_PUBLISH_UNCERTAIN_LOCKED"
+                    ra_store.save_intent(intent)
+                    safe_code = (
+                        outcome.error_code
+                        if outcome.error_code in ERROR_CODE_MESSAGES
+                        else "RA_PUBLISH_UNCERTAIN_LOCKED"
+                    )
+                    raise RemoteAccessError(safe_code)
+
+                # Step 5.4: Final atomic re-check + commit under live_lock + ra_store.lock so no concurrent
+                # revocation or emergency-disable can slip between post-guard and active pointer switch!
+                ra_meta = {
+                    "enabled": bool(ra_cfg.enabled),
+                    "mode": ra_cfg.mode,
+                    "generation": gen,
+                    "revision": ra_cfg.revision,
+                    "endpoint_count": len(ra_cfg.endpoints),
+                    "grant_count": sum(1 for g in ra_cfg.grants if g.enabled),
+                }
+                sync = {
+                    "endpoint": _gateway_endpoint(driver),
+                    "driver": driver.driver_name,
+                    "ok": True,
+                    "applied_at": outcome.applied_at or datetime.now(timezone.utc).isoformat(),
+                    "generation": gen,
+                    "error": None,
+                }
+                inflight_revocation_conflict = False
+                inflight_emergency_conflict = False
+                with store.live_lock:
+                    with ra_store.lock:
+                        if not ra_emergency_disabled and ra_store.is_emergency_disabled():
+                            inflight_emergency_conflict = True
+                            intent["status"] = "emergency_superseded"
+                            intent["last_error_code"] = "RA_EMERGENCY_DISABLED_LOCKED"
+                            ra_store.save_intent(intent)
+                        elif (
+                            ra_store.revocation_version() != base_rev_version
+                            or (ra_cfg.enabled and ra_store.check_config_for_revoked_users(ra_cfg))
+                            or ra_store.check_singbox_json_for_revoked_users(rendered["singbox"])
+                        ):
+                            inflight_revocation_conflict = True
+                            intent["status"] = "uncertain"
+                            intent["last_error_code"] = "RA_REVOKED_CREDENTIAL_IN_ARTIFACT"
+                            ra_store.save_intent(intent)
+                        else:
+                            # Checkpoint: gateway confirmed ready + zero in-flight revocation; switch active atomically!
+                            intent["status"] = "gateway_applied"
+                            ra_store.save_intent(intent)
+                            ra_store.activate_generation(
+                                ra_cfg,
+                                generation=gen,
+                                active_sha256=candidate_sha256,
+                                clear_emergency_disabled=True,
+                            )
+                            manifest = store.commit_private_live_atomic(
+                                draft_yaml,
+                                compiled.rules_json,
+                                gen_index,
+                                commit_msg,
+                                nodes_fingerprint=nodes_fingerprint,
+                                singbox_compat=singbox_compat,
+                                target_kernel=target_kernel,
+                                degradations=degradations,
+                                remote_access_meta=ra_meta,
+                                gateway_sync=sync,
+                            )
+
+                if inflight_emergency_conflict:
+                    _ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+                        driver,
+                        ra_store,
+                        label=f"emergency-evict-{gen}",
+                        exclude_generation=gen,
+                        just_applied_sha=candidate_sha256,
+                        confirmed_generation=prev_active_gen,
+                    )
+                    if comp_err:
+                        intent["last_error_code"] = comp_err
+                        ra_store.save_intent(intent)
+                    raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED", comp_err or None)
+
+                if inflight_revocation_conflict:
+                    _ev_ok, comp_err = _push_best_effort_gateway_revocation_eviction(
+                        driver,
+                        ra_store,
+                        label=f"revoke-evict-{gen}",
+                        exclude_generation=gen,
+                        just_applied_sha=candidate_sha256,
+                        confirmed_generation=prev_active_gen,
+                    )
+                    if comp_err:
+                        intent["last_error_code"] = comp_err
+                        ra_store.save_intent(intent)
+                    raise RemoteAccessError("RA_REVOKED_CREDENTIAL_IN_ARTIFACT", comp_err or None)
+
+                sync["sha"] = manifest["commit_sha"]
+                intent["status"] = "committed"
+                intent["commit_sha"] = manifest["commit_sha"]
+                ra_store.save_intent(intent)
+                ra_store.prune_generations(protect=(gen,))
+                return manifest, sync
+
+            # Path B: Post-migration disabled state (persist private artifact isolation; NEVER clear emergency_disabled!)
+            if ra_private_isolation:
+                if diff["has_changes"]:
+                    commit_msg = (message or "").strip() or summarize_diff_commit_message(diff)
+                    gen = ra_store.new_generation_id()
+                    candidate_sha256 = hashlib.sha256(rendered["singbox"].encode("utf-8")).hexdigest()
+                    gen_index = ra_store.stage_generation(gen, rendered, config=ra_cfg)
+                    ra_meta = {
+                        "enabled": False,
+                        "mode": ra_cfg.mode,
+                        "generation": gen,
+                        "revision": ra_cfg.revision,
+                        "endpoint_count": len(ra_cfg.endpoints),
+                        "grant_count": 0,
+                    }
+                    with store.live_lock:
+                        with ra_store.lock:
+                            if ra_store.is_emergency_disabled():
+                                raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED")
+                            if ra_store.has_pending_or_uncertain_intent():
+                                raise RemoteAccessError("RA_PUBLISH_UNCERTAIN_LOCKED")
+                            ra_store.activate_generation(
+                                ra_cfg,
+                                generation=gen,
+                                active_sha256=candidate_sha256,
+                                clear_emergency_disabled=False,
+                            )
+                            manifest = store.commit_private_live_atomic(
+                                draft_yaml,
+                                compiled.rules_json,
+                                gen_index,
+                                commit_msg,
+                                nodes_fingerprint=nodes_fingerprint,
+                                singbox_compat=singbox_compat,
+                                target_kernel=target_kernel,
+                                degradations=degradations,
+                                remote_access_meta=ra_meta,
+                            )
+                    ra_store.prune_generations(protect=(gen,))
+                if not manifest or store.get_all_live_rendered(list(rendered)) != rendered:
+                    raise ValueError("线上文件与已校验版本不一致，请重新预演")
+                sync = None
+                if should_reload_gateway and driver.control_available:
+                    try:
+                        sync = sync_live_gateway(store, manifest, driver, runtime)
+                    except ValueError as exc:
+                        if not diff["has_changes"]:
+                            raise
+                        sync = {"ok": False, "error": format_short_error("GW_SYNC_FAILED")}
+                return manifest, sync
+
+            # Path C: Default unmigrated disabled state (100% original behavior, zero regression)
             if diff["has_changes"]:
                 manifest = store.publish_live_atomic(
                     draft_yaml, compiled.rules_json, rendered,
@@ -1176,14 +2442,34 @@ async def run_validation_pipeline(
                     if not diff["has_changes"]:
                         raise
                     # Live already switched. Warn without acknowledging the stale endpoint.
-                    sync = {"ok": False, "error": str(exc)}
+                    sync = {"ok": False, "error": sanitize_sensitive_text(exc, known_secrets)}
             return manifest, sync
 
     try:
         manifest, sync = await asyncio.to_thread(publish_and_sync)
+    except RemoteAccessError as exc:
+        comp_code = "CAS_MISMATCH_NEEDS_RECONCILE" if exc.detail == "CAS_MISMATCH_NEEDS_RECONCILE" else ""
+        err_msg = format_short_error(exc.code, comp_code)
+        all_errors.append(err_msg)
+        yield ("log", {"step": 5, "level": "error", "message": f"❌ {err_msg}"})
+        yield _emit_step(4, "error", err_msg)
+        result_payload: dict[str, Any] = {
+            "passed": False,
+            "applied": False,
+            "error_code": exc.code,
+            "steps": steps_state,
+            "diff": diff,
+            "errors": all_errors,
+            "warnings": all_warnings,
+        }
+        if comp_code:
+            result_payload["compensation_code"] = comp_code
+        yield ("result", result_payload)
+        return
     except ValueError as exc:
-        all_errors.append(str(exc))
-        yield _emit_step(4, "error", str(exc))
+        safe_exc = sanitize_sensitive_text(exc, known_secrets)
+        all_errors.append(safe_exc)
+        yield _emit_step(4, "error", safe_exc)
         yield ("result", {"passed": False, "applied": False, "steps": steps_state, "diff": diff,
                           "errors": all_errors, "warnings": all_warnings})
         return

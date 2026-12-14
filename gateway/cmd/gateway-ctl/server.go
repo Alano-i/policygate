@@ -38,8 +38,23 @@ func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *Dataplan
 	return s
 }
 
+type ctxKey string
+
+const ctxTransportKindKey ctxKey = "transport_kind"
+
+func transportKindFromContext(ctx context.Context) transportKind {
+	if kind, ok := ctx.Value(ctxTransportKindKey).(transportKind); ok {
+		return kind
+	}
+	return transportHTTP
+}
+
 func (s *Server) Handler(kind transportKind) http.Handler {
-	return s.auth.Wrap(kind, s.mux)
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), ctxTransportKindKey, kind)
+		s.mux.ServeHTTP(w, r.WithContext(ctx))
+	})
+	return s.auth.Wrap(kind, wrapped)
 }
 
 func (s *Server) registerRoutes() {
@@ -47,6 +62,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)
 	s.mux.HandleFunc("/v1/info", s.handleInfo)
+	s.mux.HandleFunc("/v1/remote-access/status", s.handleRemoteAccessStatus)
 	s.mux.HandleFunc("/v1/validate", s.handleValidate)
 	s.mux.HandleFunc("/v1/config/check", s.handleValidate)
 	s.mux.HandleFunc("/v1/apply", s.handleApply)
@@ -83,6 +99,23 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.supervisor.InfoSnapshot(s.agentVersion, runtime.GOARCH))
 }
 
+func (s *Server) handleRemoteAccessStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access status requires local Unix domain socket transport",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.supervisor.RemoteAccessStatusSnapshot())
+}
+
 func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeMethodNotAllowed(w, http.MethodPost)
@@ -97,7 +130,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if req.SubstituteMissingCerts != nil {
 		subCerts = *req.SubstituteMissingCerts
 	}
-	res := s.supervisor.ValidateConfig(r.Context(), req.ConfigJSON, subCerts)
+	res := s.supervisor.ValidateConfigWithOptions(r.Context(), req.ConfigJSON, subCerts, req.ManagedRemoteAccess, req.RevokedUsers)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -115,7 +148,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	if req.VerifyTimeoutSec > 0 {
 		verifyTimeout = time.Duration(req.VerifyTimeoutSec) * time.Second
 	}
-	res, status := s.supervisor.ApplyConfig(r.Context(), req.ConfigJSON, strings.TrimSpace(req.CommitSHA), verifyTimeout)
+	res, status := s.supervisor.ApplyConfigWithOptions(r.Context(), req, verifyTimeout)
 	writeJSON(w, status, res)
 }
 

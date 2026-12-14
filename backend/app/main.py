@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +20,12 @@ from .device_registry import DeviceRegistry
 from .gateway_driver import create_gateway_driver, refresh_gateway_driver
 from .iptv import IPTVService
 from .kernel_capabilities import KernelCapabilityResolver
+from .remote_access import (
+    ERROR_CODE_MESSAGES,
+    SecretRedactingLogFilter,
+    reconcile_pending_intent,
+    sanitize_sensitive_text,
+)
 from .renderer import Renderer
 from .routers import (
     diagnostics,
@@ -27,6 +34,7 @@ from .routers import (
     nodes,
     policy,
     publish,
+    remote_access,
     rulesets,
     runtime,
     settings as settings_router,
@@ -176,6 +184,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if store.remote_access.root.exists():
+            try:
+                await asyncio.to_thread(reconcile_pending_intent, store, gateway_driver)
+            except Exception as exc:
+                logger.warning("Startup remote-access intent reconcile skipped: %s", exc)
         bg_tasks: list[asyncio.Task] = []
         if cfg.auto_warmup_rulesets and ruleset_index.is_cache_stale(24 * 3600):
             bg_tasks.append(asyncio.create_task(ruleset_index.refresh_all(force=False)))
@@ -229,6 +242,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.refresh_gateway_driver = lambda: refresh_gateway_driver(app.state)
     app.state.agh_client = agh_client
 
+    # Install secret/query-token redacting filter on panel & access loggers
+    redacting_filter = SecretRedactingLogFilter(store.collect_known_secrets)
+    for log_name in (
+        "policy-panel",
+        "policy-panel.gateway",
+        "policy-panel.remote-access",
+        "policy-panel.runtime",
+        "uvicorn.access",
+        "httpx",
+    ):
+        target_logger = logging.getLogger(log_name)
+        target_logger.filters = [f for f in target_logger.filters if not isinstance(f, SecretRedactingLogFilter)]
+        target_logger.addFilter(redacting_filter)
+
+    @app.exception_handler(RequestValidationError)
+    async def sanitized_validation_exception_handler(request: Request, exc: RequestValidationError):
+        known = store.collect_known_secrets()
+        if cfg.admin_auth_token:
+            known.append(cfg.admin_auth_token)
+        safe_errors = []
+        for item in exc.errors():
+            loc = [str(part) for part in (item.get("loc") or ())]
+            err_type = str(item.get("type") or "value_error")
+            msg = sanitize_sensitive_text(item.get("msg") or "invalid value", known)
+            safe_errors.append({"loc": loc, "type": err_type, "msg": msg})
+        return JSONResponse(
+            status_code=422,
+            content={
+                "code": "REQUEST_VALIDATION_FAILED",
+                "detail": safe_errors,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -240,8 +287,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def admin_auth_middleware(request: Request, call_next):
         path = request.url.path
-        if path.startswith("/api/") and not path.startswith("/api/auth/") and not auth.authenticated(request):
-            return JSONResponse(status_code=401, content={"detail": "Admin authentication required"})
+        if path.startswith("/api/"):
+            if store.remote_access.is_admin_auth_locked(cfg):
+                if path == "/api/remote-access/emergency-disable" and request.method == "POST":
+                    return await call_next(request)
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "code": "RA_ADMIN_AUTH_MISSING",
+                        "detail": {
+                            "code": "RA_ADMIN_AUTH_MISSING",
+                            "detail": ERROR_CODE_MESSAGES["RA_ADMIN_AUTH_MISSING"],
+                            "emergency_disable_path": "/api/remote-access/emergency-disable",
+                        },
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            if not path.startswith("/api/auth/"):
+                if not auth.authenticated(request):
+                    return JSONResponse(status_code=401, content={"detail": "Admin authentication required"})
+                if cfg.admin_auth_token and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                    strict_csrf = path.startswith("/api/remote-access")
+                    if not auth.verify_write_same_origin(request, require_csrf_on_cookie=strict_csrf):
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "code": "RA_CSRF_REJECTED",
+                                "detail": ERROR_CODE_MESSAGES["RA_CSRF_REJECTED"],
+                            },
+                        )
         return await call_next(request)
 
     app.include_router(auth.router)
@@ -255,6 +329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(nodes.router)
     app.include_router(subscriptions.router)
     app.include_router(publish.router)
+    app.include_router(remote_access.router)
     app.include_router(rulesets.router)
     app.include_router(runtime.router)
     app.include_router(dns.router)

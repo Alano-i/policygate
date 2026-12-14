@@ -172,6 +172,30 @@ func (c Config) CommitMetaPath() string {
 	return filepath.Join(filepath.Dir(c.ConfigPath), ".commit_sha")
 }
 
+// RevocationsPath returns the private file storing irreversible remote-access user revocations.
+func (c Config) RevocationsPath() string {
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.ConfigPath), ".ra_revocations.json")
+}
+
+// GenerationMetaPath returns the private file storing active remote-access generation metadata.
+func (c Config) GenerationMetaPath() string {
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.ConfigPath), ".ra_generation.json")
+}
+
+// PrivateTempRoot returns a private 0700 directory for temporary config checks instead of system /tmp.
+func (c Config) PrivateTempRoot() string {
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.ConfigPath), "tmp")
+}
+
 // Tokens returns all currently accepted Bearer tokens (primary + optional previous for rotation).
 func (c Config) Tokens() []string {
 	var tokens []string

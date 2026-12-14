@@ -11,7 +11,7 @@ import websockets
 from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
-from ..auth import authenticated
+from ..auth import authenticated, is_fail_closed_locked
 from ..gateway_driver import (
     GatewayDriver,
     LegacySSHDriver,
@@ -365,6 +365,9 @@ async def _bridge_clash_ws(
     driver = _get_driver(websocket.app.state)
 
     admin_tok = settings.admin_auth_token
+    if is_fail_closed_locked(websocket):
+        await websocket.close(code=1008, reason="RA_ADMIN_AUTH_MISSING")
+        return
     if not authenticated(websocket):
         await websocket.close(code=1008, reason="Admin authentication required")
         return

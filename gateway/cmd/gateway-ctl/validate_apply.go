@@ -28,8 +28,10 @@ var (
 )
 
 type ValidateRequest struct {
-	ConfigJSON             string `json:"config_json"`
-	SubstituteMissingCerts *bool  `json:"substitute_missing_certs,omitempty"`
+	ConfigJSON             string   `json:"config_json"`
+	SubstituteMissingCerts *bool    `json:"substitute_missing_certs,omitempty"`
+	ManagedRemoteAccess    bool     `json:"managed_remote_access,omitempty"`
+	RevokedUsers           []string `json:"revoked_users,omitempty"`
 }
 
 type ValidateResponse struct {
@@ -37,13 +39,18 @@ type ValidateResponse struct {
 	SingBoxVersion string   `json:"singbox_version"`
 	DurationMS     int64    `json:"duration_ms"`
 	Warnings       []string `json:"warnings"`
+	ErrorCode      string   `json:"error_code,omitempty"`
 	Error          *string  `json:"error"`
 }
 
 type ApplyRequest struct {
-	ConfigJSON       string `json:"config_json"`
-	CommitSHA        string `json:"commit_sha"`
-	VerifyTimeoutSec int    `json:"verify_timeout_sec"`
+	ConfigJSON           string   `json:"config_json"`
+	CommitSHA            string   `json:"commit_sha"`
+	VerifyTimeoutSec     int      `json:"verify_timeout_sec"`
+	Generation           string   `json:"generation,omitempty"`
+	ExpectedActiveSHA256 string   `json:"expected_active_sha256,omitempty"`
+	ManagedRemoteAccess  bool     `json:"managed_remote_access,omitempty"`
+	RevokedUsers         []string `json:"revoked_users,omitempty"`
 }
 
 type ApplyResponse struct {
@@ -51,8 +58,11 @@ type ApplyResponse struct {
 	Applied      bool    `json:"applied"`
 	RolledBack   bool    `json:"rolled_back"`
 	ActiveSHA256 string  `json:"active_sha256"`
+	Generation   string  `json:"generation,omitempty"`
+	AppliedAt    string  `json:"applied_at,omitempty"`
 	PID          int     `json:"pid"`
 	DurationMS   int64   `json:"duration_ms"`
+	ErrorCode    string  `json:"error_code,omitempty"`
 	Error        *string `json:"error"`
 }
 
@@ -83,8 +93,19 @@ func validationSecrets(doc map[string]any) []string {
 	return values
 }
 
-// ValidateConfig writes candidate sing-box JSON into a 0700 temp directory and runs `sing-box check`.
+// ValidateConfig writes candidate sing-box JSON into a 0700 private temp directory and runs `sing-box check`.
 func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substituteMissingCerts bool) ValidateResponse {
+	return s.ValidateConfigWithOptions(ctx, rawJSON, substituteMissingCerts, false, nil)
+}
+
+// ValidateConfigWithOptions enforces managed remote-access certificate and revocation guards.
+func (s *Supervisor) ValidateConfigWithOptions(
+	ctx context.Context,
+	rawJSON string,
+	substituteMissingCerts bool,
+	managedRemoteAccess bool,
+	extraRevokedUsers []string,
+) ValidateResponse {
 	start := time.Now()
 	ver := s.versionInfo.Version
 	if ver == "" {
@@ -98,6 +119,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 
 	if strings.TrimSpace(rawJSON) == "" {
 		errMsg := "config_json is empty"
+		resp.ErrorCode = "VAL_SINGBOX_FAILED"
 		resp.Error = &errMsg
 		resp.DurationMS = time.Since(start).Milliseconds()
 		return resp
@@ -106,6 +128,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
 		errMsg := s.logs.Redact(fmt.Sprintf("invalid JSON: %v", err))
+		resp.ErrorCode = "VAL_SINGBOX_FAILED"
 		resp.Error = &errMsg
 		resp.DurationMS = time.Since(start).Milliseconds()
 		return resp
@@ -114,15 +137,48 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 	// Candidate credentials live only for this check, including diagnostic output.
 	redact := s.logs.scopedRedactor(validationSecrets(parsed))
 
-	tmpDir, err := os.MkdirTemp("", "pg-check-")
+	// Phase 1A Guard: force-disable substitute_missing_certs whenever managed or containing ra-* inbounds.
+	isManaged := managedRemoteAccess || hasManagedRemoteAccessInbound(parsed)
+	if isManaged {
+		substituteMissingCerts = false
+		if certErr := validateManagedInboundCertPaths(parsed); certErr != nil {
+			errMsg := "managed remote-access inbound certificate or key missing"
+			resp.ErrorCode = "RA_CERT_MISSING"
+			resp.Error = &errMsg
+			resp.DurationMS = time.Since(start).Milliseconds()
+			return resp
+		}
+	}
+
+	// Reject any config when revocations cannot be read (Fail-Closed) or if it contains revoked users.
+	revoked, revErr := loadPersistedRevocations(s.cfg.RevocationsPath())
+	if revErr != nil {
+		s.mu.Lock()
+		s.raErrorCode = "RA_REVOCATIONS_UNREADABLE"
+		s.mu.Unlock()
+		errMsg := "persisted remote-access revocations file is unreadable or corrupt"
+		resp.ErrorCode = "RA_REVOCATIONS_UNREADABLE"
+		resp.Error = &errMsg
+		resp.DurationMS = time.Since(start).Milliseconds()
+		return resp
+	}
+	if hits := findRevokedUsersInDoc(parsed, revoked, extraRevokedUsers); len(hits) > 0 {
+		errMsg := "configuration contains revoked remote-access user"
+		resp.ErrorCode = "RA_REVOKED_USER_REJECTED"
+		resp.Error = &errMsg
+		resp.DurationMS = time.Since(start).Milliseconds()
+		return resp
+	}
+
+	tmpDir, err := ensurePrivateTempDir(s.cfg.PrivateTempRoot(), "pg-check-")
 	if err != nil {
-		errMsg := fmt.Sprintf("failed to create temp validation directory: %v", err)
+		errMsg := "failed to create private temp validation directory"
+		resp.ErrorCode = "VAL_SINGBOX_FAILED"
 		resp.Error = &errMsg
 		resp.DurationMS = time.Since(start).Milliseconds()
 		return resp
 	}
 	defer os.RemoveAll(tmpDir)
-	_ = os.Chmod(tmpDir, 0o700)
 
 	payloadBytes := []byte(rawJSON)
 	if substituteMissingCerts {
@@ -137,7 +193,8 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 
 	tmpCfg := filepath.Join(tmpDir, "config.json")
 	if err := os.WriteFile(tmpCfg, payloadBytes, 0o600); err != nil {
-		errMsg := fmt.Sprintf("failed to write temp config: %v", err)
+		errMsg := "failed to write private temp config"
+		resp.ErrorCode = "VAL_SINGBOX_FAILED"
 		resp.Error = &errMsg
 		resp.DurationMS = time.Since(start).Milliseconds()
 		return resp
@@ -163,6 +220,7 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 			detail = fmt.Sprintf("sing-box check timed out after %s", timeout)
 		}
 		redacted := redact(detail)
+		resp.ErrorCode = "VAL_SINGBOX_FAILED"
 		resp.Error = &redacted
 		return resp
 	}
@@ -184,9 +242,21 @@ func (s *Supervisor) ValidateConfig(ctx context.Context, rawJSON string, substit
 	return resp
 }
 
-// ApplyConfig executes the 6-step atomic apply & auto-rollback state machine.
+// ApplyConfig executes the backward-compatible atomic apply & auto-rollback state machine.
 func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string, verifyTimeout time.Duration) (ApplyResponse, int) {
+	return s.ApplyConfigWithOptions(ctx, ApplyRequest{
+		ConfigJSON: rawJSON,
+		CommitSHA:  commitSHA,
+	}, verifyTimeout)
+}
+
+// ApplyConfigWithOptions executes the Phase 1A managed apply state machine with generation/SHA binding and irreversible revocations.
+func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyRequest, verifyTimeout time.Duration) (ApplyResponse, int) {
 	start := time.Now()
+	rawJSON := req.ConfigJSON
+	commitSHA := strings.TrimSpace(req.CommitSHA)
+	generation := strings.TrimSpace(req.Generation)
+
 	if s.IsShuttingDown() {
 		msg := ErrShuttingDown.Error()
 		return ApplyResponse{OK: false, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 503
@@ -196,6 +266,8 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 		return ApplyResponse{OK: false, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 409
 	}
 	defer s.applyMu.Unlock()
+	s.setApplyInProgress(true)
+	defer s.setApplyInProgress(false)
 
 	if verifyTimeout <= 0 {
 		verifyTimeout = s.cfg.VerifyTimeout
@@ -204,21 +276,96 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 		verifyTimeout = defaultVerifyTimeout
 	}
 
-	// Step 1: Pre-validate candidate configuration without touching the running process.
-	valRes := s.ValidateConfig(ctx, rawJSON, false)
+	// Optimistic active SHA precondition if caller bound expected_active_sha256.
+	if expectedSHA := strings.TrimSpace(req.ExpectedActiveSHA256); expectedSHA != "" {
+		currentSHA := s.currentCommittedSHA256()
+		if currentSHA != "" && !strings.EqualFold(expectedSHA, currentSHA) {
+			msg := "active configuration SHA256 mismatch"
+			return ApplyResponse{
+				OK:           false,
+				Applied:      false,
+				RolledBack:   false,
+				ActiveSHA256: currentSHA,
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "RA_EXPECTED_SHA_MISMATCH",
+				Error:        &msg,
+			}, 409
+		}
+	}
+
+	// Persist or load revocations BEFORE candidate validation or apply (Fail-Closed on unreadable/corrupt file).
+	var persistedRevoked map[string]string
+	if len(req.RevokedUsers) > 0 {
+		revoked, err := persistRevocations(s.cfg.RevocationsPath(), req.RevokedUsers)
+		if err != nil {
+			s.mu.Lock()
+			s.raErrorCode = "RA_REVOCATIONS_UNREADABLE"
+			s.mu.Unlock()
+			msg := "failed to persist remote-access revocations"
+			return ApplyResponse{
+				OK:           false,
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "RA_REVOCATIONS_UNREADABLE",
+				Error:        &msg,
+			}, 500
+		}
+		persistedRevoked = revoked
+		s.mu.Lock()
+		s.revokedUsers = revoked
+		s.mu.Unlock()
+	} else {
+		revoked, err := loadPersistedRevocations(s.cfg.RevocationsPath())
+		if err != nil {
+			s.mu.Lock()
+			s.raErrorCode = "RA_REVOCATIONS_UNREADABLE"
+			s.mu.Unlock()
+			msg := "persisted remote-access revocations file is unreadable or corrupt"
+			return ApplyResponse{
+				OK:           false,
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "RA_REVOCATIONS_UNREADABLE",
+				Error:        &msg,
+			}, 500
+		}
+		persistedRevoked = revoked
+		s.mu.Lock()
+		s.revokedUsers = revoked
+		s.mu.Unlock()
+	}
+
+	// Step 1: Pre-validate candidate configuration. If revocations were persisted and pre-check fails,
+	// immediately enforce revocations against any running process so revoked users cannot stay online.
+	valRes := s.ValidateConfigWithOptions(ctx, rawJSON, false, req.ManagedRemoteAccess, req.RevokedUsers)
 	if !valRes.OK {
+		if len(persistedRevoked) > 0 {
+			s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
+		}
 		errText := "validation failed"
 		if valRes.Error != nil && *valRes.Error != "" {
 			errText = *valRes.Error
 		}
-		s.logs.Append("agent", "warn", fmt.Sprintf("apply rejected by pre-check (commit=%s): %s", commitSHA, errText))
+		errCode := valRes.ErrorCode
+		if errCode == "" {
+			errCode = "VAL_SINGBOX_FAILED"
+		}
+		s.logs.Append("agent", "warn", fmt.Sprintf("apply rejected by pre-check (commit=%s, code=%s): %s", commitSHA, errCode, errText))
 		return ApplyResponse{
 			OK:           false,
 			Applied:      false,
 			RolledBack:   false,
-			ActiveSHA256: s.currentActiveSHA256(),
+			ActiveSHA256: s.currentCommittedSHA256(),
+			Generation:   s.currentCommittedGeneration(),
 			PID:          s.CurrentPID(),
 			DurationMS:   time.Since(start).Milliseconds(),
+			ErrorCode:    errCode,
 			Error:        &errText,
 		}, 422
 	}
@@ -231,38 +378,81 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 		if err == nil {
 			err = ctx.Err()
 		}
+		if len(persistedRevoked) > 0 {
+			s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
+		}
+		errCode := ""
+		if errors.Is(err, ErrRevocationsCorrupted) {
+			errCode = "RA_REVOCATIONS_UNREADABLE"
+		}
 		msg := fmt.Sprintf("failed to secure LKG backup: %v", err)
 		s.logs.Append("agent", "error", msg)
-		return ApplyResponse{ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, 500
+		return ApplyResponse{ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), ErrorCode: errCode, Error: &msg}, 500
 	}
 
-	// Steps 4–5: publish the candidate, then restart and verify.
-	probeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{[]byte(rawJSON), commitSHA})
+	// Steps 4–5: write candidate bytes, restart and probe. Persist generation metadata and
+	// publish committed status ONLY after restartAndProbe fully succeeds.
+	appliedAt := time.Now().UTC().Format(time.RFC3339)
+	candBytes := []byte(rawJSON)
+	probeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: candBytes, commit: commitSHA})
+	if probeErr != nil && len(persistedRevoked) > 0 {
+		s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
+	}
 	if probeErr == nil {
 		probeErr = s.restartAndProbe(ctx, s.cfg.ConfigPath, verifyTimeout)
 	}
 	if probeErr == nil {
+		probeErr = writeGenerationMeta(s.cfg.GenerationMetaPath(), candBytes, generation, appliedAt)
+	}
+	if probeErr == nil {
+		s.commitAppliedAndFinish(generation, appliedAt, true)
 		s.recordLastApply(true, commitSHA, false, "")
-		s.logs.Append("agent", "info", fmt.Sprintf("applied config successfully (commit=%s, pid=%d)", commitSHA, s.CurrentPID()))
+		s.logs.Append("agent", "info", fmt.Sprintf("applied config successfully (commit=%s, generation=%s, pid=%d)", commitSHA, generation, s.CurrentPID()))
 		return ApplyResponse{
 			OK:           true,
 			Applied:      true,
 			RolledBack:   false,
-			ActiveSHA256: s.currentActiveSHA256(),
+			ActiveSHA256: s.currentCommittedSHA256(),
+			Generation:   s.currentCommittedGeneration(),
+			AppliedAt:    s.currentCommittedAppliedAt(),
 			PID:          s.CurrentPID(),
 			DurationMS:   time.Since(start).Milliseconds(),
 			Error:        nil,
 		}, 200
 	}
 
-	// Step 6: Automatic rollback to LKG on runtime crash or readiness timeout.
+	// Step 6: Automatic rollback to LKG on runtime crash or readiness timeout (never resurrecting revoked users).
 	s.logs.Append("agent", "error", fmt.Sprintf("candidate config failed readiness probe (%v); initiating automatic rollback to LKG", probeErr))
 	rolledBack := false
 	rollbackNote := ""
+	errCode := "RA_GATEWAY_APPLY_FAILED"
 
 	if backup != nil {
-		// A disconnected HTTP client must not interrupt recovery.
-		if err := s.restoreSnapshot(*backup, s.cfg.VerifyTimeout); err != nil {
+		revoked, revErr := loadPersistedRevocations(s.cfg.RevocationsPath())
+		if revErr != nil {
+			errCode = "RA_REVOCATIONS_UNREADABLE"
+			rollbackNote = "; revocations file unreadable during auto-rollback; blocking managed inbounds"
+			s.logs.Append("agent", "error", "RA_REVOCATIONS_UNREADABLE: refused to restore managed inbounds during auto-rollback")
+			s.mu.Lock()
+			s.raErrorCode = errCode
+			s.mu.Unlock()
+			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
+				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
+				_ = s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false)
+			}
+		} else if hits := findRevokedUsersInRaw(backup.raw, revoked, req.RevokedUsers); len(hits) > 0 {
+			errCode = "RA_LKG_CONTAINS_REVOKED_USER"
+			rollbackNote = "; LKG blocked because it contains revoked remote-access user"
+			s.logs.Append("agent", "error", "RA_LKG_CONTAINS_REVOKED_USER: refused to resurrect revoked user during auto-rollback")
+			s.mu.Lock()
+			s.raErrorCode = errCode
+			s.mu.Unlock()
+			// Safe degradation: strip ra-* inbounds from backup so base gateway can recover without revoked user.
+			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
+				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
+				_ = s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false)
+			}
+		} else if err := s.restoreSnapshot(*backup, s.cfg.VerifyTimeout, false); err != nil {
 			rollbackNote = fmt.Sprintf("; LKG recovery failed: %v", err)
 			s.logs.Append("agent", "error", rollbackNote)
 		} else {
@@ -280,9 +470,12 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 		OK:           false,
 		Applied:      false,
 		RolledBack:   rolledBack,
-		ActiveSHA256: s.currentActiveSHA256(),
+		ActiveSHA256: s.currentCommittedSHA256(),
+		Generation:   s.currentCommittedGeneration(),
+		AppliedAt:    s.currentCommittedAppliedAt(),
 		PID:          s.CurrentPID(),
 		DurationMS:   time.Since(start).Milliseconds(),
+		ErrorCode:    errCode,
 		Error:        &errText,
 	}, 500
 }
@@ -299,6 +492,8 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		return ApplyResponse{OK: false, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 409
 	}
 	defer s.applyMu.Unlock()
+	s.setApplyInProgress(true)
+	defer s.setApplyInProgress(false)
 
 	if verifyTimeout <= 0 {
 		verifyTimeout = s.cfg.VerifyTimeout
@@ -318,7 +513,7 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		if valRes.Error != nil {
 			msg = *valRes.Error
 		}
-		return ApplyResponse{OK: false, ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 422
+		return ApplyResponse{OK: false, ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), ErrorCode: valRes.ErrorCode, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 422
 	}
 
 	s.setManagedPause(true)
@@ -330,17 +525,21 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 			OK:           false,
 			Applied:      false,
 			RolledBack:   false,
-			ActiveSHA256: s.currentActiveSHA256(),
+			ActiveSHA256: s.currentCommittedSHA256(),
+			Generation:   s.currentCommittedGeneration(),
 			PID:          s.CurrentPID(),
 			DurationMS:   time.Since(start).Milliseconds(),
 			Error:        &msg,
 		}, 500
 	}
+	s.commitLoadedMetadata(true)
 	return ApplyResponse{
 		OK:           true,
 		Applied:      true,
 		RolledBack:   false,
-		ActiveSHA256: s.currentActiveSHA256(),
+		ActiveSHA256: s.currentCommittedSHA256(),
+		Generation:   s.currentCommittedGeneration(),
+		AppliedAt:    s.currentCommittedAppliedAt(),
 		PID:          s.CurrentPID(),
 		DurationMS:   time.Since(start).Milliseconds(),
 		Error:        nil,
@@ -359,6 +558,8 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 		return ApplyResponse{OK: false, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 409
 	}
 	defer s.applyMu.Unlock()
+	s.setApplyInProgress(true)
+	defer s.setApplyInProgress(false)
 
 	if verifyTimeout <= 0 {
 		verifyTimeout = s.cfg.VerifyTimeout
@@ -366,21 +567,29 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 	backup, err := s.verifiedLKG(ctx)
 	if err != nil {
 		status := 500
+		errCode := ""
 		if errors.Is(err, os.ErrNotExist) {
 			status = 404
+		} else if errors.Is(err, ErrRevocationsCorrupted) {
+			status = 500
+			errCode = "RA_REVOCATIONS_UNREADABLE"
+		} else if errors.Is(err, ErrRevokedUser) {
+			status = 422
+			errCode = "RA_LKG_CONTAINS_REVOKED_USER"
 		} else if errors.Is(err, ErrValidationFail) {
 			status = 422
+			errCode = "VAL_SINGBOX_FAILED"
 		}
 		msg := s.logs.Redact(fmt.Sprintf("cannot restore LKG: %v", err))
-		return ApplyResponse{ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, status
+		return ApplyResponse{ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), ErrorCode: errCode, Error: &msg}, status
 	}
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
-	if err := s.restoreSnapshot(*backup, verifyTimeout); err != nil {
+	if err := s.restoreSnapshot(*backup, verifyTimeout, true); err != nil {
 		msg := s.logs.Redact(fmt.Sprintf("rollback failed: %v", err))
 		s.logs.Append("agent", "error", msg)
 		s.recordLastApply(false, backup.commit, false, msg)
-		return ApplyResponse{ActiveSHA256: s.currentActiveSHA256(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, 500
+		return ApplyResponse{ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, 500
 	}
 
 	s.logs.Append("agent", "warn", fmt.Sprintf("manual rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
@@ -389,7 +598,9 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 		OK:           true,
 		Applied:      true,
 		RolledBack:   true,
-		ActiveSHA256: s.currentActiveSHA256(),
+		ActiveSHA256: s.currentCommittedSHA256(),
+		Generation:   s.currentCommittedGeneration(),
+		AppliedAt:    s.currentCommittedAppliedAt(),
 		PID:          s.CurrentPID(),
 		DurationMS:   time.Since(start).Milliseconds(),
 		Error:        nil,
@@ -478,6 +689,19 @@ func (s *Supervisor) setManagedPause(paused bool) {
 	s.mu.Unlock()
 }
 
+func (s *Supervisor) swapManagedPause(paused bool) bool {
+	s.mu.Lock()
+	prev := s.managedPause
+	s.managedPause = paused
+	if paused {
+		s.cancelRestartLocked()
+	} else {
+		s.scheduleRestartLocked()
+	}
+	s.mu.Unlock()
+	return prev
+}
+
 func (s *Supervisor) currentActivePath() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -490,14 +714,28 @@ func (s *Supervisor) currentActiveSHA256() string {
 	return s.activeSHA256
 }
 
+func (s *Supervisor) currentGeneration() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeGeneration
+}
+
+func (s *Supervisor) currentAppliedAt() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appliedAt
+}
+
 type configSnapshot struct {
-	raw    []byte
-	commit string
+	raw        []byte
+	commit     string
+	generation string
+	appliedAt  string
 }
 
 func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) {
 	s.mu.Lock()
-	path, digest, commit := s.activePath, s.activeSHA256, s.commitSHA
+	path, digest, commit, gen, appliedAt := s.activePath, s.activeSHA256, s.commitSHA, s.activeGeneration, s.appliedAt
 	running := s.running
 	s.mu.Unlock()
 	if path == "" && !running && !fileExists(s.cfg.ConfigPath) {
@@ -513,12 +751,34 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 			return backup, nil
 		}
 	}
-	if err == nil && len(raw) > 0 && fmt.Sprintf("%x", sha256.Sum256(raw)) == digest && s.ValidateConfig(ctx, string(raw), false).OK {
-		snap := configSnapshot{raw, commit}
-		if err := writeSnapshot(s.cfg.LKGPath(), s.cfg.LKGPath()+".commit", snap); err != nil {
-			return nil, err
+	if err == nil && len(raw) > 0 && fmt.Sprintf("%x", sha256.Sum256(raw)) == digest {
+		revoked, revErr := loadPersistedRevocations(s.cfg.RevocationsPath())
+		if revErr != nil {
+			s.mu.Lock()
+			s.raErrorCode = "RA_REVOCATIONS_UNREADABLE"
+			s.mu.Unlock()
+			return nil, fmt.Errorf("load persisted revocations: %w", revErr)
 		}
-		return &snap, nil
+		if hits := findRevokedUsersInRaw(raw, revoked, nil); len(hits) > 0 {
+			// Active config contains a newly revoked user (e.g., we are currently applying the revocation update).
+			// Never abort the revocation apply, and never persist a revoked user as a restorable LKG.
+			if stripped, changed, stripErr := stripManagedRemoteAccessInbounds(raw); stripErr == nil && changed && s.ValidateConfig(ctx, string(stripped), false).OK {
+				s.logs.Append("agent", "warn", "active config contains revoked remote-access user; securing degraded LKG without managed inbounds")
+				return &configSnapshot{raw: stripped, commit: commit, generation: "", appliedAt: ""}, nil
+			}
+			if backup, lkgErr := s.verifiedLKG(ctx); lkgErr == nil {
+				return backup, nil
+			}
+			return nil, nil
+		}
+		if s.ValidateConfig(ctx, string(raw), false).OK {
+			snap := configSnapshot{raw: raw, commit: commit, generation: gen, appliedAt: appliedAt}
+			if err := writeSnapshot(s.cfg.LKGPath(), s.cfg.LKGPath()+".commit", snap); err != nil {
+				return nil, err
+			}
+			_ = writeGenerationMeta(s.cfg.LKGPath()+".generation.json", raw, gen, appliedAt)
+			return &snap, nil
+		}
 	}
 	// Missing, edited or invalid active bytes cannot replace an older good backup.
 	if err == nil {
@@ -538,23 +798,41 @@ func (s *Supervisor) verifiedLKG(ctx context.Context) (*configSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	revoked, revErr := loadPersistedRevocations(s.cfg.RevocationsPath())
+	if revErr != nil {
+		return nil, fmt.Errorf("load persisted revocations: %w", revErr)
+	}
+	if hits := findRevokedUsersInRaw(raw, revoked, nil); len(hits) > 0 {
+		return nil, ErrRevokedUser
+	}
 	if val := s.ValidateConfig(ctx, string(raw), false); !val.OK {
+		if val.ErrorCode == "RA_REVOKED_USER_REJECTED" {
+			return nil, ErrRevokedUser
+		}
 		return nil, fmt.Errorf("%w: %s", ErrValidationFail, *val.Error)
 	}
 	commit, err := readCommit(path+".commit", raw)
 	if err != nil {
 		return nil, err
 	}
-	return &configSnapshot{raw, commit}, nil
+	gen, appliedAt := readGenerationMeta(path+".generation.json", raw)
+	return &configSnapshot{raw: raw, commit: commit, generation: gen, appliedAt: appliedAt}, nil
 }
 
-func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration) error {
+func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration, clearErrCode bool) error {
 	ctx, cancel := context.WithTimeout(s.lifecycle, 30*time.Second)
 	defer cancel()
 	if err := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), snap); err != nil {
 		return fmt.Errorf("restore files: %w", err)
 	}
-	return s.restartAndProbe(ctx, s.cfg.ConfigPath, timeout)
+	if err := s.restartAndProbe(ctx, s.cfg.ConfigPath, timeout); err != nil {
+		return err
+	}
+	if err := writeGenerationMeta(s.cfg.GenerationMetaPath(), snap.raw, snap.generation, snap.appliedAt); err != nil {
+		return fmt.Errorf("restore generation metadata: %w", err)
+	}
+	s.commitAppliedMetadata(snap.generation, snap.appliedAt, clearErrCode)
+	return nil
 }
 
 // A rename of the config is the commit point. Persist a digest-bound intent first

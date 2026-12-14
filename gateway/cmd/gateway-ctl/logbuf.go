@@ -36,8 +36,8 @@ type LogBuffer struct {
 
 var (
 	bearerPattern = regexp.MustCompile(`(?i)(Bearer\s+)([^\s"',;]+)`)
-	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:secret|password|token|authorization|private_key)"\s*:\s*")([^"]+)(")`)
-	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:secret|password|token)=)([^\s,&]+)`)
+	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:secret|password|token|authorization|private_key|uuid)"\s*:\s*")([^"]+)(")`)
+	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:secret|password|token|uuid)=)([^\s,&]+)`)
 	ansiEscapeRe  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
@@ -62,10 +62,16 @@ func NewLogBuffer(capacity int, secrets ...string) *LogBuffer {
 }
 
 // rotateSecrets retains control tokens and only the active and preceding child secrets.
-func (b *LogBuffer) rotateSecrets(active, previous string) {
+func (b *LogBuffer) rotateSecrets(active, previous string, extra ...string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.secrets = append(b.secrets[:b.fixedSecrets:b.fixedSecrets], active, previous)
+	next := append(b.secrets[:b.fixedSecrets:b.fixedSecrets], active, previous)
+	for _, s := range extra {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			next = append(next, trimmed)
+		}
+	}
+	b.secrets = next
 }
 
 // Redact removes ANSI codes and masks configured secrets plus generic Bearer/token patterns.
