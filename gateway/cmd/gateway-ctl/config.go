@@ -56,8 +56,11 @@ type Config struct {
 	VerifyTimeout       time.Duration
 	StabilityWindow     time.Duration
 	ProbeInterval       time.Duration
-	CertPollInterval    time.Duration
-	CertHotReloadWindow time.Duration
+	CertPollInterval       time.Duration
+	CertHotReloadWindow    time.Duration
+	WANProbeMark           int
+	WANProbeIface          string
+	WANProbeDirectVerified bool
 }
 
 // LoadConfig reads gateway-ctl configuration from environment variables.
@@ -104,6 +107,15 @@ func LoadConfig() Config {
 		}
 	}
 
+	wanProbeMark := defaultWANProbeMark
+	if raw := strings.TrimSpace(os.Getenv("GATEWAY_WAN_PROBE_MARK")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 0, 32); err == nil && parsed >= 0 {
+			wanProbeMark = int(parsed)
+		}
+	}
+	wanDirectRaw := strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_WAN_PROBE_DIRECT_VERIFIED")))
+	wanDirectVerified := wanDirectRaw == "1" || wanDirectRaw == "true" || wanDirectRaw == "yes"
+
 	return Config{
 		SocketPath:       socketPath,
 		HTTPListen:       strings.TrimSpace(os.Getenv("GATEWAY_CTL_LISTEN")),
@@ -129,8 +141,11 @@ func LoadConfig() Config {
 		VerifyTimeout:       verifyTimeout,
 		StabilityWindow:     stabilityWindow,
 		ProbeInterval:       probeInterval,
-		CertPollInterval:    60 * time.Second,
-		CertHotReloadWindow: 1500 * time.Millisecond,
+		CertPollInterval:       60 * time.Second,
+		CertHotReloadWindow:    1500 * time.Millisecond,
+		WANProbeMark:           wanProbeMark,
+		WANProbeIface:          strings.TrimSpace(os.Getenv("GATEWAY_WAN_PROBE_IFACE")),
+		WANProbeDirectVerified: wanDirectVerified,
 	}
 }
 

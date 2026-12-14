@@ -40,6 +40,16 @@ DEFAULT_GENERATION_RETENTION = 10
 
 _TOKEN_HASH_DOMAIN = "policygate:ra:device-token:v1:"
 _CRED_FP_DOMAIN = "policygate:ra:cred-fp:v1:"
+_DNS_CRED_FP_DOMAIN = "policygate:ra:dns-cred-fp:v1:"
+
+DNS_PROVIDER_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "cloudflare": ("api_token",),
+    "alidns": ("access_key_id", "access_key_secret"),
+    "tencentcloud": ("secret_id", "secret_key"),
+}
+_ALL_DNS_CRED_FIELDS: frozenset[str] = frozenset(
+    field for fields in DNS_PROVIDER_REQUIRED_FIELDS.values() for field in fields
+)
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _LONG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -119,14 +129,46 @@ ERROR_CODE_MESSAGES: dict[str, str] = {
     "RA_ENDPOINT_NOT_PUBLISHED": "目标端点尚未发布生效，无法执行自检探活",
     "RA_CLIENT_INTEGRITY_FAILED": "客户端受管配置反向完整性校验未通过",
     "RA_ACL_ASSERTION_FAILED": "受管网关 ACL 规则顺序或出站断言校验未通过",
+    "DNS_CREDENTIALS_MISSING": "尚未配置 DNS 服务商凭据，请先录入后再执行验证或同步",
+    "DNS_CREDENTIALS_INVALID": "DNS 服务商凭据格式不合法或缺少必填字段",
+    "DNS_AUTH_FAILED": "DNS 服务商凭据认证失败，请核对密钥有效性",
+    "DNS_PERMISSION_DENIED": "DNS 服务商凭据权限不足，请检查区域与记录读写授权",
+    "DNS_ZONE_NOT_FOUND": "未在当前 DNS 凭据下找到匹配目标域名的权威托管区",
+    "DNS_ZONE_DELEGATED_UNOWNED": "目标子域存在未授权的 NS 委派，拒绝在父区写入记录",
+    "DNS_RECORD_TAKEOVER_REQUIRED": "目标域名已存在非本系统归属的 DNS 记录，需显式确认接管",
+    "DNS_RECORD_CONFLICT_CNAME": "目标域名存在 CNAME 冲突，已停止写入 A/AAAA 记录",
+    "DNS_RECORD_CONFLICT_MULTIPLE": "目标域名存在多条同类型记录，已停止写入以避免覆盖",
+    "DNS_RECORD_CONFLICT_PROXIED": "目标域名记录已开启 Cloudflare 代理 (proxied=true)，拒绝自动关闭代理",
+    "DNS_RECORD_CONFLICT_LINE": "目标域名记录使用非默认解析线路，存在线路歧义，已停止写入",
+    "DNS_RECORD_MODIFIED_EXTERNALLY": "受管 DNS 记录已被外部并发修改，已暂停写入并告警",
+    "DNS_RATE_LIMITED": "DNS 服务商接口触发限流，已进入指数退避并保持旧记录不变",
+    "DNS_PROVIDER_ERROR": "DNS 服务商接口返回错误，已保持既有解析不变",
+    "DNS_NETWORK_ERROR": "连接 DNS 服务商接口失败或超时，已进入退避并保持旧记录不变",
+    "DNS_TXT_CLEANUP_MISMATCH": "TXT 挑战记录归属或内容不匹配，已拒绝删除",
+    "DNS_PAGINATION_TRUNCATED": "DNS 服务商分页结果超出上限且未读取完整，为防遗漏冲突记录已中止操作",
+    "DNS_TTL_TOO_LOW": "当前 DNS 服务商免费/基础套餐要求 TTL 不少于 600 秒，请调整 TTL 或显式启用付费套餐低 TTL",
+    "DDNS_PROXY_IP_DETECTED": "探测到的公网 IP 命中已知上游代理节点地址，已拒绝写入 DDNS",
+    "DDNS_PROXY_LIST_UNAVAILABLE": "无法读取已知上游代理节点列表，为防代理 IP 污染已 Fail-Closed 暂停写入 DDNS",
+    "DDNS_CREDENTIALS_CHANGED": "DNS 凭据在同步期间已变更或被清除，已中止本次写入",
+    "DDNS_CONFIG_CHANGED": "远程接入配置在同步期间已停用或变更，已中止本次写入",
+    "DDNS_ABORTED_SHUTDOWN": "面板正在关闭停机，已中止本次 DDNS 写入",
+    "DDNS_NON_PUBLIC_IP_REJECTED": "探测到的地址为私网、CGNAT、文档或保留网段，已拒绝写入 DDNS",
+    "DDNS_WAN_UNVERIFIED_UPSTREAM": "缺少可信直连 WAN 证据（宿主机位于 NAT/主路由后），已自动暂停写入 DDNS",
+    "DDNS_WAN_CGNAT_OR_PRIVATE": "WAN 探针观测到私网或 CGNAT 地址，已暂停写入 DDNS",
+    "DDNS_WAN_INCONSISTENT": "多源 WAN 探针返回地址不一致，已暂停写入 DDNS",
+    "DDNS_WAN_UNAVAILABLE": "无法获取有效直连 WAN 探针结果，已暂停写入 DDNS",
+    "DDNS_IPV6_UNVERIFIED_INTERFACE": "IPv6 地址未匹配宿主机稳定非临时服务接口，已拒绝写入 AAAA",
+    "DDNS_COOLDOWN_ACTIVE": "距离上次成功更新尚未满冷却期，暂缓写入",
+    "RA_WAN_PROBE_RATE_LIMITED": "网关直连 WAN 探针触发限流，请稍后重试",
+    "RA_WAN_PROBE_PARAMS_FORBIDDEN": "网关直连 WAN 探针禁止传入任何查询参数或自定义目标",
 }
 
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|secret|password|pass|key|api_key|uuid|auth)=)([^&#\s\"']+)"
+    r"(?i)([?&](?:token|secret|password|pass|key|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|uuid|auth)=)([^&#\s\"']+)"
 )
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s\"',;]+)")
 _KV_SECRET_RE = re.compile(
-    r"(?i)([\"']?(?:password|secret|token|private_key|private-key|uuid|api_key|authorization)[\"']?\s*[:=]\s*[\"']?)([^\s&,\"'}\];]+)"
+    r"(?i)([\"']?(?:password|secret|token|private_key|private-key|uuid|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|authorization)[\"']?\s*[:=]\s*[\"']?)([^\s&,\"'}\];]+)"
 )
 
 
@@ -172,7 +214,7 @@ _PRINTF_SPEC_RE = re.compile(
     r"%(?:\([^)]+\))?[#0 +-]?(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[diouxXeEfFgGcrsa%]"
 )
 _SENSITIVE_PREFIX_RE = re.compile(
-    r"(?i)(?:[?&](?:token|secret|password|pass|key|api_key|uuid|auth)=|Bearer\s+|(?:password|secret|token|private_key|private-key|uuid|api_key|authorization)\s*[:=]\s*[\"']?)$"
+    r"(?i)(?:[?&](?:token|secret|password|pass|key|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|uuid|auth)=|Bearer\s+|(?:password|secret|token|private_key|private-key|uuid|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|authorization)\s*[:=]\s*[\"']?)$"
 )
 
 
@@ -913,6 +955,8 @@ class RemoteAccessConfigV1(BaseModel):
     mode: Literal["external", "managed"] = "external"
     fqdn: str = ""
     families: list[Literal["ipv4", "ipv6"]] = Field(default_factory=lambda: ["ipv4"])
+    ddns_enabled: bool = True
+    ddns_ttl: int = Field(default=600, ge=60, le=86400)
     cert_source: RemoteAccessCertSource = Field(default_factory=RemoteAccessCertSource)
     endpoints: list[RemoteAccessEndpoint] = Field(default_factory=list)
     grants: list[RemoteAccessGrant] = Field(default_factory=list)
@@ -999,6 +1043,8 @@ class RemoteAccessDraftUpdateRequest(BaseModel):
     mode: Literal["external", "managed"] = "external"
     fqdn: str = ""
     families: list[Literal["ipv4", "ipv6"]] = Field(default_factory=lambda: ["ipv4"])
+    ddns_enabled: bool = True
+    ddns_ttl: int = Field(default=600, ge=60, le=86400)
     cert_source: RemoteAccessCertSource = Field(default_factory=RemoteAccessCertSource)
     endpoints: list[RemoteAccessEndpoint] = Field(default_factory=list)
     grants: list[RemoteAccessGrant] = Field(default_factory=list)
@@ -1030,6 +1076,8 @@ class RemoteAccessDraftUpdateRequest(BaseModel):
             mode=self.mode,
             fqdn=self.fqdn,
             families=list(self.families),
+            ddns_enabled=self.ddns_enabled,
+            ddns_ttl=self.ddns_ttl,
             cert_source=self.cert_source,
             endpoints=list(self.endpoints),
             grants=list(self.grants),
@@ -1094,6 +1142,56 @@ class EmergencyDisableRequest(BaseModel):
 
     confirm: bool = False
     sentinel_token: str = ""
+
+
+class ManagedDNSCredentialsUpdateRequest(BaseModel):
+    """Strict write-only PUT /api/remote-access/managed/credentials payload (never echoes secrets)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["cloudflare", "alidns", "tencentcloud"]
+    api_token: str | None = None
+    access_key_id: str | None = None
+    access_key_secret: str | None = None
+    secret_id: str | None = None
+    secret_key: str | None = None
+
+    def extract_validated_credentials(self) -> dict[str, str]:
+        required = DNS_PROVIDER_REQUIRED_FIELDS[self.provider]
+        creds: dict[str, str] = {}
+        for field_name in _ALL_DNS_CRED_FIELDS:
+            val = getattr(self, field_name)
+            if field_name not in required:
+                if val is not None and val != "":
+                    raise ValueError(f"服务商 {self.provider} 不接受字段 {field_name}")
+                continue
+            if not isinstance(val, str) or not val:
+                raise ValueError(f"服务商 {self.provider} 必须提供非空字段 {field_name}（清空输入不会删除凭据，请使用 DELETE 接口清除）")
+            if _has_control_or_ws(val):
+                raise ValueError(f"凭据字段 {field_name} 不能包含空白或控制字符")
+            if len(val) < 4 or len(val) > 512:
+                raise ValueError(f"凭据字段 {field_name} 长度必须在 4 到 512 字符之间")
+            if self.provider == "tencentcloud" and field_name == "secret_id" and "," in val:
+                raise ValueError("腾讯云 DNSPod 请使用腾讯云 API SecretId/SecretKey，不支持旧版 DNSPod Token 格式")
+            creds[field_name] = val
+        return creds
+
+
+class ManagedVerifyProviderRequest(BaseModel):
+    """Strict read-only POST /api/remote-access/managed/verify-provider payload (zero DNS writes)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fqdn: str | None = None
+
+
+class ManagedDDNSSyncRequest(BaseModel):
+    """Strict POST /api/remote-access/managed/ddns/sync payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allow_takeover: bool = False
+    families: list[Literal["ipv4", "ipv6"]] | None = None
 
 
 # ---------------- Shared Overlay & Policy Cross-Validators ----------------
@@ -1272,6 +1370,64 @@ def credential_fingerprint_short(raw_secret: str) -> str:
     return hashlib.sha256((_CRED_FP_DOMAIN + raw_secret).encode("utf-8")).hexdigest()[:12]
 
 
+def dns_credential_fingerprint_short(provider: str, credentials: dict[str, str]) -> str:
+    """Non-reversible 8-char hex SHA-256 fingerprint for UI change detection (zero secret exposure)."""
+    canonical = json.dumps(
+        {"provider": str(provider).strip().lower(), "credentials": credentials},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256((_DNS_CRED_FP_DOMAIN + canonical).encode("utf-8")).hexdigest()[:8]
+
+
+def _default_ddns_family_state(family: str) -> dict[str, Any]:
+    return {
+        "family": family,
+        "status": "disabled",
+        "current_ip": "",
+        "pending_candidate_ip": "",
+        "consecutive_hits": 0,
+        "first_seen_at": None,
+        "last_seen_at": None,
+        "last_updated_at": None,
+        "last_remote_verified_at": None,
+        "next_retry_at": None,
+        "consecutive_errors": 0,
+        "owned_record_id": "",
+        "owned_provider": "",
+        "owned_fqdn": "",
+        "zone_id": "",
+        "zone_name": "",
+        "last_error_code": "",
+        "last_error_message": "",
+        "evidence_level": "unavailable",
+        "sources_succeeded": 0,
+        "sources_agreed": 0,
+        "sources_total": 3,
+        "direct_interface_match": False,
+        "matched_interface": "",
+        "conflicts": [],
+    }
+
+
+def default_ddns_state() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "updated_at": None,
+        "last_sync_at": None,
+        "fqdn": "",
+        "provider": "",
+        "provider_next_retry_at": None,
+        "provider_consecutive_rate_limits": 0,
+        "provider_last_rate_limit_code": "",
+        "families": {
+            "ipv4": _default_ddns_family_state("ipv4"),
+            "ipv6": _default_ddns_family_state("ipv6"),
+        },
+    }
+
+
 # ---------------- RemoteAccessStore ----------------
 
 
@@ -1292,6 +1448,8 @@ class RemoteAccessStore:
         self.emergency_sentinel_path = self.root / "emergency_disable.token"
         self.base_fallback_dir = self.root / "base_fallback"
         self.last_health_path = self.root / "last_health.json"
+        self.dns_credentials_path = self.root / "dns_credentials.json"
+        self.ddns_state_path = self.root / "ddns_state.json"
 
     def ensure_layout(self) -> None:
         with self.lock:
@@ -1439,11 +1597,11 @@ class RemoteAccessStore:
             )
 
     def is_admin_auth_locked(self, settings: Any) -> bool:
-        """Fail-Closed lock: once remote access is drafted enabled, active, ever enabled, migrated, emergency-disabled, or uncertain, missing ADMIN_TOKEN locks all APIs."""
+        """Fail-Closed lock: once remote access is drafted enabled, active, ever enabled, migrated, emergency-disabled, uncertain, or has DNS credentials, missing ADMIN_TOKEN locks all APIs."""
         token = str(getattr(settings, "admin_auth_token", "") or "").strip()
         if token:
             return False
-        return self.is_draft_enabled() or self.is_private_isolation_active()
+        return self.is_draft_enabled() or self.is_private_isolation_active() or self.has_dns_credentials()
 
     def save_draft(
         self,
@@ -1534,6 +1692,8 @@ class RemoteAccessStore:
                 mode=candidate.mode,
                 fqdn=candidate.fqdn,
                 families=list(candidate.families),
+                ddns_enabled=candidate.ddns_enabled,
+                ddns_ttl=candidate.ddns_ttl,
                 cert_source=candidate.cert_source,
                 endpoints=list(candidate.endpoints),
                 grants=normalized_grants,
@@ -1683,6 +1843,8 @@ class RemoteAccessStore:
                 mode=draft.mode,
                 fqdn=draft.fqdn,
                 families=list(draft.families),
+                ddns_enabled=draft.ddns_enabled,
+                ddns_ttl=draft.ddns_ttl,
                 cert_source=draft.cert_source,
                 endpoints=list(draft.endpoints),
                 grants=list(draft.grants),
@@ -1715,6 +1877,8 @@ class RemoteAccessStore:
                 mode=active_cfg.mode,
                 fqdn=active_cfg.fqdn,
                 families=list(active_cfg.families),
+                ddns_enabled=active_cfg.ddns_enabled,
+                ddns_ttl=active_cfg.ddns_ttl,
                 cert_source=active_cfg.cert_source,
                 endpoints=list(active_cfg.endpoints),
                 grants=list(active_cfg.grants),
@@ -2010,18 +2174,198 @@ class RemoteAccessStore:
         """Return raw credential strings strictly for in-memory output redaction."""
         with self.lock:
             secrets_found: list[str] = []
-            if not self.credentials_dir.is_dir() or self.credentials_dir.is_symlink():
-                return secrets_found
-            for item in self.credentials_dir.iterdir():
-                if item.is_symlink() or not item.is_file() or item.suffix != ".json":
-                    continue
-                try:
-                    doc = json.loads(item.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if isinstance(doc, dict) and isinstance(doc.get("secret"), str) and doc["secret"]:
-                    secrets_found.append(doc["secret"])
+            if self.credentials_dir.is_dir() and not self.credentials_dir.is_symlink():
+                for item in self.credentials_dir.iterdir():
+                    if item.is_symlink() or not item.is_file() or item.suffix != ".json":
+                        continue
+                    try:
+                        doc = json.loads(item.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(doc, dict) and isinstance(doc.get("secret"), str) and doc["secret"]:
+                        secrets_found.append(doc["secret"])
+            # Also register write-only Mode B DNS provider credentials dynamically
+            dns_doc = self.get_dns_credentials_raw()
+            if isinstance(dns_doc, dict):
+                creds = dns_doc.get("credentials")
+                if isinstance(creds, dict):
+                    for val in creds.values():
+                        if isinstance(val, str) and val:
+                            secrets_found.append(val)
             return secrets_found
+
+    # ---------------- Mode B Write-Only DNS Credentials (SECRETS_DIR/remote-access/dns_credentials.json) ----------------
+
+    def has_dns_credentials(self) -> bool:
+        with self.lock:
+            doc = self.get_dns_credentials_raw()
+            if not isinstance(doc, dict):
+                return False
+            provider = str(doc.get("provider") or "").strip().lower()
+            if provider not in DNS_PROVIDER_REQUIRED_FIELDS:
+                return False
+            creds = doc.get("credentials")
+            if not isinstance(creds, dict):
+                return False
+            return all(
+                isinstance(creds.get(f), str) and bool(creds.get(f))
+                for f in DNS_PROVIDER_REQUIRED_FIELDS[provider]
+            )
+
+    def get_dns_credentials_raw(self) -> dict[str, Any] | None:
+        """Read raw Mode B DNS credentials strictly for in-memory adapter use & log redaction (NEVER expose via API)."""
+        with self.lock:
+            try:
+                raw = self._read_json_if_exists(self.dns_credentials_path)
+            except Exception:
+                return None
+            if not isinstance(raw, dict):
+                return None
+            provider = str(raw.get("provider") or "").strip().lower()
+            if provider not in DNS_PROVIDER_REQUIRED_FIELDS:
+                return None
+            creds = raw.get("credentials")
+            if not isinstance(creds, dict):
+                return None
+            required = DNS_PROVIDER_REQUIRED_FIELDS[provider]
+            clean_creds: dict[str, str] = {}
+            for field in required:
+                val = creds.get(field)
+                if not isinstance(val, str) or not val:
+                    return None
+                clean_creds[field] = val
+            return {
+                "schema_version": 1,
+                "provider": provider,
+                "credentials": clean_creds,
+                "credential_fingerprint_short": str(
+                    raw.get("credential_fingerprint_short")
+                    or dns_credential_fingerprint_short(provider, clean_creds)
+                )[:8],
+                "updated_at": raw.get("updated_at"),
+            }
+
+    def save_dns_credentials(self, provider: str, credentials: dict[str, str]) -> dict[str, Any]:
+        """Atomically persist minimal Mode B DNS credentials (0600 + fsync + dir fsync); return sanitized summary ONLY."""
+        prov = str(provider or "").strip().lower()
+        if prov not in DNS_PROVIDER_REQUIRED_FIELDS:
+            raise RemoteAccessError("DNS_CREDENTIALS_INVALID", f"不支持的 DNS 服务商: {prov}", status_code=422)
+        required = DNS_PROVIDER_REQUIRED_FIELDS[prov]
+        clean_creds: dict[str, str] = {}
+        for field in required:
+            val = credentials.get(field)
+            if not isinstance(val, str) or not val or _has_control_or_ws(val):
+                raise RemoteAccessError("DNS_CREDENTIALS_INVALID", f"凭据字段 {field} 无效或为空", status_code=422)
+            clean_creds[field] = val
+        extra_keys = set(credentials.keys()) - set(required)
+        if extra_keys:
+            raise RemoteAccessError("DNS_CREDENTIALS_INVALID", "包含与当前服务商不匹配的凭据字段", status_code=422)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        fp_short = dns_credential_fingerprint_short(prov, clean_creds)
+        doc = {
+            "schema_version": 1,
+            "provider": prov,
+            "credentials": clean_creds,
+            "credential_fingerprint_short": fp_short,
+            "updated_at": now_iso,
+        }
+        with self.lock:
+            self.ensure_layout()
+            atomic_write_private_json(self.dns_credentials_path, doc, mode=0o600)
+            return self.get_dns_credentials_summary()
+
+    def delete_dns_credentials(self) -> dict[str, Any]:
+        """Explicitly delete stored Mode B DNS credentials file and fsync parent directory."""
+        with self.lock:
+            existed = False
+            path = self.dns_credentials_path
+            if path.is_symlink():
+                raise RemoteAccessError("DNS_CREDENTIALS_INVALID", "凭据文件不能是符号链接", status_code=400)
+            if path.exists():
+                path.unlink()
+                _fsync_dir(path.parent)
+                existed = True
+            return {
+                "ok": True,
+                "cleared": existed,
+                "dns_credentials_summary": self.get_dns_credentials_summary(),
+            }
+
+    def get_dns_credentials_summary(self) -> dict[str, Any]:
+        """Strictly write-only sanitized DNS credential summary (never returns raw secrets)."""
+        with self.lock:
+            doc = self.get_dns_credentials_raw()
+            if not doc:
+                return {
+                    "configured": False,
+                    "provider": "",
+                    "fields_present": [],
+                    "fingerprint_short": None,
+                    "updated_at": None,
+                }
+            return {
+                "configured": True,
+                "provider": doc["provider"],
+                "fields_present": sorted(doc["credentials"].keys()),
+                "fingerprint_short": doc["credential_fingerprint_short"],
+                "updated_at": doc["updated_at"],
+            }
+
+    # ---------------- Mode B DDNS State (SECRETS_DIR/remote-access/ddns_state.json) ----------------
+
+    def load_ddns_state(self) -> dict[str, Any]:
+        with self.lock:
+            base = default_ddns_state()
+            try:
+                raw = self._read_json_if_exists(self.ddns_state_path)
+            except Exception:
+                return base
+            if not isinstance(raw, dict):
+                return base
+            base["updated_at"] = raw.get("updated_at")
+            base["last_sync_at"] = raw.get("last_sync_at")
+            base["fqdn"] = str(raw.get("fqdn") or "")
+            base["provider"] = str(raw.get("provider") or "")
+            base["provider_next_retry_at"] = raw.get("provider_next_retry_at")
+            try:
+                base["provider_consecutive_rate_limits"] = max(
+                    0, int(raw.get("provider_consecutive_rate_limits") or 0)
+                )
+            except (TypeError, ValueError):
+                base["provider_consecutive_rate_limits"] = 0
+            base["provider_last_rate_limit_code"] = str(raw.get("provider_last_rate_limit_code") or "")
+            raw_fams = raw.get("families") if isinstance(raw.get("families"), dict) else {}
+            for fam in ("ipv4", "ipv6"):
+                f_default = _default_ddns_family_state(fam)
+                f_raw = raw_fams.get(fam)
+                if isinstance(f_raw, dict):
+                    for k in f_default:
+                        if k in f_raw:
+                            f_default[k] = f_raw[k]
+                f_default["family"] = fam
+                base["families"][fam] = f_default
+            return base
+
+    def save_ddns_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            self.ensure_layout()
+            payload = dict(state)
+            payload["schema_version"] = 1
+            payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_write_private_json(self.ddns_state_path, payload, mode=0o600)
+            return payload
+
+    def get_ddns_status_summary(self) -> dict[str, Any]:
+        """Return strictly sanitized Mode B DDNS status summary."""
+        with self.lock:
+            state = self.load_ddns_state()
+            known = self.collect_all_secrets()
+            for fam in ("ipv4", "ipv6"):
+                fstate = state["families"][fam]
+                if fstate.get("last_error_message"):
+                    fstate["last_error_message"] = sanitize_sensitive_text(fstate["last_error_message"], known)
+            return state
 
     # ---------------- Device Tokens (SECRETS_DIR/remote-access/tokens.json) ----------------
 
@@ -2323,6 +2667,8 @@ class RemoteAccessStore:
                     mode=draft.mode,
                     fqdn=draft.fqdn,
                     families=list(draft.families),
+                    ddns_enabled=draft.ddns_enabled,
+                    ddns_ttl=draft.ddns_ttl,
                     cert_source=draft.cert_source,
                     endpoints=list(draft.endpoints),
                     grants=list(draft.grants),
@@ -2744,6 +3090,8 @@ class RemoteAccessStore:
             "mode": config.mode,
             "fqdn": config.fqdn,
             "families": list(config.families),
+            "ddns_enabled": config.ddns_enabled,
+            "ddns_ttl": config.ddns_ttl,
             "cert_source": config.cert_source.model_dump(mode="json"),
             "endpoints": [ep.model_dump(mode="json") for ep in config.endpoints],
             "grants": sanitized_grants,
@@ -2818,18 +3166,20 @@ class RemoteAccessStore:
         gateway_driver: Any = None,
         probe_gateway: bool = False,
     ) -> dict[str, Any]:
+        # Run gateway UDS status probing OUTSIDE self.lock so a slow/6s gateway probe
+        # NEVER holds ra_store.lock and stalls concurrent readers or event-loop tasks.
+        caps = self.evaluate_capabilities(
+            settings=settings,
+            runtime_settings=runtime_settings,
+            gateway_driver=gateway_driver,
+            probe_gateway=probe_gateway,
+        )
         with self.lock:
             draft = self.load_draft()
             active_rec = self.load_active_record()
             active_cfg = RemoteAccessConfigV1.model_validate(active_rec["config"])
             rev = self.load_revocations()
             intent = self.load_intent() or {"status": "clean"}
-            caps = self.evaluate_capabilities(
-                settings=settings,
-                runtime_settings=runtime_settings,
-                gateway_driver=gateway_driver,
-                probe_gateway=probe_gateway,
-            )
             locked = self.is_admin_auth_locked(settings)
             needs_cert_source = has_missing_external_cert_source(draft)
             warnings: list[dict[str, str]] = []
@@ -2862,6 +3212,8 @@ class RemoteAccessStore:
                     "generation": intent.get("generation", ""),
                     "updated_at": intent.get("updated_at"),
                 },
+                "dns_credentials_summary": self.get_dns_credentials_summary(),
+                "ddns_status": self.get_ddns_status_summary(),
                 "locked": locked,
                 "lock_code": "RA_ADMIN_AUTH_MISSING" if locked else None,
             }

@@ -10,10 +10,14 @@ from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Resp
 from pydantic import ValidationError
 
 from ..auth import verify_write_same_origin
+from ..dns_providers import DNSProviderError, create_dns_provider_adapter, preview_dns_provider_for_fqdn
 from ..remote_access import (
     ERROR_CODE_MESSAGES,
     EmergencyDisableRequest,
     IssueDeviceTokenRequest,
+    ManagedDDNSSyncRequest,
+    ManagedDNSCredentialsUpdateRequest,
+    ManagedVerifyProviderRequest,
     RemoteAccessCheckRequest,
     RemoteAccessDraftUpdateRequest,
     RemoteAccessError,
@@ -26,6 +30,7 @@ from ..remote_access import (
     has_missing_external_cert_source,
     inspect_client_overlay_conflicts,
     inspect_legacy_vmess_inbound,
+    normalize_and_validate_fqdn,
     parse_utc_iso,
     reconcile_pending_intent,
     sanitize_sensitive_text,
@@ -62,6 +67,41 @@ def _enforce_write_csrf(request: Request) -> None:
     auth_enabled = bool(str(settings.admin_auth_token or "").strip())
     if not verify_write_same_origin(request, require_csrf_on_cookie=auth_enabled):
         _raise_ra("RA_CSRF_REJECTED", status_code=403)
+
+
+async def _enforce_not_locked_async(request: Request) -> None:
+    store = request.app.state.store
+    settings = request.app.state.settings
+    if str(getattr(settings, "admin_auth_token", "") or "").strip():
+        return
+    locked = await asyncio.to_thread(store.remote_access.is_admin_auth_locked, settings)
+    if locked:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "RA_ADMIN_AUTH_MISSING",
+                "detail": ERROR_CODE_MESSAGES["RA_ADMIN_AUTH_MISSING"],
+                "emergency_disable_path": "/api/remote-access/emergency-disable",
+            },
+        )
+
+
+def _enforce_managed_admin_write(request: Request) -> None:
+    """Enforce Fail-Closed lock, mandatory non-empty ADMIN_TOKEN, and same-origin/CSRF for Mode B APIs."""
+    _enforce_not_locked(request)
+    settings = request.app.state.settings
+    if not str(settings.admin_auth_token or "").strip():
+        _raise_ra("RA_ADMIN_AUTH_REQUIRED", status_code=403)
+    _enforce_write_csrf(request)
+
+
+async def _enforce_managed_admin_write_async(request: Request) -> None:
+    """Async event-loop-safe guard for Mode B APIs (offloads Fail-Closed lock check off event loop)."""
+    await _enforce_not_locked_async(request)
+    settings = request.app.state.settings
+    if not str(settings.admin_auth_token or "").strip():
+        _raise_ra("RA_ADMIN_AUTH_REQUIRED", status_code=403)
+    _enforce_write_csrf(request)
 
 
 def _parse_if_match_revision(if_match: str | None) -> int | None:
@@ -314,7 +354,7 @@ async def check_remote_access(
     payload: RemoteAccessCheckRequest = Body(default_factory=RemoteAccessCheckRequest),
 ) -> dict[str, Any]:
     """Run gateway preflight, overlay/client conflict inspection, and build main-router port-forwarding guide."""
-    _enforce_not_locked(request)
+    await _enforce_not_locked_async(request)
     _enforce_write_csrf(request)
 
     store = request.app.state.store
@@ -322,102 +362,106 @@ async def check_remote_access(
     rt = getattr(request.app.state, "runtime_settings", None)
     driver = getattr(request.app.state, "gateway_driver", None)
 
-    cfg = store.remote_access.load_active() if payload.use_active else store.remote_access.load_draft()
-    caps = store.remote_access.evaluate_capabilities(
-        settings=settings,
-        runtime_settings=rt,
-        gateway_driver=driver,
-        probe_gateway=False,
-    )
+    def _run_check_sync() -> dict[str, Any]:
+        cfg = store.remote_access.load_active() if payload.use_active else store.remote_access.load_draft()
+        caps = store.remote_access.evaluate_capabilities(
+            settings=settings,
+            runtime_settings=rt,
+            gateway_driver=driver,
+            probe_gateway=False,
+        )
 
-    overlay = store.load_singbox_overlay()
-    client_overlay = store.load_client_overlay()
-    policy = store.read_draft_policy()
+        overlay = store.load_singbox_overlay()
+        client_overlay = store.load_client_overlay()
+        policy = store.read_draft_policy()
 
-    config_errors: list[dict[str, str]] = []
-    missing_cert_source = has_missing_external_cert_source(cfg)
-    if missing_cert_source:
-        config_errors.append(
+        config_errors: list[dict[str, str]] = []
+        missing_cert_source = has_missing_external_cert_source(cfg)
+        if missing_cert_source:
+            config_errors.append(
+                {
+                    "code": "RA_CERT_MISSING",
+                    "message": "启用外部证书模式（Mode A）时必须完整配置 cert_source.external_chain_relpath 和 cert_source.external_key_relpath",
+                }
+            )
+        try:
+            validate_overlay_against_remote_access(overlay, [cfg])
+            if cfg.endpoints:
+                validate_remote_access_against_overlay(cfg, overlay)
+            validate_grants_against_policy(cfg, policy)
+        except RemoteAccessError as exc:
+            config_errors.append({"code": exc.code, "message": exc.detail})
+        except ValueError as exc:
+            safe = sanitize_sensitive_text(exc, store.collect_known_secrets())
+            config_errors.append({"code": "RA_VALIDATION_FAILED", "message": safe})
+
+        client_conflicts = inspect_client_overlay_conflicts(cfg, client_overlay)
+        legacy_inventory = inspect_legacy_vmess_inbound(
+            overlay,
+            overlay_filename=store.singbox_overlay_path.name,
+            takeover=cfg.legacy_takeover,
+        )
+        forwarding_guide = build_port_forwarding_guide(cfg)
+
+        gateway_preflight: dict[str, Any] | None = None
+        if (
+            caps["ready_to_enable"]
+            and not missing_cert_source
+            and driver is not None
+            and hasattr(driver, "preflight_remote_access")
+            and cfg.fqdn
+            and cfg.endpoints
+        ):
+            # Draft preflight NEVER mutates live active certificates; install_cert only stages a candidate generation.
+            pf_payload = build_gateway_preflight_payload(
+                cfg,
+                overlay,
+                stage_cert=bool(payload.install_cert),
+            )
+            gateway_preflight = driver.preflight_remote_access(pf_payload)
+
+        blocking_error_code = ""
+        if not caps["ready_to_enable"] and caps["blocking_reasons"]:
+            blocking_error_code = caps["blocking_reasons"][0]["code"]
+        elif config_errors:
+            blocking_error_code = config_errors[0]["code"]
+        elif isinstance(gateway_preflight, dict) and not gateway_preflight.get("ok"):
+            blocking_error_code = str(gateway_preflight.get("error_code") or "RA_CERT_INVALID")
+
+        overall_ok = (
+            bool(caps["ready_to_enable"])
+            and not config_errors
+            and (gateway_preflight is None or bool(gateway_preflight.get("ok")))
+        )
+
+        store.remote_access.save_cached_health(
             {
-                "code": "RA_CERT_MISSING",
-                "message": "启用外部证书模式（Mode A）时必须完整配置 cert_source.external_chain_relpath 和 cert_source.external_key_relpath",
+                "source": "check",
+                "ok": overall_ok,
+                "error_code": blocking_error_code,
+                "cert_leaf_sha256": ((gateway_preflight or {}).get("cert") or {}).get("leaf_sha256"),
+                "cert_status": ((gateway_preflight or {}).get("cert") or {}).get("status"),
+                "cert_days_remaining": ((gateway_preflight or {}).get("cert") or {}).get("days_remaining"),
+                "quic_supported": (gateway_preflight or {}).get("quic_supported"),
+                "conflict_count": len(client_conflicts),
             }
         )
-    try:
-        validate_overlay_against_remote_access(overlay, [cfg])
-        if cfg.endpoints:
-            validate_remote_access_against_overlay(cfg, overlay)
-        validate_grants_against_policy(cfg, policy)
-    except RemoteAccessError as exc:
-        config_errors.append({"code": exc.code, "message": exc.detail})
-    except ValueError as exc:
-        safe = sanitize_sensitive_text(exc, store.collect_known_secrets())
-        config_errors.append({"code": "RA_VALIDATION_FAILED", "message": safe})
 
-    client_conflicts = inspect_client_overlay_conflicts(cfg, client_overlay)
-    legacy_inventory = inspect_legacy_vmess_inbound(
-        overlay,
-        overlay_filename=store.singbox_overlay_path.name,
-        takeover=cfg.legacy_takeover,
-    )
-    forwarding_guide = build_port_forwarding_guide(cfg)
-
-    gateway_preflight: dict[str, Any] | None = None
-    if (
-        caps["ready_to_enable"]
-        and not missing_cert_source
-        and driver is not None
-        and hasattr(driver, "preflight_remote_access")
-        and cfg.fqdn
-        and cfg.endpoints
-    ):
-        # Draft preflight NEVER mutates live active certificates; install_cert only stages a candidate generation.
-        pf_payload = build_gateway_preflight_payload(
-            cfg,
-            overlay,
-            stage_cert=bool(payload.install_cert),
-        )
-        gateway_preflight = await asyncio.to_thread(driver.preflight_remote_access, pf_payload)
-
-    blocking_error_code = ""
-    if not caps["ready_to_enable"] and caps["blocking_reasons"]:
-        blocking_error_code = caps["blocking_reasons"][0]["code"]
-    elif config_errors:
-        blocking_error_code = config_errors[0]["code"]
-    elif isinstance(gateway_preflight, dict) and not gateway_preflight.get("ok"):
-        blocking_error_code = str(gateway_preflight.get("error_code") or "RA_CERT_INVALID")
-
-    overall_ok = (
-        bool(caps["ready_to_enable"])
-        and not config_errors
-        and (gateway_preflight is None or bool(gateway_preflight.get("ok")))
-    )
-
-    store.remote_access.save_cached_health(
-        {
-            "source": "check",
+        return {
             "ok": overall_ok,
             "error_code": blocking_error_code,
-            "cert_leaf_sha256": ((gateway_preflight or {}).get("cert") or {}).get("leaf_sha256"),
-            "cert_status": ((gateway_preflight or {}).get("cert") or {}).get("status"),
-            "cert_days_remaining": ((gateway_preflight or {}).get("cert") or {}).get("days_remaining"),
-            "quic_supported": (gateway_preflight or {}).get("quic_supported"),
-            "conflict_count": len(client_conflicts),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "capabilities": caps,
+            "config_errors": config_errors,
+            "gateway_preflight": gateway_preflight,
+            "client_overlay_conflicts": client_conflicts,
+            "legacy_inventory": legacy_inventory,
+            "port_forwarding_guide": forwarding_guide,
         }
-    )
 
+    result = await asyncio.to_thread(_run_check_sync)
     response.headers["Cache-Control"] = "no-store"
-    return {
-        "ok": overall_ok,
-        "error_code": blocking_error_code,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "capabilities": caps,
-        "config_errors": config_errors,
-        "gateway_preflight": gateway_preflight,
-        "client_overlay_conflicts": client_conflicts,
-        "legacy_inventory": legacy_inventory,
-        "port_forwarding_guide": forwarding_guide,
-    }
+    return result
 
 
 @router.post("/probe")
@@ -427,14 +471,18 @@ async def probe_remote_access(
     response: Response,
 ) -> dict[str, Any]:
     """SSRF-locked 4-tier self-check for an ALREADY PUBLISHED remote-access endpoint_id ONLY."""
-    _enforce_not_locked(request)
+    await _enforce_not_locked_async(request)
     _enforce_write_csrf(request)
 
     store = request.app.state.store
     driver = getattr(request.app.state, "gateway_driver", None)
 
-    active_rec = store.remote_access.load_active_record()
-    active_cfg = store.remote_access.load_active()
+    def _load_published_ep():
+        active_rec = store.remote_access.load_active_record()
+        active_cfg = store.remote_access.load_active()
+        return active_rec, active_cfg
+
+    active_rec, active_cfg = await asyncio.to_thread(_load_published_ep)
     if not active_cfg.enabled:
         _raise_ra("RA_ENDPOINT_NOT_PUBLISHED", "远程接入尚未发布生效，无法探活", status_code=404)
 
@@ -503,71 +551,75 @@ async def probe_remote_access(
         "summary": "公网未验证：面板侧内网回环测试存在无 NAT 回环假阴性与内部分流假阳性，不能替代外网验证；请用手机切蜂窝网络导入设备专属订阅实测连通性。",
     }
 
-    # Tier 4: device_auth — active grants & non-expired device tokens for this endpoint
-    rev = store.remote_access.load_revocations()
+    # Tier 4: device_auth — offloaded off event loop (acquires ra_store.lock + writes cached health)
     now = datetime.now(timezone.utc)
-    ep_grants = [g for g in active_cfg.grants if g.endpoint_id == ep.id]
-    active_grants = [
-        g for g in ep_grants
-        if g.enabled
-        and g.id not in rev["grant_ids"]
-        and g.opaque_user_id not in rev["opaque_user_ids"]
-        and g.credential_ref not in rev["credential_refs"]
-        and (parse_utc_iso(g.expires_at) is None or parse_utc_iso(g.expires_at) > now)  # type: ignore[operator]
-    ]
-    active_grant_ids = {g.id for g in active_grants}
-    all_tokens = store.remote_access.list_tokens_sanitized()
-    active_tokens = [
-        t for t in all_tokens
-        if not t["revoked"]
-        and t.get("grant_id") in active_grant_ids
-        and (parse_utc_iso(t.get("expires_at")) is None or parse_utc_iso(t.get("expires_at")) > now)  # type: ignore[operator]
-    ]
-    device_auth_tier = {
-        "tier": "device_auth",
-        "status": "ok" if (active_grants and active_tokens) else "warn",
-        "active_generation": active_rec.get("active_generation") or "",
-        "active_grant_count": len(active_grants),
-        "active_token_count": len(active_tokens),
-        "authorized_devices": sorted({g.device_id for g in active_grants}),
-        "summary": (
-            f"已激活 {len(active_grants)} 条设备授权与 {len(active_tokens)} 个有效专属令牌"
-            if (active_grants and active_tokens)
-            else "尚无有效设备授权或未签发设备专属订阅令牌"
-        ),
-    }
 
-    overall_ok = local_tier["status"] == "ok" and device_auth_tier["status"] == "ok"
-    store.remote_access.save_cached_health(
-        {
-            "source": "probe",
-            "endpoint_id": ep.id,
-            "ok": overall_ok,
-            "error_code": local_tier["error_code"],
-            "local_status": local_tier["status"],
-            "dns_status": dns_tier["status"],
-            "public_status": public_tier["status"],
-            "device_auth_status": device_auth_tier["status"],
-            "leaf_sha256": local_tier["leaf_sha256"],
-            "matches_disk": local_tier["matches_disk"],
+    def _finalize_probe_sync() -> dict[str, Any]:
+        rev = store.remote_access.load_revocations()
+        ep_grants = [g for g in active_cfg.grants if g.endpoint_id == ep.id]
+        active_grants = [
+            g for g in ep_grants
+            if g.enabled
+            and g.id not in rev["grant_ids"]
+            and g.opaque_user_id not in rev["opaque_user_ids"]
+            and g.credential_ref not in rev["credential_refs"]
+            and (parse_utc_iso(g.expires_at) is None or parse_utc_iso(g.expires_at) > now)  # type: ignore[operator]
+        ]
+        active_grant_ids = {g.id for g in active_grants}
+        all_tokens = store.remote_access.list_tokens_sanitized()
+        active_tokens = [
+            t for t in all_tokens
+            if not t["revoked"]
+            and t.get("grant_id") in active_grant_ids
+            and (parse_utc_iso(t.get("expires_at")) is None or parse_utc_iso(t.get("expires_at")) > now)  # type: ignore[operator]
+        ]
+        device_auth_tier = {
+            "tier": "device_auth",
+            "status": "ok" if (active_grants and active_tokens) else "warn",
+            "active_generation": active_rec.get("active_generation") or "",
+            "active_grant_count": len(active_grants),
+            "active_token_count": len(active_tokens),
+            "authorized_devices": sorted({g.device_id for g in active_grants}),
+            "summary": (
+                f"已激活 {len(active_grants)} 条设备授权与 {len(active_tokens)} 个有效专属令牌"
+                if (active_grants and active_tokens)
+                else "尚无有效设备授权或未签发设备专属订阅令牌"
+            ),
         }
-    )
 
+        overall_ok = local_tier["status"] == "ok" and device_auth_tier["status"] == "ok"
+        store.remote_access.save_cached_health(
+            {
+                "source": "probe",
+                "endpoint_id": ep.id,
+                "ok": overall_ok,
+                "error_code": local_tier["error_code"],
+                "local_status": local_tier["status"],
+                "dns_status": dns_tier["status"],
+                "public_status": public_tier["status"],
+                "device_auth_status": device_auth_tier["status"],
+                "leaf_sha256": local_tier["leaf_sha256"],
+                "matches_disk": local_tier["matches_disk"],
+            }
+        )
+        return {
+            "ok": overall_ok,
+            "endpoint_id": ep.id,
+            "tag": ep.inbound_tag,
+            "protocol": ep.protocol,
+            "fqdn": active_cfg.fqdn,
+            "probed_at": now.isoformat(),
+            "tiers": {
+                "local_config": local_tier,
+                "dns_and_wan": dns_tier,
+                "public_transport": public_tier,
+                "device_auth": device_auth_tier,
+            },
+        }
+
+    result = await asyncio.to_thread(_finalize_probe_sync)
     response.headers["Cache-Control"] = "no-store"
-    return {
-        "ok": overall_ok,
-        "endpoint_id": ep.id,
-        "tag": ep.inbound_tag,
-        "protocol": ep.protocol,
-        "fqdn": active_cfg.fqdn,
-        "probed_at": now.isoformat(),
-        "tiers": {
-            "local_config": local_tier,
-            "dns_and_wan": dns_tier,
-            "public_transport": public_tier,
-            "device_auth": device_auth_tier,
-        },
-    }
+    return result
 
 
 @router.get("/legacy-import")
@@ -589,3 +641,200 @@ def get_legacy_import_inventory(
     )
     response.headers["Cache-Control"] = "no-store"
     return result
+
+
+# ---------------- Phase 2A: Mode B DNS Credentials & Anti-Pollution DDNS APIs ----------------
+
+
+@router.put("/managed/credentials")
+def put_managed_dns_credentials(
+    payload: ManagedDNSCredentialsUpdateRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """Write-only endpoint to store or rotate Mode B DNS provider credentials (0600, never echoed)."""
+    _enforce_managed_admin_write(request)
+    store = request.app.state.store
+    submitted_secrets = [
+        v for v in (
+            payload.api_token,
+            payload.access_key_id,
+            payload.access_key_secret,
+            payload.secret_id,
+            payload.secret_key,
+        )
+        if isinstance(v, str) and v
+    ]
+    try:
+        creds = payload.extract_validated_credentials()
+        summary = store.remote_access.save_dns_credentials(payload.provider, creds)
+    except RemoteAccessError as exc:
+        safe = sanitize_sensitive_text(exc.detail, store.collect_known_secrets() + submitted_secrets)
+        _raise_ra(exc.code, safe, status_code=exc.status_code)
+    except ValueError as exc:
+        safe = sanitize_sensitive_text(exc, store.collect_known_secrets() + submitted_secrets)
+        _raise_ra("DNS_CREDENTIALS_INVALID", safe, status_code=422)
+
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "ok": True,
+        "dns_credentials_summary": summary,
+    }
+
+
+@router.delete("/managed/credentials")
+def delete_managed_dns_credentials(
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """Explicitly clear stored Mode B DNS provider credentials."""
+    _enforce_managed_admin_write(request)
+    store = request.app.state.store
+    try:
+        result = store.remote_access.delete_dns_credentials()
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
+
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.post("/managed/verify-provider")
+async def verify_managed_dns_provider(
+    request: Request,
+    response: Response,
+    payload: ManagedVerifyProviderRequest = Body(default_factory=ManagedVerifyProviderRequest),
+) -> dict[str, Any]:
+    """Read-only verification of stored DNS credentials, authoritative zone discovery, and conflict preview (ZERO writes)."""
+    await _enforce_managed_admin_write_async(request)
+    store = request.app.state.store
+    ra_store = store.remote_access
+    ddns_mgr = getattr(request.app.state, "ddns_manager", None)
+
+    def _run_verify_sync() -> dict[str, Any]:
+        creds_doc = ra_store.get_dns_credentials_raw()
+        if not creds_doc:
+            raise RemoteAccessError("DNS_CREDENTIALS_MISSING", status_code=400)
+
+        draft = ra_store.load_draft()
+        active = ra_store.load_active()
+        raw_fqdn = payload.fqdn
+        if raw_fqdn is None:
+            raw_fqdn = active.fqdn if (active.enabled and active.mode == "managed" and active.fqdn) else draft.fqdn
+        try:
+            fqdn = normalize_and_validate_fqdn(raw_fqdn or "", allow_empty=False)
+        except ValueError as exc:
+            safe = sanitize_sensitive_text(exc, store.collect_known_secrets())
+            raise RemoteAccessError("RA_VALIDATION_FAILED", safe, status_code=422) from exc
+
+        provider = str(creds_doc["provider"])
+        raw_creds = dict(creds_doc["credentials"])
+        adapter_factory = (
+            ddns_mgr._adapter_factory
+            if ddns_mgr is not None and callable(getattr(ddns_mgr, "_adapter_factory", None))
+            else create_dns_provider_adapter
+        )
+
+        ddns_state = ra_store.load_ddns_state()
+        owned_ids: dict[str, str] = {}
+        owned_zone_ids: dict[str, str] = {}
+        for fam in ("ipv4", "ipv6"):
+            fstate = (ddns_state.get("families") or {}).get(fam) or {}
+            rid = str(fstate.get("owned_record_id") or "").strip()
+            oprov = str(fstate.get("owned_provider") or "").strip().lower()
+            ofqdn = str(fstate.get("owned_fqdn") or "").strip().lower()
+            ozid = str(fstate.get("zone_id") or "").strip()
+            if rid and oprov == provider and ofqdn == fqdn and ozid:
+                owned_ids[fam] = rid
+                owned_zone_ids[fam] = ozid
+
+        target_families = active.families if (active.enabled and active.mode == "managed") else draft.families
+        if not target_families:
+            target_families = ["ipv4"]
+
+        try:
+            adapter = adapter_factory(provider, raw_creds)
+            return preview_dns_provider_for_fqdn(
+                adapter,
+                fqdn,
+                families=target_families,
+                owned_record_ids=owned_ids,
+                owned_zone_ids=owned_zone_ids,
+            )
+        except DNSProviderError as exc:
+            safe_msg = sanitize_sensitive_text(exc.message, store.collect_known_secrets())
+            out: dict[str, Any] = {
+                "ok": False,
+                "read_only": True,
+                "provider": provider,
+                "fqdn": fqdn,
+                "error_code": exc.code,
+                "error": safe_msg,
+            }
+            if exc.retry_after is not None:
+                out["retry_after"] = exc.retry_after
+            if exc.conflicts:
+                out["conflicts"] = exc.conflicts
+            return out
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(_run_verify_sync)
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
+
+
+@router.post("/managed/ddns/sync")
+async def sync_managed_ddns(
+    request: Request,
+    response: Response,
+    payload: ManagedDDNSSyncRequest = Body(default_factory=ManagedDDNSSyncRequest),
+) -> dict[str, Any]:
+    """Explicitly trigger one anti-pollution Mode B DDNS probe & sync (still enforces WAN evidence, ownership & backoff)."""
+    await _enforce_managed_admin_write_async(request)
+    store = request.app.state.store
+    ra_store = store.remote_access
+    ddns_mgr = getattr(request.app.state, "ddns_manager", None)
+    if ddns_mgr is None:
+        from ..ddns_manager import DDNSManager
+
+        ddns_mgr = DDNSManager(
+            store=store,
+            gateway_driver_getter=lambda: getattr(request.app.state, "gateway_driver", None),
+        )
+        request.app.state.ddns_manager = ddns_mgr
+
+    def _run_sync_in_thread() -> dict[str, Any]:
+        if ra_store.is_emergency_disabled():
+            raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED", status_code=409)
+        if not ra_store.has_dns_credentials():
+            raise RemoteAccessError("DNS_CREDENTIALS_MISSING", status_code=400)
+
+        active = ra_store.load_active()
+        draft = ra_store.load_draft()
+        if active.enabled and active.mode == "managed" and active.fqdn:
+            cfg = active
+            cfg_source: str = "active"
+        elif draft.mode == "managed" and draft.fqdn:
+            cfg = draft
+            cfg_source = "draft"
+        else:
+            raise RemoteAccessError(
+                "RA_VALIDATION_FAILED",
+                "请先配置托管模式（Mode B）与有效域名 FQDN 后再触发 DDNS 同步",
+                status_code=400,
+            )
+
+        return ddns_mgr.sync_once(
+            cfg,
+            allow_takeover=bool(payload.allow_takeover),
+            families_override=payload.families,
+            verify_remote=True,
+            config_source=cfg_source,  # type: ignore[arg-type]
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(_run_sync_in_thread)
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc

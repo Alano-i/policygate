@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from . import auth
 from .agh_client import AGHClient
 from .config import Settings, load_settings
+from .ddns_manager import DDNSManager
 from .device_registry import DeviceRegistry
 from .gateway_driver import create_gateway_driver, refresh_gateway_driver
 from .iptv import IPTVService
@@ -121,6 +123,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         enabled=cfg.traffic_collector_enabled,
         runtime_settings=runtime_settings,
     )
+    ddns_manager = DDNSManager(
+        store=store,
+        gateway_driver_getter=lambda: getattr(app.state, "gateway_driver", None),
+    )
 
     async def _daily_refresh_loop() -> None:
         while True:
@@ -182,6 +188,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 logger.warning("Scheduled external subscription refresh failed: %s", exc)
             await asyncio.sleep(60.0)
 
+    async def _ddns_sync_loop(stop_event: asyncio.Event) -> None:
+        """Lightweight 5-minute jittered Mode B DDNS scheduler (all lock/file/IO work off event loop)."""
+        while not stop_event.is_set() and not ddns_manager.is_shutting_down():
+            delay = 300.0 + random.uniform(-30.0, 30.0)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set() or ddns_manager.is_shutting_down():
+                break
+            try:
+                # Both precondition checks (ra_store.lock / disk reads) and sync run completely off the event loop!
+                await asyncio.to_thread(ddns_manager.sync_background_tick)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Scheduled Mode B DDNS sync failed: %s", exc)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if store.remote_access.root.exists():
@@ -189,6 +214,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await asyncio.to_thread(reconcile_pending_intent, store, gateway_driver)
             except Exception as exc:
                 logger.warning("Startup remote-access intent reconcile skipped: %s", exc)
+        ddns_stop_event = asyncio.Event()
         bg_tasks: list[asyncio.Task] = []
         if cfg.auto_warmup_rulesets and ruleset_index.is_cache_stale(24 * 3600):
             bg_tasks.append(asyncio.create_task(ruleset_index.refresh_all(force=False)))
@@ -201,14 +227,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.traffic_collector_enabled:
             bg_tasks.append(asyncio.create_task(traffic_collector.run_forever()))
             bg_tasks.append(asyncio.create_task(_unifi_sync_loop()))
+        if cfg.ddns_auto_sync:
+            bg_tasks.append(asyncio.create_task(_ddns_sync_loop(ddns_stop_event)))
         try:
             yield
         finally:
+            # Signal shutdown BEFORE cancelling tasks, then wait for any in-flight DDNS sync thread to exit cleanly.
+            ddns_manager.request_shutdown()
+            ddns_stop_event.set()
             for t in bg_tasks:
                 if not t.done():
                     t.cancel()
             if bg_tasks:
                 await asyncio.gather(*bg_tasks, return_exceptions=True)
+            poll_sec = max(0.01, float(getattr(ddns_manager, "shutdown_wait_poll_sec", 5.0)))
+            waited_sec = 0.0
+            while not await asyncio.to_thread(ddns_manager.wait_idle, poll_sec):
+                waited_sec += poll_sec
+                logger.warning(
+                    "Shutdown waiting for in-flight DDNS sync thread to exit cleanly (waited %.2fs)",
+                    waited_sec,
+                )
             traffic_collector.close()
 
     app = FastAPI(
@@ -232,6 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.subscriptions = subscriptions_service
     app.state.device_registry = device_registry
     app.state.traffic_collector = traffic_collector
+    app.state.ddns_manager = ddns_manager
     app.state.gateway_driver = gateway_driver
     app.state.kernel_capabilities = KernelCapabilityResolver(
         cfg,
@@ -248,6 +288,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "policy-panel",
         "policy-panel.gateway",
         "policy-panel.remote-access",
+        "policy-panel.dns",
+        "policy-panel.ddns",
         "policy-panel.runtime",
         "uvicorn.access",
         "httpx",
@@ -258,9 +300,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def sanitized_validation_exception_handler(request: Request, exc: RequestValidationError):
-        known = store.collect_known_secrets()
+        known = await asyncio.to_thread(store.collect_known_secrets)
         if cfg.admin_auth_token:
             known.append(cfg.admin_auth_token)
+        if isinstance(exc.body, dict):
+            for k, v in exc.body.items():
+                if isinstance(v, str) and len(v) >= 4 and any(
+                    tok in str(k).lower()
+                    for tok in ("token", "secret", "password", "key", "uuid", "auth")
+                ):
+                    known.append(v)
         safe_errors = []
         for item in exc.errors():
             loc = [str(part) for part in (item.get("loc") or ())]
@@ -288,7 +337,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_auth_middleware(request: Request, call_next):
         path = request.url.path
         if path.startswith("/api/"):
-            if store.remote_access.is_admin_auth_locked(cfg):
+            is_locked = False
+            if not str(cfg.admin_auth_token or "").strip():
+                is_locked = await asyncio.to_thread(store.remote_access.is_admin_auth_locked, cfg)
+            if is_locked:
                 if path == "/api/remote-access/emergency-disable" and request.method == "POST":
                     return await call_next(request)
                 return JSONResponse(

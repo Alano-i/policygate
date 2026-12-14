@@ -1259,6 +1259,35 @@ class NativeAgentDriver(GatewayDriver):
             return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
         return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
 
+    def probe_wan(self) -> dict[str, Any]:
+        """UDS+Bearer ONLY direct WAN probe against local gateway-ctl (/v1/remote-access/wan-probe)."""
+        if self.deployment_mode == "client_only":
+            return {"ok": False, "error_code": "RA_CLIENT_ONLY_UNSUPPORTED"}
+        if not self.is_uds_transport:
+            return {"ok": False, "error_code": "RA_UDS_TRANSPORT_REQUIRED"}
+        status, data, _err = self._request_control(
+            "GET",
+            "/v1/remote-access/wan-probe",
+            timeout=12.0,
+        )
+        if status == 200 and isinstance(data, dict):
+            res = dict(data)
+            res.setdefault("ok", True)
+            return res
+        if status == 404:
+            return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
+        if status == 429:
+            out: dict[str, Any] = {
+                "ok": False,
+                "error_code": str((data or {}).get("error_code") or "RA_WAN_PROBE_RATE_LIMITED"),
+            }
+            if isinstance(data, dict) and data.get("retry_after") is not None:
+                out["retry_after"] = data["retry_after"]
+            return out
+        if status in (401, 403):
+            return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_AUTH_FAILED")}
+        return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
+
     def get_gateway_health(self) -> dict[str, Any]:
         if not self.control_available:
             return {

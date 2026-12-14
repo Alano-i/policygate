@@ -20,6 +20,7 @@ type Server struct {
 	logs         *LogBuffer
 	dataplane    *DataplaneHook
 	auth         *AuthMiddleware
+	wanProber    *WANProber
 	agentVersion string
 	mux          *http.ServeMux
 }
@@ -31,6 +32,7 @@ func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *Dataplan
 		logs:         logs,
 		dataplane:    dataplane,
 		auth:         NewAuthMiddleware(cfg.Tokens()),
+		wanProber:    NewWANProber(cfg),
 		agentVersion: agentVersion,
 		mux:          http.NewServeMux(),
 	}
@@ -66,6 +68,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/remote-access/preflight", s.handleRemoteAccessPreflight)
 	s.mux.HandleFunc("/v1/remote-access/probe", s.handleRemoteAccessProbe)
 	s.mux.HandleFunc("/v1/remote-access/cert-refresh", s.handleRemoteAccessCertRefresh)
+	s.mux.HandleFunc("/v1/remote-access/wan-probe", s.handleRemoteAccessWANProbe)
 	s.mux.HandleFunc("/v1/validate", s.handleValidate)
 	s.mux.HandleFunc("/v1/config/check", s.handleValidate)
 	s.mux.HandleFunc("/v1/apply", s.handleApply)
@@ -198,6 +201,44 @@ func (s *Server) handleRemoteAccessCertRefresh(w http.ResponseWriter, r *http.Re
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	res := s.supervisor.certManager.RefreshOnce(r.Context(), true)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRemoteAccessWANProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access wan-probe requires local Unix domain socket transport",
+		})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":         false,
+			"error_code": "RA_WAN_PROBE_PARAMS_FORBIDDEN",
+			"error":      "wan-probe does not accept query parameters (arbitrary URL or host forbidden)",
+		})
+		return
+	}
+	if allowed, retryAfter := s.wanProber.AllowRequest(); !allowed {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":          false,
+			"error_code":  "RA_WAN_PROBE_RATE_LIMITED",
+			"retry_after": retryAfter,
+			"error":       "wan-probe rate limit exceeded",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	res := s.wanProber.Probe(r.Context())
 	writeJSON(w, http.StatusOK, res)
 }
 
