@@ -34,6 +34,7 @@ class Settings:
     vps_auto_refresh: bool = True
     sub_auto_refresh: bool = True
     ddns_auto_sync: bool = True
+    acme_auto_renew: bool = True
     sub_fetch_proxy: str = ""
     subscription_allow_private_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     github_proxy_prefix: str = ""
@@ -166,6 +167,7 @@ def load_settings() -> Settings:
         vps_auto_refresh=os.environ.get("VPS_AUTO_REFRESH", "1").strip().lower() not in {"0", "false", "no"},
         sub_auto_refresh=os.environ.get("SUB_AUTO_REFRESH", "1").strip().lower() not in {"0", "false", "no"},
         ddns_auto_sync=os.environ.get("DDNS_AUTO_SYNC", "1").strip().lower() not in {"0", "false", "no"},
+        acme_auto_renew=os.environ.get("ACME_AUTO_RENEW", "1").strip().lower() not in {"0", "false", "no"},
         sub_fetch_proxy=sub_fetch_proxy,
         subscription_allow_private_cidrs=private_cidrs,
         github_proxy_prefix=os.environ.get("GITHUB_PROXY_PREFIX", "").strip(),

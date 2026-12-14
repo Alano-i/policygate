@@ -1,29 +1,54 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { api, ApiError } from "../src/api/client.ts";
 import {
+  DDNS_PAUSED_UNVERIFIED_EXPLANATION,
+  applyDirectManagedSlicePatch,
   applyLegacyTakeoverToDraft,
   buildBearerAuthHeader,
   buildCleanDeviceSubscriptionUrl,
+  buildDdnsTakeoverConflictFingerprint,
+  buildDdnsTakeoverFingerprintsForState,
   buildLocalPortForwardingGuide,
+  buildManagedDNSCredentialsPayload,
   buildRemoteAccessUpdatePayload,
   clearOneTimeTokenRevealState,
+  computeAcmeRenewalWindowDays,
   computeRemoteAccessDraftFingerprint,
   computeRemoteAccessStatusBadges,
   createDefaultEndpointDraft,
   createOneTimeTokenRevealState,
+  emptyDNSCredentialInputs,
+  emptyDdnsTakeoverConfirmMap,
   emptyLegacyTakeover,
+  evaluateAcmeEnvStatus,
   evaluateCertBadge,
   evaluateCheckSnapshotState,
+  evaluateDdnsFamilyStatus,
+  evaluateDdnsTakeoverGuard,
   formatBlockingReasonGuide,
   formatConflictBanner,
+  getDnsProviderLabel,
   getProtocolOptions,
+  getSubmittedDNSSecrets,
+  isDdnsTakeoverConfirmed,
+  mergeRemoteAccessSideRefresh,
   mergeTokenRefreshState,
+  normalizeRemoteDnsProvider,
   parseAllowedPortsInput,
   parseLanCidrsInput,
   parseRemoteAccessError,
+  reconcileDdnsTakeoverConfirmMap,
+  reconcileDnsCredentialInputsOnModeChange,
+  reconcileDnsCredentialInputsOnProviderSync,
+  reconcileDnsCredentialsOnRemoteRefresh,
   reconcilePostCheckState,
+  resolveAuthoritativeDdnsTarget,
   resolveQuicCapability,
+  scrubSubmittedSecrets,
   stateToRemoteAccessDraft,
+  validateAcmeEmailClient,
+  validateDdnsTakeoverSubmission,
   validateExplicitBindAddress,
   validateFqdnClient,
   validateRelativeCertPath,
@@ -694,4 +719,1192 @@ test("P1-3 concurrency: in-flight /check drift (r3 -> r4) discards mismatched ch
   assert.equal(accepted.snapshot?.draftRevision, 3);
   assert.equal(accepted.snapshot?.draftFingerprint, r3Fp);
   assert.equal(accepted.snapshot?.result, r4CheckResult);
+});
+
+// ---------------- Phase 2B-UI Mode B Unit Tests ----------------
+
+test("Phase 2B: Mode B draft serialization omits external_*_relpath, validates DDNS TTL/families, and preserves Mode A", () => {
+  const state = makeBaseState();
+  const form = stateToRemoteAccessDraft(state);
+
+  // Switch to Mode B (managed) with empty external cert paths
+  form.mode = "managed";
+  form.external_chain_relpath = "";
+  form.external_key_relpath = "";
+  form.families = ["ipv4", "ipv6"];
+  form.ddns_enabled = true;
+  form.ddns_ttl = 600;
+
+  const built = buildRemoteAccessUpdatePayload(form, state.draft.revision, SAMPLE_DEVICES);
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+
+  assert.equal(built.payload.mode, "managed");
+  assert.deepEqual(built.payload.families, ["ipv4", "ipv6"]);
+  assert.equal(built.payload.ddns_enabled, true);
+  assert.equal(built.payload.ddns_ttl, 600);
+  // Mode B serialization omits external_chain_relpath & external_key_relpath
+  assert.equal("external_chain_relpath" in built.payload.cert_source, false);
+  assert.equal("external_key_relpath" in built.payload.cert_source, false);
+  // Existing dual-client grant preserved verbatim
+  assert.equal(built.payload.grants[0].id, "grant-active-1");
+  assert.deepEqual(built.payload.grants[0].targets, ["surge", "clash"]);
+
+  // Invalid TTL (<60 or >86400) rejected
+  const badTtl = buildRemoteAccessUpdatePayload({ ...form, ddns_ttl: 30 }, 3, SAMPLE_DEVICES);
+  assert.equal(badTtl.ok, false);
+  if (!badTtl.ok) {
+    assert.ok(badTtl.errors.some((e) => e.includes("TTL")));
+  }
+
+  // Endpoint family not present in enabled families rejected
+  const mismatchedFam = buildRemoteAccessUpdatePayload({ ...form, families: ["ipv6"] }, 3, SAMPLE_DEVICES);
+  assert.equal(mismatchedFam.ok, false);
+  if (!mismatchedFam.ok) {
+    assert.ok(mismatchedFam.errors.some((e) => e.includes("IPV4")));
+  }
+
+  // Switching back to Mode A still strictly requires external cert paths when enabled
+  const backToModeA = buildRemoteAccessUpdatePayload({ ...form, mode: "external" }, 3, SAMPLE_DEVICES);
+  assert.equal(backToModeA.ok, false);
+  if (!backToModeA.ok) {
+    assert.ok(backToModeA.errors.some((e) => e.includes("chain_path")));
+    assert.ok(backToModeA.errors.some((e) => e.includes("key_path")));
+  }
+
+  // Mode B draft fingerprint changes when families / ddns_enabled / ddns_ttl / mode change
+  const fp1 = computeRemoteAccessDraftFingerprint(form, 3);
+  const fp2 = computeRemoteAccessDraftFingerprint({ ...form, ddns_ttl: 300 }, 3);
+  const fp3 = computeRemoteAccessDraftFingerprint({ ...form, ddns_enabled: false }, 3);
+  const fp4 = computeRemoteAccessDraftFingerprint({ ...form, families: ["ipv4"] }, 3);
+  assert.notEqual(fp1, fp2);
+  assert.notEqual(fp1, fp3);
+  assert.notEqual(fp1, fp4);
+});
+
+test("Phase 2B: write-only DNS credential builder, cleanup, and secret scrubbing across all 3 providers", () => {
+  // Cloudflare: strictly 1 field
+  const cfInputs = { ...emptyDNSCredentialInputs(), api_token: "synth-cf-token-0001" };
+  const cfBuilt = buildManagedDNSCredentialsPayload("cloudflare", cfInputs);
+  assert.equal(cfBuilt.ok, true);
+  if (cfBuilt.ok) {
+    assert.deepEqual(Object.keys(cfBuilt.payload).sort(), ["api_token", "provider"]);
+    assert.equal(cfBuilt.payload.provider, "cloudflare");
+  }
+
+  // AliDNS: strictly 2 fields
+  const aliInputs = {
+    ...emptyDNSCredentialInputs(),
+    access_key_id: "synth-ali-id-0001",
+    access_key_secret: "synth-ali-secret-0001",
+  };
+  const aliBuilt = buildManagedDNSCredentialsPayload("alidns", aliInputs);
+  assert.equal(aliBuilt.ok, true);
+  if (aliBuilt.ok) {
+    assert.deepEqual(Object.keys(aliBuilt.payload).sort(), ["access_key_id", "access_key_secret", "provider"]);
+    assert.equal(aliBuilt.payload.provider, "alidns");
+  }
+
+  // TencentCloud DNSPod: strictly 2 fields + rejects legacy comma token format
+  const tcLegacy = buildManagedDNSCredentialsPayload("tencentcloud", {
+    ...emptyDNSCredentialInputs(),
+    secret_id: "12345,legacytoken",
+    secret_key: "synth-tc-key-0001",
+  });
+  assert.equal(tcLegacy.ok, false);
+  if (!tcLegacy.ok) {
+    assert.ok(tcLegacy.errors.some((e) => e.includes("DNSPod")));
+  }
+
+  const tcGood = buildManagedDNSCredentialsPayload("tencentcloud", {
+    ...emptyDNSCredentialInputs(),
+    secret_id: "synth-tc-id-0001",
+    secret_key: "synth-tc-key-0001",
+  });
+  assert.equal(tcGood.ok, true);
+  if (tcGood.ok) {
+    assert.deepEqual(Object.keys(tcGood.payload).sort(), ["provider", "secret_id", "secret_key"]);
+  }
+
+  // Empty inputs rejected with write-only guidance
+  const emptyCheck = buildManagedDNSCredentialsPayload("cloudflare", emptyDNSCredentialInputs());
+  assert.equal(emptyCheck.ok, false);
+  if (!emptyCheck.ok) {
+    assert.ok(emptyCheck.errors[0].includes("清除凭据"));
+  }
+
+  // Cleanup empties all inputs and scrubs errors completely
+  const cleared = emptyDNSCredentialInputs();
+  assert.deepEqual(getSubmittedDNSSecrets(cleared), []);
+  assert.equal(getDnsProviderLabel("cloudflare"), "Cloudflare");
+  assert.equal(getDnsProviderLabel("alidns"), "阿里云 DNS");
+  assert.equal(getDnsProviderLabel("tencentcloud"), "腾讯云 DNSPod");
+
+  const leakedSecret = "SYNTH_SECRET_VALUE_9999";
+  assert.equal(scrubSubmittedSecrets(`failed with ${leakedSecret} in body`, [leakedSecret]), "failed with *** in body");
+  const parsed = parseRemoteAccessError(
+    { status: 422, code: "DNS_CREDENTIALS_INVALID", detail: `invalid token ${leakedSecret}` },
+    [leakedSecret]
+  );
+  assert.equal(parsed.message.includes(leakedSecret), false);
+  assert.equal(parsed.code, "DNS_CREDENTIALS_INVALID");
+});
+
+test("Phase 2B: Mode B API wrappers send exact paths, methods, payloads, X-PolicyGate-CSRF: 1, and parse 429/409 errors", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method || "GET", headers: init.headers || {}, body: init.body });
+    if (String(url).endsWith("/managed/acme/issue") && String(init.body || "").includes("rate-limit-test")) {
+      return new Response(
+        JSON.stringify({
+          detail: {
+            code: "RA_ACME_BACKOFF_ACTIVE",
+            detail: "ACME 处于退避期",
+            retry_after: 900,
+            next_allowed_at: "2026-12-15T00:00:00Z",
+          },
+        }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "900" } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    await api.updateManagedDnsCredentials({ provider: "cloudflare", api_token: "synth-cf-token-0001" });
+    await api.deleteManagedDnsCredentials();
+    await api.verifyManagedDnsProvider({ fqdn: "home.example.test" });
+    await api.syncManagedDdns({ allow_takeover: true, families: ["ipv4"] });
+    await api.issueManagedAcmeCert({
+      environment: "staging",
+      tos_accepted: true,
+      contact_email: "admin@example.test",
+      fqdn: "home.example.test",
+    });
+    await api.renewManagedAcmeCertNow({ force_renew: false, reset_circuit: false });
+    await api.cleanupManagedAcmeTxt();
+
+    assert.equal(calls.length, 7);
+    assert.deepEqual(
+      calls.map((c) => `${c.method} ${c.url}`),
+      [
+        "PUT /api/remote-access/managed/credentials",
+        "DELETE /api/remote-access/managed/credentials",
+        "POST /api/remote-access/managed/verify-provider",
+        "POST /api/remote-access/managed/ddns/sync",
+        "POST /api/remote-access/managed/acme/issue",
+        "POST /api/remote-access/managed/acme/renew-now",
+        "POST /api/remote-access/managed/acme/cleanup-txt",
+      ]
+    );
+    for (const c of calls) {
+      assert.equal(c.headers["X-PolicyGate-CSRF"], "1");
+    }
+
+    // Verify 429 backoff metadata parsing
+    let caught = null;
+    try {
+      await api.issueManagedAcmeCert({
+        environment: "production",
+        tos_accepted: true,
+        fqdn: "rate-limit-test.example.test",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof ApiError);
+    assert.equal(caught.status, 429);
+    assert.equal(caught.code, "RA_ACME_BACKOFF_ACTIVE");
+    assert.equal(caught.retryAfter, 900);
+    assert.equal(caught.nextAllowedAt, "2026-12-15T00:00:00Z");
+
+    const parsed429 = parseRemoteAccessError(caught);
+    assert.equal(parsed429.retryAfter, 900);
+    assert.equal(parsed429.nextAllowedAt, "2026-12-15T00:00:00Z");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Phase 2B: side-operation refresh merges ONLY read-only Mode B slices and locks check/copy on remote drift", () => {
+  const base = makeBaseState({
+    dns_credentials_summary: { configured: false, provider: "", fields_present: [], fingerprint_short: null, updated_at: null },
+  });
+  base.draft.mode = "managed";
+  base.draft.revision = 5;
+  base.etag = '"5"';
+
+  // Direct slice patch updates dns_credentials_summary without mutating draft.revision
+  const patched = applyDirectManagedSlicePatch(base, {
+    dns_credentials_summary: {
+      configured: true,
+      provider: "cloudflare",
+      fields_present: ["api_token"],
+      fingerprint_short: "a1b2c3d4",
+      updated_at: "2026-12-14T10:00:00Z",
+    },
+  });
+  assert.equal(patched?.draft.revision, 5);
+  assert.equal(patched?.dns_credentials_summary?.fingerprint_short, "a1b2c3d4");
+
+  // Remote session concurrently bumps draft revision r5 -> r6 while side op refreshes ACME/DDNS
+  const refreshedDrifted = makeBaseState({
+    dns_credentials_summary: patched?.dns_credentials_summary,
+    acme_status: {
+      staging: { environment: "staging", status: "valid", cert_valid: true },
+      production: { environment: "production", status: "valid", cert_valid: true, days_remaining: 89 },
+      pending_txt_cleanup_count: 0,
+      pending_txt_cleanups: [],
+      production_ready_for_fqdn: true,
+    },
+  });
+  refreshedDrifted.draft.mode = "managed";
+  refreshedDrifted.draft.revision = 6;
+  refreshedDrifted.etag = '"6"';
+
+  const merged = mergeRemoteAccessSideRefresh(patched, refreshedDrifted, 5);
+  assert.equal(merged.remoteDraftChanged, true);
+  assert.equal(merged.remoteRevision, 6);
+  assert.ok(merged.conflictNotice.includes("r6"));
+  assert.ok(merged.conflictNotice.includes("r5"));
+  // Form baseline stays pinned at r5; read-only acme_status IS updated
+  assert.equal(merged.nextState.draft.revision, 5);
+  assert.equal(merged.nextState.etag, '"5"');
+  assert.equal(merged.nextState.acme_status?.production_ready_for_fqdn, true);
+
+  // Feeding drifted remoteRevision immediately invalidates prior preflight & locks check/copy
+  const form = stateToRemoteAccessDraft(base);
+  const fp = computeRemoteAccessDraftFingerprint(form, 5);
+  const evalDrift = evaluateCheckSnapshotState(
+    {
+      draftRevision: 5,
+      draftFingerprint: fp,
+      result: {
+        ok: true,
+        error_code: "",
+        checked_at: "2026-12-14T10:00:00Z",
+        capabilities: base.capabilities,
+        config_errors: [],
+        gateway_preflight: { ok: true, quic_supported: false },
+        client_overlay_conflicts: [],
+        legacy_inventory: { found: false, overlay_file: "", inbounds: [], takeover_state: emptyLegacyTakeover() },
+        port_forwarding_guide: buildLocalPortForwardingGuide(form.fqdn, form.endpoints),
+      },
+    },
+    fp,
+    5,
+    fp,
+    { remoteRevision: merged.remoteRevision, hasConflict: true }
+  );
+  assert.equal(evalDrift.isStale, true);
+  assert.equal(evalDrift.canRunCheck, false);
+  assert.equal(evalDrift.canCopyForwardingGuide, false);
+});
+
+test("Phase 2B: ACME status evaluator covers backoff, circuit breaker, renewal window, and gateway fingerprint alignment", () => {
+  const nowMs = Date.parse("2026-12-14T12:00:00Z");
+
+  assert.equal(computeAcmeRenewalWindowDays(90), 30);
+  assert.equal(computeAcmeRenewalWindowDays(6), 2);
+  assert.equal(validateAcmeEmailClient(""), null);
+  assert.equal(validateAcmeEmailClient("ops@example.test"), null);
+  assert.ok(validateAcmeEmailClient("not-an-email"));
+
+  // Staging is NEVER deliverable to gateway
+  const stgEval = evaluateAcmeEnvStatus(
+    {
+      environment: "staging",
+      status: "valid",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-14T10:00:00Z",
+      active_generation: "acme-stg-20261214100000-aaaaaaaa",
+      by_fqdn_count: 1,
+      leaf_sha256: "a".repeat(64),
+      not_before: "2026-12-14T10:00:00Z",
+      not_after: "2027-03-14T10:00:00Z",
+      total_lifetime_days: 90,
+      days_remaining: 89,
+      cert_valid: true,
+      gateway_installed_sha256: "",
+      gateway_installed_generation: "",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: null,
+      consecutive_failures: 0,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "",
+      last_error_message: "",
+      last_attempt_at: null,
+      last_success_at: null,
+    },
+    { nowMs }
+  );
+  assert.equal(stgEval.statusBadge.tone, "ok");
+  assert.equal(stgEval.gatewayAlignment.canRetryDelivery, false);
+  assert.ok(stgEval.gatewayAlignment.label.includes("绝不下发"));
+
+  // Production: backoff + circuit_open + mismatched gateway fingerprint
+  const prodCircuitEval = evaluateAcmeEnvStatus(
+    {
+      environment: "production",
+      status: "circuit_open",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-14T10:00:00Z",
+      active_generation: "acme-prod-20261214100000-bbbbbbbb",
+      by_fqdn_count: 1,
+      leaf_sha256: "b".repeat(64),
+      not_before: "2026-10-01T10:00:00Z",
+      not_after: "2027-01-03T10:00:00Z",
+      total_lifetime_days: 90,
+      days_remaining: 20,
+      cert_valid: true,
+      gateway_installed_sha256: "c".repeat(64),
+      gateway_installed_generation: "acme-prod-20261001100000-cccccccc",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: "2026-12-14T13:00:00Z",
+      consecutive_failures: 2,
+      circuit_open: true,
+      circuit_reason: "RA_ACME_CAA_REJECTED",
+      last_error_code: "RA_ACME_CAA_REJECTED",
+      last_error_message: "CAA forbids issuance",
+      last_attempt_at: "2026-12-14T11:55:00Z",
+      last_success_at: "2026-10-01T10:00:00Z",
+    },
+    { nowMs, activeManagedSameFqdn: true }
+  );
+  assert.equal(prodCircuitEval.circuitOpen, true);
+  assert.equal(prodCircuitEval.backoffActive, true);
+  assert.equal(prodCircuitEval.expiryBadge?.tone, "warn");
+  assert.equal(prodCircuitEval.expiryBadge?.renewalDue, true);
+  assert.equal(prodCircuitEval.gatewayAlignment.status, "mismatch");
+  assert.equal(prodCircuitEval.gatewayAlignment.canRetryDelivery, true);
+
+  // Production: aligned fingerprint
+  const prodAligned = evaluateAcmeEnvStatus(
+    {
+      environment: "production",
+      status: "valid",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-14T10:00:00Z",
+      active_generation: "acme-prod-20261214100000-bbbbbbbb",
+      by_fqdn_count: 1,
+      leaf_sha256: "b".repeat(64),
+      not_before: "2026-12-14T10:00:00Z",
+      not_after: "2027-03-14T10:00:00Z",
+      total_lifetime_days: 90,
+      days_remaining: 89,
+      cert_valid: true,
+      gateway_installed_sha256: "b".repeat(64),
+      gateway_installed_generation: "acme-prod-20261214100000-bbbbbbbb",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: null,
+      consecutive_failures: 0,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "",
+      last_error_message: "",
+      last_attempt_at: null,
+      last_success_at: null,
+    },
+    { nowMs, activeManagedSameFqdn: true }
+  );
+  assert.equal(prodAligned.gatewayAlignment.status, "aligned");
+  assert.equal(prodAligned.gatewayAlignment.tone, "ok");
+  assert.equal(prodAligned.gatewayAlignment.canRetryDelivery, false);
+});
+
+test("Phase 2B: DDNS evaluator covers paused_unverified_wan, debounce/cooldown, explicit allow_takeover, and hard conflicts", () => {
+  const nowMs = Date.parse("2026-12-14T12:00:00Z");
+
+  // 1. paused_unverified_wan must surface clear plain-language copy that ACME is unaffected
+  const pausedWan = evaluateDdnsFamilyStatus(
+    {
+      family: "ipv4",
+      status: "paused_unverified_wan",
+      current_ip: "",
+      pending_candidate_ip: "",
+      consecutive_hits: 0,
+      first_seen_at: null,
+      last_seen_at: "2026-12-14T11:59:00Z",
+      last_updated_at: null,
+      last_remote_verified_at: null,
+      next_retry_at: null,
+      consecutive_errors: 0,
+      owned_record_id: "",
+      owned_provider: "",
+      owned_fqdn: "",
+      zone_id: "",
+      zone_name: "",
+      last_error_code: "DDNS_WAN_UNVERIFIED_UPSTREAM",
+      last_error_message: "缺少可信直连 WAN 证据",
+      evidence_level: "unverified_upstream",
+      sources_succeeded: 3,
+      sources_agreed: 3,
+      sources_total: 3,
+      direct_interface_match: false,
+      matched_interface: "",
+      conflicts: [],
+    },
+    { nowMs }
+  );
+  assert.equal(pausedWan.isPausedUnverifiedWan, true);
+  assert.equal(pausedWan.pausedUnverifiedExplanation, DDNS_PAUSED_UNVERIFIED_EXPLANATION);
+  assert.ok(pausedWan.pausedUnverifiedExplanation.includes("ACME 自动证书不受影响"));
+  assert.equal(pausedWan.evidenceBadge.tone, "warn");
+  assert.equal(pausedWan.canExplicitTakeover, false);
+
+  // 2. Non-owned record conflict enables explicit takeover ONLY (not hard conflicts)
+  const takeoverEval = evaluateDdnsFamilyStatus(
+    {
+      family: "ipv4",
+      status: "paused_conflict",
+      current_ip: "",
+      pending_candidate_ip: "198.51.100.20",
+      consecutive_hits: 2,
+      first_seen_at: "2026-12-14T11:50:00Z",
+      last_seen_at: "2026-12-14T11:59:00Z",
+      last_updated_at: null,
+      last_remote_verified_at: null,
+      next_retry_at: null,
+      consecutive_errors: 0,
+      owned_record_id: "",
+      owned_provider: "",
+      owned_fqdn: "",
+      zone_id: "zone-1",
+      zone_name: "example.test",
+      last_error_code: "DNS_RECORD_TAKEOVER_REQUIRED",
+      last_error_message: "目标域名已存在非本系统归属的 A 记录",
+      evidence_level: "verified_direct",
+      sources_succeeded: 3,
+      sources_agreed: 3,
+      sources_total: 3,
+      direct_interface_match: true,
+      matched_interface: "eth0",
+      conflicts: [
+        { record_id: "rec-99", name: "home.example.test", rr_name: "home", type: "A", value: "203.0.113.5", ttl: 600, proxied: false, line: "default" },
+      ],
+    },
+    { nowMs }
+  );
+  assert.equal(takeoverEval.canExplicitTakeover, true);
+  assert.equal(takeoverEval.isHardConflict, false);
+  assert.equal(takeoverEval.evidenceBadge.tone, "ok");
+
+  // 3. Proxied / CNAME conflict MUST NOT allow takeover
+  const proxiedEval = evaluateDdnsFamilyStatus(
+    {
+      ...takeoverEval,
+      family: "ipv4",
+      status: "paused_conflict",
+      current_ip: "",
+      pending_candidate_ip: "",
+      consecutive_hits: 0,
+      first_seen_at: null,
+      last_seen_at: null,
+      last_updated_at: "2026-12-14T11:58:00Z",
+      last_remote_verified_at: null,
+      next_retry_at: null,
+      consecutive_errors: 0,
+      owned_record_id: "",
+      owned_provider: "",
+      owned_fqdn: "",
+      zone_id: "zone-1",
+      zone_name: "example.test",
+      last_error_code: "DNS_RECORD_CONFLICT_PROXIED",
+      last_error_message: "存在已开启 Cloudflare 代理记录",
+      evidence_level: "verified_direct",
+      sources_succeeded: 3,
+      sources_agreed: 3,
+      sources_total: 3,
+      direct_interface_match: true,
+      matched_interface: "eth0",
+      conflicts: [],
+    },
+    { nowMs }
+  );
+  assert.equal(proxiedEval.canExplicitTakeover, false);
+  assert.equal(proxiedEval.isHardConflict, true);
+  assert.equal(proxiedEval.inCooldown, true);
+  assert.equal(proxiedEval.cooldownRemainingSec, 180);
+
+  // 4. Status strip reflects Mode B DDNS paused_unverified_wan & ACME production cert
+  const modeBState = makeBaseState({
+    acme_status: {
+      staging: { environment: "staging", status: "unconfigured", cert_valid: false },
+      production: { environment: "production", status: "valid", cert_valid: true, days_remaining: 75, total_lifetime_days: 90, circuit_open: false },
+      pending_txt_cleanup_count: 0,
+      pending_txt_cleanups: [],
+      production_ready_for_fqdn: true,
+    },
+    ddns_status: {
+      schema_version: 1,
+      updated_at: "2026-12-14T12:00:00Z",
+      last_sync_at: "2026-12-14T12:00:00Z",
+      fqdn: "home.example.test",
+      provider: "cloudflare",
+      provider_next_retry_at: null,
+      provider_consecutive_rate_limits: 0,
+      provider_last_rate_limit_code: "",
+      families: {
+        ipv4: { family: "ipv4", status: "paused_unverified_wan", evidence_level: "unverified_upstream", conflicts: [] },
+        ipv6: { family: "ipv6", status: "disabled", evidence_level: "unavailable", conflicts: [] },
+      },
+    },
+  });
+  modeBState.draft.mode = "managed";
+  modeBState.active.mode = "managed";
+  const badges = computeRemoteAccessStatusBadges(modeBState, null, null);
+  assert.ok(badges.some((b) => b.id === "cert" && b.label.includes("托管证书")));
+  assert.ok(badges.some((b) => b.id === "ddns" && b.label.includes("DDNS 已暂停")));
+});
+
+test("DDNS takeover confirmation binds exact conflict fingerprint and rejects stale reuse on record_id/value/fqdn/provider change", () => {
+  const makeConflictDdnsStatus = ({
+    provider = "cloudflare",
+    fqdn = "home.example.test",
+    v4RecordId = "rec-v4-101",
+    v4Value = "203.0.113.42",
+    v6RecordId = "rec-v6-201",
+    v6Value = "2001:db8::42",
+  } = {}) => ({
+    schema_version: 1,
+    updated_at: "2026-12-14T12:00:00Z",
+    last_sync_at: "2026-12-14T12:00:00Z",
+    fqdn,
+    provider,
+    provider_next_retry_at: null,
+    provider_consecutive_rate_limits: 0,
+    provider_last_rate_limit_code: "",
+    families: {
+      ipv4: {
+        family: "ipv4",
+        status: "paused_conflict",
+        current_ip: "",
+        pending_candidate_ip: "198.51.100.10",
+        consecutive_hits: 2,
+        first_seen_at: "2026-12-14T11:55:00Z",
+        last_seen_at: "2026-12-14T12:00:00Z",
+        last_updated_at: null,
+        last_remote_verified_at: null,
+        next_retry_at: null,
+        consecutive_errors: 0,
+        owned_record_id: "",
+        owned_provider: "",
+        owned_fqdn: "",
+        zone_id: "zone-1",
+        zone_name: "example.test",
+        last_error_code: "DNS_RECORD_TAKEOVER_REQUIRED",
+        last_error_message: "存在已有非托管 A 记录",
+        evidence_level: "verified_direct",
+        sources_succeeded: 3,
+        sources_agreed: 3,
+        sources_total: 3,
+        direct_interface_match: true,
+        matched_interface: "eth0",
+        conflicts: [
+          {
+            record_id: v4RecordId,
+            name: fqdn,
+            rr_name: fqdn.split(".")[0],
+            type: "A",
+            value: v4Value,
+            ttl: 600,
+            proxied: false,
+            line: "default",
+          },
+        ],
+      },
+      ipv6: {
+        family: "ipv6",
+        status: "paused_conflict",
+        current_ip: "",
+        pending_candidate_ip: "2001:db8::10",
+        consecutive_hits: 2,
+        first_seen_at: "2026-12-14T11:55:00Z",
+        last_seen_at: "2026-12-14T12:00:00Z",
+        last_updated_at: null,
+        last_remote_verified_at: null,
+        next_retry_at: null,
+        consecutive_errors: 0,
+        owned_record_id: "",
+        owned_provider: "",
+        owned_fqdn: "",
+        zone_id: "zone-1",
+        zone_name: "example.test",
+        last_error_code: "DNS_RECORD_TAKEOVER_REQUIRED",
+        last_error_message: "存在已有非托管 AAAA 记录",
+        evidence_level: "verified_direct",
+        sources_succeeded: 3,
+        sources_agreed: 3,
+        sources_total: 3,
+        direct_interface_match: true,
+        matched_interface: "eth0",
+        conflicts: [
+          {
+            record_id: v6RecordId,
+            name: fqdn,
+            rr_name: fqdn.split(".")[0],
+            type: "AAAA",
+            value: v6Value,
+            ttl: 600,
+            proxied: false,
+            line: "default",
+          },
+        ],
+      },
+    },
+  });
+
+  const baseCreds = {
+    configured: true,
+    provider: "cloudflare",
+    fields_present: ["api_token"],
+    fingerprint_short: "aabbccdd",
+    updated_at: "2026-12-14T11:00:00Z",
+  };
+
+  // Baseline: confirm both ipv4 and ipv6 against exact initial conflict fingerprints
+  const initialStatus = makeConflictDdnsStatus();
+  const initialFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: initialStatus,
+    dnsCredsSummary: baseCreds,
+    targetFqdn: "home.example.test",
+  });
+  assert.ok(initialFps.ipv4 && initialFps.ipv6);
+  const directV4Fp = buildDdnsTakeoverConflictFingerprint({
+    provider: "cloudflare",
+    fqdn: "home.example.test",
+    family: "ipv4",
+    fstate: initialStatus.families.ipv4,
+  });
+  assert.equal(initialFps.ipv4, directV4Fp);
+
+  const confirmedMap = {
+    ...emptyDdnsTakeoverConfirmMap(),
+    ipv4: initialFps.ipv4,
+    ipv6: initialFps.ipv6,
+  };
+  assert.equal(isDdnsTakeoverConfirmed(confirmedMap, "ipv4", initialFps.ipv4), true);
+  assert.equal(
+    validateDdnsTakeoverSubmission({
+      families: ["ipv4"],
+      confirmedMap,
+      currentFingerprints: initialFps,
+    }).ok,
+    true
+  );
+
+  // 1. Same family (ipv4) conflict record_id changes -> confirmation immediately invalidated & submission rejected
+  const changedIdFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: makeConflictDdnsStatus({ v4RecordId: "rec-v4-999" }),
+    dnsCredsSummary: baseCreds,
+    targetFqdn: "home.example.test",
+  });
+  assert.equal(isDdnsTakeoverConfirmed(confirmedMap, "ipv4", changedIdFps.ipv4), false);
+  const idCheck = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap,
+    currentFingerprints: changedIdFps,
+  });
+  assert.equal(idCheck.ok, false);
+  assert.equal(idCheck.nextConfirmedMap.ipv4, null);
+  assert.equal(idCheck.nextConfirmedMap.ipv6, initialFps.ipv6);
+
+  // 2. Same family (ipv4) conflict record value changes -> invalidated & rejected
+  const changedValueFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: makeConflictDdnsStatus({ v4Value: "203.0.113.99" }),
+    dnsCredsSummary: baseCreds,
+    targetFqdn: "home.example.test",
+  });
+  assert.equal(isDdnsTakeoverConfirmed(confirmedMap, "ipv4", changedValueFps.ipv4), false);
+  const valCheck = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap,
+    currentFingerprints: changedValueFps,
+  });
+  assert.equal(valCheck.ok, false);
+  assert.equal(valCheck.nextConfirmedMap.ipv4, null);
+  assert.equal(valCheck.nextConfirmedMap.ipv6, initialFps.ipv6);
+
+  // 3a. Domain (fqdn) changes across snapshot & target -> invalidated & rejected
+  const changedFqdnFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: makeConflictDdnsStatus({ fqdn: "vpn.example.test" }),
+    dnsCredsSummary: baseCreds,
+    targetFqdn: "vpn.example.test",
+  });
+  assert.equal(isDdnsTakeoverConfirmed(confirmedMap, "ipv4", changedFqdnFps.ipv4), false);
+  const fqdnCheck = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap,
+    currentFingerprints: changedFqdnFps,
+  });
+  assert.equal(fqdnCheck.ok, false);
+  assert.deepEqual(fqdnCheck.nextConfirmedMap, { ipv4: null, ipv6: null });
+
+  // 3b. Target fqdn diverges from stale ddns_status.fqdn -> fingerprints collapse to null, refusing stale takeover
+  const divergedFqdnFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: initialStatus,
+    dnsCredsSummary: baseCreds,
+    targetFqdn: "vpn.example.test",
+  });
+  assert.deepEqual(divergedFqdnFps, { ipv4: null, ipv6: null });
+  assert.equal(
+    validateDdnsTakeoverSubmission({
+      families: ["ipv4"],
+      confirmedMap,
+      currentFingerprints: divergedFqdnFps,
+    }).ok,
+    false
+  );
+
+  // 4a. Provider changes across credentials & ddns_status -> invalidated & rejected
+  const changedProviderFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: makeConflictDdnsStatus({ provider: "alidns" }),
+    dnsCredsSummary: { ...baseCreds, provider: "alidns" },
+    targetFqdn: "home.example.test",
+  });
+  assert.equal(isDdnsTakeoverConfirmed(confirmedMap, "ipv4", changedProviderFps.ipv4), false);
+  const provCheck = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap,
+    currentFingerprints: changedProviderFps,
+  });
+  assert.equal(provCheck.ok, false);
+  assert.deepEqual(provCheck.nextConfirmedMap, { ipv4: null, ipv6: null });
+
+  // 4b. Credentials switched to another provider (or cleared) while ddns_status still shows stale conflict -> null
+  const divergedProviderFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: initialStatus,
+    dnsCredsSummary: { ...baseCreds, provider: "tencentcloud" },
+    targetFqdn: "home.example.test",
+  });
+  assert.deepEqual(divergedProviderFps, { ipv4: null, ipv6: null });
+  const clearedCredsFps = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus: initialStatus,
+    dnsCredsSummary: { configured: false, provider: "", fields_present: [], fingerprint_short: null, updated_at: null },
+    targetFqdn: "home.example.test",
+  });
+  assert.deepEqual(clearedCredsFps, { ipv4: null, ipv6: null });
+  assert.deepEqual(reconcileDdnsTakeoverConfirmMap(confirmedMap, clearedCredsFps), { ipv4: null, ipv6: null });
+});
+
+test("write-only DNS credential inputs clear completely on reload provider sync and when exiting Mode B", () => {
+  const populatedInputs = {
+    api_token: "test-placeholder-cf-token-value",
+    access_key_id: "test-placeholder-ali-id",
+    access_key_secret: "test-placeholder-ali-secret",
+    secret_id: "test-placeholder-tc-id",
+    secret_key: "test-placeholder-tc-key",
+  };
+  assert.equal(getSubmittedDNSSecrets(populatedInputs).length, 5);
+
+  // 1. Reload switching provider (cloudflare -> alidns) clears all write-only inputs
+  const reloadSwitch = reconcileDnsCredentialInputsOnProviderSync(
+    "cloudflare",
+    "alidns",
+    populatedInputs,
+    { forceClearOnReload: true }
+  );
+  assert.equal(reloadSwitch.provider, "alidns");
+  assert.equal(reloadSwitch.cleared, true);
+  assert.deepEqual(reloadSwitch.inputs, emptyDNSCredentialInputs());
+  assert.equal(getSubmittedDNSSecrets(reloadSwitch.inputs).length, 0);
+
+  // 2. Reload keeping same provider still clears write-only inputs so zero stale plaintext lingers
+  const reloadSame = reconcileDnsCredentialInputsOnProviderSync(
+    "cloudflare",
+    "cloudflare",
+    populatedInputs,
+    { forceClearOnReload: true }
+  );
+  assert.equal(reloadSame.provider, "cloudflare");
+  assert.equal(reloadSame.cleared, true);
+  assert.deepEqual(reloadSame.inputs, emptyDNSCredentialInputs());
+
+  // 3. Remote side-refresh or manual switch changing provider clears write-only inputs
+  const providerSwitch = reconcileDnsCredentialInputsOnProviderSync(
+    "cloudflare",
+    "tencentcloud",
+    populatedInputs
+  );
+  assert.equal(providerSwitch.provider, "tencentcloud");
+  assert.equal(providerSwitch.cleared, true);
+  assert.deepEqual(providerSwitch.inputs, emptyDNSCredentialInputs());
+  assert.equal(getSubmittedDNSSecrets(providerSwitch.inputs).length, 0);
+
+  // 4. Selecting already-active provider without reload does not wipe active user typing
+  const sameProviderNoReload = reconcileDnsCredentialInputsOnProviderSync(
+    "cloudflare",
+    "cloudflare",
+    populatedInputs
+  );
+  assert.equal(sameProviderNoReload.provider, "cloudflare");
+  assert.equal(sameProviderNoReload.cleared, false);
+  assert.equal(sameProviderNoReload.inputs, populatedInputs);
+
+  // 5. Exiting Mode B (managed -> external) completely wipes all write-only credential fields
+  const exitModeB = reconcileDnsCredentialInputsOnModeChange("managed", "external", populatedInputs);
+  assert.equal(exitModeB.cleared, true);
+  assert.deepEqual(exitModeB.inputs, emptyDNSCredentialInputs());
+  assert.equal(getSubmittedDNSSecrets(exitModeB.inputs).length, 0);
+
+  // 6. Entering or staying in Mode B keeps current inputs untouched
+  const enterModeB = reconcileDnsCredentialInputsOnModeChange("external", "managed", populatedInputs);
+  assert.equal(enterModeB.cleared, false);
+  assert.equal(enterModeB.inputs, populatedInputs);
+});
+
+test("unified remote DNS provider refresh clears write-only inputs on provider->empty, empty->provider, provider switch, reload, and mode exit", () => {
+  const populatedInputs = {
+    api_token: "test-placeholder-cf-token-value",
+    access_key_id: "test-placeholder-ali-id",
+    access_key_secret: "test-placeholder-ali-secret",
+    secret_id: "test-placeholder-tc-id",
+    secret_key: "test-placeholder-tc-key",
+  };
+  const emptySummary = {
+    configured: false,
+    provider: "",
+    fields_present: [],
+    fingerprint_short: null,
+    updated_at: null,
+  };
+  const cfSummary = {
+    configured: true,
+    provider: "cloudflare",
+    fields_present: ["api_token"],
+    fingerprint_short: "11223344",
+    updated_at: "2026-12-14T12:00:00Z",
+  };
+  const aliSummary = {
+    configured: true,
+    provider: "alidns",
+    fields_present: ["access_key_id", "access_key_secret"],
+    fingerprint_short: "55667788",
+    updated_at: "2026-12-14T12:05:00Z",
+  };
+
+  assert.equal(normalizeRemoteDnsProvider(cfSummary), "cloudflare");
+  assert.equal(normalizeRemoteDnsProvider(emptySummary), null);
+  assert.equal(normalizeRemoteDnsProvider({ ...cfSummary, configured: false }), null);
+  assert.equal(normalizeRemoteDnsProvider(null), null);
+
+  // 1. Remote credentials cleared (cloudflare -> null) on post-check / side refresh / draft save MUST clear inputs & track null
+  const becameEmpty = reconcileDnsCredentialsOnRemoteRefresh({
+    prevLastRemoteProvider: "cloudflare",
+    remoteSummary: emptySummary,
+    currentSelectedProvider: "cloudflare",
+    currentInputs: populatedInputs,
+  });
+  assert.equal(becameEmpty.nextLastRemoteProvider, null);
+  assert.equal(becameEmpty.remoteProviderChanged, true);
+  assert.equal(becameEmpty.cleared, true);
+  assert.equal(becameEmpty.nextSelectedProvider, "cloudflare");
+  assert.deepEqual(becameEmpty.inputs, emptyDNSCredentialInputs());
+  assert.equal(getSubmittedDNSSecrets(becameEmpty.inputs).length, 0);
+
+  // 2. Subsequent refresh where another tab configures a provider (null -> alidns) switches selector & clears inputs
+  const emptyToAli = reconcileDnsCredentialsOnRemoteRefresh({
+    prevLastRemoteProvider: becameEmpty.nextLastRemoteProvider,
+    remoteSummary: aliSummary,
+    currentSelectedProvider: "cloudflare",
+    currentInputs: populatedInputs,
+  });
+  assert.equal(emptyToAli.nextLastRemoteProvider, "alidns");
+  assert.equal(emptyToAli.remoteProviderChanged, true);
+  assert.equal(emptyToAli.cleared, true);
+  assert.equal(emptyToAli.nextSelectedProvider, "alidns");
+  assert.deepEqual(emptyToAli.inputs, emptyDNSCredentialInputs());
+
+  // 3. Direct provider switch (alidns -> cloudflare) clears inputs & syncs selector
+  const aliToCf = reconcileDnsCredentialsOnRemoteRefresh({
+    prevLastRemoteProvider: "alidns",
+    remoteSummary: cfSummary,
+    currentSelectedProvider: "alidns",
+    currentInputs: populatedInputs,
+  });
+  assert.equal(aliToCf.nextLastRemoteProvider, "cloudflare");
+  assert.equal(aliToCf.remoteProviderChanged, true);
+  assert.equal(aliToCf.cleared, true);
+  assert.equal(aliToCf.nextSelectedProvider, "cloudflare");
+  assert.deepEqual(aliToCf.inputs, emptyDNSCredentialInputs());
+
+  // 4. Unchanged remote provider on side/post-check refresh does not clobber in-progress user edits
+  const unchanged = reconcileDnsCredentialsOnRemoteRefresh({
+    prevLastRemoteProvider: "cloudflare",
+    remoteSummary: cfSummary,
+    currentSelectedProvider: "tencentcloud",
+    currentInputs: populatedInputs,
+  });
+  assert.equal(unchanged.nextLastRemoteProvider, "cloudflare");
+  assert.equal(unchanged.remoteProviderChanged, false);
+  assert.equal(unchanged.cleared, false);
+  assert.equal(unchanged.nextSelectedProvider, "tencentcloud");
+  assert.equal(unchanged.inputs, populatedInputs);
+
+  // 5. Reload with unchanged or empty provider still clears write-only inputs
+  const reloadEmpty = reconcileDnsCredentialsOnRemoteRefresh({
+    prevLastRemoteProvider: null,
+    remoteSummary: emptySummary,
+    currentSelectedProvider: "alidns",
+    currentInputs: populatedInputs,
+    forceClearOnReload: true,
+  });
+  assert.equal(reloadEmpty.nextLastRemoteProvider, null);
+  assert.equal(reloadEmpty.cleared, true);
+  assert.deepEqual(reloadEmpty.inputs, emptyDNSCredentialInputs());
+
+  // 6. Refresh/save leaving Mode B (nextMode="external") clears inputs even if remote provider did not change
+  const exitedModeB = reconcileDnsCredentialsOnRemoteRefresh({
+    prevLastRemoteProvider: "cloudflare",
+    remoteSummary: cfSummary,
+    currentSelectedProvider: "cloudflare",
+    currentInputs: populatedInputs,
+    nextMode: "external",
+  });
+  assert.equal(exitedModeB.cleared, true);
+  assert.deepEqual(exitedModeB.inputs, emptyDNSCredentialInputs());
+});
+
+test("DDNS takeover guard uses server-authoritative target only and blocks takeover on drift, empty target, local form mismatch, or status fqdn mismatch", () => {
+  const makeManagedState = ({
+    activeEnabled = false,
+    activeMode = "external",
+    activeFqdn = "",
+    draftMode = "managed",
+    draftFqdn = "domain-a.example.test",
+    statusFqdn = "domain-a.example.test",
+    statusProvider = "cloudflare",
+    credsProvider = "cloudflare",
+    credsConfigured = true,
+  } = {}) => {
+    const base = makeBaseState({
+      dns_credentials_summary: {
+        configured: credsConfigured,
+        provider: credsConfigured ? credsProvider : "",
+        fields_present: credsConfigured ? ["api_token"] : [],
+        fingerprint_short: credsConfigured ? "aabbccdd" : null,
+        updated_at: credsConfigured ? "2026-12-14T11:00:00Z" : null,
+      },
+      ddns_status: {
+        schema_version: 1,
+        updated_at: "2026-12-14T12:00:00Z",
+        last_sync_at: "2026-12-14T12:00:00Z",
+        fqdn: statusFqdn,
+        provider: statusProvider,
+        provider_next_retry_at: null,
+        provider_consecutive_rate_limits: 0,
+        provider_last_rate_limit_code: "",
+        families: {
+          ipv4: {
+            family: "ipv4",
+            status: "paused_conflict",
+            current_ip: "",
+            pending_candidate_ip: "198.51.100.10",
+            consecutive_hits: 2,
+            first_seen_at: "2026-12-14T11:55:00Z",
+            last_seen_at: "2026-12-14T12:00:00Z",
+            last_updated_at: null,
+            last_remote_verified_at: null,
+            next_retry_at: null,
+            consecutive_errors: 0,
+            owned_record_id: "",
+            owned_provider: "",
+            owned_fqdn: "",
+            zone_id: "zone-1",
+            zone_name: "example.test",
+            last_error_code: "DNS_RECORD_TAKEOVER_REQUIRED",
+            last_error_message: "存在已有非托管 A 记录",
+            evidence_level: "verified_direct",
+            sources_succeeded: 3,
+            sources_agreed: 3,
+            sources_total: 3,
+            direct_interface_match: true,
+            matched_interface: "eth0",
+            conflicts: [
+              {
+                record_id: "rec-a-101",
+                name: statusFqdn || "domain-a.example.test",
+                rr_name: "domain-a",
+                type: "A",
+                value: "203.0.113.42",
+                ttl: 600,
+                proxied: false,
+                line: "default",
+              },
+            ],
+          },
+          ipv6: {
+            family: "ipv6",
+            status: "disabled",
+            current_ip: "",
+            pending_candidate_ip: "",
+            consecutive_hits: 0,
+            first_seen_at: null,
+            last_seen_at: null,
+            last_updated_at: null,
+            last_remote_verified_at: null,
+            next_retry_at: null,
+            consecutive_errors: 0,
+            owned_record_id: "",
+            owned_provider: "",
+            owned_fqdn: "",
+            zone_id: "",
+            zone_name: "",
+            last_error_code: "",
+            last_error_message: "",
+            evidence_level: "unavailable",
+            sources_succeeded: 0,
+            sources_agreed: 0,
+            sources_total: 3,
+            direct_interface_match: false,
+            matched_interface: "",
+            conflicts: [],
+          },
+        },
+      },
+    });
+    base.active.enabled = activeEnabled;
+    base.active.mode = activeMode;
+    base.active.fqdn = activeFqdn;
+    base.draft.mode = draftMode;
+    base.draft.fqdn = draftFqdn;
+    return base;
+  };
+
+  // Authoritative target resolution matches backend active > draft > none strictly
+  assert.deepEqual(
+    resolveAuthoritativeDdnsTarget(
+      makeManagedState({
+        activeEnabled: true,
+        activeMode: "managed",
+        activeFqdn: "active.example.test",
+        draftFqdn: "draft.example.test",
+      })
+    ),
+    { source: "active", fqdn: "active.example.test" }
+  );
+  assert.deepEqual(
+    resolveAuthoritativeDdnsTarget(
+      makeManagedState({ activeEnabled: false, draftMode: "managed", draftFqdn: "domain-a.example.test" })
+    ),
+    { source: "draft", fqdn: "domain-a.example.test" }
+  );
+  assert.deepEqual(
+    resolveAuthoritativeDdnsTarget(makeManagedState({ activeEnabled: false, draftMode: "managed", draftFqdn: "" })),
+    { source: "none", fqdn: "" }
+  );
+
+  // Baseline valid state: server draft, local form, and ddns_status all align on domain-a.example.test
+  const validState = makeManagedState();
+  const validGuard = evaluateDdnsTakeoverGuard({
+    state: validState,
+    form: { mode: "managed", fqdn: "domain-a.example.test" },
+    hasRemoteDriftOrConflict: false,
+  });
+  assert.equal(validGuard.allowed, true);
+  assert.ok(validGuard.fingerprints.ipv4);
+  const confirmedForDomainA = { ...emptyDdnsTakeoverConfirmMap(), ipv4: validGuard.fingerprints.ipv4 };
+  assert.equal(
+    validateDdnsTakeoverSubmission({
+      families: ["ipv4"],
+      confirmedMap: confirmedForDomainA,
+      currentFingerprints: validGuard.fingerprints,
+    }).ok,
+    true
+  );
+
+  // 1. Unsaved local form fqdn when server authoritative target is empty -> MUST forbid takeover (never mint fingerprint from unsaved form)
+  const emptyServerTargetState = makeManagedState({
+    activeEnabled: false,
+    draftMode: "managed",
+    draftFqdn: "",
+    statusFqdn: "domain-a.example.test",
+  });
+  const emptyTargetGuard = evaluateDdnsTakeoverGuard({
+    state: emptyServerTargetState,
+    form: { mode: "managed", fqdn: "domain-a.example.test" },
+    hasRemoteDriftOrConflict: false,
+  });
+  assert.equal(emptyTargetGuard.allowed, false);
+  assert.deepEqual(emptyTargetGuard.fingerprints, { ipv4: null, ipv6: null });
+  const emptyTargetSubmit = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap: confirmedForDomainA,
+    currentFingerprints: emptyTargetGuard.fingerprints,
+    guardBlockReason: emptyTargetGuard.blockReason,
+  });
+  assert.equal(emptyTargetSubmit.ok, false);
+  assert.deepEqual(emptyTargetSubmit.nextConfirmedMap, { ipv4: null, ipv6: null });
+
+  // 2. Remote draft drift -> MUST forbid takeover, clear confirmation, and block submission even when local/status still show domain-a
+  const driftGuard = evaluateDdnsTakeoverGuard({
+    state: validState,
+    form: { mode: "managed", fqdn: "domain-a.example.test" },
+    hasRemoteDriftOrConflict: true,
+  });
+  assert.equal(driftGuard.allowed, false);
+  assert.deepEqual(driftGuard.fingerprints, { ipv4: null, ipv6: null });
+  assert.deepEqual(reconcileDdnsTakeoverConfirmMap(confirmedForDomainA, driftGuard.fingerprints), {
+    ipv4: null,
+    ipv6: null,
+  });
+  const driftSubmit = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap: confirmedForDomainA,
+    currentFingerprints: driftGuard.fingerprints,
+    guardBlockReason: driftGuard.blockReason,
+  });
+  assert.equal(driftSubmit.ok, false);
+  assert.deepEqual(driftSubmit.nextConfirmedMap, { ipv4: null, ipv6: null });
+
+  // 3. Local form fqdn diverges from server authoritative target (user typed domain-b without saving) -> MUST block & clear
+  const localMismatchGuard = evaluateDdnsTakeoverGuard({
+    state: validState,
+    form: { mode: "managed", fqdn: "domain-b.example.test" },
+    hasRemoteDriftOrConflict: false,
+  });
+  assert.equal(localMismatchGuard.allowed, false);
+  assert.deepEqual(localMismatchGuard.fingerprints, { ipv4: null, ipv6: null });
+  assert.equal(
+    validateDdnsTakeoverSubmission({
+      families: ["ipv4"],
+      confirmedMap: confirmedForDomainA,
+      currentFingerprints: localMismatchGuard.fingerprints,
+      guardBlockReason: localMismatchGuard.blockReason,
+    }).ok,
+    false
+  );
+
+  // 4. Server authoritative target changed to domain-b while ddns_status still holds domain-a conflict -> MUST block & never reuse domain-a confirmation
+  const staleStatusState = makeManagedState({
+    draftFqdn: "domain-b.example.test",
+    statusFqdn: "domain-a.example.test",
+  });
+  const staleStatusGuard = evaluateDdnsTakeoverGuard({
+    state: staleStatusState,
+    form: { mode: "managed", fqdn: "domain-b.example.test" },
+    hasRemoteDriftOrConflict: false,
+  });
+  assert.equal(staleStatusGuard.allowed, false);
+  assert.deepEqual(staleStatusGuard.fingerprints, { ipv4: null, ipv6: null });
+  const reuseOnDomainB = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap: confirmedForDomainA,
+    currentFingerprints: staleStatusGuard.fingerprints,
+    guardBlockReason: staleStatusGuard.blockReason,
+  });
+  assert.equal(reuseOnDomainB.ok, false);
+  assert.deepEqual(reuseOnDomainB.nextConfirmedMap, { ipv4: null, ipv6: null });
 });

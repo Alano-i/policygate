@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -2057,5 +2058,2004 @@ func TestHelperRunRealUDSGatewayForPython(t *testing.T) {
 				return
 			}
 		}
+	}
+}
+
+// ---------------- Phase 2B-Core Managed Certificate UDS Tests ----------------
+
+func TestManagedCertStageAndInstallUDSOnlyBoundsAndValidation(t *testing.T) {
+	srv, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	otherCA := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "managed.example.test"
+
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.mu.Lock()
+	sup.versionInfo.Tags = []string{"with_quic", "with_utls"}
+	sup.mu.Unlock()
+
+	validCert := ca.issueLeaf(t, 501, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+	// 1. HTTP transport MUST be rejected with 403 RA_UDS_ONLY for BOTH stage-managed and install-managed
+	tcpSrv := httptest.NewServer(srv.Handler(transportHTTP))
+	t.Cleanup(tcpSrv.Close)
+	for _, epPath := range []string{"/v1/remote-access/certs/stage-managed", "/v1/remote-access/certs/install-managed"} {
+		req, _ := http.NewRequest(http.MethodPost, tcpSrv.URL+epPath, bytes.NewBufferString(`{}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("http %s failed: %v", epPath, err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden || body["error_code"] != "RA_UDS_ONLY" {
+			t.Fatalf("expected HTTP 403 RA_UDS_ONLY on %s, got (%d): %v", epPath, r.StatusCode, body)
+		}
+	}
+
+	// 2. Oversized payload (> 256 KiB) MUST be rejected with 413 RA_CERT_PAYLOAD_TOO_LARGE
+	oversized := strings.Repeat("A", maxManagedCertRequestBytes+1024)
+	for _, epPath := range []string{"/v1/remote-access/certs/stage-managed", "/v1/remote-access/certs/install-managed"} {
+		resp, body := doAuthedJSON(t, udsClient, http.MethodPost, epPath, token, map[string]any{
+			"fqdn":      fqdn,
+			"chain_pem": oversized,
+			"key_pem":   string(validCert.keyPEM),
+		})
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || body["error_code"] != "RA_CERT_PAYLOAD_TOO_LARGE" {
+			t.Fatalf("expected 413 RA_CERT_PAYLOAD_TOO_LARGE on %s, got (%d): %v", epPath, resp.StatusCode, body)
+		}
+	}
+
+	// 3. Unknown / traversal fields (e.g. external_chain_relpath) MUST be rejected with 400
+	resp, badField := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":                   fqdn,
+		"chain_pem":              string(validCert.chainPEM),
+		"key_pem":                string(validCert.keyPEM),
+		"external_chain_relpath": "../etc/passwd",
+	})
+	if resp.StatusCode != http.StatusBadRequest || badField["ok"] != false {
+		t.Fatalf("expected unknown field external_chain_relpath to fail 400, got (%d): %v", resp.StatusCode, badField)
+	}
+
+	// 4. Staging source_generation MUST be rejected with 422 RA_ACME_STAGING_CERT_FORBIDDEN
+	for _, epPath := range []string{"/v1/remote-access/certs/stage-managed", "/v1/remote-access/certs/install-managed"} {
+		resp, stgRes := doAuthedJSON(t, udsClient, http.MethodPost, epPath, token, map[string]any{
+			"fqdn":              fqdn,
+			"chain_pem":         string(validCert.chainPEM),
+			"key_pem":           string(validCert.keyPEM),
+			"source_generation": "acme-stg-20261214010101-deadbeef",
+		})
+		if resp.StatusCode != http.StatusUnprocessableEntity || stgRes["error_code"] != "RA_ACME_STAGING_CERT_FORBIDDEN" {
+			t.Fatalf("expected staging source_generation rejected 422 RA_ACME_STAGING_CERT_FORBIDDEN on %s, got (%d): %v", epPath, resp.StatusCode, stgRes)
+		}
+	}
+
+	// 5. Strict X.509 rejections: CN-only, expired, untrusted chain, key mismatch
+	cnOnly := ca.issueLeaf(t, 502, fqdn, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	expired := ca.issueLeaf(t, 503, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-10*24*time.Hour), now.Add(-time.Hour))
+	wrongChain := otherCA.issueLeaf(t, 504, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	otherLeaf := ca.issueLeaf(t, 505, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+	badCases := []struct {
+		name     string
+		chainPEM []byte
+		keyPEM   []byte
+		wantCode string
+	}{
+		{"cn_only", cnOnly.chainPEM, cnOnly.keyPEM, "RA_CERT_SAN_MISSING"},
+		{"expired", expired.chainPEM, expired.keyPEM, "RA_CERT_EXPIRED"},
+		{"wrong_chain", wrongChain.chainPEM, wrongChain.keyPEM, "RA_CERT_CHAIN_INVALID"},
+		{"key_mismatch", validCert.chainPEM, otherLeaf.keyPEM, "RA_CERT_KEY_MISMATCH"},
+	}
+	for _, tc := range badCases {
+		resp, body := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+			"fqdn":              fqdn,
+			"chain_pem":         string(tc.chainPEM),
+			"key_pem":           string(tc.keyPEM),
+			"source_generation": "acme-prod-20261214010101-11223344",
+		})
+		if resp.StatusCode != http.StatusUnprocessableEntity || body["ok"] != false || body["error_code"] != tc.wantCode {
+			t.Fatalf("case %s: expected 422 %s, got (%d): %v", tc.name, tc.wantCode, resp.StatusCode, body)
+		}
+	}
+
+	// 6. Valid stage-managed writes ONLY into SECRETS_DIR/tls/staged/<gen>/{chain,key,meta} (0600)
+	//    and NEVER creates or disturbs active/ or current.json or watch_config.json!
+	resp, okStage := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(validCert.chainPEM),
+		"key_pem":           string(validCert.keyPEM),
+		"source_generation": "acme-prod-20261214010101-aabbccdd",
+		"endpoints":         []map[string]any{},
+	})
+	if resp.StatusCode != http.StatusOK || okStage["ok"] != true {
+		t.Fatalf("expected valid stage-managed 200 ok, got (%d): %v", resp.StatusCode, okStage)
+	}
+	candGen := okStage["candidate_generation"].(string)
+	if candGen == "" || okStage["leaf_sha256"] != validCert.leafSHA256 {
+		t.Fatalf("unexpected stage-managed metadata: %v", okStage)
+	}
+	stagedDir := filepath.Join(sup.cfg.TLSStagedDir(), candGen)
+	for _, fn := range []string{"chain.pem", "key.pem", "meta.json"} {
+		st, err := os.Stat(filepath.Join(stagedDir, fn))
+		if err != nil {
+			t.Fatalf("expected staged file %s to exist: %v", fn, err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("expected staged file %s perm 0600, got %o", fn, st.Mode().Perm())
+		}
+	}
+	if fileExists(sup.cfg.TLSActiveChainPath()) || fileExists(sup.cfg.TLSCurrentPointerPath()) || fileExists(sup.cfg.TLSWatchConfigPath()) {
+		t.Fatalf("stage-managed MUST NOT mutate active/, current.json, or watch_config.json")
+	}
+
+	// 7. GET /v1/remote-access/status advertises managed_certs_supported=true
+	resp, statusDoc := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || statusDoc["managed_certs_supported"] != true {
+		t.Fatalf("expected managed_certs_supported=true, got (%d): %v", resp.StatusCode, statusDoc)
+	}
+}
+
+func TestManagedCertHotReloadControlledRestartRollbackIdempotentAndModeSwitch(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "managed.example.test"
+
+	certSource := filepath.Join(dir, "cert-source")
+	if err := os.MkdirAll(filepath.Join(certSource, "ext"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sup.cfg.CertSourceDir = certSource
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.certManager.hotReloadWindow = 25 * time.Millisecond
+	sup.mu.Lock()
+	sup.versionInfo.Tags = []string{"with_quic", "with_utls"}
+	sup.mu.Unlock()
+
+	extCert := ca.issueLeaf(t, 600, "ext.example.test", []string{"ext.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	gen1 := ca.issueLeaf(t, 601, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	gen2 := ca.issueLeaf(t, 602, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(75*24*time.Hour))
+	gen3 := ca.issueLeaf(t, 603, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(85*24*time.Hour))
+	gen4 := ca.issueLeaf(t, 604, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	// First activate Mode A external cert to prove Mode A -> Mode B switch cleanly disables Mode A external polling!
+	if err := os.WriteFile(filepath.Join(certSource, "ext", "chain.pem"), extCert.chainPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certSource, "ext", "key.pem"), extCert.keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tlsSrv := startDynamicTLSServer(t, extCert.tlsCert)
+
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode":                   "external",
+		"fqdn":                   "ext.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"endpoints":              []map[string]any{},
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	chainPath := pfExt["installed_chain_path"].(string)
+	keyPath := pfExt["installed_key_path"].(string)
+
+	managedCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": %d,
+				"users": [{"name": "ra-u-mbp", "password": "SYNTH_MANAGED_PASS_123456"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, tlsSrv.port, chainPath, keyPath)
+
+	resp, applyExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           managedCfg,
+		"commit_sha":            "ra:mode-a-1",
+		"generation":            "gen-20261214030101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             pfExt["cert_generation"].(string),
+			"fqdn":                   "ext.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || applyExt["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", applyExt)
+	}
+
+	// While still in Mode A: install-managed MUST reject with 409 RA_CERT_MODE_MISMATCH!
+	resp, modeMismatch := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen1.chainPEM),
+		"key_pem":           string(gen1.keyPEM),
+		"source_generation": "acme-prod-20261214030102-11111111",
+	})
+	if resp.StatusCode != http.StatusConflict || modeMismatch["error_code"] != "RA_CERT_MODE_MISMATCH" {
+		t.Fatalf("expected 409 RA_CERT_MODE_MISMATCH while in Mode A, got (%d): %v", resp.StatusCode, modeMismatch)
+	}
+
+	// Stage Mode B gen1 via stage-managed -> confirm Mode A active cert is STILL untouched!
+	resp, stage1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen1.chainPEM),
+		"key_pem":           string(gen1.keyPEM),
+		"source_generation": "acme-prod-20261214030103-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || stage1["ok"] != true {
+		t.Fatalf("stage-managed gen1 failed: %v", stage1)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert.leafSHA256) {
+		t.Fatalf("stage-managed MUST NOT overwrite active Mode A cert before /v1/apply")
+	}
+
+	// Switch Mode A -> Mode B via /v1/validate + /v1/apply carrying managed cert_binding!
+	binding1 := map[string]any{
+		"mode":              "managed",
+		"generation":        stage1["candidate_generation"].(string),
+		"source_generation": "acme-prod-20261214030103-11111111",
+		"fqdn":              fqdn,
+	}
+	resp, valRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/validate", token, map[string]any{
+		"config_json":           managedCfg,
+		"managed_remote_access": true,
+		"cert_binding":          binding1,
+	})
+	if resp.StatusCode != http.StatusOK || valRes["ok"] != true {
+		t.Fatalf("Mode B /v1/validate failed: %v", valRes)
+	}
+
+	tlsSrv.SwapCert(gen1.tlsCert)
+	resp, applyB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           managedCfg,
+		"commit_sha":            "ra:mode-b-1",
+		"generation":            "gen-20261214030202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding":          binding1,
+	})
+	if resp.StatusCode != http.StatusOK || applyB["ok"] != true {
+		t.Fatalf("Mode B apply failed: %v", applyB)
+	}
+
+	// Confirm Mode A external polling is now DISABLED (RefreshOnce returns noop even if external files change!)
+	refreshNoop := sup.certManager.RefreshOnce(context.Background(), true)
+	if !refreshNoop.OK || refreshNoop.Mode != "noop" {
+		t.Fatalf("expected Mode A RefreshOnce to return noop in managed mode, got: %+v", refreshNoop)
+	}
+
+	// Wrong FQDN on install-managed -> 409 RA_CERT_FQDN_MISMATCH
+	otherDomainCert := ca.issueLeaf(t, 605, "other.example.test", []string{"other.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	resp, fqdnMismatch := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              "other.example.test",
+		"chain_pem":         string(otherDomainCert.chainPEM),
+		"key_pem":           string(otherDomainCert.keyPEM),
+		"source_generation": "acme-prod-20261214030203-22222222",
+	})
+	if resp.StatusCode != http.StatusConflict || fqdnMismatch["error_code"] != "RA_CERT_FQDN_MISMATCH" {
+		t.Fatalf("expected 409 RA_CERT_FQDN_MISMATCH, got (%d): %v", resp.StatusCode, fqdnMismatch)
+	}
+
+	// Idempotent install-managed with same leaf SHA-256 -> 200 unchanged, ZERO restarts!
+	pidBeforeUnchanged := sup.CurrentPID()
+	resp, unchangedRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen1.chainPEM),
+		"key_pem":           string(gen1.keyPEM),
+		"source_generation": "acme-prod-20261214030103-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || unchangedRes["ok"] != true || unchangedRes["mode"] != "unchanged" || unchangedRes["restarted"] != false {
+		t.Fatalf("expected idempotent unchanged without restart, got (%d): %v", resp.StatusCode, unchangedRes)
+	}
+	if sup.CurrentPID() != pidBeforeUnchanged {
+		t.Fatalf("expected PID unchanged on idempotent install-managed")
+	}
+
+	// === Scenario 1: Zero-downtime hot reload hit (real local TLS listener swaps cert, PID unchanged!) ===
+	pidBeforeHot := sup.CurrentPID()
+	stopWatcher := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(5 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopWatcher:
+				return
+			case <-tk.C:
+				cB, e1 := os.ReadFile(chainPath)
+				kB, e2 := os.ReadFile(keyPath)
+				if e1 == nil && e2 == nil {
+					if pair, err := tls.X509KeyPair(cB, kB); err == nil {
+						tlsSrv.SwapCert(pair)
+					}
+				}
+			}
+		}
+	}()
+	resp, hotRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen2.chainPEM),
+		"key_pem":           string(gen2.keyPEM),
+		"source_generation": "acme-prod-20261214030303-33333333",
+	})
+	close(stopWatcher)
+	if resp.StatusCode != http.StatusOK || hotRes["ok"] != true || hotRes["mode"] != "hot_reload" || hotRes["restarted"] != false {
+		t.Fatalf("expected zero-downtime hot_reload, got (%d): %v", resp.StatusCode, hotRes)
+	}
+	if hotRes["leaf_sha256"] != gen2.leafSHA256 || sup.CurrentPID() != pidBeforeHot {
+		t.Fatalf("expected leaf=%s and same PID=%d, got res=%v pid=%d", gen2.leafSHA256, pidBeforeHot, hotRes, sup.CurrentPID())
+	}
+
+	// === Scenario 2: Watcher misses -> ONE controlled internal restart ===
+	pidBeforeRestart := sup.CurrentPID()
+	stopRestartSim := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(5 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopRestartSim:
+				return
+			case <-tk.C:
+				if p := sup.CurrentPID(); p != 0 && p != pidBeforeRestart {
+					cB, e1 := os.ReadFile(chainPath)
+					kB, e2 := os.ReadFile(keyPath)
+					if e1 == nil && e2 == nil {
+						if pair, err := tls.X509KeyPair(cB, kB); err == nil {
+							tlsSrv.SwapCert(pair)
+						}
+					}
+				}
+			}
+		}
+	}()
+	resp, restartRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen3.chainPEM),
+		"key_pem":           string(gen3.keyPEM),
+		"source_generation": "acme-prod-20261214030404-44444444",
+	})
+	close(stopRestartSim)
+	if resp.StatusCode != http.StatusOK || restartRes["ok"] != true || restartRes["mode"] != "controlled_restart" || restartRes["restarted"] != true {
+		t.Fatalf("expected single controlled_restart, got (%d): %v", resp.StatusCode, restartRes)
+	}
+	if restartRes["leaf_sha256"] != gen3.leafSHA256 || sup.CurrentPID() == pidBeforeRestart {
+		t.Fatalf("expected leaf=%s and new PID, got res=%v pid=%d", gen3.leafSHA256, restartRes, sup.CurrentPID())
+	}
+
+	// === Scenario 3: Listener fails to present gen4 even after restart -> Dual auto-rollback to gen3 + old config! ===
+	cfgBeforeFail, err := os.ReadFile(sup.cfg.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, rbRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen4.chainPEM),
+		"key_pem":           string(gen4.keyPEM),
+		"source_generation": "acme-prod-20261214030505-55555555",
+	})
+	if resp.StatusCode != http.StatusInternalServerError || rbRes["ok"] != false || rbRes["mode"] != "rolled_back" || rbRes["rolled_back"] != true {
+		t.Fatalf("expected dual rollback on failed install-managed, got (%d): %v", resp.StatusCode, rbRes)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(gen3.leafSHA256) {
+		t.Fatalf("expected active disk cert rolled back to gen3 (%s)", gen3.leafSHA256)
+	}
+	cfgAfterRb, _ := os.ReadFile(sup.cfg.ConfigPath)
+	if !bytes.Equal(cfgBeforeFail, cfgAfterRb) {
+		t.Fatalf("expected config.json restored identically on dual rollback")
+	}
+}
+
+func TestInstallManagedCertMultiPureQUICListenersAndConcurrency(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "quic.example.test"
+
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.hotReloadWindow = 10 * time.Millisecond
+	sup.mu.Lock()
+	sup.versionInfo.Tags = []string{"with_quic"}
+	sup.mu.Unlock()
+
+	gen1 := ca.issueLeaf(t, 701, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	gen2 := ca.issueLeaf(t, 702, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(80*24*time.Hour))
+	gen3 := ca.issueLeaf(t, 703, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	resp, stage1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen1.chainPEM),
+		"key_pem":           string(gen1.keyPEM),
+		"source_generation": "acme-prod-20261214040101-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || stage1["ok"] != true {
+		t.Fatalf("stage-managed gen1 failed: %v", stage1)
+	}
+	chainPath := stage1["installed_chain_path"].(string)
+	keyPath := stage1["installed_key_path"].(string)
+
+	// Two pure Hysteria2/QUIC listeners (zero TCP listeners!)
+	quicCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "hysteria2",
+				"tag": "ra-hy2-v4",
+				"listen": "127.0.0.1",
+				"listen_port": 24443,
+				"users": [{"name": "ra-u-a", "password": "SYNTH_QUIC_PASS_1"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			},
+			{
+				"type": "hysteria2",
+				"tag": "ra-hy2-v6",
+				"listen": "127.0.0.1",
+				"listen_port": 24444,
+				"users": [{"name": "ra-u-b", "password": "SYNTH_QUIC_PASS_2"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath, chainPath, keyPath)
+
+	resp, applyRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           quicCfg,
+		"commit_sha":            "ra:quic-1",
+		"generation":            "gen-20261214040101-aaaaaaaa",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stage1["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214040101-11111111",
+			"fqdn":              fqdn,
+		},
+	})
+	if resp.StatusCode != http.StatusOK || applyRes["ok"] != true {
+		t.Fatalf("multi pure QUIC apply failed: %v", applyRes)
+	}
+
+	// install-managed on 2 pure QUIC listeners -> single controlled_restart + quic_unverified + active disk leaf verified!
+	resp, quicInst := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(gen2.chainPEM),
+		"key_pem":           string(gen2.keyPEM),
+		"source_generation": "acme-prod-20261214040202-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || quicInst["ok"] != true || quicInst["mode"] != "controlled_restart" ||
+		quicInst["restarted"] != true || quicInst["verification_status"] != "quic_unverified" {
+		t.Fatalf("expected multi pure QUIC controlled_restart + quic_unverified, got (%d): %v", resp.StatusCode, quicInst)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(gen2.leafSHA256) {
+		t.Fatalf("expected active disk leaf to match gen2 (%s)", gen2.leafSHA256)
+	}
+
+	// Concurrent stage-managed + install-managed + StatusSummary + RefreshOnce under -race!
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		_, _ = sup.certManager.StageManagedCert(context.Background(), StageManagedCertRequest{
+			FQDN:             fqdn,
+			ChainPEM:         string(gen3.chainPEM),
+			KeyPEM:           string(gen3.keyPEM),
+			SourceGeneration: "acme-prod-20261214040303-33333333",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = sup.certManager.InstallManagedCert(context.Background(), InstallManagedCertRequest{
+			FQDN:             fqdn,
+			ChainPEM:         string(gen3.chainPEM),
+			KeyPEM:           string(gen3.keyPEM),
+			SourceGeneration: "acme-prod-20261214040303-33333333",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = sup.certManager.RefreshOnce(context.Background(), true)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = sup.certManager.StatusSummary()
+	}()
+	wg.Wait()
+
+	if !sup.certManager.verifyActiveDiskCertLeaf(gen3.leafSHA256) {
+		t.Fatalf("expected concurrent install-managed to converge cleanly on gen3 (%s)", gen3.leafSHA256)
+	}
+}
+
+func TestModeSwitchFailureRollsBackWatchConfigAndCrashRecoveryRestoresManagedWatch(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+
+	certSource := filepath.Join(dir, "cert-source")
+	if err := os.MkdirAll(filepath.Join(certSource, "ext"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sup.cfg.CertSourceDir = certSource
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.mu.Lock()
+	sup.versionInfo.Tags = []string{"with_quic", "with_utls"}
+	sup.mu.Unlock()
+
+	extCert := ca.issueLeaf(t, 801, "ext.example.test", []string{"ext.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	managedCert := ca.issueLeaf(t, 802, "managed.example.test", []string{"managed.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+	if err := os.WriteFile(filepath.Join(certSource, "ext", "chain.pem"), extCert.chainPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certSource, "ext", "key.pem"), extCert.keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode":                   "external",
+		"fqdn":                   "ext.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"endpoints":              []map[string]any{},
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	chainPath := pfExt["installed_chain_path"].(string)
+	keyPath := pfExt["installed_key_path"].(string)
+
+	goodCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24455,
+				"users": [{"name": "ra-u-a", "password": "SYNTH_SWITCH_PASS_1"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+
+	resp, applyA := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           goodCfg,
+		"commit_sha":            "ra:switch-a",
+		"generation":            "gen-20261214050101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             pfExt["cert_generation"].(string),
+			"fqdn":                   "ext.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || applyA["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", applyA)
+	}
+
+	// Stage Mode B cert, then attempt /v1/apply with a config that crashes sing-box at startup (via fake binary trigger)
+	// -> verify automatic dual rollback restores Mode A active cert AND watch_config.json (mode=external)!
+	resp, stageB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed.example.test",
+		"chain_pem":         string(managedCert.chainPEM),
+		"key_pem":           string(managedCert.keyPEM),
+		"source_generation": "acme-prod-20261214050102-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || stageB["ok"] != true {
+		t.Fatalf("Mode B stage-managed failed: %v", stageB)
+	}
+	managedStageGen := stageB["candidate_generation"].(string)
+
+	// Trigger runtime crash on apply by including "__crash_on_run__" marker supported by test fake sing-box
+	crashCfg := fmt.Sprintf(`{
+		"__crash_on_run__": true,
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24455,
+				"users": [{"name": "ra-u-a", "password": "SYNTH_SWITCH_PASS_1"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+
+	resp, applyFail := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           crashCfg,
+		"commit_sha":            "ra:switch-b-fail",
+		"generation":            "gen-20261214050202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    2,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        managedStageGen,
+			"source_generation": "acme-prod-20261214050102-22222222",
+			"fqdn":              "managed.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusInternalServerError || applyFail["ok"] != false || applyFail["rolled_back"] != true {
+		t.Fatalf("expected failed Mode A->B apply to auto-rollback, got (%d): %v", resp.StatusCode, applyFail)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert.leafSHA256) {
+		t.Fatalf("expected Mode A cert restored after failed Mode A->B apply")
+	}
+	diskWC := sup.certManager.readDiskWatchConfig()
+	if diskWC == nil || diskWC.Mode != "external" || diskWC.FQDN != "ext.example.test" {
+		t.Fatalf("expected Mode A watch_config restored after failed Mode A->B apply, got: %+v", diskWC)
+	}
+
+	// Simulate crash AFTER committing current.json for Mode B but BEFORE updating watch_config.json ->
+	// ReloadPersistedState MUST roll forward watch_config.json to mode="managed" (disabling Mode A polling)!
+	rec, cPEM, kPEM, _, loadErr := sup.certManager.loadStagedCertGeneration(&RemoteAccessCertBinding{
+		Mode:       "managed",
+		Generation: managedStageGen,
+		FQDN:       "managed.example.test",
+	})
+	if loadErr != nil {
+		t.Fatalf("load staged managed cert: %v", loadErr)
+	}
+	if err := sup.certManager.persistGenerationCopyToBase(rec, cPEM, kPEM); err != nil {
+		t.Fatalf("persist managed gen to base: %v", err)
+	}
+	if err := sup.certManager.beginActiveInstallIntent(CertInstallIntent{
+		Operation:  "apply",
+		NewCertGen: rec.Generation,
+		NewWatchCfg: &CertWatchConfig{
+			SchemaVersion: 1,
+			Mode:          "managed",
+			FQDN:          "managed.example.test",
+		},
+		PrevCertGen:  sup.certManager.readDiskCurrentGen().Generation,
+		PrevWatchCfg: diskWC,
+	}); err != nil {
+		t.Fatalf("begin intent: %v", err)
+	}
+	if err := sup.certManager.commitCurrentPointer(rec); err != nil {
+		t.Fatalf("commit current pointer: %v", err)
+	}
+	// ReloadPersistedState simulates process restart right before watch_config.json was written!
+	sup.certManager.ReloadPersistedState()
+	recoveredWC := sup.certManager.readDiskWatchConfig()
+	if recoveredWC == nil || recoveredWC.Mode != "managed" || recoveredWC.FQDN != "managed.example.test" {
+		t.Fatalf("expected crash recovery to roll forward watch_config to managed mode, got: %+v", recoveredWC)
+	}
+	if fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json cleared after successful managed roll-forward")
+	}
+}
+
+
+func TestR1_P1_10_ManualRollbackRestoresModeACertAndWatchConfigAfterModeBSwitch(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	certSourceDir := filepath.Join(dir, "certs")
+	sup.cfg.CertSourceDir = certSourceDir
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.certManager.hotReloadWindow = 15 * time.Millisecond
+
+	now := time.Now().UTC()
+	extCert := ca.issueLeaf(t, 1001, "ext-rb.example.test", []string{"ext-rb.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	extCert2 := ca.issueLeaf(t, 1002, "ext-rb.example.test", []string{"ext-rb.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+	managedCert := ca.issueLeaf(t, 1003, "managed-rb.example.test", []string{"managed-rb.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	if err := os.MkdirAll(filepath.Join(certSourceDir, "ext"), 0o755); err != nil {
+		t.Fatalf("mkdir ext cert dir: %v", err)
+	}
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert.keyPEM), 0o600)
+
+	// 1. Activate Mode A (external cert + external watch_config)
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"fqdn":                   "ext-rb.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"install_cert":           true,
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	modeACertGen := pfExt["cert_generation"].(string)
+
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	modeACfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24461,
+				"users": [{"name": "ra-u-rb-a", "password": "SYNTH_RB_MODEA_PASS"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+
+	resp, applyA := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeACfg,
+		"commit_sha":            "ra:mode-a-lkg",
+		"generation":            "gen-20261214060101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             modeACertGen,
+			"fqdn":                   "ext-rb.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || applyA["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", applyA)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert.leafSHA256) {
+		t.Fatalf("expected Mode A active cert installed")
+	}
+
+	// 2. Switch cleanly to Mode B (managed cert + managed watch_config) -> succeeds (Mode A becomes LKG!)
+	resp, stageB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed-rb.example.test",
+		"chain_pem":         string(managedCert.chainPEM),
+		"key_pem":           string(managedCert.keyPEM),
+		"source_generation": "acme-prod-20261214060202-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || stageB["ok"] != true {
+		t.Fatalf("Mode B stage-managed failed: %v", stageB)
+	}
+	modeBCertGen := stageB["candidate_generation"].(string)
+
+	modeBCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24462,
+				"users": [{"name": "ra-u-rb-b", "password": "SYNTH_RB_MODEB_PASS"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+
+	resp, applyB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:mode-b-live",
+		"generation":            "gen-20261214060202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        modeBCertGen,
+			"source_generation": "acme-prod-20261214060202-22222222",
+			"fqdn":              "managed-rb.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || applyB["ok"] != true {
+		t.Fatalf("Mode B apply failed: %v", applyB)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(managedCert.leafSHA256) {
+		t.Fatalf("expected Mode B active cert installed after Mode A->B switch")
+	}
+	wcB := sup.certManager.readDiskWatchConfig()
+	if wcB == nil || wcB.Mode != "managed" || wcB.FQDN != "managed-rb.example.test" {
+		t.Fatalf("expected managed watch_config after Mode A->B switch, got: %+v", wcB)
+	}
+
+	// Verify LKG generation metadata captured Mode A's cert_generation & watch_config
+	lkgRaw, err := os.ReadFile(sup.cfg.LKGPath())
+	if err != nil {
+		t.Fatalf("read LKG: %v", err)
+	}
+	lkgMeta, okMeta := readGenerationMetaFull(sup.cfg.LKGPath()+".generation.json", lkgRaw)
+	if !okMeta || lkgMeta.CertGeneration != modeACertGen || lkgMeta.WatchConfig == nil || lkgMeta.WatchConfig.Mode != "external" {
+		t.Fatalf("expected LKG metadata to bind Mode A cert_generation & external watch_config, got: ok=%v meta=%+v", okMeta, lkgMeta)
+	}
+
+	// 3. Execute MANUAL `POST /v1/rollback` -> MUST restore Mode A config, Mode A cert pair, current.json, AND watch_config.json!
+	resp, manRB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	if resp.StatusCode != http.StatusOK || manRB["ok"] != true || manRB["rolled_back"] != true {
+		t.Fatalf("manual /v1/rollback failed (%d): %v", resp.StatusCode, manRB)
+	}
+	if manRB["generation"] != "gen-20261214060101-11111111" {
+		t.Fatalf("expected rolled back RA generation to match Mode A, got: %v", manRB["generation"])
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert.leafSHA256) {
+		t.Fatalf("expected manual /v1/rollback to restore Mode A active cert pair (not leave Mode B cert!)")
+	}
+	curAfter := sup.certManager.readDiskCurrentGen()
+	if curAfter == nil || curAfter.Generation != modeACertGen || curAfter.LeafSHA256 != extCert.leafSHA256 {
+		t.Fatalf("expected current.json restored to Mode A gen=%s, got: %+v", modeACertGen, curAfter)
+	}
+	wcAfter := sup.certManager.readDiskWatchConfig()
+	if wcAfter == nil || wcAfter.Mode != "external" || wcAfter.FQDN != "ext-rb.example.test" ||
+		wcAfter.ExternalChainRelpath != "ext/chain.pem" || wcAfter.ExternalKeyRelpath != "ext/key.pem" {
+		t.Fatalf("expected watch_config.json restored to Mode A external polling, got: %+v", wcAfter)
+	}
+	if fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json cleared after successful manual rollback")
+	}
+
+	// Verify /v1/remote-access/status reports Mode A external mode & extCert leaf, and external polling works again!
+	resp, stBody := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status failed: %v", stBody)
+	}
+	certSt := stBody["cert_status"].(map[string]any)
+	if certSt["mode"] != "external" || certSt["leaf_sha256"] != extCert.leafSHA256 {
+		t.Fatalf("expected /v1/remote-access/status cert_status mode=external & Mode A leaf, got: %v", certSt)
+	}
+
+	// Update Mode A external files on disk and confirm Mode A watcher is active again (NOT stuck in managed mode!)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert2.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert2.keyPEM), 0o600)
+	sup.mu.Lock()
+	sup.committedListeners = nil // exercise disk-only commit path after external poll wakes up
+	sup.mu.Unlock()
+	refOut := sup.certManager.RefreshOnce(context.Background(), true)
+	if !refOut.OK || !refOut.Changed || refOut.LeafSHA256 != extCert2.leafSHA256 {
+		t.Fatalf("expected Mode A external RefreshOnce to work after manual rollback, got: %+v", refOut)
+	}
+}
+
+func TestR1_P1_11_SnapshotIntegrityCheckAbortsBeforeMutationAndNeverDeletesActiveFiles(t *testing.T) {
+	_, sup, udsClient, token, _ := startTestEnv(t, true)
+	ca := newTestCA(t)
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.hotReloadWindow = 15 * time.Millisecond
+
+	now := time.Now().UTC()
+	cert1 := ca.issueLeaf(t, 1101, "snap.example.test", []string{"snap.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	cert2 := ca.issueLeaf(t, 1102, "snap.example.test", []string{"snap.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	// 1. Activate Mode B with cert1
+	resp, st1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "snap.example.test",
+		"chain_pem":         string(cert1.chainPEM),
+		"key_pem":           string(cert1.keyPEM),
+		"source_generation": "acme-prod-20261214070101-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || st1["ok"] != true {
+		t.Fatalf("stage cert1 failed: %v", st1)
+	}
+	candGen1 := st1["candidate_generation"].(string)
+
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	cfgJSON := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24465,
+				"users": [{"name": "ra-u-snap", "password": "SYNTH_SNAP_PASS"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+
+	resp, apply1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           cfgJSON,
+		"commit_sha":            "ra:snap-1",
+		"generation":            "gen-20261214070101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        candGen1,
+			"source_generation": "acme-prod-20261214070101-11111111",
+			"fqdn":              "snap.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || apply1["ok"] != true {
+		t.Fatalf("apply cert1 failed: %v", apply1)
+	}
+
+	// Subtest A: Direct defense-in-depth check on `installActiveCertPairAtomicChecked` & `restoreActivePairAndVerifyChecked`:
+	// When `allowDeleteIfNoPrev=false` and prev snapshot bytes are empty, MUST refuse to mutate AND MUST NEVER delete active files!
+	if _, err := sup.certManager.installActiveCertPairAtomicChecked(cert2.chainPEM, cert2.keyPEM, nil, nil, false); err == nil {
+		t.Fatalf("expected installActiveCertPairAtomicChecked to reject empty rollback snapshot when allowDeleteIfNoPrev=false")
+	}
+	if okRest := sup.certManager.restoreActivePairAndVerifyChecked(nil, nil, false); okRest {
+		t.Fatalf("expected restoreActivePairAndVerifyChecked(nil, nil, false) to return false instead of deleting active files")
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(cert1.leafSHA256) {
+		t.Fatalf("active cert1 files MUST remain intact on disk")
+	}
+
+	// Subtest B: Corrupt ONLY active/chain.pem while keeping SECRETS_DIR/tls/<candGen1>/ archive intact,
+	// AND inject key.pem write failure during install-managed -> snapshot falls back to generation archive
+	// and restores verified cert1 into active/{chain,key}.pem (NEVER deleting active files)!
+	if err := os.WriteFile(chainPath, []byte("corrupted-active-chain"), 0o600); err != nil {
+		t.Fatalf("corrupt active chain: %v", err)
+	}
+	sup.certManager.writeFileFn = func(path string, data []byte, perm os.FileMode) error {
+		if path == keyPath {
+			return fmt.Errorf("injected disk full on active/key.pem")
+		}
+		return atomicWritePrivateFile(path, data, perm)
+	}
+	resp, failHalf := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              "snap.example.test",
+		"chain_pem":         string(cert2.chainPEM),
+		"key_pem":           string(cert2.keyPEM),
+		"source_generation": "acme-prod-20261214070202-22222222",
+	})
+	sup.certManager.writeFileFn = nil
+	if resp.StatusCode != http.StatusInternalServerError || failHalf["ok"] != false || failHalf["error_code"] != "RA_CERT_INSTALL_FAILED" {
+		t.Fatalf("expected 500 RA_CERT_INSTALL_FAILED on key.pem write failure, got (%d): %v", resp.StatusCode, failHalf)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(cert1.leafSHA256) {
+		t.Fatalf("expected fallback generation snapshot to restore intact cert1 into active/ on half-write failure")
+	}
+
+	// Subtest C: Corrupt BOTH active/chain.pem AND generation archive chain.pem ->
+	// install-managed MUST abort BEFORE touching active/ (leaving active files untouched, NOT deleted!)
+	sentinelBytes := []byte("corrupted-sentinel-do-not-delete")
+	if err := os.WriteFile(chainPath, sentinelBytes, 0o600); err != nil {
+		t.Fatalf("write sentinel active chain: %v", err)
+	}
+	archiveChain := filepath.Join(sup.cfg.TLSBaseDir(), candGen1, "chain.pem")
+	if err := os.WriteFile(archiveChain, []byte("corrupted-archive-chain"), 0o600); err != nil {
+		t.Fatalf("corrupt archive chain: %v", err)
+	}
+	writeAttempted := false
+	sup.certManager.writeFileFn = func(path string, data []byte, perm os.FileMode) error {
+		writeAttempted = true
+		return atomicWritePrivateFile(path, data, perm)
+	}
+	resp, snapFail := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              "snap.example.test",
+		"chain_pem":         string(cert2.chainPEM),
+		"key_pem":           string(cert2.keyPEM),
+		"source_generation": "acme-prod-20261214070303-33333333",
+	})
+	sup.certManager.writeFileFn = nil
+	if resp.StatusCode != http.StatusInternalServerError || snapFail["ok"] != false || snapFail["changed"] != false || snapFail["error_code"] != "RA_CERT_INSTALL_FAILED" {
+		t.Fatalf("expected pre-mutation abort (500, changed=false, RA_CERT_INSTALL_FAILED) when rollback snapshot is unreadable, got (%d): %v", resp.StatusCode, snapFail)
+	}
+	if writeAttempted {
+		t.Fatalf("expected ZERO writes to active/ when rollback snapshot verification failed")
+	}
+	gotChain, err := os.ReadFile(chainPath)
+	if err != nil || !bytes.Equal(gotChain, sentinelBytes) {
+		t.Fatalf("expected active/chain.pem untouched and NOT deleted, got err=%v bytes=%q", err, string(gotChain))
+	}
+	if !fileExists(keyPath) {
+		t.Fatalf("expected active/key.pem untouched and NOT deleted")
+	}
+}
+
+// ---------------- Round 2 Review (R2-Review) Go Side P1 Regression Tests (P1-04, P1-06, P1-07, P1-08) ----------------
+
+func TestR2_P1_04_StatusVerifiesRealDiskCertAndReachableListenerNoStaleCacheReadyTrue(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "status-drift.example.test"
+
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.hotReloadWindow = 20 * time.Millisecond
+	sup.mu.Lock()
+	sup.versionInfo.Tags = []string{"with_quic", "with_utls"}
+	sup.mu.Unlock()
+
+	certA := ca.issueLeaf(t, 2001, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	certB := ca.issueLeaf(t, 2002, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	tlsSrv := startDynamicTLSServer(t, certB.tlsCert)
+	defer tlsSrv.Close()
+
+	resp, stB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(certB.chainPEM),
+		"key_pem":           string(certB.keyPEM),
+		"source_generation": "acme-prod-20261214100101-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || stB["ok"] != true {
+		t.Fatalf("stage certB failed: %v", stB)
+	}
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	cfgJSON := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": %d,
+				"users": [{"name": "ra-u-drift", "password": "SYNTH_DRIFT_PASS"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, tlsSrv.port, chainPath, keyPath)
+
+	resp, appRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           cfgJSON,
+		"commit_sha":            "ra:p104-1",
+		"generation":            "gen-20261214100101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214100101-11111111",
+			"fqdn":              fqdn,
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appRes["ok"] != true {
+		t.Fatalf("apply certB failed: %v", appRes)
+	}
+
+	// Baseline: disk == cache == live listener == certB -> ready=true!
+	resp, st0 := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || st0["ready"] != true {
+		t.Fatalf("expected baseline ready=true, got (%d): %v", resp.StatusCode, st0)
+	}
+	cs0 := st0["cert_status"].(map[string]any)
+	if cs0["leaf_sha256"] != certB.leafSHA256 || cs0["status"] != "ok" {
+		t.Fatalf("expected baseline certB ok, got: %v", cs0)
+	}
+
+	// Subtest A: Swap active/{chain,key}.pem on disk to certA while in-memory cache still says certB ->
+	// MUST report REAL disk leaf (certA), status="drift", ready=false (NEVER fake cached certB + ready=true)!
+	writeTestFile(t, chainPath, string(certA.chainPEM), 0o600)
+	writeTestFile(t, keyPath, string(certA.keyPEM), 0o600)
+	resp, stDiskDrift := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status request failed: %v", stDiskDrift)
+	}
+	csDisk := stDiskDrift["cert_status"].(map[string]any)
+	if stDiskDrift["ready"] != false || stDiskDrift["error_code"] != "RA_CERT_DISK_DRIFT" ||
+		csDisk["status"] != "drift" || csDisk["leaf_sha256"] != certA.leafSHA256 || csDisk["disk_leaf_sha256"] != certA.leafSHA256 {
+		t.Fatalf("expected disk drift (ready=false, RA_CERT_DISK_DRIFT, real disk leaf=%s), got: %v", certA.leafSHA256, stDiskDrift)
+	}
+
+	// Subtest B: Corrupt active/key.pem on disk -> ready=false, status="invalid", RA_CERT_DISK_INVALID!
+	writeTestFile(t, keyPath, "not-a-valid-private-key", 0o600)
+	resp, stCorrupt := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	csCorrupt := stCorrupt["cert_status"].(map[string]any)
+	if stCorrupt["ready"] != false || stCorrupt["error_code"] != "RA_CERT_DISK_INVALID" || csCorrupt["status"] != "invalid" {
+		t.Fatalf("expected disk invalid (ready=false, RA_CERT_DISK_INVALID), got: %v", stCorrupt)
+	}
+
+	// Subtest C: Restore disk to certB, BUT reachable live local TLS listener still presents stale certA ->
+	// MUST detect listener mismatch -> ready=false, RA_CERT_LISTENER_DRIFT, presented_leaf_sha256=certA!
+	writeTestFile(t, chainPath, string(certB.chainPEM), 0o600)
+	writeTestFile(t, keyPath, string(certB.keyPEM), 0o600)
+	tlsSrv.SwapCert(certA.tlsCert)
+	resp, stListenDrift := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	csListen := stListenDrift["cert_status"].(map[string]any)
+	if stListenDrift["ready"] != false || stListenDrift["error_code"] != "RA_CERT_LISTENER_DRIFT" ||
+		csListen["status"] != "drift" || csListen["disk_leaf_sha256"] != certB.leafSHA256 || csListen["presented_leaf_sha256"] != certA.leafSHA256 {
+		t.Fatalf("expected listener drift (ready=false, RA_CERT_LISTENER_DRIFT, presented=%s disk=%s), got: %v", certA.leafSHA256, certB.leafSHA256, stListenDrift)
+	}
+
+	// Subtest D: Listener converges to certB -> ready=true restored!
+	tlsSrv.SwapCert(certB.tlsCert)
+	resp, stHealed := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	csHealed := stHealed["cert_status"].(map[string]any)
+	if stHealed["ready"] != true || csHealed["status"] != "ok" || csHealed["leaf_sha256"] != certB.leafSHA256 {
+		t.Fatalf("expected healed status ready=true with certB, got: %v", stHealed)
+	}
+}
+
+func TestR2_P1_06_LKGMetadataWriteFailureAndMissingRollbackMetadataRejected(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	certSourceDir := filepath.Join(dir, "certs")
+	sup.cfg.CertSourceDir = certSourceDir
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.certManager.hotReloadWindow = 15 * time.Millisecond
+
+	now := time.Now().UTC()
+	extCert := ca.issueLeaf(t, 2101, "ext-p106.example.test", []string{"ext-p106.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	managedCert := ca.issueLeaf(t, 2102, "managed-p106.example.test", []string{"managed-p106.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	if err := os.MkdirAll(filepath.Join(certSourceDir, "ext"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert.keyPEM), 0o600)
+
+	// 1. Activate Mode A
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"fqdn":                   "ext-p106.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"install_cert":           true,
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	modeACfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24501,
+				"users": [{"name": "ra-u-106a", "password": "SYNTH_106_A"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appA := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeACfg,
+		"commit_sha":            "ra:p106-a",
+		"generation":            "gen-20261214110101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             pfExt["cert_generation"].(string),
+			"fqdn":                   "ext-p106.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appA["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", appA)
+	}
+
+	// Stage Mode B cert
+	resp, stB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed-p106.example.test",
+		"chain_pem":         string(managedCert.chainPEM),
+		"key_pem":           string(managedCert.keyPEM),
+		"source_generation": "acme-prod-20261214110202-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || stB["ok"] != true {
+		t.Fatalf("Mode B stage failed: %v", stB)
+	}
+	modeBCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24502,
+				"users": [{"name": "ra-u-106b", "password": "SYNTH_106_B"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+
+	// Subtest A: Inject LKG metadata write failure during Mode A -> Mode B /v1/apply ->
+	// MUST return 500 error (NEVER silently ignore LKG metadata write failure!) and keep Mode A intact!
+	sup.mu.Lock()
+	sup.lkgMetaWriteFn = func(metaPath string, raw []byte, gen, appliedAt, certGen string, wc *CertWatchConfig) error {
+		return errors.New("injected LKG generation metadata write failure")
+	}
+	sup.mu.Unlock()
+	resp, appFail := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:p106-b-fail",
+		"generation":            "gen-20261214110202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214110202-22222222",
+			"fqdn":              "managed-p106.example.test",
+		},
+	})
+	sup.mu.Lock()
+	sup.lkgMetaWriteFn = nil
+	sup.mu.Unlock()
+	if resp.StatusCode != http.StatusInternalServerError || appFail["ok"] != false {
+		t.Fatalf("expected 500 failure when LKG metadata write fails, got (%d): %v", resp.StatusCode, appFail)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert.leafSHA256) {
+		t.Fatalf("expected Mode A active cert untouched after LKG metadata backup failure")
+	}
+
+	// Now succeed Mode A -> Mode B switch cleanly
+	resp, appB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:p106-b",
+		"generation":            "gen-20261214110202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214110202-22222222",
+			"fqdn":              "managed-p106.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appB["ok"] != true {
+		t.Fatalf("Mode B apply failed: %v", appB)
+	}
+	lkgMetaPath := sup.cfg.LKGPath() + ".generation.json"
+	lkgRaw, err := os.ReadFile(sup.cfg.LKGPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest B: Delete LKG metadata -> manual /v1/rollback MUST reject with 422 RA_LKG_CERT_META_MISSING!
+	if err := os.Remove(lkgMetaPath); err != nil {
+		t.Fatal(err)
+	}
+	resp, rbMissing := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	if resp.StatusCode != http.StatusUnprocessableEntity || rbMissing["ok"] != false || rbMissing["error_code"] != "RA_LKG_CERT_META_MISSING" {
+		t.Fatalf("expected 422 RA_LKG_CERT_META_MISSING when LKG meta missing, got (%d): %v", resp.StatusCode, rbMissing)
+	}
+
+	// Subtest C: Corrupt LKG metadata JSON -> MUST also reject with 422 RA_LKG_CERT_META_MISSING!
+	writeTestFile(t, lkgMetaPath, "{corrupt-lkg-meta", 0o600)
+	resp, rbCorrupt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	if resp.StatusCode != http.StatusUnprocessableEntity || rbCorrupt["ok"] != false || rbCorrupt["error_code"] != "RA_LKG_CERT_META_MISSING" {
+		t.Fatalf("expected 422 RA_LKG_CERT_META_MISSING when LKG meta corrupt, got (%d): %v", resp.StatusCode, rbCorrupt)
+	}
+
+	// Subtest D: Valid JSON digest but missing cert_generation/watch_config -> MUST reject 422 RA_LKG_CERT_META_MISSING!
+	if err := writeGenerationMeta(lkgMetaPath, lkgRaw, "gen-20261214110101-11111111", now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	resp, rbNoCert := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	if resp.StatusCode != http.StatusUnprocessableEntity || rbNoCert["ok"] != false || rbNoCert["error_code"] != "RA_LKG_CERT_META_MISSING" {
+		t.Fatalf("expected 422 RA_LKG_CERT_META_MISSING when cert_generation/watch_config omitted, got (%d): %v", resp.StatusCode, rbNoCert)
+	}
+
+	// Verify live Mode B cert + watch_config + ready=true remain completely untouched!
+	if !sup.certManager.verifyActiveDiskCertLeaf(managedCert.leafSHA256) {
+		t.Fatalf("expected Mode B cert untouched after rejected rollbacks")
+	}
+	if wc := sup.certManager.readDiskWatchConfig(); wc == nil || wc.Mode != "managed" {
+		t.Fatalf("expected Mode B watch_config untouched, got: %+v", wc)
+	}
+	resp, stFinal := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || stFinal["ready"] != true {
+		t.Fatalf("expected Mode B status still ready=true, got: %v", stFinal)
+	}
+}
+
+func TestR2_P1_07_ManualRollbackTimeoutRestoresOriginalStateAndCommitFailureMarksUnready(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	certSourceDir := filepath.Join(dir, "certs")
+	sup.cfg.CertSourceDir = certSourceDir
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.certManager.hotReloadWindow = 15 * time.Millisecond
+
+	now := time.Now().UTC()
+	extCert := ca.issueLeaf(t, 2201, "ext-p107.example.test", []string{"ext-p107.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	managedCert := ca.issueLeaf(t, 2202, "managed-p107.example.test", []string{"managed-p107.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	if err := os.MkdirAll(filepath.Join(certSourceDir, "ext"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert.keyPEM), 0o600)
+
+	// 1. Activate Mode A
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"fqdn":                   "ext-p107.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"install_cert":           true,
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	modeACertGen := pfExt["cert_generation"].(string)
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	modeACfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24511,
+				"users": [{"name": "ra-u-107a", "password": "SYNTH_107_A"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appA := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeACfg,
+		"commit_sha":            "ra:p107-a",
+		"generation":            "gen-20261214120101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             modeACertGen,
+			"fqdn":                   "ext-p107.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appA["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", appA)
+	}
+
+	// 2. Switch cleanly to Mode B (Mode A becomes LKG)
+	resp, stB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed-p107.example.test",
+		"chain_pem":         string(managedCert.chainPEM),
+		"key_pem":           string(managedCert.keyPEM),
+		"source_generation": "acme-prod-20261214120202-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || stB["ok"] != true {
+		t.Fatalf("Mode B stage failed: %v", stB)
+	}
+	modeBCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24512,
+				"users": [{"name": "ra-u-107b", "password": "SYNTH_107_B"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:p107-b",
+		"generation":            "gen-20261214120202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214120202-22222222",
+			"fqdn":              "managed-p107.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appB["ok"] != true {
+		t.Fatalf("Mode B apply failed: %v", appB)
+	}
+
+	// Save original clean LKG artifacts & live Mode B config bytes
+	origLKGRaw, err := os.ReadFile(sup.cfg.LKGPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLKGCommit, err := os.ReadFile(sup.cfg.LKGPath() + ".commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLKGMeta, err := os.ReadFile(sup.cfg.LKGPath() + ".generation.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modeBLiveCfg, err := os.ReadFile(sup.cfg.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest A: Inject LKG process startup crash ("__crash_on_run__": true) so manual /v1/rollback fails during restart ->
+	// MUST atomically restore ORIGINAL Mode B config, Mode B cert, Mode B watch_config, AND live running PID > 0!
+	crashLKG := fmt.Sprintf(`{
+		"__crash_on_run__": true,
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24511,
+				"users": [{"name": "ra-u-107a", "password": "SYNTH_107_A"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	lkgMetaParsed, okMeta := readGenerationMetaFull(sup.cfg.LKGPath()+".generation.json", origLKGRaw)
+	if !okMeta {
+		t.Fatalf("failed reading original LKG metadata")
+	}
+	if err := writeSnapshot(sup.cfg.LKGPath(), sup.cfg.LKGPath()+".commit", configSnapshot{raw: []byte(crashLKG), commit: "ra:p107-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGenerationMetaWithCert(sup.cfg.LKGPath()+".generation.json", []byte(crashLKG), lkgMetaParsed.Generation, lkgMetaParsed.AppliedAt, lkgMetaParsed.CertGeneration, lkgMetaParsed.WatchConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, rbCrash := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 2})
+	if resp.StatusCode != http.StatusInternalServerError || rbCrash["ok"] != false || rbCrash["rolled_back"] != false {
+		t.Fatalf("expected 500 failure on crashed LKG manual rollback, got (%d): %v", resp.StatusCode, rbCrash)
+	}
+	if sup.CurrentPID() <= 0 {
+		t.Fatalf("expected original Mode B sing-box restarted with PID > 0 (NEVER PID 0!), got pid=%d", sup.CurrentPID())
+	}
+	gotCfgAfterCrash, _ := os.ReadFile(sup.cfg.ConfigPath)
+	if !bytes.Equal(gotCfgAfterCrash, modeBLiveCfg) {
+		t.Fatalf("expected config.json restored to original Mode B config (NOT left on crashed Config A!)")
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(managedCert.leafSHA256) {
+		t.Fatalf("expected active cert restored to Mode B managedCert after manual rollback failure")
+	}
+	if wc := sup.certManager.readDiskWatchConfig(); wc == nil || wc.Mode != "managed" || wc.FQDN != "managed-p107.example.test" {
+		t.Fatalf("expected watch_config restored to Mode B after manual rollback failure, got: %+v", wc)
+	}
+	if fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json cleaned after full atomic recovery to Mode B")
+	}
+	resp, stAfterCrash := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || stAfterCrash["ready"] != true {
+		t.Fatalf("expected recovered Mode B gateway to report ready=true, got: %v", stAfterCrash)
+	}
+
+	// Subtest B: Restore valid Mode A LKG, then inject watch_config.json write failure during CommitApplyCertActivation ->
+	// MUST return 500 RA_CERT_COMMIT_FAILED, retain .install_intent.json, AND report ready=false (NEVER ready=true!),
+	// then converge cleanly to Mode A + ready=true once fault clears and ReloadPersistedState() runs!
+	writeTestFile(t, sup.cfg.LKGPath(), string(origLKGRaw), 0o600)
+	writeTestFile(t, sup.cfg.LKGPath()+".commit", string(origLKGCommit), 0o600)
+	writeTestFile(t, sup.cfg.LKGPath()+".generation.json", string(origLKGMeta), 0o600)
+
+	watchPath := sup.cfg.TLSWatchConfigPath()
+	sup.certManager.writeFileFn = func(path string, data []byte, perm os.FileMode) error {
+		if path == watchPath {
+			return errors.New("injected disk error writing watch_config.json during rollback commit")
+		}
+		return atomicWritePrivateFile(path, data, perm)
+	}
+	resp, rbCommitFail := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	sup.certManager.writeFileFn = nil
+	if resp.StatusCode != http.StatusInternalServerError || rbCommitFail["ok"] != false || rbCommitFail["error_code"] != "RA_CERT_COMMIT_FAILED" {
+		t.Fatalf("expected 500 RA_CERT_COMMIT_FAILED on post-commit metadata write failure, got (%d): %v", resp.StatusCode, rbCommitFail)
+	}
+	if !fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json RETAINED on disk after CommitApplyCertActivation failure")
+	}
+	resp, stUnready := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || stUnready["ready"] != false {
+		t.Fatalf("expected ready=false when post-commit watch_config write failed and intent pending, got: %v", stUnready)
+	}
+
+	// Fault clears & startup recovery converges transaction cleanly to Mode A + ready=true!
+	sup.certManager.ReloadPersistedState()
+	if fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json cleared after ReloadPersistedState roll-forward")
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert.leafSHA256) {
+		t.Fatalf("expected active cert converged to Mode A extCert")
+	}
+	if wc := sup.certManager.readDiskWatchConfig(); wc == nil || wc.Mode != "external" || wc.FQDN != "ext-p107.example.test" {
+		t.Fatalf("expected watch_config converged to Mode A external, got: %+v", wc)
+	}
+	resp, stConverged := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	csConv := stConverged["cert_status"].(map[string]any)
+	if resp.StatusCode != http.StatusOK || stConverged["ready"] != true || csConv["mode"] != "external" || csConv["leaf_sha256"] != extCert.leafSHA256 {
+		t.Fatalf("expected converged Mode A status ready=true, got: %v", stConverged)
+	}
+}
+
+func TestR2_P1_08_ManualRollbackRejectsExpiredLKGCertWithoutMutatingLiveState(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	certSourceDir := filepath.Join(dir, "certs")
+	sup.cfg.CertSourceDir = certSourceDir
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.certManager.hotReloadWindow = 15 * time.Millisecond
+
+	var clockMu sync.Mutex
+	curClock := time.Now().UTC()
+	sup.certManager.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curClock
+	}
+
+	// Mode A cert expires at Day 60; Mode B cert expires at Day 90!
+	extCert := ca.issueLeaf(t, 2301, "ext-p108.example.test", []string{"ext-p108.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, curClock.Add(-time.Hour), curClock.Add(60*24*time.Hour))
+	managedCert := ca.issueLeaf(t, 2302, "managed-p108.example.test", []string{"managed-p108.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, curClock.Add(-time.Hour), curClock.Add(90*24*time.Hour))
+
+	if err := os.MkdirAll(filepath.Join(certSourceDir, "ext"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert.keyPEM), 0o600)
+
+	// 1. Activate Mode A at Day 0
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"fqdn":                   "ext-p108.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"install_cert":           true,
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	modeACfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24521,
+				"users": [{"name": "ra-u-108a", "password": "SYNTH_108_A"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appA := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeACfg,
+		"commit_sha":            "ra:p108-a",
+		"generation":            "gen-20261214130101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             pfExt["cert_generation"].(string),
+			"fqdn":                   "ext-p108.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appA["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", appA)
+	}
+
+	// 2. Switch cleanly to Mode B at Day 1 (Mode A becomes LKG)
+	clockMu.Lock()
+	curClock = curClock.Add(24 * time.Hour)
+	clockMu.Unlock()
+
+	resp, stB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed-p108.example.test",
+		"chain_pem":         string(managedCert.chainPEM),
+		"key_pem":           string(managedCert.keyPEM),
+		"source_generation": "acme-prod-20261214130202-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || stB["ok"] != true {
+		t.Fatalf("Mode B stage failed: %v", stB)
+	}
+	modeBCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24522,
+				"users": [{"name": "ra-u-108b", "password": "SYNTH_108_B"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:p108-b",
+		"generation":            "gen-20261214130202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214130202-22222222",
+			"fqdn":              "managed-p108.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appB["ok"] != true {
+		t.Fatalf("Mode B apply failed: %v", appB)
+	}
+	pidBefore := sup.CurrentPID()
+	cfgBefore, _ := os.ReadFile(sup.cfg.ConfigPath)
+
+	// 3. Advance simulated clock to Day 65 (Mode A LKG cert expired 5 days ago; Mode B still valid for 25 days!)
+	clockMu.Lock()
+	curClock = curClock.Add(64 * 24 * time.Hour)
+	clockMu.Unlock()
+
+	resp, rbExp := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	if resp.StatusCode != http.StatusUnprocessableEntity || rbExp["ok"] != false || rbExp["error_code"] != "RA_CERT_EXPIRED" {
+		t.Fatalf("expected 422 RA_CERT_EXPIRED when rolling back to expired Day-60 LKG cert at Day 65, got (%d): %v", resp.StatusCode, rbExp)
+	}
+
+	// Verify live Mode B config, cert, watch_config, PID, and ready=true were NEVER mutated!
+	if sup.CurrentPID() != pidBefore {
+		t.Fatalf("expected PID unchanged (%d), got %d", pidBefore, sup.CurrentPID())
+	}
+	cfgAfter, _ := os.ReadFile(sup.cfg.ConfigPath)
+	if !bytes.Equal(cfgBefore, cfgAfter) {
+		t.Fatalf("expected live Mode B config.json untouched after rejected expired-cert rollback")
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(managedCert.leafSHA256) {
+		t.Fatalf("expected live Mode B cert untouched after rejected expired-cert rollback")
+	}
+	if wc := sup.certManager.readDiskWatchConfig(); wc == nil || wc.Mode != "managed" || wc.FQDN != "managed-p108.example.test" {
+		t.Fatalf("expected live Mode B watch_config untouched, got: %+v", wc)
+	}
+	resp, stLive := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || stLive["ready"] != true {
+		t.Fatalf("expected live Mode B status still ready=true, got: %v", stLive)
+	}
+}
+
+// ---------------- Practical Core Edge-Case Fixes (Round 3 Closeout: Go Fixes 3 & 5) ----------------
+
+func TestR3_Fix3_InstallManagedDoesNotShortcutUnchangedWhenListenerServesStaleCert(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "listener-heal.example.test"
+
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.hotReloadWindow = 25 * time.Millisecond
+	sup.mu.Lock()
+	sup.versionInfo.Tags = []string{"with_quic", "with_utls"}
+	sup.mu.Unlock()
+
+	certA := ca.issueLeaf(t, 3001, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	certB := ca.issueLeaf(t, 3002, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	tlsSrv := startDynamicTLSServer(t, certB.tlsCert)
+	defer tlsSrv.Close()
+
+	resp, stB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(certB.chainPEM),
+		"key_pem":           string(certB.keyPEM),
+		"source_generation": "acme-prod-20261214140101-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || stB["ok"] != true {
+		t.Fatalf("stage certB failed: %v", stB)
+	}
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	cfgJSON := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": %d,
+				"users": [{"name": "ra-u-heal", "password": "SYNTH_HEAL_PASS"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, tlsSrv.port, chainPath, keyPath)
+
+	resp, appB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           cfgJSON,
+		"commit_sha":            "ra:r3-fix3",
+		"generation":            "gen-20261214140101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214140101-11111111",
+			"fqdn":              fqdn,
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appB["ok"] != true {
+		t.Fatalf("apply certB failed: %v", appB)
+	}
+
+	// Healthy baseline: install-managed(certB) when disk AND live listener both match certB -> 200 unchanged!
+	pidBaseline := sup.CurrentPID()
+	resp, unchangedOK := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(certB.chainPEM),
+		"key_pem":           string(certB.keyPEM),
+		"source_generation": "acme-prod-20261214140101-11111111",
+	})
+	if resp.StatusCode != http.StatusOK || unchangedOK["mode"] != "unchanged" || sup.CurrentPID() != pidBaseline {
+		t.Fatalf("expected healthy baseline unchanged without restart, got (%d): %v", resp.StatusCode, unchangedOK)
+	}
+
+	// Simulate listener drift: disk active/{chain,key}.pem & current.json STILL have certB,
+	// BUT the running TLS listener still serves stale certA!
+	tlsSrv.SwapCert(certA.tlsCert)
+	resp, stDrifted := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if stDrifted["ready"] != false || stDrifted["error_code"] != "RA_CERT_LISTENER_DRIFT" {
+		t.Fatalf("expected RA_CERT_LISTENER_DRIFT before healing install-managed, got: %v", stDrifted)
+	}
+
+	// Simulate controlled restart reloading disk certB onto TLS listener ONLY when PID changes!
+	pidBeforeHeal := sup.CurrentPID()
+	stopRestartWatcher := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(5 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopRestartWatcher:
+				return
+			case <-tk.C:
+				if p := sup.CurrentPID(); p != 0 && p != pidBeforeHeal {
+					cB, e1 := os.ReadFile(chainPath)
+					kB, e2 := os.ReadFile(keyPath)
+					if e1 == nil && e2 == nil {
+						if pair, err := tls.X509KeyPair(cB, kB); err == nil {
+							tlsSrv.SwapCert(pair)
+						}
+					}
+				}
+			}
+		}
+	}()
+
+	// Re-deliver certB via install-managed -> MUST NOT shortcut `unchanged`; MUST trigger controlled_restart & heal listener!
+	resp, healRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              fqdn,
+		"chain_pem":         string(certB.chainPEM),
+		"key_pem":           string(certB.keyPEM),
+		"source_generation": "acme-prod-20261214140101-11111111",
+	})
+	close(stopRestartWatcher)
+	if resp.StatusCode != http.StatusOK || healRes["ok"] != true || healRes["mode"] != "controlled_restart" || healRes["restarted"] != true {
+		t.Fatalf("expected install-managed to reject unchanged shortcut and heal via controlled_restart, got (%d): %v", resp.StatusCode, healRes)
+	}
+	if sup.CurrentPID() == pidBeforeHeal {
+		t.Fatalf("expected controlled restart to spawn new PID")
+	}
+
+	resp, stHealed := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	csHealed := stHealed["cert_status"].(map[string]any)
+	if resp.StatusCode != http.StatusOK || stHealed["ready"] != true || csHealed["leaf_sha256"] != certB.leafSHA256 {
+		t.Fatalf("expected healed gateway status ready=true with certB, got: %v", stHealed)
+	}
+}
+
+func TestR3_Fix5_PendingInstallIntentBlocksInstallManagedRefreshOnceAndApplyUnderApplyMu(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	certSourceDir := filepath.Join(dir, "certs")
+	sup.cfg.CertSourceDir = certSourceDir
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.certManager.hotReloadWindow = 15 * time.Millisecond
+
+	now := time.Now().UTC()
+	extCert1 := ca.issueLeaf(t, 3101, "ext-r3f5.example.test", []string{"ext-r3f5.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	extCert2 := ca.issueLeaf(t, 3102, "ext-r3f5.example.test", []string{"ext-r3f5.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(80*24*time.Hour))
+	managedCert := ca.issueLeaf(t, 3103, "managed-r3f5.example.test", []string{"managed-r3f5.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+	managedCertNew := ca.issueLeaf(t, 3104, "managed-r3f5.example.test", []string{"managed-r3f5.example.test"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	if err := os.MkdirAll(filepath.Join(certSourceDir, "ext"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert1.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert1.keyPEM), 0o600)
+
+	// 1. Activate Mode A, then switch to Mode B (Mode A becomes LKG)
+	resp, pfExt := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"fqdn":                   "ext-r3f5.example.test",
+		"external_chain_relpath": "ext/chain.pem",
+		"external_key_relpath":   "ext/key.pem",
+		"install_cert":           true,
+	})
+	if resp.StatusCode != http.StatusOK || pfExt["ok"] != true {
+		t.Fatalf("Mode A preflight failed: %v", pfExt)
+	}
+	chainPath := sup.cfg.TLSActiveChainPath()
+	keyPath := sup.cfg.TLSActiveKeyPath()
+	modeACfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24531,
+				"users": [{"name": "ra-u-3101", "password": "SYNTH_3101_A"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appA := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeACfg,
+		"commit_sha":            "ra:r3f5-a",
+		"generation":            "gen-20261214150101-11111111",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":                   "external",
+			"generation":             pfExt["cert_generation"].(string),
+			"fqdn":                   "ext-r3f5.example.test",
+			"external_chain_relpath": "ext/chain.pem",
+			"external_key_relpath":   "ext/key.pem",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appA["ok"] != true {
+		t.Fatalf("Mode A apply failed: %v", appA)
+	}
+
+	resp, stB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed-r3f5.example.test",
+		"chain_pem":         string(managedCert.chainPEM),
+		"key_pem":           string(managedCert.keyPEM),
+		"source_generation": "acme-prod-20261214150202-22222222",
+	})
+	if resp.StatusCode != http.StatusOK || stB["ok"] != true {
+		t.Fatalf("Mode B stage failed: %v", stB)
+	}
+	modeBCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{
+				"type": "trojan",
+				"tag": "ra-main",
+				"listen": "127.0.0.1",
+				"listen_port": 24532,
+				"users": [{"name": "ra-u-3102", "password": "SYNTH_3102_B"}],
+				"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}],
+		"route": {"final": "ra-lan"}
+	}`, chainPath, keyPath)
+	resp, appB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:r3f5-b",
+		"generation":            "gen-20261214150202-22222222",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stB["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214150202-22222222",
+			"fqdn":              "managed-r3f5.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusOK || appB["ok"] != true {
+		t.Fatalf("Mode B apply failed: %v", appB)
+	}
+
+	// 2. Trigger manual rollback with `watch_config.json` write failure -> leaves unconverged `.install_intent.json`!
+	watchPath := sup.cfg.TLSWatchConfigPath()
+	sup.certManager.writeFileFn = func(path string, data []byte, perm os.FileMode) error {
+		if path == watchPath {
+			return errors.New("injected watch_config write failure")
+		}
+		return atomicWritePrivateFile(path, data, perm)
+	}
+	resp, rbFail := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, map[string]any{"verify_timeout_sec": 3})
+	sup.certManager.writeFileFn = nil
+	if resp.StatusCode != http.StatusInternalServerError || rbFail["error_code"] != "RA_CERT_COMMIT_FAILED" {
+		t.Fatalf("expected 500 RA_CERT_COMMIT_FAILED leaving pending intent, got (%d): %v", resp.StatusCode, rbFail)
+	}
+	if !fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json present on disk")
+	}
+	intentBefore, err := os.ReadFile(sup.certManager.activeInstallIntentPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. While `.install_intent.json` is pending: `install-managed` MUST return 409 RA_CERT_INTENT_PENDING
+	//    without overwriting active cert or clearing/modifying `.install_intent.json`!
+	resp, instBlocked := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/install-managed", token, map[string]any{
+		"fqdn":              "managed-r3f5.example.test",
+		"chain_pem":         string(managedCertNew.chainPEM),
+		"key_pem":           string(managedCertNew.keyPEM),
+		"source_generation": "acme-prod-20261214150303-33333333",
+	})
+	if resp.StatusCode != http.StatusConflict || instBlocked["ok"] != false || instBlocked["error_code"] != "RA_CERT_INTENT_PENDING" {
+		t.Fatalf("expected 409 RA_CERT_INTENT_PENDING on install-managed while intent pending, got (%d): %v", resp.StatusCode, instBlocked)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert1.leafSHA256) {
+		t.Fatalf("expected active cert NOT overwritten by blocked install-managed")
+	}
+
+	// 4. While `.install_intent.json` is pending: `/v1/apply` with staged cert binding MUST ALSO return 409 RA_CERT_INTENT_PENDING!
+	resp, stNew := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+		"fqdn":              "managed-r3f5.example.test",
+		"chain_pem":         string(managedCertNew.chainPEM),
+		"key_pem":           string(managedCertNew.keyPEM),
+		"source_generation": "acme-prod-20261214150304-44444444",
+	})
+	if resp.StatusCode != http.StatusOK || stNew["ok"] != true {
+		t.Fatalf("stage managedCertNew failed: %v", stNew)
+	}
+	resp, applyBlocked := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           modeBCfg,
+		"commit_sha":            "ra:r3f5-b2",
+		"generation":            "gen-20261214150304-44444444",
+		"managed_remote_access": true,
+		"verify_timeout_sec":    3,
+		"cert_binding": map[string]any{
+			"mode":              "managed",
+			"generation":        stNew["candidate_generation"].(string),
+			"source_generation": "acme-prod-20261214150304-44444444",
+			"fqdn":              "managed-r3f5.example.test",
+		},
+	})
+	if resp.StatusCode != http.StatusConflict || applyBlocked["ok"] != false || applyBlocked["error_code"] != "RA_CERT_INTENT_PENDING" {
+		t.Fatalf("expected 409 RA_CERT_INTENT_PENDING on /v1/apply while intent pending, got (%d): %v", resp.StatusCode, applyBlocked)
+	}
+
+	// 5. Simulate external watcher running `RefreshOnce` while intent is still pending -> MUST return RA_CERT_INTENT_PENDING
+	//    and MUST NOT overwrite active cert or clear `.install_intent.json`!
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/chain.pem"), string(extCert2.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "ext/key.pem"), string(extCert2.keyPEM), 0o600)
+	sup.certManager.mu.Lock()
+	sup.certManager.watchCfg = &CertWatchConfig{
+		SchemaVersion:        1,
+		Mode:                 "external",
+		FQDN:                 "ext-r3f5.example.test",
+		ExternalChainRelpath: "ext/chain.pem",
+		ExternalKeyRelpath:   "ext/key.pem",
+	}
+	sup.certManager.mu.Unlock()
+
+	resp, refHTTP := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/cert-refresh", token, nil)
+	if resp.StatusCode != http.StatusConflict || refHTTP["ok"] != false || refHTTP["error_code"] != "RA_CERT_INTENT_PENDING" {
+		t.Fatalf("expected 409 RA_CERT_INTENT_PENDING on cert-refresh while intent pending, got (%d): %v", resp.StatusCode, refHTTP)
+	}
+	if !sup.certManager.verifyActiveDiskCertLeaf(extCert1.leafSHA256) {
+		t.Fatalf("expected active cert NOT overwritten by blocked RefreshOnce")
+	}
+	intentAfter, err := os.ReadFile(sup.certManager.activeInstallIntentPath())
+	if err != nil || !bytes.Equal(intentBefore, intentAfter) {
+		t.Fatalf("expected .install_intent.json completely preserved until recovery converges")
+	}
+
+	// 6. Once startup/reload intent recovery runs, transaction converges cleanly to Mode A + ready=true!
+	sup.certManager.ReloadPersistedState()
+	if fileExists(sup.certManager.activeInstallIntentPath()) {
+		t.Fatalf("expected .install_intent.json cleared after ReloadPersistedState")
+	}
+	resp, stFinal := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
+	if resp.StatusCode != http.StatusOK || stFinal["ready"] != true {
+		t.Fatalf("expected converged status ready=true, got: %v", stFinal)
 	}
 }

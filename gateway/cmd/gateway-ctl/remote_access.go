@@ -41,6 +41,7 @@ type RemoteAccessStatusResponse struct {
 	OK                           bool                    `json:"ok"`
 	ContractVersion              string                  `json:"contract_version"`
 	ManagedRemoteAccessSupported bool                    `json:"managed_remote_access_supported"`
+	ManagedCertsSupported        bool                    `json:"managed_certs_supported"`
 	Ready                        bool                    `json:"ready"`
 	ApplyInProgress              bool                    `json:"apply_in_progress"`
 	Generation                   string                  `json:"generation"`
@@ -70,9 +71,11 @@ type persistedRevocationsStrict struct {
 }
 
 type generationMeta struct {
-	Digest     string `json:"digest"`
-	Generation string `json:"generation"`
-	AppliedAt  string `json:"applied_at"`
+	Digest         string           `json:"digest"`
+	Generation     string           `json:"generation"`
+	AppliedAt      string           `json:"applied_at"`
+	CertGeneration string           `json:"cert_generation,omitempty"`
+	WatchConfig    *CertWatchConfig `json:"watch_config,omitempty"`
 }
 
 func isReservedRAInboundTag(tag string) bool {
@@ -397,16 +400,29 @@ func ruleReferencesManagedRA(rule map[string]any) bool {
 }
 
 func writeGenerationMeta(metaPath string, raw []byte, generation, appliedAt string) error {
-	if strings.TrimSpace(generation) == "" {
+	return writeGenerationMetaWithCert(metaPath, raw, generation, appliedAt, "", nil)
+}
+
+func writeGenerationMetaWithCert(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error {
+	gen := strings.TrimSpace(generation)
+	cGen := strings.TrimSpace(certGen)
+	if gen == "" && cGen == "" && watchCfg == nil {
 		if err := os.Remove(metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
+	var wcCopy *CertWatchConfig
+	if watchCfg != nil {
+		cp := *watchCfg
+		wcCopy = &cp
+	}
 	meta := generationMeta{
-		Digest:     fmt.Sprintf("%x", sha256.Sum256(raw)),
-		Generation: strings.TrimSpace(generation),
-		AppliedAt:  strings.TrimSpace(appliedAt),
+		Digest:         fmt.Sprintf("%x", sha256.Sum256(raw)),
+		Generation:     gen,
+		AppliedAt:      strings.TrimSpace(appliedAt),
+		CertGeneration: cGen,
+		WatchConfig:    wcCopy,
 	}
 	encoded, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -415,19 +431,32 @@ func writeGenerationMeta(metaPath string, raw []byte, generation, appliedAt stri
 	return atomicWriteFile(metaPath, append(encoded, '\n'), 0o600)
 }
 
-func readGenerationMeta(metaPath string, raw []byte) (string, string) {
+func readGenerationMetaFull(metaPath string, raw []byte) (generationMeta, bool) {
 	data, err := os.ReadFile(metaPath)
 	if err != nil {
-		return "", ""
+		return generationMeta{}, false
 	}
 	var meta generationMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
+		return generationMeta{}, false
+	}
+	if len(raw) > 0 {
+		if strings.TrimSpace(meta.Digest) == "" || meta.Digest != fmt.Sprintf("%x", sha256.Sum256(raw)) {
+			return generationMeta{}, false
+		}
+	}
+	meta.Generation = strings.TrimSpace(meta.Generation)
+	meta.AppliedAt = strings.TrimSpace(meta.AppliedAt)
+	meta.CertGeneration = strings.TrimSpace(meta.CertGeneration)
+	return meta, true
+}
+
+func readGenerationMeta(metaPath string, raw []byte) (string, string) {
+	meta, ok := readGenerationMetaFull(metaPath, raw)
+	if !ok {
 		return "", ""
 	}
-	if meta.Digest != "" && meta.Digest != fmt.Sprintf("%x", sha256.Sum256(raw)) {
-		return "", ""
-	}
-	return strings.TrimSpace(meta.Generation), strings.TrimSpace(meta.AppliedAt)
+	return meta.Generation, meta.AppliedAt
 }
 
 func extractManagedInboundSecrets(doc map[string]any) []string {
@@ -588,15 +617,23 @@ func (s *Supervisor) RemoteAccessStatusSnapshot() RemoteAccessStatusResponse {
 		sbTags = []string{}
 	}
 	var certSummary *CertStatusSummary
+	certDrift := false
+	certDriftCode := ""
 	if s.certManager != nil {
-		cs := s.certManager.StatusSummary()
+		cs, drift, driftCode := s.certManager.StatusSummaryWithVerification(running, applyInProgress, listeners)
 		certSummary = &cs
+		certDrift = drift
+		certDriftCode = driftCode
 	}
-	ready := running && !stopped && !shuttingDown && !applyInProgress && raErrCode == ""
+	if certDrift && raErrCode == "" && certDriftCode != "" {
+		raErrCode = certDriftCode
+	}
+	ready := running && !stopped && !shuttingDown && !applyInProgress && raErrCode == "" && !certDrift
 	return RemoteAccessStatusResponse{
 		OK:                           true,
 		ContractVersion:              raContractVersion,
 		ManagedRemoteAccessSupported: true,
+		ManagedCertsSupported:        true,
 		Ready:                        ready,
 		ApplyInProgress:              applyInProgress,
 		Generation:                   gen,

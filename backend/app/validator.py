@@ -20,6 +20,7 @@ from typing import Any, AsyncGenerator, Iterable, Iterator
 import httpx
 import yaml
 
+from .acme_manager import ACMEError, ACMEManager
 from .compiler import analyze_conflicts, compile_policy
 from .config import Settings
 from .gateway_driver import GatewayDriver, NativeAgentDriver, create_gateway_driver, redact_secrets
@@ -29,6 +30,7 @@ from .remote_access import (
     RemoteAccessConfigV1,
     RemoteAccessError,
     build_gateway_preflight_payload,
+    build_gateway_stage_managed_payload,
     collect_protected_cidrs,
     ensure_private_dir,
     format_short_error,
@@ -846,6 +848,7 @@ class ManagedDispatchOutcome:
     matched_pre_state_ready: bool = False
     compensation_confirmed: bool = False
     compensation_error: str = ""
+    gateway_cert_leaf_sha256: str = ""
 
 
 def capture_publish_gate_snapshot(store: PolicyStore) -> PublishGateSnapshot:
@@ -1080,6 +1083,24 @@ def _persist_reapply_uncertain_lock(
             return True
 
 
+def _gateway_cert_leaf_matches(gw_st: Any, expected_leaf_sha256: str, expected_mode: str = "") -> tuple[bool, str]:
+    """Verify gateway live `cert_status` is non-drift, mode matches, and leaf SHA-256 matches expected cert."""
+    cert_st = gw_st.get("cert_status") if isinstance(gw_st, dict) else None
+    live_leaf = str(cert_st.get("leaf_sha256") or "").strip() if isinstance(cert_st, dict) else ""
+    if not expected_leaf_sha256:
+        return True, live_leaf
+    if not isinstance(cert_st, dict):
+        return False, live_leaf
+    if str(cert_st.get("status") or "").strip().lower() in {"drift", "invalid", "unconfigured"}:
+        return False, live_leaf
+    if expected_mode and str(cert_st.get("mode") or "").strip().lower() != expected_mode.strip().lower():
+        return False, live_leaf
+    return (
+        bool(live_leaf) and live_leaf.lower() == expected_leaf_sha256.strip().lower(),
+        live_leaf,
+    )
+
+
 def _verify_managed_dispatch_outcome(
     store: PolicyStore,
     driver: NativeAgentDriver,
@@ -1096,10 +1117,13 @@ def _verify_managed_dispatch_outcome(
     gw_first_managed: bool = False,
     confirmed_generation: str = "",
     is_reapply: bool = False,
+    expected_cert_leaf_sha256: str = "",
+    expected_cert_mode: str = "",
 ) -> ManagedDispatchOutcome:
     """Unified post-guard for EVERY managed /v1/apply exit (success, not-ready, digest mismatch, uncertain, failure).
 
-    1. Enforces gateway_status_is_ready() before confirming new-generation success OR unlocking to 'aborted'
+    1. Enforces gateway_status_is_ready() AND (for Mode B managed certs) exact live `cert_status.leaf_sha256`
+       match before confirming new-generation success OR unlocking to 'aborted'
        (ONLY pre-mutation 400/409/422 rejections with verified ready pre-state may unlock; 500 / rolled_back=false /
        not-ready / stopped ALWAYS keep 'uncertain' locked).
     2. Unconditionally re-checks revocation_version & concurrent emergency-disable on ALL exits and triggers
@@ -1116,10 +1140,13 @@ def _verify_managed_dispatch_outcome(
                 gw_post = driver.get_remote_access_status()
             except Exception:
                 gw_post = {"ok": False, "ready": False}
+            cert_ok, live_leaf = _gateway_cert_leaf_matches(gw_post, expected_cert_leaf_sha256, expected_cert_mode)
+            outcome.gateway_cert_leaf_sha256 = live_leaf
             if (
                 gateway_status_is_ready(gw_post)
                 and str(gw_post.get("active_sha256") or "") == candidate_sha256
                 and (not expected_generation or str(gw_post.get("generation") or "") == expected_generation)
+                and cert_ok
             ):
                 outcome.confirmed_ready = True
                 outcome.applied_at = apply_res.get("applied_at") or gw_post.get("applied_at")
@@ -1135,7 +1162,9 @@ def _verify_managed_dispatch_outcome(
         gw_sha = str(gw_st.get("active_sha256") or "")
         gw_gen = str(gw_st.get("generation") or "")
         gw_ready = gateway_status_is_ready(gw_st)
-        if gw_ready and gw_sha == candidate_sha256 and (not expected_generation or gw_gen == expected_generation):
+        cert_ok, live_leaf = _gateway_cert_leaf_matches(gw_st, expected_cert_leaf_sha256, expected_cert_mode)
+        outcome.gateway_cert_leaf_sha256 = live_leaf
+        if gw_ready and gw_sha == candidate_sha256 and (not expected_generation or gw_gen == expected_generation) and cert_ok:
             outcome.confirmed_ready = True
             outcome.applied_at = gw_st.get("applied_at")
         elif gw_ready and (
@@ -1296,12 +1325,13 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
     expected_sha = hashlib.sha256(config.encode("utf-8")).hexdigest()
     has_managed_tls = _singbox_has_managed_tls_inbound(config)
     reapply_cert_binding: dict[str, Any] | None = None
+    reapply_managed_prod_cert: dict[str, Any] | None = None
     err_code_override = ""
     compensation_code = ""
     eviction_needed = False
     eviction_confirmed = False
     try:
-        # Mode A reapply with rendered managed TLS listeners: stage a fresh cert_binding strictly from
+        # Mode A / Mode B reapply with rendered managed TLS listeners: stage a fresh cert_binding strictly from
         # the SAME-GENERATION active config (NEVER draft) and pass the same binding to BOTH /v1/validate and /v1/apply.
         if (
             ra_strict
@@ -1339,6 +1369,52 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
                     "external_chain_relpath": active_ra_cfg.cert_source.external_chain_relpath,
                     "external_key_relpath": active_ra_cfg.cert_source.external_key_relpath,
                 }
+        elif (
+            ra_strict
+            and isinstance(driver, NativeAgentDriver)
+            and active_ra_cfg is not None
+            and active_ra_cfg.enabled
+            and active_ra_cfg.mode == "managed"
+            and has_managed_tls
+        ):
+            _check_generation(driver, runtime)
+            gw_ra_st = driver.get_remote_access_status() if hasattr(driver, "get_remote_access_status") else {}
+            if not isinstance(gw_ra_st, dict) or not gw_ra_st.get("ok"):
+                err_c = str((gw_ra_st or {}).get("error_code") or "GW_UNREACHABLE") if isinstance(gw_ra_st, dict) else "GW_UNREACHABLE"
+                raise ValueError(format_short_error(err_c))
+            if not hasattr(driver, "stage_managed_cert"):
+                raise ValueError(format_short_error("RA_GATEWAY_CAPABILITY_MISSING"))
+            acme_mgr = ACMEManager(store=store, gateway_driver_getter=lambda: driver)
+            try:
+                reapply_managed_prod_cert = acme_mgr.load_cert_for_gateway(
+                    active_ra_cfg.fqdn,
+                    environment="production",
+                )
+            except ACMEError as exc:
+                err_code = exc.code
+                if err_code == "RA_ACME_PRODUCTION_CERT_REQUIRED" and acme_mgr.has_staging_cert_for_fqdn(active_ra_cfg.fqdn):
+                    err_code = "RA_ACME_STAGING_CERT_FORBIDDEN"
+                raise ValueError(format_short_error(err_code)) from exc
+            stage_payload = build_gateway_stage_managed_payload(
+                active_ra_cfg,
+                chain_pem=reapply_managed_prod_cert["chain_pem"],
+                key_pem=reapply_managed_prod_cert["key_pem"],
+                source_generation=reapply_managed_prod_cert["generation"],
+                overlay=active_ra_overlay,
+            )
+            stage_res = driver.stage_managed_cert(stage_payload)
+            if not isinstance(stage_res, dict) or not stage_res.get("ok"):
+                st_code = str((stage_res or {}).get("error_code") or "RA_CERT_INVALID")
+                raise ValueError(format_short_error(st_code))
+            staged_cert_gen = str(stage_res.get("candidate_generation") or stage_res.get("cert_generation") or "").strip()
+            if not staged_cert_gen:
+                raise ValueError(format_short_error("RA_CERT_BINDING_REQUIRED"))
+            reapply_cert_binding = {
+                "mode": "managed",
+                "generation": staged_cert_gen,
+                "fqdn": active_ra_cfg.fqdn,
+                "source_generation": reapply_managed_prod_cert["generation"],
+            }
 
         if preflight:
             _check_generation(driver, runtime)
@@ -1376,6 +1452,10 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
                 rendered_singbox=config,
                 confirmed_generation=gen,
                 is_reapply=True,
+                expected_cert_leaf_sha256=(
+                    str(reapply_managed_prod_cert["leaf_sha256"]) if reapply_managed_prod_cert is not None else ""
+                ),
+                expected_cert_mode=("managed" if reapply_managed_prod_cert is not None else ""),
             )
             if outcome.inflight_revocation or outcome.inflight_emergency:
                 eviction_needed = True
@@ -1384,6 +1464,20 @@ def sync_live_gateway(store: PolicyStore, manifest: dict[str, Any], driver: Gate
                 compensation_code = outcome.compensation_error
             if outcome.confirmed_ready:
                 ok, detail = True, str(res.get("detail") or "ok")
+                if (
+                    reapply_managed_prod_cert is not None
+                    and active_ra_cfg is not None
+                    and outcome.gateway_cert_leaf_sha256.lower() == str(reapply_managed_prod_cert["leaf_sha256"]).lower()
+                ):
+                    try:
+                        ACMEManager(store=store, gateway_driver_getter=lambda: driver).record_gateway_installed(
+                            generation=reapply_managed_prod_cert["generation"],
+                            leaf_sha256=reapply_managed_prod_cert["leaf_sha256"],
+                            fqdn=active_ra_cfg.fqdn,
+                            reload_mode="reapply_activated",
+                        )
+                    except Exception:
+                        pass
             else:
                 ok = False
                 err_code_override = outcome.error_code or "GW_SYNC_FAILED"
@@ -1924,6 +2018,7 @@ async def run_validation_pipeline(
     ra_conflicts: list[dict[str, Any]] = []
     gw_preflight: dict[str, Any] | None = None
     ra_cert_binding: dict[str, Any] | None = None
+    ra_managed_prod_cert: dict[str, Any] | None = None
     if ra_cfg.enabled and ra_gateway_tx and ra_cfg.mode == "external":
         if not ra_cfg.cert_source.external_chain_relpath or not ra_cfg.cert_source.external_key_relpath:
             err_msg = format_short_error("RA_CERT_MISSING")
@@ -2001,6 +2096,101 @@ async def run_validation_pipeline(
                     "external_chain_relpath": ra_cfg.cert_source.external_chain_relpath,
                     "external_key_relpath": ra_cfg.cert_source.external_key_relpath,
                 }
+    elif ra_cfg.enabled and ra_gateway_tx and ra_cfg.mode == "managed":
+        if not hasattr(driver, "stage_managed_cert"):
+            err_msg = format_short_error("RA_GATEWAY_CAPABILITY_MISSING")
+            all_errors.append(err_msg)
+            yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(1, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": "RA_GATEWAY_CAPABILITY_MISSING",
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                    "target_kernel": target_kernel,
+                    "degradations": degradations,
+                    "remote_access_conflicts": ra_conflicts,
+                },
+            )
+            return
+        acme_mgr = ACMEManager(store=store, gateway_driver_getter=lambda: driver)
+        try:
+            ra_managed_prod_cert = await asyncio.to_thread(
+                acme_mgr.load_cert_for_gateway,
+                ra_cfg.fqdn,
+                environment="production",
+            )
+        except ACMEError as exc:
+            err_code = exc.code
+            if err_code == "RA_ACME_PRODUCTION_CERT_REQUIRED" and await asyncio.to_thread(
+                acme_mgr.has_staging_cert_for_fqdn, ra_cfg.fqdn
+            ):
+                err_code = "RA_ACME_STAGING_CERT_FORBIDDEN"
+            err_msg = format_short_error(err_code)
+            all_errors.append(err_msg)
+            yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(1, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": err_code,
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                    "target_kernel": target_kernel,
+                    "degradations": degradations,
+                    "remote_access_conflicts": ra_conflicts,
+                },
+            )
+            return
+        stage_payload = build_gateway_stage_managed_payload(
+            ra_cfg,
+            chain_pem=ra_managed_prod_cert["chain_pem"],
+            key_pem=ra_managed_prod_cert["key_pem"],
+            source_generation=ra_managed_prod_cert["generation"],
+            overlay=sb_overlay,
+        )
+        gw_preflight = await asyncio.to_thread(driver.stage_managed_cert, stage_payload)
+        if not isinstance(gw_preflight, dict) or not gw_preflight.get("ok"):
+            pf_code = str((gw_preflight or {}).get("error_code") or "RA_CERT_INVALID")
+            err_msg = format_short_error(pf_code)
+            all_errors.append(err_msg)
+            yield ("log", {"step": 2, "level": "error", "message": f"❌ {err_msg}"})
+            yield _emit_step(1, "error", err_msg)
+            yield (
+                "result",
+                {
+                    "passed": False,
+                    "applied": False,
+                    "error_code": pf_code,
+                    "steps": steps_state,
+                    "errors": all_errors,
+                    "warnings": all_warnings,
+                    "diff": None,
+                    "target_kernel": target_kernel,
+                    "degradations": degradations,
+                    "remote_access_conflicts": ra_conflicts,
+                },
+            )
+            return
+        staged_cert_gen = str(
+            gw_preflight.get("candidate_generation") or gw_preflight.get("cert_generation") or ""
+        ).strip()
+        if staged_cert_gen:
+            ra_cert_binding = {
+                "mode": "managed",
+                "generation": staged_cert_gen,
+                "fqdn": ra_cfg.fqdn,
+                "source_generation": ra_managed_prod_cert["generation"],
+            }
 
     cert_chain_path = (
         str((gw_preflight or {}).get("installed_chain_path") or gw_ra_status.get("installed_chain_path") or "").strip()
@@ -2052,8 +2242,10 @@ async def run_validation_pipeline(
     if (
         ra_cfg.enabled
         and ra_gateway_tx
-        and ra_cfg.mode == "external"
-        and gw_ra_status.get("contract_version") == "phase1b"
+        and (
+            (ra_cfg.mode == "external" and gw_ra_status.get("contract_version") == "phase1b")
+            or ra_cfg.mode == "managed"
+        )
         and has_rendered_ra_listeners
         and ra_cert_binding is None
     ):
@@ -2476,6 +2668,61 @@ async def run_validation_pipeline(
                 gw_prev_gen = str(gw_pre.get("generation") or "")
                 gw_first_managed = gw_prev_gen == ""
 
+                # Re-verify latest Mode B production certificate generation INSIDE `store.publish_lock`
+                # BEFORE writing `ever_enabled`, staging generations, or persisting `intent.json`!
+                # If a background ACME renewal completed while this publish was rendering/validating,
+                # upgrade the staged cert binding to the newer generation so an older publish NEVER
+                # overwrites a freshly renewed certificate on gateway-ctl!
+                eff_cert_binding = ra_cert_binding
+                eff_managed_prod_cert = ra_managed_prod_cert
+                if ra_cfg.enabled and ra_cfg.mode == "managed" and eff_managed_prod_cert is not None:
+                    lock_acme_mgr = ACMEManager(store=store, gateway_driver_getter=lambda: driver)
+                    try:
+                        latest_prod_cert = lock_acme_mgr.load_cert_for_gateway(
+                            ra_cfg.fqdn,
+                            environment="production",
+                        )
+                    except ACMEError as exc:
+                        raise RemoteAccessError(exc.code) from exc
+                    if (
+                        latest_prod_cert["generation"] != eff_managed_prod_cert["generation"]
+                        or latest_prod_cert["leaf_sha256"].lower() != eff_managed_prod_cert["leaf_sha256"].lower()
+                    ):
+                        fresh_stage_payload = build_gateway_stage_managed_payload(
+                            ra_cfg,
+                            chain_pem=latest_prod_cert["chain_pem"],
+                            key_pem=latest_prod_cert["key_pem"],
+                            source_generation=latest_prod_cert["generation"],
+                            overlay=sb_overlay,
+                        )
+                        fresh_stage_res = driver.stage_managed_cert(fresh_stage_payload)
+                        if not isinstance(fresh_stage_res, dict) or not fresh_stage_res.get("ok"):
+                            pf_code = str((fresh_stage_res or {}).get("error_code") or "RA_CERT_INVALID")
+                            raise RemoteAccessError(pf_code)
+                        fresh_staged_gen = str(
+                            fresh_stage_res.get("candidate_generation")
+                            or fresh_stage_res.get("cert_generation")
+                            or ""
+                        ).strip()
+                        if not fresh_staged_gen:
+                            raise RemoteAccessError("RA_CERT_BINDING_REQUIRED")
+                        fresh_binding = {
+                            "mode": "managed",
+                            "generation": fresh_staged_gen,
+                            "fqdn": ra_cfg.fqdn,
+                            "source_generation": latest_prod_cert["generation"],
+                        }
+                        val_st, _val_det = driver.validate_remote_config(
+                            rendered["singbox"],
+                            managed_remote_access=True,
+                            revoked_users=ra_store.revoked_user_ids(),
+                            cert_binding=fresh_binding,
+                        )
+                        if val_st != "ok":
+                            raise RemoteAccessError("VAL_SINGBOX_FAILED")
+                        eff_cert_binding = fresh_binding
+                        eff_managed_prod_cert = latest_prod_cert
+
                 # Before flipping ever_enabled=True for the first time, atomically snapshot verified public
                 # base Clash/Surge artifacts ONLY (NEVER singbox or device variants) into SECRETS_DIR/remote-access/base_fallback/
                 # so an explicit 422 rejection never breaks general Clash/Surge subscriptions.
@@ -2546,8 +2793,8 @@ async def run_validation_pipeline(
                     "managed_remote_access": True,
                     "revoked_users": ra_store.revoked_user_ids(),
                 }
-                if ra_cert_binding is not None:
-                    apply_kwargs["cert_binding"] = ra_cert_binding
+                if eff_cert_binding is not None:
+                    apply_kwargs["cert_binding"] = eff_cert_binding
                 apply_res = driver.apply_config_detailed(rendered["singbox"], **apply_kwargs)
                 outcome = _verify_managed_dispatch_outcome(
                     store,
@@ -2564,6 +2811,10 @@ async def run_validation_pipeline(
                     gw_first_managed=gw_first_managed,
                     confirmed_generation=prev_active_gen,
                     is_reapply=False,
+                    expected_cert_leaf_sha256=(
+                        str(eff_managed_prod_cert["leaf_sha256"]) if eff_managed_prod_cert is not None else ""
+                    ),
+                    expected_cert_mode=("managed" if eff_managed_prod_cert is not None else ""),
                 )
 
                 if not outcome.confirmed_ready:
@@ -2682,6 +2933,21 @@ async def run_validation_pipeline(
                 intent["status"] = "committed"
                 intent["commit_sha"] = manifest["commit_sha"]
                 ra_store.save_intent(intent)
+                if (
+                    ra_cfg.enabled
+                    and ra_cfg.mode == "managed"
+                    and eff_managed_prod_cert is not None
+                    and outcome.gateway_cert_leaf_sha256.lower() == str(eff_managed_prod_cert["leaf_sha256"]).lower()
+                ):
+                    try:
+                        ACMEManager(store=store, gateway_driver_getter=lambda: driver).record_gateway_installed(
+                            generation=eff_managed_prod_cert["generation"],
+                            leaf_sha256=eff_managed_prod_cert["leaf_sha256"],
+                            fqdn=ra_cfg.fqdn,
+                            reload_mode="apply_activated",
+                        )
+                    except Exception:
+                        pass
                 ra_store.prune_generations(protect=(gen,))
                 return manifest, sync
 

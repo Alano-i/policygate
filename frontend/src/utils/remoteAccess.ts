@@ -1,9 +1,17 @@
 import type {
   DeviceConfig,
   GatewayCapabilitiesResponse,
+  ManagedDNSCredentialsUpdateRequest,
+  RemoteAccessACMEEnvSummary,
+  RemoteAccessACMEEnvironment,
+  RemoteAccessACMEStatus,
   RemoteAccessCertStatusSummary,
   RemoteAccessCertValidationResult,
   RemoteAccessCheckResponse,
+  RemoteAccessDDNSFamilyState,
+  RemoteAccessDDNSStatus,
+  RemoteAccessDNSCredentialsSummary,
+  RemoteAccessDNSProvider,
   RemoteAccessDraftUpdateRequest,
   RemoteAccessEndpoint,
   RemoteAccessFamily,
@@ -81,6 +89,65 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   RA_PROBE_QUIC_CLIENT_REQUIRED: "Hysteria2 (UDP/QUIC) 需使用支持 QUIC 的外网客户端实测握手",
   GW_UNREACHABLE: "无法连接内置原生网关控制通道",
   GW_AUTH_FAILED: "内置原生网关控制口鉴权失败",
+  // Phase 2A/2B: Mode B DNS Providers, Anti-Pollution DDNS & Built-in ACME DNS-01
+  DNS_CREDENTIALS_MISSING: "尚未配置 DNS 服务商凭据，请先录入后再执行验证或同步",
+  DNS_CREDENTIALS_INVALID: "DNS 服务商凭据格式不合法或缺少必填字段",
+  DNS_AUTH_FAILED: "DNS 服务商凭据认证失败，请核对密钥有效性",
+  DNS_PERMISSION_DENIED: "DNS 服务商凭据权限不足，请检查区域与记录读写授权",
+  DNS_ZONE_NOT_FOUND: "未在当前 DNS 凭据下找到匹配目标域名的权威托管区",
+  DNS_ZONE_DELEGATED_UNOWNED: "目标子域存在未授权的 NS 委派，拒绝在父区写入记录",
+  DNS_RECORD_TAKEOVER_REQUIRED: "目标域名已存在非本系统归属的 DNS 记录，需显式确认接管",
+  DNS_RECORD_CONFLICT_CNAME: "目标域名存在 CNAME 冲突，已停止写入 A/AAAA 记录",
+  DNS_RECORD_CONFLICT_MULTIPLE: "目标域名存在多条同类型记录，已停止写入以避免覆盖",
+  DNS_RECORD_CONFLICT_PROXIED: "目标域名记录已开启 Cloudflare 代理 (proxied=true)，拒绝自动关闭代理",
+  DNS_RECORD_CONFLICT_LINE: "目标域名记录使用非默认解析线路，存在线路歧义，已停止写入",
+  DNS_RECORD_MODIFIED_EXTERNALLY: "受管 DNS 记录已被外部并发修改，已暂停写入并告警",
+  DNS_RATE_LIMITED: "DNS 服务商接口触发限流，已进入指数退避并保持旧记录不变",
+  DNS_PROVIDER_ERROR: "DNS 服务商接口返回错误，已保持既有解析不变",
+  DNS_NETWORK_ERROR: "连接 DNS 服务商接口失败或超时，已进入退避并保持旧记录不变",
+  DNS_TXT_CLEANUP_MISMATCH: "TXT 挑战记录归属或内容不匹配，已拒绝删除",
+  DNS_PAGINATION_TRUNCATED: "DNS 服务商分页结果超出上限且未读取完整，已中止操作",
+  DNS_TTL_TOO_LOW: "当前 DNS 服务商免费/基础套餐要求 TTL 不少于 600 秒，请调高 TTL",
+  DDNS_PROXY_IP_DETECTED: "探测到的公网 IP 命中已知上游代理节点地址，已拒绝写入 DDNS",
+  DDNS_PROXY_LIST_UNAVAILABLE: "无法读取已知上游代理节点列表，为防代理 IP 污染已 Fail-Closed 暂停写入 DDNS",
+  DDNS_CREDENTIALS_CHANGED: "DNS 凭据在同步期间已变更或被清除，已中止本次写入",
+  DDNS_CONFIG_CHANGED: "远程接入配置在同步期间已停用或变更，已中止本次写入",
+  DDNS_ABORTED_SHUTDOWN: "面板正在关闭停机，已中止本次 DDNS 写入",
+  DDNS_NON_PUBLIC_IP_REJECTED: "探测到的地址为私网、CGNAT、文档或保留网段，已拒绝写入 DDNS",
+  DDNS_WAN_UNVERIFIED_UPSTREAM: "缺少可信直连 WAN 证据（宿主机位于 NAT/主路由后），已自动暂停写入 DDNS",
+  DDNS_WAN_CGNAT_OR_PRIVATE: "WAN 探针观测到私网或 CGNAT 地址，已暂停写入 DDNS",
+  DDNS_WAN_INCONSISTENT: "多源 WAN 探针返回地址不一致，已暂停写入 DDNS",
+  DDNS_WAN_UNAVAILABLE: "无法获取有效直连 WAN 探针结果，已暂停写入 DDNS",
+  DDNS_IPV6_UNVERIFIED_INTERFACE: "IPv6 地址未匹配宿主机稳定非临时服务接口，已拒绝写入 AAAA",
+  DDNS_COOLDOWN_ACTIVE: "距离上次成功更新尚未满冷却期（300 秒），暂缓写入",
+  RA_WAN_PROBE_RATE_LIMITED: "网关直连 WAN 探针触发限流，请稍后重试",
+  RA_WAN_PROBE_PARAMS_FORBIDDEN: "网关直连 WAN 探针禁止传入自定义参数",
+  RA_ACME_PRODUCTION_CERT_REQUIRED: "当前托管模式（Mode B）尚未签发匹配该域名的有效生产证书，请先执行正式签发",
+  RA_ACME_STAGING_CERT_FORBIDDEN: "Staging 测试证书仅用于验证 DNS-01 链路，严禁交付、暂存或用于生产发布",
+  RA_ACME_TOS_REQUIRED: "注册或使用 ACME 账户前必须显式勾选同意 Let's Encrypt 服务条款",
+  RA_ACME_BACKOFF_ACTIVE: "ACME 签发处于限流或失败退避窗口内，请等待退避期满后重试（手动触发不可绕过退避）",
+  RA_ACME_CIRCUIT_OPEN: "ACME 签发已因持续认证、CAA 或策略错误触发熔断，请修复配置或凭据后重置熔断再试",
+  RA_ACME_RATE_LIMITED: "ACME 服务端触发速率限制 (429/rateLimited)，已进入指数退避并严格遵循 Retry-After",
+  RA_ACME_DNS_PROPAGATION_TIMEOUT: "等待 _acme-challenge TXT 记录 DNS 传播超时，已清理挑战记录并进入退避",
+  RA_ACME_CHALLENGE_FAILED: "ACME DNS-01 挑战验证失败，已清理挑战记录",
+  RA_ACME_CAA_REJECTED: "域名 CAA 记录禁止 Let's Encrypt 签发证书，已触发熔断，请修正 CAA 记录后重置重试",
+  RA_ACME_ACCOUNT_REJECTED: "ACME 账户注册或校验被服务端拒绝，已触发熔断",
+  RA_ACME_POLICY_REJECTED: "ACME 服务端因策略限制拒绝该域名签发请求，已触发熔断",
+  RA_ACME_ORDER_FAILED: "ACME 证书订单创建、提交 CSR 或签发失败",
+  RA_ACME_CERT_INVALID: "ACME 返回的证书链 X.509 强校验未通过",
+  RA_ACME_DELIVERY_FAILED: "新代证书已本地落盘，但交付至本地网关热更新失败，可重试交付（不会重复向 ACME 下单）",
+  RA_ACME_DELIVERY_DRIFT: "证书交付后网关状态未就绪或实际呈现证书指纹漂移，已保留待交付状态以便重试",
+  RA_ACME_DELIVERY_UNVERIFIED: "证书交付后无法确认网关最新状态与指纹，已保留待交付状态以便重试",
+  RA_ACME_INDEX_CORRUPTED: "生产证书权威索引缺失或已损坏，已拒绝交付",
+  RA_ACME_CERT_MISSING: "生产证书权威索引中缺少目标域名的有效证书记录",
+  RA_ACME_NETWORK_ERROR: "连接 ACME 服务端失败或超时，已进入退避",
+  RA_ACME_ABORTED_SHUTDOWN: "面板正在关闭停机，已中止本次 ACME 证书操作",
+  RA_ACME_CREDENTIALS_CHANGED: "DNS 凭据在证书签发期间已变更或被清除，已中止本次写入",
+  RA_ACME_CONFIG_CHANGED: "远程接入配置在证书续签期间已停用或变更，已中止本次操作",
+  RA_CERT_PAYLOAD_TOO_LARGE: "托管证书交付请求体积超过网关安全上限 (256 KiB)",
+  RA_CERT_MODE_MISMATCH: "当前网关不处于托管证书模式 (Mode B)，拒绝覆盖活动证书",
+  RA_CERT_FQDN_MISMATCH: "交付证书域名与当前活动托管域名不匹配，已拒绝安装",
+  RA_CERT_INTENT_PENDING: "网关存在未收敛的证书安装事务，请等待恢复完成后再试",
 };
 
 export interface ParsedRemoteAccessError {
@@ -90,9 +157,23 @@ export interface ParsedRemoteAccessError {
   isConflict: boolean;
   isFailClosedLocked: boolean;
   emergencyDisablePath?: string;
+  retryAfter?: number;
+  nextAllowedAt?: string;
 }
 
-export function parseRemoteAccessError(err: unknown): ParsedRemoteAccessError {
+export function scrubSubmittedSecrets(text: string, secretsToScrub: Iterable<string> = []): string {
+  if (!text) return "";
+  let out = String(text);
+  const ordered = Array.from(new Set(Array.from(secretsToScrub).filter((s) => typeof s === "string" && s.length >= 4))).sort(
+    (a, b) => b.length - a.length
+  );
+  for (const sec of ordered) {
+    out = out.split(sec).join("***");
+  }
+  return out;
+}
+
+export function parseRemoteAccessError(err: unknown, secretsToScrub: Iterable<string> = []): ParsedRemoteAccessError {
   const status =
     typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
       ? (err as { status: number }).status
@@ -108,6 +189,20 @@ export function parseRemoteAccessError(err: unknown): ParsedRemoteAccessError {
     typeof (err as { emergencyDisablePath?: unknown }).emergencyDisablePath === "string"
       ? (err as { emergencyDisablePath: string }).emergencyDisablePath
       : undefined;
+  const retryAfter =
+    typeof err === "object" &&
+    err !== null &&
+    "retryAfter" in err &&
+    typeof (err as { retryAfter?: unknown }).retryAfter === "number"
+      ? (err as { retryAfter: number }).retryAfter
+      : undefined;
+  const nextAllowedAt =
+    typeof err === "object" &&
+    err !== null &&
+    "nextAllowedAt" in err &&
+    typeof (err as { nextAllowedAt?: unknown }).nextAllowedAt === "string"
+      ? (err as { nextAllowedAt: string }).nextAllowedAt
+      : undefined;
   const rawDetail =
     typeof err === "object" && err !== null && "detail" in err && typeof (err as { detail?: unknown }).detail === "string"
       ? (err as { detail: string }).detail
@@ -116,12 +211,16 @@ export function parseRemoteAccessError(err: unknown): ParsedRemoteAccessError {
       : String(err || "未知错误");
 
   if (!code) {
-    const match = rawDetail.match(/\[(RA_[A-Z0-9_]+|GW_[A-Z0-9_]+)\]/);
+    const match = rawDetail.match(/\[(RA_[A-Z0-9_]+|GW_[A-Z0-9_]+|DNS_[A-Z0-9_]+|DDNS_[A-Z0-9_]+)\]/);
     if (match) code = match[1];
   }
 
   const knownLabel = code ? REMOTE_ACCESS_ERROR_LABELS[code] : "";
-  const message = rawDetail && rawDetail !== code ? rawDetail : knownLabel || rawDetail || "请求失败";
+  const baseMessage =
+    rawDetail && rawDetail !== code
+      ? rawDetail
+      : knownLabel || (status === 401 ? "管理员会话已失效，请重新登录" : status === 429 ? "请求触发速率限制，请稍后重试" : rawDetail || "请求失败");
+  const message = scrubSubmittedSecrets(baseMessage, secretsToScrub);
   const isConflict =
     status === 412 ||
     status === 428 ||
@@ -136,6 +235,8 @@ export function parseRemoteAccessError(err: unknown): ParsedRemoteAccessError {
     isConflict,
     isFailClosedLocked,
     emergencyDisablePath,
+    retryAfter,
+    nextAllowedAt,
   };
 }
 
@@ -465,11 +566,54 @@ export interface RemoteAccessFormDraft {
   enabled: boolean;
   mode: RemoteAccessMode;
   fqdn: string;
+  families?: RemoteAccessFamily[];
+  ddns_enabled?: boolean;
+  ddns_ttl?: number;
   external_chain_relpath: string;
   external_key_relpath: string;
+  cert_source_provider?: "" | RemoteAccessDNSProvider;
+  cert_source_zone?: string;
+  cert_source_record_id?: string;
+  cert_source_account_ref?: string;
+  cert_source_environment?: RemoteAccessACMEEnvironment;
   endpoints: RemoteAccessEndpointDraft[];
   legacy_takeover: RemoteAccessLegacyTakeover;
   existing_grants: RemoteAccessGrantView[];
+}
+
+export const DDNS_TTL_MIN = 60;
+export const DDNS_TTL_MAX = 86400;
+export const DDNS_TTL_DEFAULT = 600;
+export const DDNS_COOLDOWN_SEC = 300;
+export const DDNS_PAUSED_UNVERIFIED_EXPLANATION =
+  "当前未拿到直连公网证据，DDNS 已自动暂停写入以防被出口节点 IP 污染，但 ACME 自动证书不受影响。";
+
+export function normalizeFamiliesList(families?: readonly RemoteAccessFamily[] | null): RemoteAccessFamily[] {
+  const out: RemoteAccessFamily[] = [];
+  for (const fam of families || []) {
+    if ((fam === "ipv4" || fam === "ipv6") && !out.includes(fam)) {
+      out.push(fam);
+    }
+  }
+  return out;
+}
+
+export function validateDdnsTtlClient(value: number): string | null {
+  if (!Number.isInteger(value) || value < DDNS_TTL_MIN || value > DDNS_TTL_MAX) {
+    return `DDNS TTL 必须为 ${DDNS_TTL_MIN}–${DDNS_TTL_MAX} 之间的整数秒（默认 ${DDNS_TTL_DEFAULT}s）`;
+  }
+  return null;
+}
+
+const ACME_EMAIL_RE = /^[^@\s<>"'`]+@[^@\s<>"'`]+\.[^@\s<>"'`]+$/;
+
+export function validateAcmeEmailClient(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 128 || hasControlOrWs(trimmed) || !ACME_EMAIL_RE.test(trimmed)) {
+    return "ACME 联系邮箱格式无效（可选，留空则不填）";
+  }
+  return null;
 }
 
 export function emptyLegacyTakeover(): RemoteAccessLegacyTakeover {
@@ -495,7 +639,8 @@ export function resolvePolicyDeviceTargets(device?: DeviceConfig): RemoteAccessT
 
 export function createDefaultEndpointDraft(
   existingEndpoints: Pick<RemoteAccessEndpointDraft, "id" | "listen_port" | "public_port">[],
-  preferredBindAddress = ""
+  preferredBindAddress = "",
+  defaultFamily: RemoteAccessFamily = "ipv4"
 ): RemoteAccessEndpointDraft {
   const usedIds = new Set(existingEndpoints.map((e) => e.id));
   const usedPorts = new Set(existingEndpoints.map((e) => e.listen_port));
@@ -512,7 +657,7 @@ export function createDefaultEndpointDraft(
   }
 
   const safeBind =
-    preferredBindAddress && validateExplicitBindAddress(preferredBindAddress, "ipv4") === null
+    preferredBindAddress && validateExplicitBindAddress(preferredBindAddress, defaultFamily) === null
       ? preferredBindAddress
       : "";
 
@@ -523,7 +668,7 @@ export function createDefaultEndpointDraft(
     listen_port: port,
     public_port: port,
     separate_ports: false,
-    family: "ipv4",
+    family: defaultFamily,
     scope: "lan_only",
     lan_cidrs_text: "",
     allowed_ports_text: "",
@@ -560,12 +705,22 @@ export function stateToRemoteAccessDraft(state: RemoteAccessStateResponse): Remo
     };
   });
 
+  const families = normalizeFamiliesList(draft.families);
+
   return {
     enabled: Boolean(draft.enabled),
     mode: draft.mode || "external",
     fqdn: draft.fqdn || "",
+    families: families.length > 0 ? families : ["ipv4"],
+    ddns_enabled: draft.ddns_enabled ?? true,
+    ddns_ttl: typeof draft.ddns_ttl === "number" ? draft.ddns_ttl : DDNS_TTL_DEFAULT,
     external_chain_relpath: draft.cert_source?.external_chain_relpath || "",
     external_key_relpath: draft.cert_source?.external_key_relpath || "",
+    cert_source_provider: draft.cert_source?.provider || "",
+    cert_source_zone: draft.cert_source?.zone || "",
+    cert_source_record_id: draft.cert_source?.record_id || "",
+    cert_source_account_ref: draft.cert_source?.account_ref || "",
+    cert_source_environment: draft.cert_source?.environment || "staging",
     endpoints,
     legacy_takeover: draft.legacy_takeover ? { ...draft.legacy_takeover } : emptyLegacyTakeover(),
     existing_grants: [...(draft.grants || [])],
@@ -582,28 +737,47 @@ export function buildRemoteAccessUpdatePayload(
   const errors: string[] = [];
   const endpointErrors: Record<number, string[]> = {};
 
-  if (form.mode !== "external") {
-    errors.push("当前版本仅开放模式 A（挂载已有证书与外部 DDNS），模式 B 即将推出");
+  if (form.mode !== "external" && form.mode !== "managed") {
+    errors.push("不支持的远程接入模式，请选择模式 A（外部证书）或模式 B（一键托管）");
   }
 
+  const isManaged = form.mode === "managed";
   const fqdnTrimmed = form.fqdn.trim();
   const fqdnErr = validateFqdnClient(fqdnTrimmed, !form.enabled);
   if (fqdnErr) errors.push(fqdnErr);
 
-  const chainRel = form.external_chain_relpath.trim();
-  const keyRel = form.external_key_relpath.trim();
-  const chainErr = validateRelativeCertPath(chainRel, "证书链相对路径 (chain_path)", form.enabled);
-  const keyErr = validateRelativeCertPath(keyRel, "私钥相对路径 (key_path)", form.enabled);
-  if (chainErr) errors.push(chainErr);
-  if (keyErr) errors.push(keyErr);
+  const chainRel = (form.external_chain_relpath || "").trim();
+  const keyRel = (form.external_key_relpath || "").trim();
+  if (!isManaged) {
+    const chainErr = validateRelativeCertPath(chainRel, "证书链相对路径 (chain_path)", form.enabled);
+    const keyErr = validateRelativeCertPath(keyRel, "私钥相对路径 (key_path)", form.enabled);
+    if (chainErr) errors.push(chainErr);
+    if (keyErr) errors.push(keyErr);
+  }
+
+  const ddnsEnabled = form.ddns_enabled ?? true;
+  const ddnsTtl = form.ddns_ttl === undefined ? DDNS_TTL_DEFAULT : Number(form.ddns_ttl);
+  if (isManaged) {
+    const ttlErr = validateDdnsTtlClient(ddnsTtl);
+    if (ttlErr) errors.push(ttlErr);
+  }
 
   if (form.enabled && form.endpoints.length === 0) {
     errors.push("启用远程接入时至少需要配置 1 条入站端点");
   }
 
+  const explicitFamilies = form.families !== undefined ? normalizeFamiliesList(form.families) : null;
+  if (isManaged && explicitFamilies !== null) {
+    if (form.enabled && explicitFamilies.length === 0) {
+      errors.push("启用远程接入时请至少开启 IPv4 或 IPv6 之一");
+    } else if (ddnsEnabled && explicitFamilies.length === 0) {
+      errors.push("启用托管 DDNS 时请至少开启 IPv4 或 IPv6 之一");
+    }
+  }
+
   const seenIds = new Set<string>();
   const seenBindings = new Set<string>();
-  const familiesSet = new Set<RemoteAccessFamily>();
+  const endpointFamiliesSet = new Set<RemoteAccessFamily>();
   const builtEndpoints: RemoteAccessEndpoint[] = [];
   const builtGrants: RemoteAccessGrantInput[] = [];
 
@@ -626,6 +800,10 @@ export function buildRemoteAccessUpdatePayload(
       epErrs.push(`端点 ID 重复：${epId}`);
     } else {
       seenIds.add(epId);
+    }
+
+    if (isManaged && explicitFamilies !== null && explicitFamilies.length > 0 && !explicitFamilies.includes(ep.family)) {
+      epErrs.push(`端点地址族 ${ep.family.toUpperCase()} 未在托管地址族开关中启用，请先勾选 ${ep.family.toUpperCase()}`);
     }
 
     const bindErr = validateExplicitBindAddress(ep.bind_address, ep.family);
@@ -668,7 +846,7 @@ export function buildRemoteAccessUpdatePayload(
       errors.push(...epErrs.map((m) => `端点 ${epId || `#${idx + 1}`}: ${m}`));
     }
 
-    familiesSet.add(ep.family);
+    endpointFamiliesSet.add(ep.family);
     builtEndpoints.push({
       id: epId,
       protocol: ep.protocol,
@@ -709,25 +887,47 @@ export function buildRemoteAccessUpdatePayload(
     return { ok: false, errors, endpointErrors };
   }
 
-  const families: RemoteAccessFamily[] =
-    familiesSet.size > 0 ? Array.from(familiesSet) : ["ipv4"];
+  let families: RemoteAccessFamily[];
+  if (isManaged) {
+    if (explicitFamilies !== null) {
+      families = explicitFamilies;
+    } else if (endpointFamiliesSet.size > 0) {
+      families = Array.from(endpointFamiliesSet);
+    } else {
+      families = ["ipv4"];
+    }
+  } else {
+    families = endpointFamiliesSet.size > 0 ? Array.from(endpointFamiliesSet) : ["ipv4"];
+  }
+
+  const certSource: RemoteAccessDraftUpdateRequest["cert_source"] = isManaged
+    ? {
+        provider: (form.cert_source_provider || "") as "" | RemoteAccessDNSProvider,
+        zone: form.cert_source_zone || "",
+        record_id: form.cert_source_record_id || "",
+        account_ref: form.cert_source_account_ref || "",
+        environment: form.cert_source_environment || "staging",
+      }
+    : {
+        external_chain_relpath: chainRel,
+        external_key_relpath: keyRel,
+        provider: "",
+        zone: "",
+        record_id: "",
+        account_ref: "",
+        environment: "staging",
+      };
 
   const payload: RemoteAccessDraftUpdateRequest = {
     schema_version: 1,
     expected_revision: expectedRevision,
     enabled: form.enabled,
-    mode: "external",
+    mode: form.mode,
     fqdn: fqdnTrimmed,
     families,
-    cert_source: {
-      external_chain_relpath: chainRel,
-      external_key_relpath: keyRel,
-      provider: "",
-      zone: "",
-      record_id: "",
-      account_ref: "",
-      environment: "staging",
-    },
+    ddns_enabled: ddnsEnabled,
+    ddns_ttl: Number.isInteger(ddnsTtl) && ddnsTtl >= DDNS_TTL_MIN && ddnsTtl <= DDNS_TTL_MAX ? ddnsTtl : DDNS_TTL_DEFAULT,
+    cert_source: certSource,
     endpoints: builtEndpoints,
     grants: builtGrants,
     legacy_takeover: {
@@ -805,7 +1005,7 @@ export function applyLegacyTakeoverToDraft(
   return {
     ...form,
     enabled: true,
-    mode: "external",
+    mode: form.mode || "external",
     endpoints: nextEndpoints,
     legacy_takeover: nextTakeover,
   };
@@ -995,6 +1195,7 @@ export function computeRemoteAccessStatusBadges(
     badges.push({ id: "draft_pending", tone: "warn", label: "草稿待发布" });
   }
 
+  const isManagedMode = (state.active.enabled ? state.active.mode : state.draft.mode) === "managed";
   const certSource =
     checkResult?.gateway_preflight?.cert || state.capabilities?.gateway_status?.cert_status || null;
   if (certSource || probeResult?.tiers?.local_config) {
@@ -1005,6 +1206,35 @@ export function computeRemoteAccessStatusBadges(
       verificationStatus: state.capabilities?.gateway_status?.cert_status?.verification_status,
     });
     badges.push({ id: "cert", tone: certBadge.tone, label: certBadge.label });
+  } else if (isManagedMode && state.acme_status?.production) {
+    const prod = state.acme_status.production;
+    if (prod.circuit_open) {
+      badges.push({ id: "cert", tone: "error", label: "ACME 已熔断" });
+    } else if (prod.cert_valid && typeof prod.days_remaining === "number") {
+      const rem = prod.days_remaining;
+      const win = computeAcmeRenewalWindowDays(prod.total_lifetime_days);
+      badges.push({
+        id: "cert",
+        tone: rem <= 7 ? "error" : rem <= win ? "warn" : "ok",
+        label: `托管证书（剩余 ${rem} 天）`,
+      });
+    } else if (state.draft.enabled || state.active.enabled) {
+      badges.push({ id: "cert", tone: "warn", label: "待签发生产证书" });
+    }
+  }
+
+  if (isManagedMode && state.ddns_status?.families) {
+    const effFamilies = state.active.enabled ? state.active.families : state.draft.families;
+    const activeFamilyStates = (effFamilies || ["ipv4"])
+      .map((f) => state.ddns_status?.families?.[f])
+      .filter((fs): fs is RemoteAccessDDNSFamilyState => Boolean(fs));
+    if (activeFamilyStates.some((fs) => fs.status === "paused_unverified_wan")) {
+      badges.push({ id: "ddns", tone: "warn", label: "DDNS 已暂停（无直连证据）" });
+    } else if (activeFamilyStates.some((fs) => fs.status === "paused_conflict")) {
+      badges.push({ id: "ddns", tone: "error", label: "DDNS 记录冲突" });
+    } else if (activeFamilyStates.some((fs) => fs.status === "synced")) {
+      badges.push({ id: "ddns", tone: "ok", label: "DDNS 已同步" });
+    }
   }
 
   // Honest public reachability indicator: NEVER spoof WAN reachability from local panel!
@@ -1098,13 +1328,20 @@ export function computeRemoteAccessDraftFingerprint(
   revision: number | null
 ): string {
   if (!form) return `empty::${revision ?? "none"}`;
+  const familiesNorm =
+    form.families !== undefined
+      ? normalizeFamiliesList(form.families).sort()
+      : Array.from(new Set(form.endpoints.map((e) => e.family))).sort();
   const canonical = {
     revision: revision ?? null,
     enabled: Boolean(form.enabled),
     mode: form.mode,
     fqdn: form.fqdn.trim().toLowerCase(),
-    external_chain_relpath: form.external_chain_relpath.trim(),
-    external_key_relpath: form.external_key_relpath.trim(),
+    families: familiesNorm,
+    ddns_enabled: form.ddns_enabled ?? true,
+    ddns_ttl: form.ddns_ttl === undefined ? DDNS_TTL_DEFAULT : Number(form.ddns_ttl),
+    external_chain_relpath: (form.external_chain_relpath || "").trim(),
+    external_key_relpath: (form.external_key_relpath || "").trim(),
     legacy_takeover: {
       taken_over: Boolean(form.legacy_takeover?.taken_over),
       source_tag: form.legacy_takeover?.source_tag || "",
@@ -1362,6 +1599,12 @@ export function mergeTokenRefreshState(
     tokens: refreshed.tokens,
     revocations_summary: refreshed.revocations_summary,
     intent: refreshed.intent,
+    dns_credentials_summary:
+      refreshed.dns_credentials_summary !== undefined
+        ? refreshed.dns_credentials_summary
+        : currentState.dns_credentials_summary,
+    ddns_status: refreshed.ddns_status !== undefined ? refreshed.ddns_status : currentState.ddns_status,
+    acme_status: refreshed.acme_status !== undefined ? refreshed.acme_status : currentState.acme_status,
     locked: refreshed.locked,
     lock_code: refreshed.lock_code,
     draft: {
@@ -1377,6 +1620,941 @@ export function mergeTokenRefreshState(
     conflictNotice: remoteDraftChanged
       ? `检测到远端草稿已更新至 r${remoteRevision}（当前编辑表单仍基于 r${formRevision}），为防静默覆盖请先点击「重新加载最新草稿」后再保存。`
       : "",
+  };
+}
+
+/**
+ * Unified alias for all Mode A & Mode B read-only side-operation refreshes
+ * (tokens, DNS credentials, verify-provider, ACME issue/renew/cleanup, DDNS sync).
+ * Strictly updates ONLY read-only slices and flags remote draft revision drift without ever
+ * silently bumping formRevision/ETag onto an old form snapshot.
+ */
+export const mergeRemoteAccessSideRefresh = mergeTokenRefreshState;
+
+export interface DirectManagedSlicePatch {
+  dns_credentials_summary?: RemoteAccessDNSCredentialsSummary;
+  ddns_status?: RemoteAccessDDNSStatus;
+  acme_status?: RemoteAccessACMEStatus;
+}
+
+export function applyDirectManagedSlicePatch(
+  currentState: RemoteAccessStateResponse | null,
+  patch: DirectManagedSlicePatch
+): RemoteAccessStateResponse | null {
+  if (!currentState) return currentState;
+  return {
+    ...currentState,
+    ...(patch.dns_credentials_summary !== undefined
+      ? { dns_credentials_summary: patch.dns_credentials_summary }
+      : {}),
+    ...(patch.ddns_status !== undefined ? { ddns_status: patch.ddns_status } : {}),
+    ...(patch.acme_status !== undefined ? { acme_status: patch.acme_status } : {}),
+  };
+}
+
+// ---------------- Mode B: DNS Provider Write-Only Credential Helpers ----------------
+
+export interface DNSProviderFieldSpec {
+  key: keyof ManagedDNSCredentialInputs;
+  label: string;
+  placeholder: string;
+}
+
+export interface DNSProviderOptionSpec {
+  value: RemoteAccessDNSProvider;
+  label: string;
+  minFreeTierTtl: number;
+  permissionHint: string;
+  fields: readonly DNSProviderFieldSpec[];
+}
+
+export interface ManagedDNSCredentialInputs {
+  api_token: string;
+  access_key_id: string;
+  access_key_secret: string;
+  secret_id: string;
+  secret_key: string;
+}
+
+export const DNS_PROVIDER_OPTIONS: readonly DNSProviderOptionSpec[] = [
+  {
+    value: "cloudflare",
+    label: "Cloudflare",
+    minFreeTierTtl: 60,
+    permissionHint: "推荐创建仅授权目标 Zone 的 Scoped API Token（权限：Zone:Read + DNS:Edit）。",
+    fields: [
+      {
+        key: "api_token",
+        label: "API Token",
+        placeholder: "仅需 Zone:Read + DNS:Edit 权限的 Cloudflare API Token",
+      },
+    ],
+  },
+  {
+    value: "alidns",
+    label: "阿里云 DNS",
+    minFreeTierTtl: 600,
+    permissionHint: "推荐使用仅授予云解析 DNS 权限（AliyunDNSFullAccess）的 RAM 子账号密钥；免费套餐 TTL ≥ 600 秒。",
+    fields: [
+      {
+        key: "access_key_id",
+        label: "AccessKey ID",
+        placeholder: "阿里云 RAM AccessKey ID",
+      },
+      {
+        key: "access_key_secret",
+        label: "AccessKey Secret",
+        placeholder: "阿里云 RAM AccessKey Secret",
+      },
+    ],
+  },
+  {
+    value: "tencentcloud",
+    label: "腾讯云 DNSPod",
+    minFreeTierTtl: 600,
+    permissionHint: "请使用腾讯云 API 密钥（SecretId / SecretKey），不支持旧版逗号分隔 DNSPod Token；免费套餐 TTL ≥ 600 秒。",
+    fields: [
+      {
+        key: "secret_id",
+        label: "SecretId",
+        placeholder: "腾讯云 API SecretId（不含逗号）",
+      },
+      {
+        key: "secret_key",
+        label: "SecretKey",
+        placeholder: "腾讯云 API SecretKey",
+      },
+    ],
+  },
+] as const;
+
+export function getDnsProviderSpec(provider: RemoteAccessDNSProvider): DNSProviderOptionSpec {
+  return DNS_PROVIDER_OPTIONS.find((p) => p.value === provider) || DNS_PROVIDER_OPTIONS[0];
+}
+
+export function getDnsProviderLabel(provider?: string | null): string {
+  const found = DNS_PROVIDER_OPTIONS.find((p) => p.value === String(provider || "").toLowerCase());
+  return found ? found.label : provider ? provider : "未配置";
+}
+
+export function emptyDNSCredentialInputs(): ManagedDNSCredentialInputs {
+  return {
+    api_token: "",
+    access_key_id: "",
+    access_key_secret: "",
+    secret_id: "",
+    secret_key: "",
+  };
+}
+
+export function getSubmittedDNSSecrets(inputs: ManagedDNSCredentialInputs): string[] {
+  return [
+    inputs.api_token,
+    inputs.access_key_id,
+    inputs.access_key_secret,
+    inputs.secret_id,
+    inputs.secret_key,
+  ].filter((v) => typeof v === "string" && v.length > 0);
+}
+
+export function buildManagedDNSCredentialsPayload(
+  provider: RemoteAccessDNSProvider,
+  inputs: ManagedDNSCredentialInputs
+): { ok: true; payload: ManagedDNSCredentialsUpdateRequest } | { ok: false; errors: string[] } {
+  const spec = getDnsProviderSpec(provider);
+  const errors: string[] = [];
+
+  for (const field of spec.fields) {
+    const val = inputs[field.key] || "";
+    if (!val) {
+      errors.push(`请填写 ${spec.label} 的 ${field.label}（留空不会删除已保存凭据，如需删除请点击「清除凭据」）`);
+      continue;
+    }
+    if (hasControlOrWs(val)) {
+      errors.push(`${field.label} 不能包含空白或控制字符`);
+      continue;
+    }
+    if (val.length < 4 || val.length > 512) {
+      errors.push(`${field.label} 长度必须在 4 到 512 字符之间`);
+      continue;
+    }
+    if (provider === "tencentcloud" && field.key === "secret_id" && val.includes(",")) {
+      errors.push("腾讯云 DNSPod 请使用腾讯云 API SecretId / SecretKey，不支持旧版逗号分隔 DNSPod Token");
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  if (provider === "cloudflare") {
+    return { ok: true, payload: { provider: "cloudflare", api_token: inputs.api_token } };
+  }
+  if (provider === "alidns") {
+    return {
+      ok: true,
+      payload: {
+        provider: "alidns",
+        access_key_id: inputs.access_key_id,
+        access_key_secret: inputs.access_key_secret,
+      },
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      provider: "tencentcloud",
+      secret_id: inputs.secret_id,
+      secret_key: inputs.secret_key,
+    },
+  };
+}
+
+// ---------------- Mode B: ACME Certificate Status & Alignment Evaluators ----------------
+
+export function computeAcmeRenewalWindowDays(totalLifetimeDays?: number | null): number {
+  if (typeof totalLifetimeDays !== "number" || !Number.isFinite(totalLifetimeDays) || totalLifetimeDays <= 0) {
+    return 30;
+  }
+  return Math.min(30, totalLifetimeDays / 3);
+}
+
+export interface AcmeGatewayAlignmentSummary {
+  status: "aligned" | "pending_delivery" | "mismatch" | "not_published" | "none";
+  tone: BadgeTone;
+  label: string;
+  detail: string;
+  canRetryDelivery: boolean;
+}
+
+export interface EvaluatedAcmeEnvStatus {
+  statusBadge: { tone: BadgeTone; label: string };
+  expiryBadge: { tone: BadgeTone; label: string; renewalDue: boolean; renewalWindowDays: number } | null;
+  backoffActive: boolean;
+  backoffDeadline: string | null;
+  circuitOpen: boolean;
+  circuitReasonLabel: string;
+  gatewayAlignment: AcmeGatewayAlignmentSummary;
+}
+
+export function evaluateAcmeEnvStatus(
+  env?: RemoteAccessACMEEnvSummary | null,
+  opts?: { nowMs?: number; activeManagedSameFqdn?: boolean }
+): EvaluatedAcmeEnvStatus {
+  const nowMs = opts?.nowMs ?? Date.now();
+  if (!env) {
+    return {
+      statusBadge: { tone: "neutral", label: "未配置" },
+      expiryBadge: null,
+      backoffActive: false,
+      backoffDeadline: null,
+      circuitOpen: false,
+      circuitReasonLabel: "",
+      gatewayAlignment: {
+        status: "none",
+        tone: "neutral",
+        label: "尚未签发",
+        detail: "尚未签发托管证书",
+        canRetryDelivery: false,
+      },
+    };
+  }
+
+  const nextAllowedTs = env.next_allowed_at ? Date.parse(env.next_allowed_at) : Number.NaN;
+  const backoffActive = Boolean(env.next_allowed_at && !Number.isNaN(nextAllowedTs) && nextAllowedTs > nowMs);
+  const circuitOpen = Boolean(env.circuit_open);
+  const circuitReasonLabel = env.circuit_reason
+    ? REMOTE_ACCESS_ERROR_LABELS[env.circuit_reason] || env.circuit_reason
+    : "持续认证、CAA 或策略错误";
+
+  let statusBadge: { tone: BadgeTone; label: string };
+  if (circuitOpen) {
+    statusBadge = { tone: "error", label: "已熔断" };
+  } else if (backoffActive || env.status === "backoff") {
+    statusBadge = { tone: "warn", label: "退避等待中" };
+  } else if (env.status === "delivery_pending" || Boolean(env.pending_delivery_generation)) {
+    statusBadge = { tone: "warn", label: "待交付到网关" };
+  } else if (env.status === "valid" || env.cert_valid) {
+    statusBadge = { tone: "ok", label: env.environment === "staging" ? "测试签发通过" : "证书有效" };
+  } else if (env.status === "expired") {
+    statusBadge = { tone: "error", label: "证书已过期" };
+  } else if (env.status === "idle") {
+    statusBadge = { tone: "neutral", label: "就绪" };
+  } else {
+    statusBadge = { tone: "neutral", label: "未签发" };
+  }
+
+  const renewalWindowDays = computeAcmeRenewalWindowDays(env.total_lifetime_days);
+  const renewalWindowLabel = Math.max(1, Math.round(renewalWindowDays));
+  let expiryBadge: EvaluatedAcmeEnvStatus["expiryBadge"] = null;
+  if (typeof env.days_remaining === "number") {
+    const rem = env.days_remaining;
+    if (!env.cert_valid || rem <= 0) {
+      expiryBadge = {
+        tone: "error",
+        label: "已过期（需立即续签）",
+        renewalDue: true,
+        renewalWindowDays,
+      };
+    } else if (rem <= 7) {
+      expiryBadge = {
+        tone: "error",
+        label: `剩余 ${rem} 天（紧急自动续签）`,
+        renewalDue: true,
+        renewalWindowDays,
+      };
+    } else if (rem <= renewalWindowDays) {
+      expiryBadge = {
+        tone: "warn",
+        label: `剩余 ${rem} 天（≤${renewalWindowLabel} 天自动续签窗口）`,
+        renewalDue: true,
+        renewalWindowDays,
+      };
+    } else {
+      expiryBadge = {
+        tone: "ok",
+        label: `剩余 ${rem} 天（≤${renewalWindowLabel} 天自动续签）`,
+        renewalDue: false,
+        renewalWindowDays,
+      };
+    }
+  }
+
+  // Gateway fingerprint alignment (Production only; Staging is strictly forbidden from gateway delivery)
+  let gatewayAlignment: AcmeGatewayAlignmentSummary;
+  if (env.environment === "staging") {
+    gatewayAlignment = {
+      status: "none",
+      tone: "neutral",
+      label: "绝不下发网关",
+      detail: "Staging 证书仅用于验证 DNS-01 链路，严禁交付至网关或用于发布",
+      canRetryDelivery: false,
+    };
+  } else {
+    const localLeaf = (env.leaf_sha256 || "").trim().toLowerCase();
+    const gwLeaf = (env.gateway_installed_sha256 || "").trim().toLowerCase();
+    const hasPendingDelivery = Boolean((env.pending_delivery_generation || "").trim());
+
+    if (!localLeaf) {
+      gatewayAlignment = {
+        status: "none",
+        tone: "neutral",
+        label: "尚未签发生产证书",
+        detail: "请先完成生产证书签发后再执行预检与发布",
+        canRetryDelivery: false,
+      };
+    } else if (hasPendingDelivery) {
+      gatewayAlignment = {
+        status: "pending_delivery",
+        tone: "warn",
+        label: "待交付到网关 / 可点击重试交付",
+        detail: "本地已落盘最新生产证书，但尚未完成向本地网关热更新交付；重试交付不会重复向 ACME 下单。",
+        canRetryDelivery: true,
+      };
+    } else if (gwLeaf && gwLeaf === localLeaf) {
+      gatewayAlignment = {
+        status: "aligned",
+        tone: "ok",
+        label: "网关指纹已对齐",
+        detail: "网关已安装叶证书指纹与本地生产证书完全一致",
+        canRetryDelivery: false,
+      };
+    } else if (gwLeaf && gwLeaf !== localLeaf) {
+      gatewayAlignment = {
+        status: "mismatch",
+        tone: "error",
+        label: "指纹不一致 · 待交付到网关",
+        detail: "本地已签发新代生产证书，但网关当前运行指纹仍为旧代，可点击「检查续签 / 重试交付」热更新。",
+        canRetryDelivery: true,
+      };
+    } else if (opts?.activeManagedSameFqdn) {
+      gatewayAlignment = {
+        status: "pending_delivery",
+        tone: "warn",
+        label: "待交付到网关 / 可点击重试交付",
+        detail: "当前托管模式已生效，但网关尚未回报匹配的已安装证书指纹，可点击重试交付。",
+        canRetryDelivery: true,
+      };
+    } else {
+      gatewayAlignment = {
+        status: "not_published",
+        tone: "accent",
+        label: "已签发待发布",
+        detail: "生产证书已本地落盘，保存草稿并通过预检后，前往「预演与发布」即可自动安装至网关。",
+        canRetryDelivery: false,
+      };
+    }
+  }
+
+  return {
+    statusBadge,
+    expiryBadge,
+    backoffActive,
+    backoffDeadline: env.next_allowed_at || null,
+    circuitOpen,
+    circuitReasonLabel,
+    gatewayAlignment,
+  };
+}
+
+// ---------------- Mode B: Anti-Pollution DDNS & WAN Evidence Evaluators ----------------
+
+export interface EvaluatedDdnsFamilyStatus {
+  statusBadge: { tone: BadgeTone; label: string };
+  evidenceBadge: { tone: BadgeTone; label: string; detail: string };
+  isPausedUnverifiedWan: boolean;
+  pausedUnverifiedExplanation: string;
+  hasDebounceCandidate: boolean;
+  debounceText: string;
+  inCooldown: boolean;
+  cooldownRemainingSec: number;
+  backoffActive: boolean;
+  canExplicitTakeover: boolean;
+  isHardConflict: boolean;
+  errorSummary: string;
+}
+
+const TAKEOVER_ELIGIBLE_ERROR_CODES = new Set([
+  "DNS_RECORD_TAKEOVER_REQUIRED",
+  "DNS_RECORD_MODIFIED_EXTERNALLY",
+]);
+
+const HARD_CONFLICT_ERROR_CODES = new Set([
+  "DNS_RECORD_CONFLICT_CNAME",
+  "DNS_RECORD_CONFLICT_MULTIPLE",
+  "DNS_RECORD_CONFLICT_PROXIED",
+  "DNS_RECORD_CONFLICT_LINE",
+]);
+
+export function evaluateDdnsFamilyStatus(
+  fstate?: RemoteAccessDDNSFamilyState | null,
+  opts?: { nowMs?: number; cooldownSec?: number }
+): EvaluatedDdnsFamilyStatus {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const cooldownSec = opts?.cooldownSec ?? DDNS_COOLDOWN_SEC;
+
+  if (!fstate) {
+    return {
+      statusBadge: { tone: "neutral", label: "未启用" },
+      evidenceBadge: { tone: "neutral", label: "暂无直连证据", detail: "尚未触发直连 WAN 探针" },
+      isPausedUnverifiedWan: false,
+      pausedUnverifiedExplanation: "",
+      hasDebounceCandidate: false,
+      debounceText: "",
+      inCooldown: false,
+      cooldownRemainingSec: 0,
+      backoffActive: false,
+      canExplicitTakeover: false,
+      isHardConflict: false,
+      errorSummary: "",
+    };
+  }
+
+  const st = String(fstate.status || "disabled");
+  let statusBadge: { tone: BadgeTone; label: string };
+  switch (st) {
+    case "synced":
+      statusBadge = { tone: "ok", label: "已同步" };
+      break;
+    case "paused_unverified_wan":
+      statusBadge = { tone: "warn", label: "已暂停（无直连公网证据）" };
+      break;
+    case "paused_conflict":
+      statusBadge = { tone: "error", label: "记录冲突已暂停" };
+      break;
+    case "backoff":
+      statusBadge = { tone: "warn", label: "限流/异常退避" };
+      break;
+    case "error":
+      statusBadge = { tone: "error", label: "配置或认证异常" };
+      break;
+    case "idle":
+      statusBadge = { tone: "accent", label: fstate.pending_candidate_ip ? "防抖观察中" : "待同步" };
+      break;
+    default:
+      statusBadge = { tone: "neutral", label: "已停用（冻结记录）" };
+      break;
+  }
+
+  const ev = String(fstate.evidence_level || "unavailable").toLowerCase();
+  let evidenceBadge: { tone: BadgeTone; label: string; detail: string };
+  switch (ev) {
+    case "verified_direct": {
+      const agreed = `${fstate.sources_agreed || 0}/${fstate.sources_total || 3} 源一致`;
+      const iface =
+        fstate.direct_interface_match && fstate.matched_interface
+          ? ` · 接口 ${fstate.matched_interface}`
+          : fstate.direct_interface_match
+          ? " · 宿主接口匹配"
+          : "";
+      evidenceBadge = {
+        tone: "ok",
+        label: "WAN 证据：直连公网已验证",
+        detail: `${agreed}${iface}`,
+      };
+      break;
+    }
+    case "unverified_upstream":
+      evidenceBadge = {
+        tone: "warn",
+        label: "WAN 证据：未证实直连（NAT/上游）",
+        detail: "宿主机位于主路由 NAT 后或缺少直连路由证据",
+      };
+      break;
+    case "cgnat_or_private":
+      evidenceBadge = {
+        tone: "error",
+        label: "WAN 证据：私网 / CGNAT 地址",
+        detail: "探测到非公网地址段，严禁写入公网 DNS",
+      };
+      break;
+    case "inconsistent":
+      evidenceBadge = {
+        tone: "warn",
+        label: "WAN 证据：多源结果不一致",
+        detail: `仅 ${fstate.sources_agreed || 0}/${fstate.sources_succeeded || 0} 源一致，暂缓采信`,
+      };
+      break;
+    default:
+      evidenceBadge = {
+        tone: "neutral",
+        label: "WAN 证据：暂无有效探针结果",
+        detail: "尚未拿到可用直连 WAN 探针响应",
+      };
+      break;
+  }
+
+  const isPausedUnverifiedWan = st === "paused_unverified_wan";
+  const hasDebounceCandidate = Boolean(fstate.pending_candidate_ip);
+  const debounceText = hasDebounceCandidate
+    ? `候选 IP ${fstate.pending_candidate_ip} · 连续命中 ${fstate.consecutive_hits || 1}/2 次（需两轮 ≥60s 确认防抖）`
+    : "";
+
+  let cooldownRemainingSec = 0;
+  if (fstate.last_updated_at) {
+    const updTs = Date.parse(fstate.last_updated_at);
+    if (!Number.isNaN(updTs)) {
+      const elapsedSec = (nowMs - updTs) / 1000;
+      if (elapsedSec >= 0 && elapsedSec < cooldownSec) {
+        cooldownRemainingSec = Math.ceil(cooldownSec - elapsedSec);
+      }
+    }
+  }
+  const inCooldown = cooldownRemainingSec > 0 || fstate.last_error_code === "DDNS_COOLDOWN_ACTIVE";
+
+  const retryTs = fstate.next_retry_at ? Date.parse(fstate.next_retry_at) : Number.NaN;
+  const backoffActive = Boolean(fstate.next_retry_at && !Number.isNaN(retryTs) && retryTs > nowMs);
+
+  const errCode = String(fstate.last_error_code || "");
+  const canExplicitTakeover = st === "paused_conflict" && TAKEOVER_ELIGIBLE_ERROR_CODES.has(errCode);
+  const isHardConflict = st === "paused_conflict" && HARD_CONFLICT_ERROR_CODES.has(errCode);
+
+  const errorSummary = errCode
+    ? fstate.last_error_message
+      ? `[${errCode}] ${fstate.last_error_message}`
+      : `[${errCode}] ${REMOTE_ACCESS_ERROR_LABELS[errCode] || errCode}`
+    : "";
+
+  return {
+    statusBadge,
+    evidenceBadge,
+    isPausedUnverifiedWan,
+    pausedUnverifiedExplanation: isPausedUnverifiedWan ? DDNS_PAUSED_UNVERIFIED_EXPLANATION : "",
+    hasDebounceCandidate,
+    debounceText,
+    inCooldown,
+    cooldownRemainingSec,
+    backoffActive,
+    canExplicitTakeover,
+    isHardConflict,
+    errorSummary,
+  };
+}
+
+// ---------------- P1-1: Conflict-Fingerprint-Bound DDNS Takeover Confirmation ----------------
+
+export type DdnsTakeoverConfirmMap = Record<RemoteAccessFamily, string | null>;
+
+export function emptyDdnsTakeoverConfirmMap(): DdnsTakeoverConfirmMap {
+  return { ipv4: null, ipv6: null };
+}
+
+function normalizeFqdnKey(fqdn?: string | null): string {
+  return String(fqdn || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+}
+
+export function normalizeRemoteDnsProvider(
+  summary?: RemoteAccessDNSCredentialsSummary | null
+): RemoteAccessDNSProvider | null {
+  if (!summary || summary.configured === false) return null;
+  const raw = summary.provider;
+  if (raw === "cloudflare" || raw === "alidns" || raw === "tencentcloud") {
+    return raw;
+  }
+  return null;
+}
+
+export interface AuthoritativeDdnsTarget {
+  source: "active" | "draft" | "none";
+  fqdn: string;
+}
+
+/**
+ * Strictly resolve the server-authoritative DDNS target FQDN matching backend `POST /managed/ddns/sync`:
+ * - If `active.enabled && active.mode === "managed" && active.fqdn`: use `active.fqdn`.
+ * - Else if `draft.mode === "managed" && draft.fqdn`: use `draft.fqdn`.
+ * - Otherwise empty (`source: "none"`, `fqdn: ""`). NEVER falls back to unsaved local form or `ddns_status.fqdn`.
+ */
+export function resolveAuthoritativeDdnsTarget(
+  state?: Pick<RemoteAccessStateResponse, "active" | "draft"> | null
+): AuthoritativeDdnsTarget {
+  if (!state) return { source: "none", fqdn: "" };
+  const activeFqdn = normalizeFqdnKey(state.active?.fqdn);
+  if (state.active?.enabled && state.active?.mode === "managed" && activeFqdn) {
+    return { source: "active", fqdn: activeFqdn };
+  }
+  const draftFqdn = normalizeFqdnKey(state.draft?.fqdn);
+  if (state.draft?.mode === "managed" && draftFqdn) {
+    return { source: "draft", fqdn: draftFqdn };
+  }
+  return { source: "none", fqdn: "" };
+}
+
+/**
+ * Build an exact canonical fingerprint binding a takeover-eligible DDNS conflict to:
+ * `(provider, fqdn, family, sorted conflict records [record_id, value, type, name])`.
+ * Returns null if the family is not in a takeover-eligible conflict state or lacks identifiable conflict records.
+ */
+export function buildDdnsTakeoverConflictFingerprint(opts: {
+  provider?: string | null;
+  fqdn?: string | null;
+  family: RemoteAccessFamily;
+  fstate?: RemoteAccessDDNSFamilyState | null;
+}): string | null {
+  const fstate = opts.fstate;
+  if (!fstate) return null;
+  const evaluated = evaluateDdnsFamilyStatus(fstate);
+  if (!evaluated.canExplicitTakeover) return null;
+
+  const normProvider = String(opts.provider || fstate.owned_provider || "")
+    .trim()
+    .toLowerCase();
+  const normFqdn = normalizeFqdnKey(opts.fqdn || fstate.owned_fqdn || "");
+  if (!normProvider || !normFqdn) return null;
+
+  const rawConflicts = Array.isArray(fstate.conflicts) ? fstate.conflicts : [];
+  const normalizedRecords = rawConflicts
+    .map((rec) => ({
+      record_id: String(rec?.record_id || "").trim(),
+      value: String(rec?.value || "")
+        .trim()
+        .toLowerCase(),
+      type: String(rec?.type || "")
+        .trim()
+        .toUpperCase(),
+      name: normalizeFqdnKey(rec?.name || ""),
+    }))
+    .filter((rec) => rec.record_id !== "" && rec.value !== "");
+
+  if (normalizedRecords.length === 0) return null;
+
+  normalizedRecords.sort((a, b) => {
+    const idCmp = a.record_id.localeCompare(b.record_id);
+    if (idCmp !== 0) return idCmp;
+    const valCmp = a.value.localeCompare(b.value);
+    if (valCmp !== 0) return valCmp;
+    const typeCmp = a.type.localeCompare(b.type);
+    if (typeCmp !== 0) return typeCmp;
+    return a.name.localeCompare(b.name);
+  });
+
+  return JSON.stringify({
+    provider: normProvider,
+    fqdn: normFqdn,
+    family: opts.family,
+    records: normalizedRecords,
+  });
+}
+
+export function buildDdnsTakeoverFingerprintsForState(opts: {
+  ddnsStatus?: RemoteAccessDDNSStatus | null;
+  dnsCredsSummary?: RemoteAccessDNSCredentialsSummary | null;
+  targetFqdn?: string | null;
+}): DdnsTakeoverConfirmMap {
+  const statusProvider = String(opts.ddnsStatus?.provider || "")
+    .trim()
+    .toLowerCase();
+  const hasCredsSummary = opts.dnsCredsSummary !== undefined && opts.dnsCredsSummary !== null;
+  const credsProvider = normalizeRemoteDnsProvider(opts.dnsCredsSummary) || "";
+
+  let provider = "";
+  if (hasCredsSummary) {
+    if (!credsProvider) {
+      return emptyDdnsTakeoverConfirmMap();
+    }
+    if (statusProvider && statusProvider !== credsProvider) {
+      return emptyDdnsTakeoverConfirmMap();
+    }
+    provider = credsProvider;
+  } else {
+    provider = statusProvider;
+  }
+
+  const statusFqdn = normalizeFqdnKey(opts.ddnsStatus?.fqdn);
+  let fqdn = "";
+  if (opts.targetFqdn !== undefined) {
+    const targetFqdn = normalizeFqdnKey(opts.targetFqdn);
+    if (!targetFqdn || !statusFqdn || targetFqdn !== statusFqdn) {
+      return emptyDdnsTakeoverConfirmMap();
+    }
+    fqdn = targetFqdn;
+  } else {
+    fqdn = statusFqdn;
+  }
+  if (!provider || !fqdn) {
+    return emptyDdnsTakeoverConfirmMap();
+  }
+
+  return {
+    ipv4: buildDdnsTakeoverConflictFingerprint({
+      provider,
+      fqdn,
+      family: "ipv4",
+      fstate: opts.ddnsStatus?.families?.ipv4,
+    }),
+    ipv6: buildDdnsTakeoverConflictFingerprint({
+      provider,
+      fqdn,
+      family: "ipv6",
+      fstate: opts.ddnsStatus?.families?.ipv6,
+    }),
+  };
+}
+
+export interface DdnsTakeoverGuardState {
+  allowed: boolean;
+  blockReason: string;
+  authoritativeTarget: AuthoritativeDdnsTarget;
+  fingerprints: DdnsTakeoverConfirmMap;
+}
+
+/**
+ * Evaluate whether DDNS explicit takeover confirmation & submission are allowed for the current state,
+ * strictly anchoring to the server-authoritative target (`active.fqdn` if active managed, else saved `draft.fqdn`).
+ *
+ * Takeover is forbidden (returning `allowed: false` and `{ ipv4: null, ipv6: null }`) whenever:
+ * - Remote draft drift or concurrency conflict exists;
+ * - Server-authoritative managed target FQDN is empty;
+ * - Local form `mode`/`fqdn` diverges from the server-authoritative target;
+ * - `ddns_status.fqdn` is missing or diverges from the server-authoritative target;
+ * - DNS credentials are unconfigured or diverge from `ddns_status.provider`.
+ */
+export function evaluateDdnsTakeoverGuard(opts: {
+  state?: Pick<RemoteAccessStateResponse, "active" | "draft" | "ddns_status" | "dns_credentials_summary"> | null;
+  ddnsStatusOverride?: RemoteAccessDDNSStatus | null;
+  form?: Pick<RemoteAccessFormDraft, "mode" | "fqdn"> | null;
+  hasRemoteDriftOrConflict?: boolean;
+}): DdnsTakeoverGuardState {
+  const authoritativeTarget = resolveAuthoritativeDdnsTarget(opts.state);
+  const ddnsStatus = opts.ddnsStatusOverride !== undefined ? opts.ddnsStatusOverride : opts.state?.ddns_status;
+  const dnsCredsSummary = opts.state?.dns_credentials_summary ?? null;
+
+  if (opts.hasRemoteDriftOrConflict) {
+    return {
+      allowed: false,
+      blockReason:
+        "检测到远端草稿版本漂移或并发冲突，已禁用并清除 DDNS 接管确认；请先点击「重新加载最新草稿」后再核对冲突记录。",
+      authoritativeTarget,
+      fingerprints: emptyDdnsTakeoverConfirmMap(),
+    };
+  }
+
+  if (!authoritativeTarget.fqdn) {
+    return {
+      allowed: false,
+      blockReason:
+        "服务端尚未保存有效的托管模式（Mode B）目标域名，无法确认或发起 DDNS 接管；请先保存草稿并触发一次同步。",
+      authoritativeTarget,
+      fingerprints: emptyDdnsTakeoverConfirmMap(),
+    };
+  }
+
+  if (opts.form) {
+    const localFqdn = normalizeFqdnKey(opts.form.fqdn);
+    if (opts.form.mode !== "managed" || !localFqdn || localFqdn !== authoritativeTarget.fqdn) {
+      return {
+        allowed: false,
+        blockReason: `当前编辑表单目标（${opts.form.mode === "managed" ? opts.form.fqdn?.trim() || "未填写" : "非托管模式"}）与服务端权威目标（${authoritativeTarget.fqdn}）不一致，已禁用并清除 DDNS 接管确认；请先保存草稿并重新同步。`,
+        authoritativeTarget,
+        fingerprints: emptyDdnsTakeoverConfirmMap(),
+      };
+    }
+  }
+
+  const statusFqdn = normalizeFqdnKey(ddnsStatus?.fqdn);
+  if (!statusFqdn || statusFqdn !== authoritativeTarget.fqdn) {
+    return {
+      allowed: false,
+      blockReason: `当前冲突快照域名（${ddnsStatus?.fqdn || "未知"}）与服务端权威目标（${authoritativeTarget.fqdn}）不一致，已禁用并清除 DDNS 接管确认；请先点击「立即同步 DDNS」刷新最新冲突记录。`,
+      authoritativeTarget,
+      fingerprints: emptyDdnsTakeoverConfirmMap(),
+    };
+  }
+
+  const credsProvider = normalizeRemoteDnsProvider(dnsCredsSummary);
+  const statusProvider = String(ddnsStatus?.provider || "")
+    .trim()
+    .toLowerCase();
+  if (!credsProvider || (statusProvider && statusProvider !== credsProvider)) {
+    return {
+      allowed: false,
+      blockReason:
+        "当前已配置 DNS 服务商与冲突快照不一致或凭据已清除，已禁用并清除 DDNS 接管确认；请重新配置凭据并同步刷新。",
+      authoritativeTarget,
+      fingerprints: emptyDdnsTakeoverConfirmMap(),
+    };
+  }
+
+  const fingerprints = buildDdnsTakeoverFingerprintsForState({
+    ddnsStatus,
+    dnsCredsSummary,
+    targetFqdn: authoritativeTarget.fqdn,
+  });
+
+  return {
+    allowed: true,
+    blockReason: "",
+    authoritativeTarget,
+    fingerprints,
+  };
+}
+
+export function isDdnsTakeoverConfirmed(
+  confirmedMap: DdnsTakeoverConfirmMap,
+  family: RemoteAccessFamily,
+  currentFingerprint: string | null
+): boolean {
+  return Boolean(currentFingerprint && confirmedMap[family] !== null && confirmedMap[family] === currentFingerprint);
+}
+
+export function reconcileDdnsTakeoverConfirmMap(
+  confirmedMap: DdnsTakeoverConfirmMap,
+  currentFingerprints: DdnsTakeoverConfirmMap
+): DdnsTakeoverConfirmMap {
+  return {
+    ipv4: isDdnsTakeoverConfirmed(confirmedMap, "ipv4", currentFingerprints.ipv4) ? currentFingerprints.ipv4 : null,
+    ipv6: isDdnsTakeoverConfirmed(confirmedMap, "ipv6", currentFingerprints.ipv6) ? currentFingerprints.ipv6 : null,
+  };
+}
+
+export function validateDdnsTakeoverSubmission(opts: {
+  families: RemoteAccessFamily[];
+  confirmedMap: DdnsTakeoverConfirmMap;
+  currentFingerprints: DdnsTakeoverConfirmMap;
+  guardBlockReason?: string;
+}): { ok: true } | { ok: false; reason: string; nextConfirmedMap: DdnsTakeoverConfirmMap } {
+  const nextConfirmedMap = reconcileDdnsTakeoverConfirmMap(opts.confirmedMap, opts.currentFingerprints);
+  if (opts.guardBlockReason) {
+    return {
+      ok: false,
+      reason: opts.guardBlockReason,
+      nextConfirmedMap: emptyDdnsTakeoverConfirmMap(),
+    };
+  }
+  if (!opts.families || opts.families.length === 0) {
+    return {
+      ok: false,
+      reason: "接管确认缺少目标地址族，已拒绝发送接管请求。",
+      nextConfirmedMap,
+    };
+  }
+  for (const fam of opts.families) {
+    if (!isDdnsTakeoverConfirmed(opts.confirmedMap, fam, opts.currentFingerprints[fam])) {
+      return {
+        ok: false,
+        reason: `当前 ${fam.toUpperCase()} 冲突记录已变更（服务商、域名、记录 ID 或当前值与先前确认不一致），已自动重置接管确认，请核对最新冲突记录后重新勾选确认。`,
+        nextConfirmedMap,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+// ---------------- P1-2: Write-Only DNS Credential Input Lifecycle Transitions ----------------
+
+export function reconcileDnsCredentialInputsOnModeChange(
+  _prevMode: RemoteAccessMode | null | undefined,
+  nextMode: RemoteAccessMode,
+  currentInputs: ManagedDNSCredentialInputs
+): { inputs: ManagedDNSCredentialInputs; cleared: boolean } {
+  if (nextMode !== "managed") {
+    return { inputs: emptyDNSCredentialInputs(), cleared: true };
+  }
+  return { inputs: currentInputs, cleared: false };
+}
+
+export function reconcileDnsCredentialInputsOnProviderSync(
+  prevProvider: RemoteAccessDNSProvider,
+  nextProvider: RemoteAccessDNSProvider | "" | null | undefined,
+  currentInputs: ManagedDNSCredentialInputs,
+  opts?: { forceClearOnReload?: boolean }
+): { provider: RemoteAccessDNSProvider; inputs: ManagedDNSCredentialInputs; cleared: boolean } {
+  const resolvedProvider: RemoteAccessDNSProvider =
+    nextProvider === "cloudflare" || nextProvider === "alidns" || nextProvider === "tencentcloud"
+      ? nextProvider
+      : prevProvider;
+  const shouldClear = Boolean(opts?.forceClearOnReload) || resolvedProvider !== prevProvider;
+  return {
+    provider: resolvedProvider,
+    inputs: shouldClear ? emptyDNSCredentialInputs() : currentInputs,
+    cleared: shouldClear,
+  };
+}
+
+export interface RemoteDnsProviderRefreshResult {
+  nextLastRemoteProvider: RemoteAccessDNSProvider | null;
+  remoteProviderChanged: boolean;
+  nextSelectedProvider: RemoteAccessDNSProvider;
+  inputs: ManagedDNSCredentialInputs;
+  cleared: boolean;
+}
+
+/**
+ * Unified pure state-transition helper for EVERY remote state merge path
+ * (initial load, reload, draft save, post-check refresh accepted/drifted, side refresh).
+ *
+ * Normalizes the remote provider to `RemoteAccessDNSProvider | null` (empty/unconfigured -> `null`).
+ * Whenever `nextLastRemoteProvider !== prevLastRemoteProvider` (including provider -> null,
+ * null -> provider, or providerA -> providerB), `forceClearOnReload` is true, or `nextMode !== "managed"`,
+ * clears `dnsCredInputs` to `emptyDNSCredentialInputs()`.
+ */
+export function reconcileDnsCredentialsOnRemoteRefresh(opts: {
+  prevLastRemoteProvider: RemoteAccessDNSProvider | null;
+  remoteSummary?: RemoteAccessDNSCredentialsSummary | null;
+  currentSelectedProvider: RemoteAccessDNSProvider;
+  currentInputs: ManagedDNSCredentialInputs;
+  forceClearOnReload?: boolean;
+  nextMode?: RemoteAccessMode | null;
+}): RemoteDnsProviderRefreshResult {
+  const nextLastRemoteProvider = normalizeRemoteDnsProvider(opts.remoteSummary);
+  const remoteProviderChanged = nextLastRemoteProvider !== opts.prevLastRemoteProvider;
+  const exitedManaged = opts.nextMode !== undefined && opts.nextMode !== null && opts.nextMode !== "managed";
+  const shouldClear = Boolean(opts.forceClearOnReload) || remoteProviderChanged || exitedManaged;
+
+  const nextSelectedProvider: RemoteAccessDNSProvider =
+    nextLastRemoteProvider !== null && (Boolean(opts.forceClearOnReload) || remoteProviderChanged)
+      ? nextLastRemoteProvider
+      : opts.currentSelectedProvider;
+
+  return {
+    nextLastRemoteProvider,
+    remoteProviderChanged,
+    nextSelectedProvider,
+    inputs: shouldClear ? emptyDNSCredentialInputs() : opts.currentInputs,
+    cleared: shouldClear,
   };
 }
 

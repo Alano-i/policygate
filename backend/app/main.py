@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import auth
+from .acme_manager import ACMEManager
 from .agh_client import AGHClient
 from .config import Settings, load_settings
 from .ddns_manager import DDNSManager
@@ -127,6 +128,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store=store,
         gateway_driver_getter=lambda: getattr(app.state, "gateway_driver", None),
     )
+    acme_manager = ACMEManager(
+        store=store,
+        gateway_driver_getter=lambda: getattr(app.state, "gateway_driver", None),
+    )
 
     async def _daily_refresh_loop() -> None:
         while True:
@@ -207,6 +212,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 logger.warning("Scheduled Mode B DDNS sync failed: %s", exc)
 
+    async def _acme_renew_loop(stop_event: asyncio.Event) -> None:
+        """Lightweight 6-hour jittered Mode B ACME renewal & pending TXT cleanup scheduler (zero network when inactive)."""
+        # Startup crash-recovery: ONLY clean up leftover pending_txt_cleanups.json if present on disk (NEVER orders ACME!)
+        try:
+            has_leftover = await asyncio.to_thread(acme_manager.has_pending_txt_cleanups)
+            if has_leftover and not stop_event.is_set() and not acme_manager.is_shutting_down():
+                await asyncio.to_thread(acme_manager.cleanup_pending_txt_records)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Startup ACME pending TXT cleanup skipped: %s", exc)
+
+        while not stop_event.is_set() and not acme_manager.is_shutting_down():
+            delay = 6 * 3600.0 + random.uniform(-1800.0, 1800.0)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set() or acme_manager.is_shutting_down():
+                break
+            try:
+                await asyncio.to_thread(acme_manager.renew_background_tick)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Scheduled Mode B ACME renewal tick failed: %s", exc)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if store.remote_access.root.exists():
@@ -215,6 +248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 logger.warning("Startup remote-access intent reconcile skipped: %s", exc)
         ddns_stop_event = asyncio.Event()
+        acme_stop_event = asyncio.Event()
         bg_tasks: list[asyncio.Task] = []
         if cfg.auto_warmup_rulesets and ruleset_index.is_cache_stale(24 * 3600):
             bg_tasks.append(asyncio.create_task(ruleset_index.refresh_all(force=False)))
@@ -229,12 +263,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bg_tasks.append(asyncio.create_task(_unifi_sync_loop()))
         if cfg.ddns_auto_sync:
             bg_tasks.append(asyncio.create_task(_ddns_sync_loop(ddns_stop_event)))
+        if cfg.acme_auto_renew:
+            bg_tasks.append(asyncio.create_task(_acme_renew_loop(acme_stop_event)))
         try:
             yield
         finally:
-            # Signal shutdown BEFORE cancelling tasks, then wait for any in-flight DDNS sync thread to exit cleanly.
+            # Signal shutdown BEFORE cancelling tasks, then wait for any in-flight DDNS/ACME threads to exit cleanly.
             ddns_manager.request_shutdown()
+            acme_manager.request_shutdown()
             ddns_stop_event.set()
+            acme_stop_event.set()
             for t in bg_tasks:
                 if not t.done():
                     t.cancel()
@@ -247,6 +285,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 logger.warning(
                     "Shutdown waiting for in-flight DDNS sync thread to exit cleanly (waited %.2fs)",
                     waited_sec,
+                )
+            acme_poll_sec = max(0.01, float(getattr(acme_manager, "shutdown_wait_poll_sec", 5.0)))
+            acme_waited_sec = 0.0
+            while not await asyncio.to_thread(acme_manager.wait_idle, acme_poll_sec):
+                acme_waited_sec += acme_poll_sec
+                logger.warning(
+                    "Shutdown waiting for in-flight ACME worker thread to exit cleanly (waited %.2fs)",
+                    acme_waited_sec,
                 )
             traffic_collector.close()
 
@@ -272,6 +318,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.device_registry = device_registry
     app.state.traffic_collector = traffic_collector
     app.state.ddns_manager = ddns_manager
+    app.state.acme_manager = acme_manager
     app.state.gateway_driver = gateway_driver
     app.state.kernel_capabilities = KernelCapabilityResolver(
         cfg,
@@ -290,6 +337,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "policy-panel.remote-access",
         "policy-panel.dns",
         "policy-panel.ddns",
+        "policy-panel.acme",
         "policy-panel.runtime",
         "uvicorn.access",
         "httpx",

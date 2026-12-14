@@ -27,6 +27,17 @@ import type {
   HistoryCommit,
   IPTVStatus,
   IssueRemoteAccessTokenRequest,
+  ManagedACMECleanupTxtResponse,
+  ManagedACMEIssueRequest,
+  ManagedACMEIssueResponse,
+  ManagedACMERenewNowRequest,
+  ManagedDDNSSyncRequest,
+  ManagedDDNSSyncResponse,
+  ManagedDNSCredentialsDeleteResponse,
+  ManagedDNSCredentialsUpdateRequest,
+  ManagedDNSCredentialsUpdateResponse,
+  ManagedVerifyProviderRequest,
+  ManagedVerifyProviderResponse,
   NodesResponse,
   OverlayPreset,
   PipelineLog,
@@ -81,6 +92,8 @@ export class ApiError extends Error {
   code: string;
   detail: string;
   emergencyDisablePath?: string;
+  retryAfter?: number;
+  nextAllowedAt?: string;
   payload?: unknown;
 
   constructor(
@@ -90,6 +103,8 @@ export class ApiError extends Error {
       code?: string;
       detail?: string;
       emergencyDisablePath?: string;
+      retryAfter?: number;
+      nextAllowedAt?: string;
       payload?: unknown;
     }
   ) {
@@ -99,6 +114,8 @@ export class ApiError extends Error {
     this.code = opts.code || "";
     this.detail = opts.detail || message;
     this.emergencyDisablePath = opts.emergencyDisablePath;
+    this.retryAfter = opts.retryAfter;
+    this.nextAllowedAt = opts.nextAllowedAt;
     this.payload = opts.payload;
   }
 }
@@ -143,7 +160,14 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   let code = "";
   let detailText = "";
   let emergencyDisablePath: string | undefined;
+  let retryAfter: number | undefined;
+  let nextAllowedAt: string | undefined;
   let parsedPayload: unknown;
+
+  const hdrRetry = res.headers.get("Retry-After");
+  if (hdrRetry && /^\d+$/.test(hdrRetry.trim())) {
+    retryAfter = Number(hdrRetry.trim());
+  }
 
   try {
     const err = await res.json();
@@ -167,6 +191,12 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
         if (typeof dObj.emergency_disable_path === "string") {
           emergencyDisablePath = dObj.emergency_disable_path;
         }
+        if (typeof dObj.retry_after === "number" && Number.isFinite(dObj.retry_after)) {
+          retryAfter = dObj.retry_after;
+        }
+        if (typeof dObj.next_allowed_at === "string" && dObj.next_allowed_at) {
+          nextAllowedAt = dObj.next_allowed_at;
+        }
         msg = code && detailText ? `[${code}] ${detailText}` : detailText || code || `HTTP ${res.status}`;
       } else {
         code = typeof top.code === "string" ? top.code : "";
@@ -184,6 +214,8 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
     code,
     detail: detailText || msg,
     emergencyDisablePath,
+    retryAfter,
+    nextAllowedAt,
     payload: parsedPayload,
   });
 }
@@ -713,6 +745,49 @@ export const api = {
     }),
   getLegacyRemoteAccessImport: () =>
     req<RemoteAccessLegacyImportResponse>("/api/remote-access/legacy-import"),
+
+  // Managed Remote Access Mode B (Phase 2A/2B: DNS Credentials, Verify, Anti-Pollution DDNS, ACME DNS-01)
+  updateManagedDnsCredentials: (payload: ManagedDNSCredentialsUpdateRequest) =>
+    req<ManagedDNSCredentialsUpdateResponse>("/api/remote-access/managed/credentials", {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  deleteManagedDnsCredentials: () =>
+    req<ManagedDNSCredentialsDeleteResponse>("/api/remote-access/managed/credentials", {
+      method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+    }),
+  verifyManagedDnsProvider: (payload: ManagedVerifyProviderRequest = {}) =>
+    req<ManagedVerifyProviderResponse>("/api/remote-access/managed/verify-provider", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  syncManagedDdns: (payload: ManagedDDNSSyncRequest = {}) =>
+    req<ManagedDDNSSyncResponse>("/api/remote-access/managed/ddns/sync", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  issueManagedAcmeCert: (payload: ManagedACMEIssueRequest) =>
+    req<ManagedACMEIssueResponse>("/api/remote-access/managed/acme/issue", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  renewManagedAcmeCertNow: (payload: ManagedACMERenewNowRequest = {}) =>
+    req<ManagedACMEIssueResponse>("/api/remote-access/managed/acme/renew-now", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  cleanupManagedAcmeTxt: () =>
+    req<ManagedACMECleanupTxtResponse>("/api/remote-access/managed/acme/cleanup-txt", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({}),
+    }),
 };
 
 export interface SSEHandlers {

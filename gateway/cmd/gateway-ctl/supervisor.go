@@ -102,6 +102,7 @@ type Supervisor struct {
 	lastApply           *LastApplyStatus
 	versionInfo         SingBoxVersionInfo
 	certManager         *CertManager
+	lkgMetaWriteFn      func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
 }
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {

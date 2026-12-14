@@ -1117,7 +1117,21 @@ class NativeAgentDriver(GatewayDriver):
             return 0, None, "未配置 gateway-ctl 控制口（GATEWAY_CTL_SOCKET 或 GATEWAY_CTL_URL）"
 
         token = self._resolve_control_token()
-        known_secrets = tuple(s for s in (token, self.get_clash_secret()) if s)
+        extra_secs: list[str] = []
+        if token:
+            extra_secs.append(token)
+        clash_sec = self.get_clash_secret()
+        if clash_sec:
+            extra_secs.append(clash_sec)
+        if isinstance(json_body, dict):
+            kpem = json_body.get("key_pem")
+            if isinstance(kpem, str) and kpem:
+                extra_secs.append(kpem)
+                for ln in kpem.splitlines():
+                    s_ln = ln.strip()
+                    if len(s_ln) >= 16 and not s_ln.startswith("-----"):
+                        extra_secs.append(s_ln)
+        known_secrets = tuple(extra_secs)
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -1257,6 +1271,52 @@ class NativeAgentDriver(GatewayDriver):
             return dict(data)
         if status == 404:
             return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
+        return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
+
+    def stage_managed_cert(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """UDS+Bearer ONLY atomic staging for a Mode B production certificate (/v1/remote-access/certs/stage-managed)."""
+        if self.deployment_mode == "client_only":
+            return {"ok": False, "error_code": "RA_CLIENT_ONLY_UNSUPPORTED"}
+        if not self.is_uds_transport:
+            return {"ok": False, "error_code": "RA_UDS_TRANSPORT_REQUIRED"}
+        src_gen = str(payload.get("source_generation") or "").strip().lower()
+        if src_gen.startswith(("acme-stg-", "staging")) or "-staging-" in src_gen:
+            return {"ok": False, "error_code": "RA_ACME_STAGING_CERT_FORBIDDEN"}
+        status, data, _err = self._request_control(
+            "POST",
+            "/v1/remote-access/certs/stage-managed",
+            json_body=payload,
+            timeout=15.0,
+        )
+        if status in (200, 400, 409, 413, 422, 500) and isinstance(data, dict):
+            return dict(data)
+        if status == 404:
+            return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
+        if status in (401, 403):
+            return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_AUTH_FAILED")}
+        return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
+
+    def install_managed_cert(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """UDS+Bearer ONLY atomic hot-reload delivery for a renewed Mode B production cert (/v1/remote-access/certs/install-managed)."""
+        if self.deployment_mode == "client_only":
+            return {"ok": False, "error_code": "RA_CLIENT_ONLY_UNSUPPORTED"}
+        if not self.is_uds_transport:
+            return {"ok": False, "error_code": "RA_UDS_TRANSPORT_REQUIRED"}
+        src_gen = str(payload.get("source_generation") or "").strip().lower()
+        if src_gen.startswith(("acme-stg-", "staging")) or "-staging-" in src_gen:
+            return {"ok": False, "error_code": "RA_ACME_STAGING_CERT_FORBIDDEN"}
+        status, data, _err = self._request_control(
+            "POST",
+            "/v1/remote-access/certs/install-managed",
+            json_body=payload,
+            timeout=30.0,
+        )
+        if status in (200, 400, 408, 409, 413, 422, 500, 503) and isinstance(data, dict):
+            return dict(data)
+        if status == 404:
+            return {"ok": False, "error_code": "RA_GATEWAY_CAPABILITY_MISSING"}
+        if status in (401, 403):
+            return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_AUTH_FAILED")}
         return {"ok": False, "error_code": str((data or {}).get("error_code") or "GW_UNREACHABLE")}
 
     def probe_wan(self) -> dict[str, Any]:

@@ -27,6 +27,7 @@ import (
 
 const (
 	maxCertFileBytes           = 256 * 1024
+	maxManagedCertRequestBytes = 256 * 1024
 	defaultCertSettleDelay     = 25 * time.Millisecond
 	defaultCertProbeTimeout    = 4 * time.Second
 	defaultCertMaxRetention    = 6
@@ -54,7 +55,9 @@ type CertValidationResult struct {
 // CertGenerationRecord is persisted in SECRETS_DIR/tls/current.json and <gen>/meta.json.
 type CertGenerationRecord struct {
 	SchemaVersion      int      `json:"schema_version"`
+	Mode               string   `json:"mode,omitempty"`
 	Generation         string   `json:"generation"`
+	SourceGeneration   string   `json:"source_generation,omitempty"`
 	FQDN               string   `json:"fqdn"`
 	SourceChainRelpath string   `json:"source_chain_relpath,omitempty"`
 	SourceKeyRelpath   string   `json:"source_key_relpath,omitempty"`
@@ -75,6 +78,7 @@ type CertGenerationRecord struct {
 type RemoteAccessCertBinding struct {
 	Mode                 string `json:"mode,omitempty"`
 	Generation           string `json:"generation,omitempty"`
+	SourceGeneration     string `json:"source_generation,omitempty"`
 	FQDN                 string `json:"fqdn,omitempty"`
 	ExternalChainRelpath string `json:"external_chain_relpath,omitempty"`
 	ExternalKeyRelpath   string `json:"external_key_relpath,omitempty"`
@@ -102,22 +106,26 @@ type CertWatchConfig struct {
 
 // CertStatusSummary is exposed via GET /v1/remote-access/status without any secret bytes.
 type CertStatusSummary struct {
-	Configured         bool   `json:"configured"`
-	Generation         string `json:"generation,omitempty"`
-	FQDN               string `json:"fqdn,omitempty"`
-	LeafSHA256         string `json:"leaf_sha256,omitempty"`
-	NotBefore          string `json:"not_before,omitempty"`
-	NotAfter           string `json:"not_after,omitempty"`
-	DaysRemaining      int    `json:"days_remaining"`
-	Status             string `json:"status"`
-	InstalledChainPath string `json:"installed_chain_path,omitempty"`
-	InstalledKeyPath   string `json:"installed_key_path,omitempty"`
-	LastReloadMode     string `json:"last_reload_mode,omitempty"`
-	LastReloadAt       string `json:"last_reload_at,omitempty"`
-	VerificationStatus string `json:"verification_status,omitempty"`
-	LastErrorCode      string `json:"last_error_code,omitempty"`
-	ConsecutiveFails   int    `json:"consecutive_failures"`
-	BackoffUntil       string `json:"backoff_until,omitempty"`
+	Configured          bool   `json:"configured"`
+	Mode                string `json:"mode,omitempty"`
+	Generation          string `json:"generation,omitempty"`
+	SourceGeneration    string `json:"source_generation,omitempty"`
+	FQDN                string `json:"fqdn,omitempty"`
+	LeafSHA256          string `json:"leaf_sha256,omitempty"`
+	DiskLeafSHA256      string `json:"disk_leaf_sha256,omitempty"`
+	PresentedLeafSHA256 string `json:"presented_leaf_sha256,omitempty"`
+	NotBefore           string `json:"not_before,omitempty"`
+	NotAfter            string `json:"not_after,omitempty"`
+	DaysRemaining       int    `json:"days_remaining"`
+	Status              string `json:"status"`
+	InstalledChainPath  string `json:"installed_chain_path,omitempty"`
+	InstalledKeyPath    string `json:"installed_key_path,omitempty"`
+	LastReloadMode      string `json:"last_reload_mode,omitempty"`
+	LastReloadAt        string `json:"last_reload_at,omitempty"`
+	VerificationStatus  string `json:"verification_status,omitempty"`
+	LastErrorCode       string `json:"last_error_code,omitempty"`
+	ConsecutiveFails    int    `json:"consecutive_failures"`
+	BackoffUntil        string `json:"backoff_until,omitempty"`
 }
 
 // LocalTLSProbeResult captures a real fresh TLS/SNI handshake against a local managed listener.
@@ -210,7 +218,7 @@ type RemoteAccessProbeResponse struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// CertRefreshOutcome reports the result of a background or manual Mode A certificate refresh cycle.
+// CertRefreshOutcome reports the result of a background or manual certificate refresh/install cycle.
 type CertRefreshOutcome struct {
 	Changed            bool   `json:"changed"`
 	OK                 bool   `json:"ok"`
@@ -218,11 +226,58 @@ type CertRefreshOutcome struct {
 	Restarted          bool   `json:"restarted"`
 	RolledBack         bool   `json:"rolled_back"`
 	Generation         string `json:"generation,omitempty"`
+	SourceGeneration   string `json:"source_generation,omitempty"`
 	LeafSHA256         string `json:"leaf_sha256,omitempty"`
 	VerificationStatus string `json:"verification_status,omitempty"`
 	ErrorCode          string `json:"error_code,omitempty"`
 	Error              string `json:"error,omitempty"`
 	BackoffUntil       string `json:"backoff_until,omitempty"`
+}
+
+// StageManagedCertRequest is the strict JSON payload for UDS-only POST /v1/remote-access/certs/stage-managed.
+// Unknown fields (including external_chain_relpath / external_key_relpath) are rejected by DisallowUnknownFields.
+type StageManagedCertRequest struct {
+	FQDN             string                               `json:"fqdn"`
+	ChainPEM         string                               `json:"chain_pem"`
+	KeyPEM           string                               `json:"key_pem"`
+	SourceGeneration string                               `json:"source_generation,omitempty"`
+	Endpoints        []RemoteAccessPreflightEndpoint      `json:"endpoints,omitempty"`
+	LegacyTakeover   *RemoteAccessPreflightLegacyTakeover `json:"legacy_takeover,omitempty"`
+}
+
+// StageManagedCertResponse is returned by POST /v1/remote-access/certs/stage-managed.
+type StageManagedCertResponse struct {
+	OK                  bool                  `json:"ok"`
+	ErrorCode           string                `json:"error_code,omitempty"`
+	Error               string                `json:"error,omitempty"`
+	CandidateGeneration string                `json:"candidate_generation,omitempty"`
+	CertGeneration      string                `json:"cert_generation,omitempty"`
+	SourceGeneration    string                `json:"source_generation,omitempty"`
+	LeafSHA256          string                `json:"leaf_sha256,omitempty"`
+	BundleSHA256        string                `json:"bundle_sha256,omitempty"`
+	NotBefore           string                `json:"not_before,omitempty"`
+	NotAfter            string                `json:"not_after,omitempty"`
+	DaysRemaining       int                   `json:"days_remaining"`
+	Status              string                `json:"status"`
+	Cert                CertValidationResult  `json:"cert"`
+	Staged              bool                  `json:"staged,omitempty"`
+	StagedChainPath     string                `json:"staged_chain_path,omitempty"`
+	StagedKeyPath       string                `json:"staged_key_path,omitempty"`
+	InstalledChainPath  string                `json:"installed_chain_path,omitempty"`
+	InstalledKeyPath    string                `json:"installed_key_path,omitempty"`
+	SingBoxVersion      string                `json:"singbox_version,omitempty"`
+	SingBoxTags         []string              `json:"singbox_tags,omitempty"`
+	QuicSupported       bool                  `json:"quic_supported"`
+	QuicRequired        bool                  `json:"quic_required"`
+	Ports               []PreflightPortResult `json:"ports,omitempty"`
+}
+
+// InstallManagedCertRequest is the strict JSON payload for UDS-only POST /v1/remote-access/certs/install-managed.
+type InstallManagedCertRequest struct {
+	FQDN             string `json:"fqdn"`
+	ChainPEM         string `json:"chain_pem"`
+	KeyPEM           string `json:"key_pem"`
+	SourceGeneration string `json:"source_generation,omitempty"`
 }
 
 func validateControlledRelPath(rel string) ([]string, error) {
@@ -807,6 +862,11 @@ func (m *CertManager) activeInstallIntentPath() string {
 	return filepath.Join(activeDir, ".install_intent.json")
 }
 
+func (m *CertManager) hasPendingInstallIntent() bool {
+	p := m.activeInstallIntentPath()
+	return p != "" && fileExists(p)
+}
+
 func (m *CertManager) prevConfigBackupPath() string {
 	activeDir := m.sup.cfg.TLSActiveDir()
 	if activeDir == "" {
@@ -819,6 +879,9 @@ func (m *CertManager) beginActiveInstallIntent(intent CertInstallIntent) error {
 	activeDir := m.sup.cfg.TLSActiveDir()
 	if activeDir == "" {
 		return errors.New("TLS active dir unavailable")
+	}
+	if m.hasPendingInstallIntent() {
+		return errors.New("RA_CERT_INTENT_PENDING: refusing to overwrite unconverged .install_intent.json")
 	}
 	if err := os.MkdirAll(activeDir, 0o700); err != nil {
 		return err
@@ -915,7 +978,7 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 	// Case A: Crash occurred AFTER current.json committed new_cert_gen (e.g. before watch_config.json write).
 	// Roll forward so config.json, active/{chain,key}.pem, current.json, and watch_config.json are all aligned!
 	if diskCurGen != nil && intent.NewCertGen != "" && diskCurGen.Generation == intent.NewCertGen {
-		genDir := filepath.Join(m.sup.cfg.TLSBaseDir(), intent.NewCertGen)
+		genDir := m.resolveCertGenDir(intent.NewCertGen, "")
 		chainBytes, err1 := os.ReadFile(filepath.Join(genDir, "chain.pem"))
 		keyBytes, err2 := os.ReadFile(filepath.Join(genDir, "key.pem"))
 		if err1 != nil || err2 != nil {
@@ -933,8 +996,12 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 		if err := verifyDiskCertPairMatches(m.sup.cfg.TLSActiveChainPath(), m.sup.cfg.TLSActiveKeyPath(), chainBytes, keyBytes); err != nil {
 			return
 		}
-		if intent.NewWatchCfg != nil && intent.NewWatchCfg.Mode == "external" &&
-			intent.NewWatchCfg.FQDN != "" && intent.NewWatchCfg.ExternalChainRelpath != "" && intent.NewWatchCfg.ExternalKeyRelpath != "" {
+		if intent.NewWatchCfg == nil {
+			if err := m.restoreWatchConfig(nil); err != nil {
+				return
+			}
+		} else if (intent.NewWatchCfg.Mode == "external" && intent.NewWatchCfg.FQDN != "" && intent.NewWatchCfg.ExternalChainRelpath != "" && intent.NewWatchCfg.ExternalKeyRelpath != "") ||
+			(intent.NewWatchCfg.Mode == "managed" && intent.NewWatchCfg.FQDN != "") {
 			if err := m.restoreWatchConfig(intent.NewWatchCfg); err != nil {
 				return
 			}
@@ -949,7 +1016,18 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 				return
 			}
 		}
-		_ = m.clearActiveInstallIntent()
+		if err := m.clearActiveInstallIntent(); err == nil {
+			m.mu.Lock()
+			if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
+				m.lastErrorCode = ""
+			}
+			m.mu.Unlock()
+			m.sup.mu.Lock()
+			if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
+				m.sup.raErrorCode = ""
+			}
+			m.sup.mu.Unlock()
+		}
 		return
 	}
 
@@ -1022,7 +1100,7 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 	}
 
 	if rollbackGen != "" {
-		genDir := filepath.Join(m.sup.cfg.TLSBaseDir(), rollbackGen)
+		genDir := m.resolveCertGenDir(rollbackGen, "")
 		chainBytes, err1 := os.ReadFile(filepath.Join(genDir, "chain.pem"))
 		keyBytes, err2 := os.ReadFile(filepath.Join(genDir, "key.pem"))
 		if err1 != nil || err2 != nil {
@@ -1046,7 +1124,18 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 				return
 			}
 		}
-		_ = m.clearActiveInstallIntent()
+		if err := m.clearActiveInstallIntent(); err == nil {
+			m.mu.Lock()
+			if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
+				m.lastErrorCode = ""
+			}
+			m.mu.Unlock()
+			m.sup.mu.Lock()
+			if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
+				m.sup.raErrorCode = ""
+			}
+			m.sup.mu.Unlock()
+		}
 		return
 	}
 
@@ -1081,14 +1170,76 @@ func validateCertGenID(genID string) bool {
 	return true
 }
 
-func (m *CertManager) stageGenerationFiles(chainPEM, keyPEM []byte, fqdn, chainRel, keyRel string, val CertValidationResult) (CertGenerationRecord, error) {
+func validateManagedSourceGeneration(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 64 || strings.Contains(trimmed, "..") {
+		return "", errors.New("invalid source_generation format")
+	}
+	for _, r := range trimmed {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return "", errors.New("source_generation contains forbidden character")
+		}
+	}
+	return trimmed, nil
+}
+
+func isForbiddenStagingSourceGen(sourceGen string) bool {
+	low := strings.ToLower(strings.TrimSpace(sourceGen))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "acme-stg-") || strings.HasPrefix(low, "staging") || strings.Contains(low, "-staging-")
+}
+
+func (m *CertManager) resolveCertGenDir(genID, mode string) string {
 	tlsBase := m.sup.cfg.TLSBaseDir()
-	if tlsBase == "" {
+	stagedBase := m.sup.cfg.TLSStagedDir()
+	normMode := strings.ToLower(strings.TrimSpace(mode))
+	if normMode == "managed" {
+		if stagedBase != "" && fileExists(filepath.Join(stagedBase, genID, "meta.json")) {
+			return filepath.Join(stagedBase, genID)
+		}
+		if tlsBase != "" && fileExists(filepath.Join(tlsBase, genID, "meta.json")) {
+			return filepath.Join(tlsBase, genID)
+		}
+		if stagedBase != "" {
+			return filepath.Join(stagedBase, genID)
+		}
+	}
+	if normMode == "external" {
+		return filepath.Join(tlsBase, genID)
+	}
+	if tlsBase != "" && fileExists(filepath.Join(tlsBase, genID, "meta.json")) {
+		return filepath.Join(tlsBase, genID)
+	}
+	if stagedBase != "" && fileExists(filepath.Join(stagedBase, genID, "meta.json")) {
+		return filepath.Join(stagedBase, genID)
+	}
+	return filepath.Join(tlsBase, genID)
+}
+
+func (m *CertManager) writeGenerationDir(
+	baseDir string,
+	genID string,
+	mode string,
+	chainPEM, keyPEM []byte,
+	fqdn, chainRel, keyRel, sourceGen string,
+	val CertValidationResult,
+	now time.Time,
+) (CertGenerationRecord, error) {
+	if baseDir == "" {
 		return CertGenerationRecord{}, errors.New("gateway TLS secrets directory unavailable")
 	}
-	now := m.now()
-	genID := newCertGenerationID(now)
-	genDir := filepath.Join(tlsBase, genID)
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return CertGenerationRecord{}, err
+	}
+	if err := os.Chmod(baseDir, 0o700); err != nil {
+		return CertGenerationRecord{}, err
+	}
+	genDir := filepath.Join(baseDir, genID)
 	if err := os.MkdirAll(genDir, 0o700); err != nil {
 		return CertGenerationRecord{}, err
 	}
@@ -1103,7 +1254,9 @@ func (m *CertManager) stageGenerationFiles(chainPEM, keyPEM []byte, fqdn, chainR
 	}
 	rec := CertGenerationRecord{
 		SchemaVersion:      1,
+		Mode:               strings.ToLower(strings.TrimSpace(mode)),
 		Generation:         genID,
+		SourceGeneration:   strings.TrimSpace(sourceGen),
 		FQDN:               strings.ToLower(strings.TrimSpace(fqdn)),
 		SourceChainRelpath: strings.TrimSpace(chainRel),
 		SourceKeyRelpath:   strings.TrimSpace(keyRel),
@@ -1126,6 +1279,18 @@ func (m *CertManager) stageGenerationFiles(chainPEM, keyPEM []byte, fqdn, chainR
 	if err := atomicWritePrivateFile(filepath.Join(genDir, "meta.json"), append(metaBytes, '\n'), 0o600); err != nil {
 		return CertGenerationRecord{}, err
 	}
+	_ = fsyncDirPath(baseDir)
+	return rec, nil
+}
+
+func (m *CertManager) stageGenerationFiles(chainPEM, keyPEM []byte, fqdn, chainRel, keyRel string, val CertValidationResult) (CertGenerationRecord, error) {
+	tlsBase := m.sup.cfg.TLSBaseDir()
+	now := m.now()
+	genID := newCertGenerationID(now)
+	rec, err := m.writeGenerationDir(tlsBase, genID, "external", chainPEM, keyPEM, fqdn, chainRel, keyRel, "", val, now)
+	if err != nil {
+		return CertGenerationRecord{}, err
+	}
 	m.mu.Lock()
 	activeGen := ""
 	if m.currentGen != nil {
@@ -1136,14 +1301,219 @@ func (m *CertManager) stageGenerationFiles(chainPEM, keyPEM []byte, fqdn, chainR
 	return rec, nil
 }
 
+func (m *CertManager) stageManagedGenerationFiles(chainPEM, keyPEM []byte, fqdn, sourceGen string, val CertValidationResult) (CertGenerationRecord, error) {
+	stagedBase := m.sup.cfg.TLSStagedDir()
+	now := m.now()
+	genID := newCertGenerationID(now)
+	rec, err := m.writeGenerationDir(stagedBase, genID, "managed", chainPEM, keyPEM, fqdn, "", "", sourceGen, val, now)
+	if err != nil {
+		return CertGenerationRecord{}, err
+	}
+	m.mu.Lock()
+	activeGen := ""
+	if m.currentGen != nil {
+		activeGen = m.currentGen.Generation
+	}
+	m.mu.Unlock()
+	m.pruneOldStagedCertGenerations(activeGen, genID)
+	return rec, nil
+}
+
+func (m *CertManager) stageCommittedManagedGenerationFiles(chainPEM, keyPEM []byte, fqdn, sourceGen string, val CertValidationResult) (CertGenerationRecord, error) {
+	tlsBase := m.sup.cfg.TLSBaseDir()
+	now := m.now()
+	genID := newCertGenerationID(now)
+	rec, err := m.writeGenerationDir(tlsBase, genID, "managed", chainPEM, keyPEM, fqdn, "", "", sourceGen, val, now)
+	if err != nil {
+		return CertGenerationRecord{}, err
+	}
+	m.mu.Lock()
+	activeGen := ""
+	if m.currentGen != nil {
+		activeGen = m.currentGen.Generation
+	}
+	m.mu.Unlock()
+	m.pruneOldCertGenerations(activeGen, genID)
+	return rec, nil
+}
+
+func (m *CertManager) persistGenerationCopyToBase(rec CertGenerationRecord, chainPEM, keyPEM []byte) error {
+	tlsBase := m.sup.cfg.TLSBaseDir()
+	if tlsBase == "" || rec.Generation == "" {
+		return errors.New("gateway TLS secrets directory unavailable")
+	}
+	genDir := filepath.Join(tlsBase, rec.Generation)
+	if fileExists(filepath.Join(genDir, "meta.json")) &&
+		fileExists(filepath.Join(genDir, "chain.pem")) &&
+		fileExists(filepath.Join(genDir, "key.pem")) {
+		return nil
+	}
+	if err := os.MkdirAll(genDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(genDir, 0o700); err != nil {
+		return err
+	}
+	if err := atomicWritePrivateFile(filepath.Join(genDir, "chain.pem"), chainPEM, 0o600); err != nil {
+		return err
+	}
+	if err := atomicWritePrivateFile(filepath.Join(genDir, "key.pem"), keyPEM, 0o600); err != nil {
+		return err
+	}
+	metaBytes, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicWritePrivateFile(filepath.Join(genDir, "meta.json"), append(metaBytes, '\n'), 0o600); err != nil {
+		return err
+	}
+	_ = fsyncDirPath(tlsBase)
+	return nil
+}
+
+func verifyCertBytesPairAndOptionalLeaf(chainPEM, keyPEM []byte, expectedLeafSHA string) error {
+	if len(chainPEM) == 0 || len(keyPEM) == 0 {
+		return errors.New("certificate chain or private key snapshot is empty")
+	}
+	pair, err := tls.X509KeyPair(chainPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("certificate/key snapshot pair invalid: %w", err)
+	}
+	if len(pair.Certificate) == 0 {
+		return errors.New("certificate snapshot has no leaf certificate")
+	}
+	if want := strings.TrimSpace(expectedLeafSHA); want != "" {
+		sum := sha256.Sum256(pair.Certificate[0])
+		got := hex.EncodeToString(sum[:])
+		if !strings.EqualFold(got, want) {
+			return fmt.Errorf("certificate snapshot leaf SHA-256 mismatch (got=%s want=%s)", got, want)
+		}
+	}
+	return nil
+}
+
+// snapshotActiveCertPairForRollback reads and cryptographically verifies the previous active cert/key pair
+// BEFORE any mutation to active/{chain,key}.pem. If active files are unreadable/corrupt while an active cert
+// exists, it falls back to the immutable generation backup under SECRETS_DIR/tls/<prevGen>/.
+// If neither yields a verified pair when an active cert exists, it returns an error so the caller aborts
+// BEFORE touching active/ (preventing ever deleting active dual files on a subsequent write failure).
+func (m *CertManager) snapshotActiveCertPairForRollback(prevGen *CertGenerationRecord, requireExisting bool) ([]byte, []byte, bool, error) {
+	chainPath := m.sup.cfg.TLSActiveChainPath()
+	keyPath := m.sup.cfg.TLSActiveKeyPath()
+	_, cStatErr := os.Stat(chainPath)
+	_, kStatErr := os.Stat(keyPath)
+	chainPresent := cStatErr == nil || !errors.Is(cStatErr, os.ErrNotExist)
+	keyPresent := kStatErr == nil || !errors.Is(kStatErr, os.ErrNotExist)
+	hadExisting := requireExisting || prevGen != nil || chainPresent || keyPresent
+	if !hadExisting {
+		return nil, nil, false, nil
+	}
+
+	expectedLeaf := ""
+	if prevGen != nil {
+		expectedLeaf = strings.TrimSpace(prevGen.LeafSHA256)
+	}
+
+	// 1. Prefer verified bytes currently installed in active/
+	cBytes, cErr := os.ReadFile(chainPath)
+	kBytes, kErr := os.ReadFile(keyPath)
+	if cErr == nil && kErr == nil {
+		if vErr := verifyCertBytesPairAndOptionalLeaf(cBytes, kBytes, expectedLeaf); vErr == nil {
+			return cBytes, kBytes, true, nil
+		}
+	}
+
+	// 2. Fallback to immutable generation directory backup for prevGen
+	if prevGen != nil && validateCertGenID(prevGen.Generation) {
+		if tlsBase := m.sup.cfg.TLSBaseDir(); tlsBase != "" {
+			genDir := filepath.Join(tlsBase, prevGen.Generation)
+			gChain, gcErr := os.ReadFile(filepath.Join(genDir, "chain.pem"))
+			gKey, gkErr := os.ReadFile(filepath.Join(genDir, "key.pem"))
+			if gcErr == nil && gkErr == nil {
+				if vErr := verifyCertBytesPairAndOptionalLeaf(gChain, gKey, expectedLeaf); vErr == nil {
+					return gChain, gKey, true, nil
+				}
+			}
+		}
+	}
+
+	return nil, nil, true, fmt.Errorf("cannot verify rollback snapshot of active certificate before mutation (chain_err=%v, key_err=%v)", cErr, kErr)
+}
+
+// SnapshotActiveCertMeta returns the currently committed certificate generation ID and watch config copy
+// for binding into LKG config snapshots so manual `/v1/rollback` restores both config and certificate mode.
+func (m *CertManager) SnapshotActiveCertMeta() (string, *CertWatchConfig) {
+	curGen := m.readDiskCurrentGen()
+	wc := m.readDiskWatchConfig()
+	m.mu.Lock()
+	if curGen == nil && m.currentGen != nil {
+		cp := *m.currentGen
+		curGen = &cp
+	}
+	if wc == nil && m.watchCfg != nil {
+		cp := *m.watchCfg
+		wc = &cp
+	}
+	m.mu.Unlock()
+	genID := ""
+	if curGen != nil && validateCertGenID(curGen.Generation) {
+		genID = curGen.Generation
+	}
+	return genID, wc
+}
+
+// loadCommittedGeneration loads and verifies a committed certificate generation from SECRETS_DIR/tls/<genID>/.
+func (m *CertManager) loadCommittedGeneration(genID string) (CertGenerationRecord, []byte, []byte, string, error) {
+	cleanID := strings.TrimSpace(genID)
+	if !validateCertGenID(cleanID) {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("invalid committed cert generation id: %q", genID)
+	}
+	tlsBase := m.sup.cfg.TLSBaseDir()
+	if tlsBase == "" {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_MISSING", errors.New("gateway TLS secrets directory unavailable")
+	}
+	genDir := filepath.Join(tlsBase, cleanID)
+	metaBytes, err := os.ReadFile(filepath.Join(genDir, "meta.json"))
+	if err != nil {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_MISSING", fmt.Errorf("committed cert generation %s not found: %w", cleanID, err)
+	}
+	var rec CertGenerationRecord
+	if err := json.Unmarshal(metaBytes, &rec); err != nil || rec.Generation != cleanID {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("committed cert metadata corrupt for %s", cleanID)
+	}
+	chainPEM, err := os.ReadFile(filepath.Join(genDir, "chain.pem"))
+	if err != nil {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_MISSING", fmt.Errorf("read committed chain.pem: %w", err)
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(genDir, "key.pem"))
+	if err != nil {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_MISSING", fmt.Errorf("read committed key.pem: %w", err)
+	}
+	if err := verifyCertBytesPairAndOptionalLeaf(chainPEM, keyPEM, rec.LeafSHA256); err != nil {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_INVALID", err
+	}
+	return rec, chainPEM, keyPEM, "", nil
+}
+
 // installActiveCertPairAtomic installs both active/chain.pem and active/key.pem while keeping
 // .install_intent.json open until the caller completes verification and pointer commit.
 // If writing key.pem fails after chain.pem was swapped, it immediately restores the previous
 // cert/key pair and verifies tls.X509KeyPair on disk.
 func (m *CertManager) installActiveCertPairAtomic(chainPEM, keyPEM, prevChainPEM, prevKeyPEM []byte) (bool, error) {
+	allowDelete := len(prevChainPEM) == 0 && len(prevKeyPEM) == 0 &&
+		!fileExists(m.sup.cfg.TLSActiveChainPath()) && !fileExists(m.sup.cfg.TLSActiveKeyPath())
+	return m.installActiveCertPairAtomicChecked(chainPEM, keyPEM, prevChainPEM, prevKeyPEM, allowDelete)
+}
+
+func (m *CertManager) installActiveCertPairAtomicChecked(chainPEM, keyPEM, prevChainPEM, prevKeyPEM []byte, allowDeleteIfNoPrev bool) (bool, error) {
 	activeDir := m.sup.cfg.TLSActiveDir()
 	if activeDir == "" {
 		return false, errors.New("TLS active dir unavailable")
+	}
+	// Hard safety invariant: NEVER mutate active cert files without a verified rollback snapshot
+	// unless this is a genuine first-time install where no prior active certificate existed.
+	if !allowDeleteIfNoPrev && (len(prevChainPEM) == 0 || len(prevKeyPEM) == 0) {
+		return false, errors.New("refusing to mutate active certificate without verified previous snapshot")
 	}
 	if err := os.MkdirAll(activeDir, 0o700); err != nil {
 		return false, err
@@ -1156,23 +1526,31 @@ func (m *CertManager) installActiveCertPairAtomic(chainPEM, keyPEM, prevChainPEM
 	}
 	if err := m.writePrivateFile(keyPath, keyPEM, 0o600); err != nil {
 		// Half-write detected (chain.pem replaced while key.pem failed): immediately restore previous pair!
-		restored := m.restoreActivePairAndVerify(prevChainPEM, prevKeyPEM)
+		restored := m.restoreActivePairAndVerifyChecked(prevChainPEM, prevKeyPEM, allowDeleteIfNoPrev)
 		if !restored {
 			return false, fmt.Errorf("install active key.pem failed (%w) and immediate restoration of previous pair failed", err)
 		}
 		return true, fmt.Errorf("install active key.pem failed (previous pair immediately restored & verified): %w", err)
 	}
 	if err := verifyDiskCertPairMatches(chainPath, keyPath, chainPEM, keyPEM); err != nil {
-		restored := m.restoreActivePairAndVerify(prevChainPEM, prevKeyPEM)
+		restored := m.restoreActivePairAndVerifyChecked(prevChainPEM, prevKeyPEM, allowDeleteIfNoPrev)
 		return restored, err
 	}
 	return false, nil
 }
 
 func (m *CertManager) restoreActivePairAndVerify(prevChainPEM, prevKeyPEM []byte) bool {
+	return m.restoreActivePairAndVerifyChecked(prevChainPEM, prevKeyPEM, false)
+}
+
+func (m *CertManager) restoreActivePairAndVerifyChecked(prevChainPEM, prevKeyPEM []byte, allowDeleteIfNoPrev bool) bool {
 	chainPath := m.sup.cfg.TLSActiveChainPath()
 	keyPath := m.sup.cfg.TLSActiveKeyPath()
 	if len(prevChainPEM) == 0 || len(prevKeyPEM) == 0 {
+		if !allowDeleteIfNoPrev {
+			// NEVER delete active dual files when an active certificate previously existed!
+			return false
+		}
 		err1 := os.Remove(chainPath)
 		if err1 != nil && !errors.Is(err1, os.ErrNotExist) {
 			return false
@@ -1236,14 +1614,31 @@ func (m *CertManager) restoreCurrentPointer(prevGen *CertGenerationRecord) error
 	return nil
 }
 
-func (m *CertManager) pruneOldCertGenerations(keepGen1, keepGen2 string) {
-	tlsBase := m.sup.cfg.TLSBaseDir()
-	if tlsBase == "" {
+func (m *CertManager) lkgCertGenerationID() string {
+	lkgPath := m.sup.cfg.LKGPath()
+	if lkgPath == "" {
+		return ""
+	}
+	meta, ok := readGenerationMetaFull(lkgPath+".generation.json", nil)
+	if !ok {
+		return ""
+	}
+	return meta.CertGeneration
+}
+
+func (m *CertManager) pruneCertGenerationsInDir(baseDir string, keepGens ...string) {
+	if baseDir == "" {
 		return
 	}
-	entries, err := os.ReadDir(tlsBase)
+	entries, err := os.ReadDir(baseDir)
 	if err != nil {
 		return
+	}
+	keep := make(map[string]struct{}, len(keepGens))
+	for _, g := range keepGens {
+		if g != "" {
+			keep[g] = struct{}{}
+		}
 	}
 	var gens []string
 	for _, e := range entries {
@@ -1256,11 +1651,19 @@ func (m *CertManager) pruneOldCertGenerations(keepGen1, keepGen2 string) {
 		return
 	}
 	for _, old := range gens[:len(gens)-defaultCertMaxRetention] {
-		if old == keepGen1 || (keepGen2 != "" && old == keepGen2) {
+		if _, ok := keep[old]; ok {
 			continue
 		}
-		_ = os.RemoveAll(filepath.Join(tlsBase, old))
+		_ = os.RemoveAll(filepath.Join(baseDir, old))
 	}
+}
+
+func (m *CertManager) pruneOldCertGenerations(keepGen1, keepGen2 string) {
+	m.pruneCertGenerationsInDir(m.sup.cfg.TLSBaseDir(), keepGen1, keepGen2, m.lkgCertGenerationID())
+}
+
+func (m *CertManager) pruneOldStagedCertGenerations(keepGen1, keepGen2 string) {
+	m.pruneCertGenerationsInDir(m.sup.cfg.TLSStagedDir(), keepGen1, keepGen2)
 }
 
 func (m *CertManager) saveWatchConfig(wc CertWatchConfig) error {
@@ -1316,11 +1719,23 @@ func (m *CertManager) loadStagedCertGeneration(binding *RemoteAccessCertBinding)
 	if !validateCertGenID(genID) {
 		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("invalid staged certificate generation id: %q", genID)
 	}
+	bindMode := strings.ToLower(strings.TrimSpace(binding.Mode))
+	if bindMode != "" && bindMode != "external" && bindMode != "managed" {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("unsupported cert_binding.mode: %q", bindMode)
+	}
+	if bindMode == "managed" {
+		if strings.TrimSpace(binding.ExternalChainRelpath) != "" || strings.TrimSpace(binding.ExternalKeyRelpath) != "" {
+			return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", errors.New("managed cert_binding must not carry external certificate relative paths")
+		}
+		if isForbiddenStagingSourceGen(binding.SourceGeneration) {
+			return CertGenerationRecord{}, nil, nil, "RA_ACME_STAGING_CERT_FORBIDDEN", errors.New("ACME staging certificates are strictly forbidden for production activation")
+		}
+	}
 	tlsBase := m.sup.cfg.TLSBaseDir()
 	if tlsBase == "" {
 		return CertGenerationRecord{}, nil, nil, "RA_CERT_MISSING", errors.New("gateway TLS secrets directory unavailable")
 	}
-	genDir := filepath.Join(tlsBase, genID)
+	genDir := m.resolveCertGenDir(genID, bindMode)
 	metaBytes, err := os.ReadFile(filepath.Join(genDir, "meta.json"))
 	if err != nil {
 		return CertGenerationRecord{}, nil, nil, "RA_CERT_MISSING", fmt.Errorf("staged certificate generation %s not found: %w", genID, err)
@@ -1329,14 +1744,33 @@ func (m *CertManager) loadStagedCertGeneration(binding *RemoteAccessCertBinding)
 	if err := json.Unmarshal(metaBytes, &rec); err != nil || rec.Generation != genID {
 		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate metadata corrupt for %s", genID)
 	}
+	recMode := strings.ToLower(strings.TrimSpace(rec.Mode))
+	if recMode == "" {
+		recMode = "external"
+	}
+	if bindMode == "managed" {
+		if recMode != "managed" {
+			return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", errors.New("staged certificate generation is not a managed certificate")
+		}
+		if isForbiddenStagingSourceGen(rec.SourceGeneration) {
+			return CertGenerationRecord{}, nil, nil, "RA_ACME_STAGING_CERT_FORBIDDEN", errors.New("ACME staging certificates are strictly forbidden for production activation")
+		}
+		if sg := strings.TrimSpace(binding.SourceGeneration); sg != "" && rec.SourceGeneration != "" && rec.SourceGeneration != sg {
+			return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate source_generation %q does not match %q", rec.SourceGeneration, sg)
+		}
+	} else if bindMode == "external" && recMode == "managed" {
+		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", errors.New("managed staged certificate cannot be bound to external mode")
+	}
 	if fqdn := strings.ToLower(strings.TrimSpace(binding.FQDN)); fqdn != "" && !strings.EqualFold(rec.FQDN, fqdn) {
 		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate FQDN %q does not match draft FQDN %q", rec.FQDN, fqdn)
 	}
-	if rel := strings.TrimSpace(binding.ExternalChainRelpath); rel != "" && rec.SourceChainRelpath != "" && rec.SourceChainRelpath != rel {
-		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate chain path %q does not match draft path %q", rec.SourceChainRelpath, rel)
-	}
-	if rel := strings.TrimSpace(binding.ExternalKeyRelpath); rel != "" && rec.SourceKeyRelpath != "" && rec.SourceKeyRelpath != rel {
-		return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate key path %q does not match draft path %q", rec.SourceKeyRelpath, rel)
+	if bindMode != "managed" {
+		if rel := strings.TrimSpace(binding.ExternalChainRelpath); rel != "" && rec.SourceChainRelpath != "" && rec.SourceChainRelpath != rel {
+			return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate chain path %q does not match draft path %q", rec.SourceChainRelpath, rel)
+		}
+		if rel := strings.TrimSpace(binding.ExternalKeyRelpath); rel != "" && rec.SourceKeyRelpath != "" && rec.SourceKeyRelpath != rel {
+			return CertGenerationRecord{}, nil, nil, "RA_CERT_STAGED_MISMATCH", fmt.Errorf("staged certificate key path %q does not match draft path %q", rec.SourceKeyRelpath, rel)
+		}
 	}
 
 	chainPEM, err := os.ReadFile(filepath.Join(genDir, "chain.pem"))
@@ -1373,7 +1807,8 @@ func (m *CertManager) stagedCertPathsForValidation(binding *RemoteAccessCertBind
 	if err != nil {
 		return "", "", errCode, err
 	}
-	genDir := filepath.Join(m.sup.cfg.TLSBaseDir(), rec.Generation)
+	bindMode := strings.ToLower(strings.TrimSpace(binding.Mode))
+	genDir := m.resolveCertGenDir(rec.Generation, bindMode)
 	return filepath.Join(genDir, "chain.pem"), filepath.Join(genDir, "key.pem"), "", nil
 }
 
@@ -1382,10 +1817,12 @@ func (m *CertManager) stagedCertPathsForValidation(binding *RemoteAccessCertBind
 type CertActivationSnapshot struct {
 	CandidateRec   CertGenerationRecord
 	CandidateWatch CertWatchConfig
+	ClearWatch     bool
 	PrevChainPEM   []byte
 	PrevKeyPEM     []byte
 	PrevGen        *CertGenerationRecord
 	PrevWatch      *CertWatchConfig
+	HadPrevActive  bool
 	InstalledNew   bool
 }
 
@@ -1397,46 +1834,64 @@ func (m *CertManager) PrepareApplyCertActivation(
 	prevCfgBackup *configSnapshot,
 	prevCfgExisted bool,
 ) (*CertActivationSnapshot, string, error) {
+	if m.hasPendingInstallIntent() {
+		return nil, "RA_CERT_INTENT_PENDING", errors.New("pending certificate installation transaction (.install_intent.json) must converge before activating a new certificate")
+	}
 	rec, chainPEM, keyPEM, errCode, err := m.loadStagedCertGeneration(binding)
 	if err != nil {
 		return nil, errCode, err
 	}
 
+	prevGenCopy := m.readDiskCurrentGen()
+	prevWatchCopy := m.readDiskWatchConfig()
 	m.mu.Lock()
-	var prevGenCopy *CertGenerationRecord
-	if m.currentGen != nil {
+	if prevGenCopy == nil && m.currentGen != nil {
 		cp := *m.currentGen
 		prevGenCopy = &cp
 	}
-	var prevWatchCopy *CertWatchConfig
-	if m.watchCfg != nil {
+	if prevWatchCopy == nil && m.watchCfg != nil {
 		cp := *m.watchCfg
 		prevWatchCopy = &cp
 	}
 	m.mu.Unlock()
 
-	prevChain, _ := os.ReadFile(m.sup.cfg.TLSActiveChainPath())
-	prevKey, _ := os.ReadFile(m.sup.cfg.TLSActiveKeyPath())
+	prevChain, prevKey, hadPrevActive, snapErr := m.snapshotActiveCertPairForRollback(prevGenCopy, prevGenCopy != nil)
+	if snapErr != nil {
+		return nil, "RA_CERT_INSTALL_FAILED", snapErr
+	}
 	prevGenID := ""
 	if prevGenCopy != nil {
 		prevGenID = prevGenCopy.Generation
 	}
 
-	mode := strings.TrimSpace(binding.Mode)
+	mode := strings.ToLower(strings.TrimSpace(binding.Mode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(rec.Mode))
+	}
 	if mode == "" {
 		mode = "external"
 	}
-	chainRel := strings.TrimSpace(binding.ExternalChainRelpath)
-	if chainRel == "" {
-		chainRel = rec.SourceChainRelpath
-	}
-	keyRel := strings.TrimSpace(binding.ExternalKeyRelpath)
-	if keyRel == "" {
-		keyRel = rec.SourceKeyRelpath
+	chainRel := ""
+	keyRel := ""
+	if mode == "external" {
+		chainRel = strings.TrimSpace(binding.ExternalChainRelpath)
+		if chainRel == "" {
+			chainRel = rec.SourceChainRelpath
+		}
+		keyRel = strings.TrimSpace(binding.ExternalKeyRelpath)
+		if keyRel == "" {
+			keyRel = rec.SourceKeyRelpath
+		}
 	}
 	fqdn := strings.ToLower(strings.TrimSpace(binding.FQDN))
 	if fqdn == "" {
 		fqdn = rec.FQDN
+	}
+	if mode == "managed" {
+		rec.Mode = "managed"
+		if err := m.persistGenerationCopyToBase(rec, chainPEM, keyPEM); err != nil {
+			return nil, "RA_CERT_INSTALL_FAILED", fmt.Errorf("persist committed managed cert generation: %w", err)
+		}
 	}
 	candWatch := CertWatchConfig{
 		SchemaVersion:        1,
@@ -1453,6 +1908,7 @@ func (m *CertManager) PrepareApplyCertActivation(
 		PrevKeyPEM:     prevKey,
 		PrevGen:        prevGenCopy,
 		PrevWatch:      prevWatchCopy,
+		HadPrevActive:  hadPrevActive,
 	}
 
 	backupPath := ""
@@ -1488,7 +1944,152 @@ func (m *CertManager) PrepareApplyCertActivation(
 	if err := m.beginActiveInstallIntent(intent); err != nil {
 		return nil, "RA_CERT_INSTALL_FAILED", err
 	}
-	restoredOld, installErr := m.installActiveCertPairAtomic(chainPEM, keyPEM, prevChain, prevKey)
+	restoredOld, installErr := m.installActiveCertPairAtomicChecked(chainPEM, keyPEM, prevChain, prevKey, !hadPrevActive)
+	if installErr != nil {
+		if restoredOld {
+			_ = m.clearActiveInstallIntent()
+		}
+		return nil, "RA_CERT_INSTALL_FAILED", installErr
+	}
+	snap.InstalledNew = true
+	return snap, "", nil
+}
+
+func isValidWatchConfig(wc *CertWatchConfig) bool {
+	if wc == nil {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(wc.Mode))
+	fqdn := strings.TrimSpace(wc.FQDN)
+	if fqdn == "" {
+		return false
+	}
+	if mode == "external" {
+		return strings.TrimSpace(wc.ExternalChainRelpath) != "" && strings.TrimSpace(wc.ExternalKeyRelpath) != ""
+	}
+	return mode == "managed"
+}
+
+func (m *CertManager) SetLastError(errCode string) {
+	m.mu.Lock()
+	m.lastErrorCode = strings.TrimSpace(errCode)
+	m.mu.Unlock()
+}
+
+// PrepareManualRollbackCert prepares atomic restoration of the LKG-bound certificate generation and watch_config
+// during manual `POST /v1/rollback` (e.g., rolling back from Mode B back to Mode A external certificate + polling).
+// Validates the target LKG certificate via full `validateCertKeyPair` against current time `m.now()` BEFORE
+// mutating any active file, rejecting expired/corrupt/mismatched LKG certs without touching live service.
+// Caller MUST hold Supervisor.applyMu.
+func (m *CertManager) PrepareManualRollbackCert(
+	targetCertGen string,
+	targetWatch *CertWatchConfig,
+	prevCfgBackup *configSnapshot,
+	prevCfgExisted bool,
+) (*CertActivationSnapshot, string, error) {
+	if m.hasPendingInstallIntent() {
+		return nil, "RA_CERT_INTENT_PENDING", errors.New("pending certificate installation transaction (.install_intent.json) must converge before manual rollback")
+	}
+	rec, chainPEM, keyPEM, errCode, err := m.loadCommittedGeneration(targetCertGen)
+	if err != nil {
+		return nil, errCode, err
+	}
+
+	// Strictly validate target LKG certificate against current time `m.now()` (reject expired,
+	// not-yet-valid, SAN mismatch, missing ServerAuth EKU, or broken chain BEFORE any mutation!).
+	targetFQDN := strings.ToLower(strings.TrimSpace(rec.FQDN))
+	if targetWatch != nil && strings.TrimSpace(targetWatch.FQDN) != "" {
+		targetFQDN = strings.ToLower(strings.TrimSpace(targetWatch.FQDN))
+	}
+	m.mu.Lock()
+	roots := m.rootCAs
+	m.mu.Unlock()
+	val := validateCertKeyPair(chainPEM, keyPEM, targetFQDN, m.now(), roots)
+	if !val.Valid {
+		code := val.ErrorCode
+		if code == "" {
+			code = "RA_CERT_INVALID"
+		}
+		return nil, code, errors.New(val.Error)
+	}
+	if rec.LeafSHA256 != "" && !strings.EqualFold(rec.LeafSHA256, val.LeafSHA256) {
+		return nil, "RA_CERT_STAGED_MISMATCH", errors.New("target LKG certificate leaf SHA-256 mismatch")
+	}
+
+	prevGenCopy := m.readDiskCurrentGen()
+	prevWatchCopy := m.readDiskWatchConfig()
+	m.mu.Lock()
+	if prevGenCopy == nil && m.currentGen != nil {
+		cp := *m.currentGen
+		prevGenCopy = &cp
+	}
+	if prevWatchCopy == nil && m.watchCfg != nil {
+		cp := *m.watchCfg
+		prevWatchCopy = &cp
+	}
+	m.mu.Unlock()
+
+	prevChain, prevKey, hadPrevActive, snapErr := m.snapshotActiveCertPairForRollback(prevGenCopy, prevGenCopy != nil)
+	if snapErr != nil {
+		return nil, "RA_CERT_INSTALL_FAILED", snapErr
+	}
+	prevGenID := ""
+	if prevGenCopy != nil {
+		prevGenID = prevGenCopy.Generation
+	}
+
+	var candWatch CertWatchConfig
+	var newWatchPtr *CertWatchConfig
+	clearWatch := targetWatch == nil
+	if targetWatch != nil {
+		candWatch = *targetWatch
+		cp := *targetWatch
+		newWatchPtr = &cp
+	}
+
+	snap := &CertActivationSnapshot{
+		CandidateRec:   rec,
+		CandidateWatch: candWatch,
+		ClearWatch:     clearWatch,
+		PrevChainPEM:   prevChain,
+		PrevKeyPEM:     prevKey,
+		PrevGen:        prevGenCopy,
+		PrevWatch:      prevWatchCopy,
+		HadPrevActive:  hadPrevActive,
+	}
+
+	backupPath := ""
+	prevCommit := ""
+	prevRAGen := ""
+	prevRAAppliedAt := ""
+	if prevCfgBackup != nil && len(prevCfgBackup.raw) > 0 {
+		backupPath = m.prevConfigBackupPath()
+		if backupPath != "" {
+			if err := atomicWritePrivateFile(backupPath, prevCfgBackup.raw, 0o600); err != nil {
+				return nil, "RA_CERT_INSTALL_FAILED", fmt.Errorf("persist pre-rollback config backup: %w", err)
+			}
+		}
+		prevCommit = prevCfgBackup.commit
+		prevRAGen = prevCfgBackup.generation
+		prevRAAppliedAt = prevCfgBackup.appliedAt
+	}
+
+	intent := CertInstallIntent{
+		Operation:            "apply",
+		NewCertGen:           rec.Generation,
+		NewWatchCfg:          newWatchPtr,
+		PrevCertGen:          prevGenID,
+		PrevWatchCfg:         prevWatchCopy,
+		PrevConfigBackupPath: backupPath,
+		PrevConfigExisted:    prevCfgExisted,
+		PrevCommitSHA:        prevCommit,
+		PrevRAGeneration:     prevRAGen,
+		PrevRAAppliedAt:      prevRAAppliedAt,
+	}
+	if err := m.beginActiveInstallIntent(intent); err != nil {
+		return nil, "RA_CERT_INSTALL_FAILED", err
+	}
+	restoredOld, installErr := m.installActiveCertPairAtomicChecked(chainPEM, keyPEM, prevChain, prevKey, !hadPrevActive)
 	if installErr != nil {
 		if restoredOld {
 			_ = m.clearActiveInstallIntent()
@@ -1507,8 +2108,13 @@ func (m *CertManager) CommitApplyCertActivation(snap *CertActivationSnapshot) er
 	if err := m.commitCurrentPointer(snap.CandidateRec); err != nil {
 		return fmt.Errorf("commit current cert pointer: %w", err)
 	}
-	if snap.CandidateWatch.Mode == "external" && snap.CandidateWatch.FQDN != "" &&
-		snap.CandidateWatch.ExternalChainRelpath != "" && snap.CandidateWatch.ExternalKeyRelpath != "" {
+	if snap.ClearWatch {
+		if err := m.restoreWatchConfig(nil); err != nil {
+			return fmt.Errorf("clear cert watch config: %w", err)
+		}
+	} else if (snap.CandidateWatch.Mode == "external" && snap.CandidateWatch.FQDN != "" &&
+		snap.CandidateWatch.ExternalChainRelpath != "" && snap.CandidateWatch.ExternalKeyRelpath != "") ||
+		(snap.CandidateWatch.Mode == "managed" && snap.CandidateWatch.FQDN != "") {
 		if err := m.saveWatchConfig(snap.CandidateWatch); err != nil {
 			return fmt.Errorf("save cert watch config: %w", err)
 		}
@@ -1534,7 +2140,7 @@ func (m *CertManager) RollbackApplyCertActivation(snap *CertActivationSnapshot) 
 	if snap == nil || !snap.InstalledNew {
 		return true
 	}
-	okPair := m.restoreActivePairAndVerify(snap.PrevChainPEM, snap.PrevKeyPEM)
+	okPair := m.restoreActivePairAndVerifyChecked(snap.PrevChainPEM, snap.PrevKeyPEM, !snap.HadPrevActive)
 	errPtr := m.restoreCurrentPointer(snap.PrevGen)
 	errWatch := m.restoreWatchConfig(snap.PrevWatch)
 	return okPair && errPtr == nil && errWatch == nil
@@ -1591,44 +2197,183 @@ func (m *CertManager) FinalizeApplyCertRollback(snap *CertActivationSnapshot, ex
 }
 
 func (m *CertManager) StatusSummary() CertStatusSummary {
+	cs, _, _ := m.StatusSummaryWithVerification(false, false, nil)
+	return cs
+}
+
+// StatusSummaryWithVerification reads and verifies REAL disk `active/{chain,key}.pem`, `current.json`,
+// `watch_config.json`, `.install_intent.json`, and (when reachable) live local TCP TLS listeners.
+// It NEVER masks disk/metadata/listener drift behind stale in-memory cache values.
+func (m *CertManager) StatusSummaryWithVerification(
+	running bool,
+	applyInProgress bool,
+	listeners []ManagedInboundSummary,
+) (CertStatusSummary, bool, string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var memCurGen *CertGenerationRecord
+	if m.currentGen != nil {
+		cp := *m.currentGen
+		memCurGen = &cp
+	}
+	var memWatchCfg *CertWatchConfig
+	if m.watchCfg != nil {
+		cp := *m.watchCfg
+		memWatchCfg = &cp
+	}
+	lastReloadMode := m.lastReloadMode
+	lastReloadAt := m.lastReloadAt
+	verificationStatus := m.verificationStatus
+	lastErrorCode := m.lastErrorCode
+	consecutiveFails := m.consecutiveFails
+	backoffUntil := m.backoffUntil
+	m.mu.Unlock()
+
+	diskCurGen := m.readDiskCurrentGen()
+	diskWatchCfg := m.readDiskWatchConfig()
+	pendingIntent := !applyInProgress && fileExists(m.activeInstallIntentPath())
+
+	refGen := diskCurGen
+	if refGen == nil {
+		refGen = memCurGen
+	}
+	refWatch := diskWatchCfg
+	if refWatch == nil {
+		refWatch = memWatchCfg
+	}
+	configured := refGen != nil || refWatch != nil || pendingIntent
 
 	summary := CertStatusSummary{
-		Configured:         m.currentGen != nil || m.watchCfg != nil,
+		Configured:         configured,
 		Status:             "unconfigured",
-		LastReloadMode:     m.lastReloadMode,
-		LastReloadAt:       m.lastReloadAt,
-		VerificationStatus: m.verificationStatus,
-		LastErrorCode:      m.lastErrorCode,
-		ConsecutiveFails:   m.consecutiveFails,
+		LastReloadMode:     lastReloadMode,
+		LastReloadAt:       lastReloadAt,
+		VerificationStatus: verificationStatus,
+		LastErrorCode:      lastErrorCode,
+		ConsecutiveFails:   consecutiveFails,
 	}
-	if !m.backoffUntil.IsZero() && m.backoffUntil.After(time.Now().UTC()) {
-		summary.BackoffUntil = m.backoffUntil.UTC().Format(time.RFC3339)
+	now := m.now()
+	if !backoffUntil.IsZero() && backoffUntil.After(now) {
+		summary.BackoffUntil = backoffUntil.UTC().Format(time.RFC3339)
 	}
-	if m.currentGen != nil {
-		summary.Generation = m.currentGen.Generation
-		summary.FQDN = m.currentGen.FQDN
-		summary.LeafSHA256 = m.currentGen.LeafSHA256
-		summary.NotBefore = m.currentGen.NotBefore
-		summary.NotAfter = m.currentGen.NotAfter
-		summary.InstalledChainPath = m.currentGen.InstalledChainPath
-		summary.InstalledKeyPath = m.currentGen.InstalledKeyPath
-		if nb, err1 := time.Parse(time.RFC3339, m.currentGen.NotBefore); err1 == nil {
-			if na, err2 := time.Parse(time.RFC3339, m.currentGen.NotAfter); err2 == nil {
-				days, st, _ := classifyCertExpiry(nb, na, time.Now().UTC())
-				summary.DaysRemaining = days
-				summary.Status = st
-			} else {
-				summary.DaysRemaining = m.currentGen.DaysRemaining
-				summary.Status = m.currentGen.Status
-			}
-		} else {
-			summary.DaysRemaining = m.currentGen.DaysRemaining
-			summary.Status = m.currentGen.Status
+	if refWatch != nil && refWatch.Mode != "" {
+		summary.Mode = refWatch.Mode
+	}
+	if refGen != nil {
+		if summary.Mode == "" {
+			summary.Mode = refGen.Mode
+		}
+		summary.Generation = refGen.Generation
+		summary.SourceGeneration = refGen.SourceGeneration
+		summary.FQDN = refGen.FQDN
+		summary.InstalledChainPath = refGen.InstalledChainPath
+		summary.InstalledKeyPath = refGen.InstalledKeyPath
+	}
+	if summary.FQDN == "" && refWatch != nil {
+		summary.FQDN = refWatch.FQDN
+	}
+	if summary.InstalledChainPath == "" && configured {
+		summary.InstalledChainPath = m.sup.cfg.TLSActiveChainPath()
+	}
+	if summary.InstalledKeyPath == "" && configured {
+		summary.InstalledKeyPath = m.sup.cfg.TLSActiveKeyPath()
+	}
+	if !configured {
+		return summary, false, ""
+	}
+
+	drift := false
+	driftCode := ""
+	setDrift := func(code, statusVal string) {
+		drift = true
+		if driftCode == "" {
+			driftCode = code
+		}
+		summary.Status = statusVal
+		summary.LastErrorCode = driftCode
+	}
+
+	// 1. Pending unfinished `.install_intent.json` while no apply is in progress -> NOT ready!
+	if pendingIntent {
+		setDrift("RA_CERT_INTENT_PENDING", "drift")
+	}
+
+	// 2. Real disk inspection of active/{chain,key}.pem (pair match + real leaf SHA-256 + real expiry!)
+	chainPath := m.sup.cfg.TLSActiveChainPath()
+	keyPath := m.sup.cfg.TLSActiveKeyPath()
+	diskLeafSHA := ""
+	chainBytes, cErr := os.ReadFile(chainPath)
+	keyBytes, kErr := os.ReadFile(keyPath)
+	if cErr != nil || kErr != nil {
+		setDrift("RA_CERT_DISK_INVALID", "invalid")
+	} else if pair, pairErr := tls.X509KeyPair(chainBytes, keyBytes); pairErr != nil || len(pair.Certificate) == 0 {
+		setDrift("RA_CERT_DISK_INVALID", "invalid")
+	} else if leaf, parseErr := x509.ParseCertificate(pair.Certificate[0]); parseErr != nil {
+		setDrift("RA_CERT_DISK_INVALID", "invalid")
+	} else {
+		sum := sha256.Sum256(leaf.Raw)
+		diskLeafSHA = hex.EncodeToString(sum[:])
+		summary.LeafSHA256 = diskLeafSHA
+		summary.DiskLeafSHA256 = diskLeafSHA
+		summary.NotBefore = leaf.NotBefore.UTC().Format(time.RFC3339)
+		summary.NotAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
+		days, st, _ := classifyCertExpiry(leaf.NotBefore, leaf.NotAfter, now)
+		summary.DaysRemaining = days
+		if !drift {
+			summary.Status = st
+		}
+
+		// Check disk leaf against both in-memory cache and disk current.json!
+		if memCurGen != nil && memCurGen.LeafSHA256 != "" && !strings.EqualFold(diskLeafSHA, memCurGen.LeafSHA256) {
+			setDrift("RA_CERT_DISK_DRIFT", "drift")
+		}
+		if diskCurGen != nil && diskCurGen.LeafSHA256 != "" && !strings.EqualFold(diskLeafSHA, diskCurGen.LeafSHA256) {
+			setDrift("RA_CERT_DISK_DRIFT", "drift")
 		}
 	}
-	return summary
+
+	// 3. Check metadata coherence between in-memory cache and disk `current.json` / `watch_config.json`!
+	if !applyInProgress {
+		if memCurGen != nil {
+			if diskCurGen == nil || diskCurGen.Generation != memCurGen.Generation || !strings.EqualFold(diskCurGen.LeafSHA256, memCurGen.LeafSHA256) {
+				setDrift("RA_CERT_METADATA_DRIFT", "drift")
+			}
+		}
+		if memWatchCfg != nil {
+			if !watchConfigIdentityMatches(diskWatchCfg, memWatchCfg) {
+				setDrift("RA_CERT_METADATA_DRIFT", "drift")
+			}
+		}
+	}
+
+	// 4. When running with probeable TCP TLS listeners, verify live presented leaf matches real disk leaf!
+	//    (Bounded 350ms probe per listener; ignores ECONNREFUSED when fake-sing-box has no socket open,
+	//     but immediately flags drift if a reachable listener presents a mismatched cert or fails TLS handshake!)
+	if !drift && running && !applyInProgress && diskLeafSHA != "" && len(listeners) > 0 && summary.FQDN != "" {
+		for _, ln := range listeners {
+			if !m.isLocallyProbeableListener(ln) {
+				continue
+			}
+			pCtx, pCancel := context.WithTimeout(m.sup.lifecycle, 350*time.Millisecond)
+			probe := m.probeListener(pCtx, ln, summary.FQDN)
+			pCancel()
+			if probe.QuicUnproven || probe.ErrorCode == "RA_PROBE_CONNECT_FAILED" {
+				continue
+			}
+			if probe.LeafSHA256 != "" {
+				summary.PresentedLeafSHA256 = probe.LeafSHA256
+			}
+			if !probe.HandshakeOK || !strings.EqualFold(probe.LeafSHA256, diskLeafSHA) {
+				if probe.LeafSHA256 != "" {
+					summary.LeafSHA256 = probe.LeafSHA256
+				}
+				summary.VerificationStatus = "listener_mismatch"
+				setDrift("RA_CERT_LISTENER_DRIFT", "drift")
+				break
+			}
+		}
+	}
+
+	return summary, drift, driftCode
 }
 
 func bindAddrMatchesListener(listenerAddr, endpointAddr string) bool {
@@ -2197,7 +2942,7 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 			BackoffUntil: until.UTC().Format(time.RFC3339),
 		}
 	}
-	if curGenSnapshot != nil && curGenSnapshot.BundleSHA256 == val.BundleSHA256 &&
+	if !m.hasPendingInstallIntent() && curGenSnapshot != nil && curGenSnapshot.BundleSHA256 == val.BundleSHA256 &&
 		fileExists(m.sup.cfg.TLSActiveChainPath()) && fileExists(m.sup.cfg.TLSActiveKeyPath()) {
 		return CertRefreshOutcome{
 			OK:         true,
@@ -2218,6 +2963,18 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 	// Pre-mutation cancellation check: exit cleanly BEFORE writing any disk state or stopping sing-box!
 	if err := ctx.Err(); err != nil {
 		return CertRefreshOutcome{OK: false, Mode: "canceled", ErrorCode: "RA_CONTEXT_CANCELED", Error: err.Error()}
+	}
+	// Block new refresh writes while an unconverged .install_intent.json transaction exists!
+	if m.hasPendingInstallIntent() {
+		m.SetLastError("RA_CERT_INTENT_PENDING")
+		m.sup.logs.Append("agent", "warn", "RA_CERT_INTENT_PENDING: skipped external certificate refresh while unconverged .install_intent.json exists")
+		return CertRefreshOutcome{
+			OK:        false,
+			Changed:   false,
+			Mode:      "blocked_pending_intent",
+			ErrorCode: "RA_CERT_INTENT_PENDING",
+			Error:     "pending certificate installation transaction (.install_intent.json) must converge before refreshing certificates",
+		}
 	}
 
 	// Re-read LIVE watchCfg and authoritative on-disk currentGen under applyMu!
@@ -2303,12 +3060,14 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 		}
 	}
 
-	// Snapshot previous cert bytes AND previous active config bytes for atomic dual rollback
-	prevChainBytes, _ := os.ReadFile(m.sup.cfg.TLSActiveChainPath())
-	prevKeyBytes, _ := os.ReadFile(m.sup.cfg.TLSActiveKeyPath())
-	prevGenID := ""
-	if prevGenCopy != nil {
-		prevGenID = prevGenCopy.Generation
+	// Snapshot & verify previous cert bytes BEFORE mutating active/ (abort if active cert exists but snapshot fails!)
+	prevChainBytes, prevKeyBytes, hadPrevActive, snapErr := m.snapshotActiveCertPairForRollback(prevGenCopy, prevGenCopy != nil)
+	if snapErr != nil {
+		until := m.recordFailureBackoff("RA_CERT_INSTALL_FAILED")
+		return CertRefreshOutcome{
+			OK: false, Changed: false, Mode: "failed", ErrorCode: "RA_CERT_INSTALL_FAILED",
+			Error: snapErr.Error(), BackoffUntil: until.UTC().Format(time.RFC3339),
+		}
 	}
 
 	activeCfgPath := m.sup.currentActivePath()
@@ -2324,19 +3083,6 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 	running := m.sup.running
 	m.sup.mu.Unlock()
 
-	// CRITICAL SECTION: From here on, decouple from client HTTP/UDS request ctx using a bounded
-	// context rooted in Supervisor.lifecycle so a client disconnect NEVER leaves sing-box stopped
-	// at PID 0 or aborts dual rollback!
-	verifyTimeout := m.sup.cfg.VerifyTimeout
-	if verifyTimeout <= 0 {
-		verifyTimeout = defaultVerifyTimeout
-	}
-	opBudget := hotWin + 2*verifyTimeout + 2*defaultCertProbeTimeout + 15*time.Second
-	opCtx, opCancel := context.WithTimeout(m.sup.lifecycle, opBudget)
-	defer opCancel()
-
-	// Stage new private generation, write unified .install_intent.json, and atomically install to fixed active paths.
-	// .install_intent.json stays open until verification AND current.json commit ALL succeed!
 	newRec, err := m.stageGenerationFiles(
 		chainPEM,
 		keyPEM,
@@ -2352,6 +3098,73 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 			Error: err.Error(), BackoffUntil: until.UTC().Format(time.RFC3339),
 		}
 	}
+
+	return m.activateRenewedCertLocked(
+		newRec,
+		chainPEM,
+		keyPEM,
+		prevChainBytes,
+		prevKeyBytes,
+		hadPrevActive,
+		prevGenCopy,
+		liveWC,
+		prevCfgBytes,
+		activeCfgPath,
+		prevCommit,
+		prevRAGen,
+		prevRAAppliedAt,
+		listeners,
+		running,
+		hotWin,
+		true,
+	)
+}
+
+// activateRenewedCertLocked executes the lifecycle-bounded atomic install, zero-downtime hot-reload probe,
+// single controlled internal restart (compatible with TCP & 1..N pure QUIC listeners), and dual auto-rollback.
+// Caller MUST hold Supervisor.applyMu.
+func (m *CertManager) activateRenewedCertLocked(
+	newRec CertGenerationRecord,
+	chainPEM, keyPEM []byte,
+	prevChainBytes, prevKeyBytes []byte,
+	hadPrevActive bool,
+	prevGenCopy *CertGenerationRecord,
+	liveWC *CertWatchConfig,
+	prevCfgBytes []byte,
+	activeCfgPath string,
+	prevCommit, prevRAGen, prevRAAppliedAt string,
+	listeners []ManagedInboundSummary,
+	running bool,
+	hotWin time.Duration,
+	recordBackoff bool,
+) CertRefreshOutcome {
+	prevGenID := ""
+	if prevGenCopy != nil {
+		prevGenID = prevGenCopy.Generation
+	}
+
+	recordFail := func(errCode string) string {
+		if recordBackoff {
+			return m.recordFailureBackoff(errCode).UTC().Format(time.RFC3339)
+		}
+		m.mu.Lock()
+		m.consecutiveFails++
+		m.lastErrorCode = errCode
+		m.mu.Unlock()
+		return ""
+	}
+
+	// CRITICAL SECTION: From here on, decouple from client HTTP/UDS request ctx using a bounded
+	// context rooted in Supervisor.lifecycle so a client disconnect NEVER leaves sing-box stopped
+	// at PID 0 or aborts dual rollback!
+	verifyTimeout := m.sup.cfg.VerifyTimeout
+	if verifyTimeout <= 0 {
+		verifyTimeout = defaultVerifyTimeout
+	}
+	opBudget := hotWin + 2*verifyTimeout + 2*defaultCertProbeTimeout + 15*time.Second
+	opCtx, opCancel := context.WithTimeout(m.sup.lifecycle, opBudget)
+	defer opCancel()
+
 	liveWCCopy := *liveWC
 	if err := m.beginActiveInstallIntent(CertInstallIntent{
 		Operation:    "refresh",
@@ -2360,21 +3173,23 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 		PrevCertGen:  prevGenID,
 		PrevWatchCfg: &liveWCCopy,
 	}); err != nil {
-		until := m.recordFailureBackoff("RA_CERT_INSTALL_FAILED")
+		untilStr := recordFail("RA_CERT_INSTALL_FAILED")
 		return CertRefreshOutcome{
 			OK: false, Changed: true, Mode: "failed", ErrorCode: "RA_CERT_INSTALL_FAILED",
-			Error: err.Error(), BackoffUntil: until.UTC().Format(time.RFC3339),
+			SourceGeneration: newRec.SourceGeneration,
+			Error:            err.Error(), BackoffUntil: untilStr,
 		}
 	}
-	restoredOld, installErr := m.installActiveCertPairAtomic(chainPEM, keyPEM, prevChainBytes, prevKeyBytes)
+	restoredOld, installErr := m.installActiveCertPairAtomicChecked(chainPEM, keyPEM, prevChainBytes, prevKeyBytes, !hadPrevActive)
 	if installErr != nil {
 		if restoredOld {
 			_ = m.clearActiveInstallIntent()
 		}
-		until := m.recordFailureBackoff("RA_CERT_INSTALL_FAILED")
+		untilStr := recordFail("RA_CERT_INSTALL_FAILED")
 		return CertRefreshOutcome{
 			OK: false, Changed: true, Mode: "failed", ErrorCode: "RA_CERT_INSTALL_FAILED",
-			Error: installErr.Error(), BackoffUntil: until.UTC().Format(time.RFC3339),
+			SourceGeneration: newRec.SourceGeneration,
+			Error:            installErr.Error(), BackoffUntil: untilStr,
 		}
 	}
 
@@ -2382,13 +3197,14 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 	if !running || len(listeners) == 0 {
 		if err := m.commitCurrentPointer(newRec); err != nil {
 			// Restore previous pair on commit failure; retain intent if restore fails!
-			if m.restoreActivePairAndVerify(prevChainBytes, prevKeyBytes) {
+			if m.restoreActivePairAndVerifyChecked(prevChainBytes, prevKeyBytes, !hadPrevActive) {
 				_ = m.clearActiveInstallIntent()
 			}
-			until := m.recordFailureBackoff("RA_CERT_COMMIT_FAILED")
+			untilStr := recordFail("RA_CERT_COMMIT_FAILED")
 			return CertRefreshOutcome{
 				OK: false, Changed: true, Mode: "failed", ErrorCode: "RA_CERT_COMMIT_FAILED",
-				Error: err.Error(), BackoffUntil: until.UTC().Format(time.RFC3339),
+				SourceGeneration: newRec.SourceGeneration,
+				Error:            err.Error(), BackoffUntil: untilStr,
 			}
 		}
 		_ = m.clearActiveInstallIntent()
@@ -2402,7 +3218,7 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 		m.mu.Unlock()
 		return CertRefreshOutcome{
 			OK: true, Changed: true, Mode: "hot_reload", Restarted: false,
-			Generation: newRec.Generation, LeafSHA256: newRec.LeafSHA256,
+			Generation: newRec.Generation, SourceGeneration: newRec.SourceGeneration, LeafSHA256: newRec.LeafSHA256,
 		}
 	}
 
@@ -2437,10 +3253,10 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 			m.consecutiveFails = 0
 			m.backoffUntil = time.Time{}
 			m.mu.Unlock()
-			m.sup.logs.Append("agent", "info", fmt.Sprintf("remote-access certificate zero-downtime hot-reload verified (gen=%s, leaf=%s)", newRec.Generation, newRec.LeafSHA256[:12]))
+			m.sup.logs.Append("agent", "info", fmt.Sprintf("remote-access certificate zero-downtime hot-reload verified (mode=%s, gen=%s, leaf=%s)", liveWC.Mode, newRec.Generation, newRec.LeafSHA256[:12]))
 			return CertRefreshOutcome{
 				OK: true, Changed: true, Mode: "hot_reload", Restarted: false,
-				Generation: newRec.Generation, LeafSHA256: newRec.LeafSHA256, VerificationStatus: verStatus,
+				Generation: newRec.Generation, SourceGeneration: newRec.SourceGeneration, LeafSHA256: newRec.LeafSHA256, VerificationStatus: verStatus,
 			}
 		}
 	}
@@ -2455,6 +3271,7 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 			valCfg := m.sup.ValidateConfigWithBinding(opCtx, string(prevCfgBytes), false, true, nil, &RemoteAccessCertBinding{
 				Mode:                 liveWC.Mode,
 				Generation:           newRec.Generation,
+				SourceGeneration:     newRec.SourceGeneration,
 				FQDN:                 liveWC.FQDN,
 				ExternalChainRelpath: liveWC.ExternalChainRelpath,
 				ExternalKeyRelpath:   liveWC.ExternalKeyRelpath,
@@ -2514,10 +3331,10 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 			m.consecutiveFails = 0
 			m.backoffUntil = time.Time{}
 			m.mu.Unlock()
-			m.sup.logs.Append("agent", "info", fmt.Sprintf("remote-access certificate updated via single controlled restart (gen=%s, leaf=%s, verification=%s)", newRec.Generation, newRec.LeafSHA256[:12], restartVerStatus))
+			m.sup.logs.Append("agent", "info", fmt.Sprintf("remote-access certificate updated via single controlled restart (mode=%s, gen=%s, leaf=%s, verification=%s)", liveWC.Mode, newRec.Generation, newRec.LeafSHA256[:12], restartVerStatus))
 			return CertRefreshOutcome{
 				OK: true, Changed: true, Mode: "controlled_restart", Restarted: true,
-				Generation: newRec.Generation, LeafSHA256: newRec.LeafSHA256, VerificationStatus: restartVerStatus,
+				Generation: newRec.Generation, SourceGeneration: newRec.SourceGeneration, LeafSHA256: newRec.LeafSHA256, VerificationStatus: restartVerStatus,
 			}
 		}
 	}
@@ -2582,7 +3399,7 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 		// Intentionally KEEP .install_intent.json on disk for retry/recovery!
 	}
 
-	until := m.recordFailureBackoff(rollbackErrCode)
+	untilStr := recordFail(rollbackErrCode)
 	m.mu.Lock()
 	m.lastReloadMode = "rolled_back"
 	m.lastReloadAt = m.nowFunc().UTC().Format(time.RFC3339)
@@ -2594,11 +3411,417 @@ func (m *CertManager) RefreshOnce(ctx context.Context, manual bool) CertRefreshO
 		Mode:               "rolled_back",
 		Restarted:          true,
 		RolledBack:         rolledBack,
+		SourceGeneration:   newRec.SourceGeneration,
 		VerificationStatus: rollbackVerStatus,
 		ErrorCode:          rollbackErrCode,
 		Error:              restartFailReason,
-		BackoffUntil:       until.UTC().Format(time.RFC3339),
+		BackoffUntil:       untilStr,
 	}
+}
+
+// StageManagedCert strictly validates a panel-pushed Mode B managed X.509 certificate chain + private key
+// (identical X.509 checks to Mode A) and atomically stages it under SECRETS_DIR/tls/staged/<gen>/.
+// CRITICAL: NEVER modifies active/, current.json, watch_config.json, or running sing-box!
+func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCertRequest) (StageManagedCertResponse, int) {
+	m.sup.mu.Lock()
+	verInfo := m.sup.versionInfo
+	committed := append([]ManagedInboundSummary(nil), m.sup.committedListeners...)
+	committedAll := append([]ManagedInboundSummary(nil), m.sup.committedAllListeners...)
+	m.sup.mu.Unlock()
+
+	tags := append([]string(nil), verInfo.Tags...)
+	if tags == nil {
+		tags = []string{}
+	}
+	quicSupported := hasBuildTagInList(tags, "with_quic")
+	quicRequired := false
+	for _, ep := range req.Endpoints {
+		if strings.EqualFold(strings.TrimSpace(ep.Protocol), "hysteria2") {
+			quicRequired = true
+			break
+		}
+	}
+
+	resp := StageManagedCertResponse{
+		OK:                 false,
+		Status:             "invalid",
+		SingBoxVersion:     verInfo.Version,
+		SingBoxTags:        tags,
+		QuicSupported:      quicSupported,
+		QuicRequired:       quicRequired,
+		InstalledChainPath: m.sup.cfg.TLSActiveChainPath(),
+		InstalledKeyPath:   m.sup.cfg.TLSActiveKeyPath(),
+		Ports:              make([]PreflightPortResult, 0, len(req.Endpoints)),
+	}
+
+	cleanSourceGen, sgErr := validateManagedSourceGeneration(req.SourceGeneration)
+	if sgErr != nil {
+		resp.ErrorCode = "RA_CERT_STAGED_MISMATCH"
+		resp.Error = sgErr.Error()
+		resp.Cert = CertValidationResult{Valid: false, ErrorCode: resp.ErrorCode, Error: resp.Error, Status: "invalid"}
+		return resp, 422
+	}
+	if isForbiddenStagingSourceGen(cleanSourceGen) {
+		resp.ErrorCode = "RA_ACME_STAGING_CERT_FORBIDDEN"
+		resp.Error = "ACME staging certificates are strictly forbidden from gateway staging or production delivery"
+		resp.Cert = CertValidationResult{Valid: false, ErrorCode: resp.ErrorCode, Error: resp.Error, Status: "invalid"}
+		return resp, 422
+	}
+	resp.SourceGeneration = cleanSourceGen
+
+	chainPEM := []byte(req.ChainPEM)
+	keyPEM := []byte(req.KeyPEM)
+	if len(chainPEM) == 0 || len(keyPEM) == 0 {
+		resp.ErrorCode = "RA_CERT_MISSING"
+		resp.Error = "chain_pem and key_pem must both be non-empty"
+		resp.Cert = CertValidationResult{Valid: false, ErrorCode: resp.ErrorCode, Error: resp.Error, Status: "invalid"}
+		return resp, 422
+	}
+	if len(chainPEM) > maxCertFileBytes || len(keyPEM) > maxCertFileBytes {
+		resp.ErrorCode = "RA_CERT_PAYLOAD_TOO_LARGE"
+		resp.Error = fmt.Sprintf("certificate or private key exceeds %d byte limit", maxCertFileBytes)
+		resp.Cert = CertValidationResult{Valid: false, ErrorCode: resp.ErrorCode, Error: resp.Error, Status: "invalid"}
+		return resp, 413
+	}
+
+	m.mu.Lock()
+	roots := m.rootCAs
+	m.mu.Unlock()
+
+	certRes := validateCertKeyPair(chainPEM, keyPEM, req.FQDN, m.now(), roots)
+	resp.Cert = certRes
+	resp.LeafSHA256 = certRes.LeafSHA256
+	resp.BundleSHA256 = certRes.BundleSHA256
+	resp.NotBefore = certRes.NotBefore
+	resp.NotAfter = certRes.NotAfter
+	resp.DaysRemaining = certRes.DaysRemaining
+	resp.Status = certRes.Status
+	if !certRes.Valid {
+		resp.ErrorCode = certRes.ErrorCode
+		if resp.ErrorCode == "" {
+			resp.ErrorCode = "RA_CERT_INVALID"
+		}
+		resp.Error = certRes.Error
+		return resp, 422
+	}
+
+	if quicRequired && !quicSupported {
+		resp.ErrorCode = "RA_QUIC_TAG_MISSING"
+		resp.Error = "gateway sing-box binary is missing required with_quic build tag for Hysteria2"
+		return resp, 200
+	}
+
+	if len(req.Endpoints) > 0 {
+		candidateTagBindings := make(map[string]string, len(req.Endpoints))
+		candidateBindCount := make(map[string]int, len(req.Endpoints))
+		for _, ep := range req.Endpoints {
+			epTag := strings.ToLower(raInboundPrefix + strings.TrimSpace(ep.ID))
+			epTransport := "tcp"
+			if strings.EqualFold(strings.TrimSpace(ep.Protocol), "hysteria2") {
+				epTransport = "udp"
+			}
+			bk := endpointBindKey(epTransport, ep.BindAddress, ep.ListenPort)
+			candidateTagBindings[epTag] = bk
+			if ep.ListenPort >= 1 && ep.ListenPort <= 65535 && strings.TrimSpace(ep.BindAddress) != "" {
+				candidateBindCount[bk]++
+			}
+		}
+
+		portFailed := false
+		for _, ep := range req.Endpoints {
+			pr := m.checkEndpointPortAvailability(ep, committed, committedAll, candidateTagBindings, candidateBindCount, req.LegacyTakeover)
+			resp.Ports = append(resp.Ports, pr)
+			if !pr.Available {
+				portFailed = true
+			}
+		}
+		if portFailed {
+			resp.ErrorCode = "RA_PORT_UNAVAILABLE"
+			resp.Error = "one or more remote-access listen ports are unavailable"
+			return resp, 200
+		}
+	}
+
+	rec, stageErr := m.stageManagedGenerationFiles(chainPEM, keyPEM, req.FQDN, cleanSourceGen, certRes)
+	if stageErr != nil {
+		resp.ErrorCode = "RA_CERT_INSTALL_FAILED"
+		resp.Error = fmt.Sprintf("failed to stage managed certificate generation: %v", stageErr)
+		return resp, 500
+	}
+	genDir := filepath.Join(m.sup.cfg.TLSStagedDir(), rec.Generation)
+	resp.OK = true
+	resp.Staged = true
+	resp.CandidateGeneration = rec.Generation
+	resp.CertGeneration = rec.Generation
+	resp.StagedChainPath = filepath.Join(genDir, "chain.pem")
+	resp.StagedKeyPath = filepath.Join(genDir, "key.pem")
+	return resp, 200
+}
+
+// InstallManagedCert delivers a renewed Mode B production certificate to an already active managed gateway:
+//   - Strictly validates X.509 BEFORE acquiring applyMu
+//   - Verifies active mode == "managed" and FQDN matches current active managed FQDN inside applyMu
+//   - Idempotent "unchanged" (no restart) when new leaf SHA-256 matches currently active disk leaf
+//   - Decoupled lifecycle-bounded critical section for atomic install + fresh local TLS/SNI hot-reload probe
+//     + single controlled restart (compatible with TCP & 1..N pure QUIC listeners) + dual auto-rollback!
+func (m *CertManager) InstallManagedCert(ctx context.Context, req InstallManagedCertRequest) (CertRefreshOutcome, int) {
+	if err := ctx.Err(); err != nil {
+		return CertRefreshOutcome{OK: false, Mode: "canceled", ErrorCode: "RA_CONTEXT_CANCELED", Error: err.Error()}, 408
+	}
+
+	cleanSourceGen, sgErr := validateManagedSourceGeneration(req.SourceGeneration)
+	if sgErr != nil {
+		return CertRefreshOutcome{OK: false, Mode: "failed", ErrorCode: "RA_CERT_STAGED_MISMATCH", Error: sgErr.Error()}, 422
+	}
+	if isForbiddenStagingSourceGen(cleanSourceGen) {
+		return CertRefreshOutcome{
+			OK:               false,
+			Mode:             "failed",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        "RA_ACME_STAGING_CERT_FORBIDDEN",
+			Error:            "ACME staging certificates are strictly forbidden from production installation",
+		}, 422
+	}
+
+	normFQDN := strings.ToLower(strings.TrimSpace(req.FQDN))
+	chainPEM := []byte(req.ChainPEM)
+	keyPEM := []byte(req.KeyPEM)
+	if len(chainPEM) == 0 || len(keyPEM) == 0 {
+		return CertRefreshOutcome{OK: false, Mode: "failed", ErrorCode: "RA_CERT_MISSING", Error: "chain_pem and key_pem must both be non-empty"}, 422
+	}
+	if len(chainPEM) > maxCertFileBytes || len(keyPEM) > maxCertFileBytes {
+		return CertRefreshOutcome{OK: false, Mode: "failed", ErrorCode: "RA_CERT_PAYLOAD_TOO_LARGE", Error: fmt.Sprintf("certificate or private key exceeds %d byte limit", maxCertFileBytes)}, 413
+	}
+
+	now := m.now()
+	m.mu.Lock()
+	roots := m.rootCAs
+	hotWin := m.hotReloadWindow
+	m.mu.Unlock()
+
+	// Strict X.509 validation BEFORE acquiring applyMu or disturbing running gateway!
+	val := validateCertKeyPair(chainPEM, keyPEM, normFQDN, now, roots)
+	if !val.Valid {
+		code := val.ErrorCode
+		if code == "" {
+			code = "RA_CERT_INVALID"
+		}
+		m.sup.logs.Append("agent", "error", fmt.Sprintf("%s: rejected managed certificate install candidate: %s", code, val.Error))
+		return CertRefreshOutcome{
+			OK:               false,
+			Changed:          false,
+			Mode:             "failed",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        code,
+			Error:            val.Error,
+		}, 422
+	}
+
+	// Acquire supervisor.applyMu ONCE; serialize with /v1/apply, /v1/reload, /v1/rollback, RefreshOnce!
+	m.sup.applyMu.Lock()
+	defer m.sup.applyMu.Unlock()
+
+	if m.sup.IsShuttingDown() {
+		return CertRefreshOutcome{OK: false, Mode: "failed", ErrorCode: "GW_SHUTTING_DOWN", Error: ErrShuttingDown.Error()}, 503
+	}
+	if err := ctx.Err(); err != nil {
+		return CertRefreshOutcome{OK: false, Mode: "canceled", ErrorCode: "RA_CONTEXT_CANCELED", Error: err.Error()}, 408
+	}
+	// Block new managed certificate installation while an unconverged .install_intent.json transaction exists!
+	if m.hasPendingInstallIntent() {
+		m.SetLastError("RA_CERT_INTENT_PENDING")
+		m.sup.logs.Append("agent", "warn", "RA_CERT_INTENT_PENDING: rejected install-managed while unconverged .install_intent.json exists")
+		return CertRefreshOutcome{
+			OK:               false,
+			Changed:          false,
+			Mode:             "blocked_pending_intent",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        "RA_CERT_INTENT_PENDING",
+			Error:            "pending certificate installation transaction (.install_intent.json) must converge before installing managed certificates",
+		}, 409
+	}
+
+	m.mu.Lock()
+	var liveWC *CertWatchConfig
+	if m.watchCfg != nil {
+		cp := *m.watchCfg
+		liveWC = &cp
+	}
+	var memCurGen *CertGenerationRecord
+	if m.currentGen != nil {
+		cp := *m.currentGen
+		memCurGen = &cp
+	}
+	m.mu.Unlock()
+
+	if liveWC == nil {
+		liveWC = m.readDiskWatchConfig()
+	}
+	if liveWC == nil || strings.ToLower(strings.TrimSpace(liveWC.Mode)) != "managed" {
+		return CertRefreshOutcome{
+			OK:               false,
+			Changed:          false,
+			Mode:             "failed",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        "RA_CERT_MODE_MISMATCH",
+			Error:            "gateway is not currently active in managed certificate mode",
+		}, 409
+	}
+	if !strings.EqualFold(strings.TrimSpace(liveWC.FQDN), normFQDN) {
+		return CertRefreshOutcome{
+			OK:               false,
+			Changed:          false,
+			Mode:             "failed",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        "RA_CERT_FQDN_MISMATCH",
+			Error:            fmt.Sprintf("target FQDN %q does not match active managed FQDN %q", normFQDN, liveWC.FQDN),
+		}, 409
+	}
+
+	prevGenCopy := m.readDiskCurrentGen()
+	if prevGenCopy == nil {
+		prevGenCopy = memCurGen
+	}
+
+	activeCfgPath := m.sup.currentActivePath()
+	if activeCfgPath == "" {
+		activeCfgPath = m.sup.cfg.ConfigPath
+	}
+	prevCfgBytes, _ := os.ReadFile(activeCfgPath)
+	m.sup.mu.Lock()
+	prevCommit := m.sup.commitSHA
+	prevRAGen := m.sup.committedGeneration
+	prevRAAppliedAt := m.sup.committedAppliedAt
+	listeners := append([]ManagedInboundSummary(nil), m.sup.committedListeners...)
+	running := m.sup.running
+	m.sup.mu.Unlock()
+
+	// Idempotent no-op ONLY when no pending intent exists, disk active pair matches new leaf SHA-256,
+	// AND every reachable local TCP TLS listener ACTUALLY presents the same leaf SHA-256!
+	// If any live listener still presents a stale certificate, NEVER shortcut `unchanged` — fall through
+	// to `activateRenewedCertLocked` to heal via hot-reload or single controlled restart!
+	if prevGenCopy != nil && strings.EqualFold(prevGenCopy.LeafSHA256, val.LeafSHA256) &&
+		m.verifyActiveDiskCertLeaf(val.LeafSHA256) &&
+		m.liveListenersMatchLeaf(running, listeners, normFQDN, val.LeafSHA256) {
+		return CertRefreshOutcome{
+			OK:               true,
+			Changed:          false,
+			Mode:             "unchanged",
+			Restarted:        false,
+			Generation:       prevGenCopy.Generation,
+			SourceGeneration: prevGenCopy.SourceGeneration,
+			LeafSHA256:       prevGenCopy.LeafSHA256,
+		}, 200
+	}
+
+	// Read and cryptographically verify rollback snapshot of active certificate BEFORE touching active/!
+	// If neither active/{chain,key}.pem nor prevGen backup yields an intact pair, ABORT immediately!
+	prevChainBytes, prevKeyBytes, hadPrevActive, snapErr := m.snapshotActiveCertPairForRollback(prevGenCopy, true)
+	if snapErr != nil {
+		m.mu.Lock()
+		m.consecutiveFails++
+		m.lastErrorCode = "RA_CERT_INSTALL_FAILED"
+		m.mu.Unlock()
+		return CertRefreshOutcome{
+			OK:               false,
+			Changed:          false,
+			Mode:             "failed",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        "RA_CERT_INSTALL_FAILED",
+			Error:            snapErr.Error(),
+		}, 500
+	}
+
+	newRec, err := m.stageCommittedManagedGenerationFiles(chainPEM, keyPEM, normFQDN, cleanSourceGen, val)
+	if err != nil {
+		return CertRefreshOutcome{
+			OK:               false,
+			Changed:          true,
+			Mode:             "failed",
+			SourceGeneration: cleanSourceGen,
+			ErrorCode:        "RA_CERT_INSTALL_FAILED",
+			Error:            err.Error(),
+		}, 500
+	}
+
+	outcome := m.activateRenewedCertLocked(
+		newRec,
+		chainPEM,
+		keyPEM,
+		prevChainBytes,
+		prevKeyBytes,
+		hadPrevActive,
+		prevGenCopy,
+		liveWC,
+		prevCfgBytes,
+		activeCfgPath,
+		prevCommit,
+		prevRAGen,
+		prevRAAppliedAt,
+		listeners,
+		running,
+		hotWin,
+		false,
+	)
+	if outcome.OK {
+		return outcome, 200
+	}
+	return outcome, 500
+}
+
+func (m *CertManager) isLocallyProbeableListener(ln ManagedInboundSummary) bool {
+	if strings.EqualFold(ln.Type, "hysteria2") || ln.Listen == "" || ln.ListenPort <= 0 {
+		return false
+	}
+	m.mu.Lock()
+	hasCustomProbe := m.probeFunc != nil
+	m.mu.Unlock()
+	if hasCustomProbe {
+		return true
+	}
+	ip := net.ParseIP(strings.TrimSpace(ln.Listen))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil && ipNet.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *CertManager) liveListenersMatchLeaf(
+	running bool,
+	listeners []ManagedInboundSummary,
+	fqdn string,
+	expectedLeafSHA string,
+) bool {
+	if !running || len(listeners) == 0 || fqdn == "" || expectedLeafSHA == "" {
+		return true
+	}
+	for _, ln := range listeners {
+		if !m.isLocallyProbeableListener(ln) {
+			continue
+		}
+		pCtx, pCancel := context.WithTimeout(m.sup.lifecycle, 350*time.Millisecond)
+		probe := m.probeListener(pCtx, ln, fqdn)
+		pCancel()
+		if probe.QuicUnproven || probe.ErrorCode == "RA_PROBE_CONNECT_FAILED" {
+			continue
+		}
+		if !probe.HandshakeOK || !strings.EqualFold(probe.LeafSHA256, expectedLeafSHA) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *CertManager) nextPollDuration() time.Duration {

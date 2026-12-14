@@ -248,6 +248,15 @@ func (c Config) TLSBaseDir() string {
 	return filepath.Join(base, "tls")
 }
 
+// TLSStagedDir returns SECRETS_DIR/tls/staged where candidate Mode B managed certificate generations live.
+func (c Config) TLSStagedDir() string {
+	base := c.TLSBaseDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "staged")
+}
+
 // TLSActiveDir returns SECRETS_DIR/tls/active holding fixed runtime certificate paths for sing-box.
 func (c Config) TLSActiveDir() string {
 	base := c.TLSBaseDir()

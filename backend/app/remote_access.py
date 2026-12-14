@@ -161,14 +161,43 @@ ERROR_CODE_MESSAGES: dict[str, str] = {
     "DDNS_COOLDOWN_ACTIVE": "距离上次成功更新尚未满冷却期，暂缓写入",
     "RA_WAN_PROBE_RATE_LIMITED": "网关直连 WAN 探针触发限流，请稍后重试",
     "RA_WAN_PROBE_PARAMS_FORBIDDEN": "网关直连 WAN 探针禁止传入任何查询参数或自定义目标",
+    "RA_ACME_PRODUCTION_CERT_REQUIRED": "当前托管模式（Mode B）尚未签发匹配该域名的有效 Production 证书，请先执行正式证书签发",
+    "RA_ACME_STAGING_CERT_FORBIDDEN": "Staging 测试证书仅用于验证 DNS-01 流程，绝对禁止交付、暂存或用于生产发布",
+    "RA_ACME_TOS_REQUIRED": "注册或使用 ACME 账户前必须显式同意服务条款 (tos_accepted=true)",
+    "RA_ACME_BACKOFF_ACTIVE": "ACME 签发处于限流或失败退避窗口内，请等待退避期满后重试（手动触发不可绕过退避）",
+    "RA_ACME_CIRCUIT_OPEN": "ACME 签发已因持续认证、CAA 或策略错误触发熔断，请修复配置或凭据后重置熔断再试",
+    "RA_ACME_RATE_LIMITED": "ACME 服务端触发速率限制 (429/rateLimited)，已进入指数退避并严格遵循 Retry-After",
+    "RA_ACME_DNS_PROPAGATION_TIMEOUT": "等待 _acme-challenge TXT 记录 DNS 传播超时，已清理挑战记录并进入退避，未重复下单",
+    "RA_ACME_CHALLENGE_FAILED": "ACME DNS-01 挑战验证失败，已清理挑战记录",
+    "RA_ACME_CAA_REJECTED": "域名 CAA 记录禁止当前 ACME CA 签发证书，已触发熔断，请修正 CAA 记录后重置重试",
+    "RA_ACME_ACCOUNT_REJECTED": "ACME 账户注册或校验被服务端拒绝，已触发熔断",
+    "RA_ACME_POLICY_REJECTED": "ACME 服务端因策略限制拒绝该域名签发请求，已触发熔断",
+    "RA_ACME_ORDER_FAILED": "ACME 证书订单创建、提交 CSR 或签发失败",
+    "RA_ACME_CERT_INVALID": "ACME 返回的证书链 X.509 强校验未通过（叶证书顺序、密钥匹配、SAN、EKU 或有效期异常）",
+    "RA_ACME_DELIVERY_FAILED": "新代证书已本地落盘，但交付至本地网关热更新失败，已安排退避重试交付（不会重复向 ACME 下单）",
+    "RA_ACME_DELIVERY_DRIFT": "证书交付后网关状态未就绪或实际呈现证书指纹漂移，已保留待交付状态以便重试",
+    "RA_ACME_DELIVERY_UNVERIFIED": "证书交付后无法确认网关最新状态与指纹，已保留待交付状态以便重试",
+    "RA_ACME_INDEX_CORRUPTED": "Production 证书权威索引 current.json 缺失或已损坏，已拒绝无权威索引交付",
+    "RA_ACME_CERT_MISSING": "Production 证书权威索引中缺少目标域名的有效证书记录，已拒绝交付",
+    "RA_ACME_NETWORK_ERROR": "连接 ACME 服务端失败或超时，已进入退避",
+    "RA_ACME_ABORTED_SHUTDOWN": "面板正在关闭停机，已中止本次 ACME 证书操作",
+    "RA_ACME_CREDENTIALS_CHANGED": "DNS 凭据在证书签发期间已变更或被清除，已中止本次写入",
+    "RA_ACME_CONFIG_CHANGED": "远程接入配置在证书续签期间已停用或变更，已中止本次操作",
+    "RA_CERT_PAYLOAD_TOO_LARGE": "托管证书交付请求体积超过网关安全上限 (256 KiB)",
+    "RA_CERT_MODE_MISMATCH": "当前网关不处于托管证书模式 (Mode B)，拒绝覆盖活动证书",
+    "RA_CERT_FQDN_MISMATCH": "交付证书域名与当前活动托管域名不匹配，已拒绝安装",
+    "RA_CERT_INTENT_PENDING": "网关存在未收敛的证书安装事务 (.install_intent.json)，请等待恢复完成后再执行新证书写入",
 }
 
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|secret|password|pass|key|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|uuid|auth)=)([^&#\s\"']+)"
 )
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s\"',;]+)")
 _KV_SECRET_RE = re.compile(
-    r"(?i)([\"']?(?:password|secret|token|private_key|private-key|uuid|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|authorization)[\"']?\s*[:=]\s*[\"']?)([^\s&,\"'}\];]+)"
+    r"(?i)([\"']?(?:password|secret|token|private_key|private-key|key_pem|uuid|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|authorization)[\"']?\s*[:=]\s*[\"']?)([^\s&,\"'}\];]+)"
 )
 
 
@@ -197,10 +226,11 @@ def format_short_error(code: str, suffix: str = "") -> str:
 
 
 def sanitize_sensitive_text(value: Any, extra_secrets: Iterable[str] = ()) -> str:
-    """Scrub known secrets, Bearer headers, query-string tokens, and credential key-value pairs."""
+    """Scrub known secrets, PEM private keys, Bearer headers, query-string tokens, and credential key-value pairs."""
     text = str(value) if value is not None else ""
     if not text:
         return ""
+    text = _PEM_PRIVATE_KEY_RE.sub("***REDACTED_PRIVATE_KEY***", text)
     ordered = sorted({str(s) for s in extra_secrets if s and len(str(s)) >= 4}, key=len, reverse=True)
     for sec in ordered:
         text = text.replace(sec, "***")
@@ -747,6 +777,47 @@ def build_gateway_preflight_payload(
     return payload
 
 
+def build_gateway_stage_managed_payload(
+    config: RemoteAccessConfigV1,
+    *,
+    chain_pem: str,
+    key_pem: str,
+    source_generation: str = "",
+    overlay: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct strict /v1/remote-access/certs/stage-managed payload (no external_chain/key_relpath)."""
+    payload: dict[str, Any] = {
+        "fqdn": config.fqdn,
+        "chain_pem": chain_pem,
+        "key_pem": key_pem,
+        "endpoints": [
+            {
+                "id": ep.id,
+                "protocol": ep.protocol,
+                "bind_address": ep.bind_address,
+                "listen_port": ep.listen_port,
+                "family": ep.family,
+            }
+            for ep in config.endpoints
+        ],
+    }
+    if source_generation:
+        payload["source_generation"] = source_generation
+    match = evaluate_legacy_takeover_match(overlay, config.legacy_takeover)
+    if match["status"] == "matched" and isinstance(match["inbound"], dict):
+        ib = match["inbound"]
+        raw_port = ib.get("listen_port")
+        payload["legacy_takeover"] = {
+            "taken_over": True,
+            "source_tag": config.legacy_takeover.source_tag,
+            "source_protocol": str(ib.get("type") or "vmess").strip().lower(),
+            "source_bind_address": str(ib.get("listen") or "").strip(),
+            "source_listen_port": int(raw_port) if isinstance(raw_port, int) and not isinstance(raw_port, bool) else 0,
+            "suppress_legacy_inbound": True,
+        }
+    return payload
+
+
 # ---------------- Strict Pydantic Data Contracts (extra="forbid") ----------------
 
 
@@ -1194,6 +1265,49 @@ class ManagedDDNSSyncRequest(BaseModel):
     families: list[Literal["ipv4", "ipv6"]] | None = None
 
 
+_ACME_EMAIL_RE = re.compile(r"^[^@\s<>\"'`]+@[^@\s<>\"'`]+\.[^@\s<>\"'`]+$")
+
+
+class ManagedACMEIssueRequest(BaseModel):
+    """Strict POST /api/remote-access/managed/acme/issue payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    environment: Literal["staging", "production"] = "staging"
+    tos_accepted: bool = False
+    contact_email: str | None = None
+    force_renew: bool = False
+    reset_circuit: bool = False
+    fqdn: str | None = None
+
+    @field_validator("contact_email")
+    @classmethod
+    def _v_email(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 128 or _has_control_or_ws(cleaned) or not _ACME_EMAIL_RE.fullmatch(cleaned):
+            raise ValueError("contact_email 格式无效")
+        return cleaned
+
+
+class ManagedACMERenewNowRequest(BaseModel):
+    """Strict POST /api/remote-access/managed/acme/renew-now payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    force_renew: bool = False
+    reset_circuit: bool = False
+
+
+class ManagedACMECleanupTxtRequest(BaseModel):
+    """Strict POST /api/remote-access/managed/acme/cleanup-txt payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 # ---------------- Shared Overlay & Policy Cross-Validators ----------------
 
 
@@ -1450,6 +1564,7 @@ class RemoteAccessStore:
         self.last_health_path = self.root / "last_health.json"
         self.dns_credentials_path = self.root / "dns_credentials.json"
         self.ddns_state_path = self.root / "ddns_state.json"
+        self.acme_dir = self.root / "acme"
 
     def ensure_layout(self) -> None:
         with self.lock:
@@ -1596,12 +1711,39 @@ class RemoteAccessStore:
                 or self.has_pending_or_uncertain_intent()
             )
 
+    def has_acme_keys(self) -> bool:
+        with self.lock:
+            if not self.acme_dir.is_dir() or self.acme_dir.is_symlink():
+                return False
+            for env_name in ("staging", "production"):
+                env_dir = self.acme_dir / env_name
+                if not env_dir.is_dir() or env_dir.is_symlink():
+                    continue
+                if (env_dir / "account_key.pem").is_file():
+                    return True
+                certs_dir = env_dir / "certs"
+                if certs_dir.is_dir() and not certs_dir.is_symlink():
+                    for gen_dir in certs_dir.iterdir():
+                        if gen_dir.is_dir() and not gen_dir.is_symlink() and (gen_dir / "key.pem").is_file():
+                            return True
+                orders_dir = env_dir / "orders"
+                if orders_dir.is_dir() and not orders_dir.is_symlink():
+                    for order_dir in orders_dir.iterdir():
+                        if order_dir.is_dir() and not order_dir.is_symlink() and (order_dir / "pending_key.pem").is_file():
+                            return True
+            return False
+
     def is_admin_auth_locked(self, settings: Any) -> bool:
-        """Fail-Closed lock: once remote access is drafted enabled, active, ever enabled, migrated, emergency-disabled, uncertain, or has DNS credentials, missing ADMIN_TOKEN locks all APIs."""
+        """Fail-Closed lock: once remote access is drafted enabled, active, ever enabled, migrated, emergency-disabled, uncertain, has DNS credentials, or holds ACME keys, missing ADMIN_TOKEN locks all APIs."""
         token = str(getattr(settings, "admin_auth_token", "") or "").strip()
         if token:
             return False
-        return self.is_draft_enabled() or self.is_private_isolation_active() or self.has_dns_credentials()
+        return (
+            self.is_draft_enabled()
+            or self.is_private_isolation_active()
+            or self.has_dns_credentials()
+            or self.has_acme_keys()
+        )
 
     def save_draft(
         self,
@@ -2192,6 +2334,44 @@ class RemoteAccessStore:
                     for val in creds.values():
                         if isinstance(val, str) and val:
                             secrets_found.append(val)
+            # Also register ACME account keys & site private keys dynamically (both staging and production)
+            if self.acme_dir.is_dir() and not self.acme_dir.is_symlink():
+                for env_name in ("staging", "production"):
+                    env_dir = self.acme_dir / env_name
+                    if not env_dir.is_dir() or env_dir.is_symlink():
+                        continue
+                    key_paths: list[Path] = [env_dir / "account_key.pem"]
+                    certs_dir = env_dir / "certs"
+                    if certs_dir.is_dir() and not certs_dir.is_symlink():
+                        for gen_dir in certs_dir.iterdir():
+                            if gen_dir.is_dir() and not gen_dir.is_symlink():
+                                key_paths.append(gen_dir / "key.pem")
+                    orders_dir = env_dir / "orders"
+                    if orders_dir.is_dir() and not orders_dir.is_symlink():
+                        for order_dir in orders_dir.iterdir():
+                            if order_dir.is_dir() and not order_dir.is_symlink():
+                                key_paths.append(order_dir / "pending_key.pem")
+                    for kp in key_paths:
+                        if kp.is_symlink() or not kp.is_file():
+                            continue
+                        try:
+                            raw_pem = kp.read_text(encoding="utf-8").strip()
+                        except Exception:
+                            continue
+                        if not raw_pem:
+                            continue
+                        secrets_found.append(raw_pem)
+                        body_lines = [
+                            ln.strip()
+                            for ln in raw_pem.splitlines()
+                            if ln.strip() and not ln.strip().startswith("-----")
+                        ]
+                        for bl in body_lines:
+                            if len(bl) >= 16:
+                                secrets_found.append(bl)
+                        joined_body = "".join(body_lines)
+                        if len(joined_body) >= 16:
+                            secrets_found.append(joined_body)
             return secrets_found
 
     # ---------------- Mode B Write-Only DNS Credentials (SECRETS_DIR/remote-access/dns_credentials.json) ----------------
@@ -3158,6 +3338,173 @@ class RemoteAccessStore:
                 "public_network_triggered": False,
             }
 
+    def get_acme_status_summary(
+        self,
+        *,
+        gateway_status: dict[str, Any] | None = None,
+        target_fqdn: str = "",
+    ) -> dict[str, Any]:
+        """Return strictly sanitized ACME staging/production status (NEVER reads or returns private keys)."""
+        with self.lock:
+            known = self.collect_all_secrets()
+            now = datetime.now(timezone.utc)
+            gw_cert = (
+                gateway_status.get("cert_status")
+                if isinstance(gateway_status, dict) and isinstance(gateway_status.get("cert_status"), dict)
+                else {}
+            )
+            gw_live_sha = (
+                str(gw_cert.get("leaf_sha256") or "")
+                if str(gw_cert.get("mode") or "").lower() == "managed"
+                else ""
+            )
+
+            norm_target = str(target_fqdn or "").strip().lower().rstrip(".")
+
+            def _select_current_entry(raw_current: Any) -> tuple[dict[str, Any], int]:
+                if not isinstance(raw_current, dict):
+                    return {}, 0
+                raw_map = raw_current.get("by_fqdn")
+                by_fqdn: dict[str, dict[str, Any]] = {}
+                if isinstance(raw_map, dict):
+                    for k, v in raw_map.items():
+                        if isinstance(v, dict) and v.get("generation"):
+                            kf = str(v.get("fqdn") or k or "").strip().lower().rstrip(".")
+                            if kf:
+                                by_fqdn[kf] = v
+                if not by_fqdn and raw_current.get("generation"):
+                    tf = str(raw_current.get("fqdn") or "").strip().lower().rstrip(".")
+                    if tf:
+                        by_fqdn[tf] = raw_current
+                if norm_target and norm_target in by_fqdn:
+                    return by_fqdn[norm_target], len(by_fqdn)
+                latest_fqdn = str(raw_current.get("latest_fqdn") or raw_current.get("fqdn") or "").strip().lower().rstrip(".")
+                if latest_fqdn and latest_fqdn in by_fqdn:
+                    return by_fqdn[latest_fqdn], len(by_fqdn)
+                if by_fqdn:
+                    return next(iter(by_fqdn.values())), len(by_fqdn)
+                return {}, 0
+
+            def _env_summary(env_name: str) -> dict[str, Any]:
+                env_dir = self.acme_dir / env_name
+                state = self._read_json_if_exists(env_dir / "state.json") if env_dir.is_dir() else None
+                account = self._read_json_if_exists(env_dir / "account.json") if env_dir.is_dir() else None
+                raw_current = self._read_json_if_exists(env_dir / "current.json") if env_dir.is_dir() else None
+                state = state if isinstance(state, dict) else {}
+                account = account if isinstance(account, dict) else {}
+                current, by_fqdn_count = _select_current_entry(raw_current)
+
+                not_before = current.get("not_before")
+                not_after = current.get("not_after")
+                days_remaining: int | None = None
+                total_lifetime_days: float | None = current.get("total_lifetime_days")
+                cert_valid = False
+                nb_dt = parse_utc_iso(not_before)
+                na_dt = parse_utc_iso(not_after)
+                if nb_dt is not None and na_dt is not None:
+                    rem_sec = (na_dt - now).total_seconds()
+                    days_remaining = int(rem_sec // 86400) if rem_sec >= 0 else int(-((-rem_sec) // 86400))
+                    if total_lifetime_days is None:
+                        total_lifetime_days = round(max(0.0, (na_dt - nb_dt).total_seconds() / 86400.0), 2)
+                    cert_valid = nb_dt <= now < na_dt
+                elif isinstance(current.get("days_remaining"), int):
+                    days_remaining = current["days_remaining"]
+
+                stored_gw_sha = str(state.get("gateway_installed_sha256") or "")
+                effective_gw_sha = (gw_live_sha or stored_gw_sha) if env_name == "production" else ""
+                err_msg = str(state.get("last_error_message") or "")
+                if err_msg:
+                    err_msg = sanitize_sensitive_text(err_msg, known)
+
+                selected_fqdn = str(current.get("fqdn") or state.get("fqdn") or "").strip().lower().rstrip(".")
+                pending_gen = ""
+                if env_name == "production":
+                    p_map = state.get("pending_delivery_by_fqdn")
+                    p_key = norm_target or selected_fqdn
+                    if isinstance(p_map, dict) and p_key and isinstance(p_map.get(p_key), dict):
+                        pending_gen = str(p_map[p_key].get("generation") or "")
+                    if not pending_gen:
+                        top_pgen = str(state.get("pending_delivery_generation") or "")
+                        top_pfqdn = str(state.get("pending_delivery_fqdn") or "").strip().lower().rstrip(".")
+                        if top_pgen and (not top_pfqdn or not p_key or top_pfqdn == p_key):
+                            pending_gen = top_pgen
+
+                status_val = str(state.get("status") or "")
+                if not status_val:
+                    if current.get("generation"):
+                        status_val = "valid" if cert_valid else "expired"
+                    else:
+                        status_val = "unconfigured"
+
+                return {
+                    "environment": env_name,
+                    "status": status_val,
+                    "fqdn": selected_fqdn,
+                    "has_account": bool(account.get("account_url")),
+                    "account_registered_at": account.get("created_at"),
+                    "active_generation": str(current.get("generation") or state.get("active_generation") or ""),
+                    "by_fqdn_count": by_fqdn_count,
+                    "leaf_sha256": str(current.get("leaf_sha256") or ""),
+                    "not_before": not_before,
+                    "not_after": not_after,
+                    "total_lifetime_days": total_lifetime_days,
+                    "days_remaining": days_remaining,
+                    "cert_valid": cert_valid,
+                    "gateway_installed_sha256": effective_gw_sha,
+                    "gateway_installed_generation": str(state.get("gateway_installed_generation") or "") if env_name == "production" else "",
+                    "pending_delivery_generation": pending_gen,
+                    "delivery_next_retry_at": state.get("delivery_next_retry_at") if env_name == "production" else None,
+                    "next_allowed_at": state.get("next_allowed_at"),
+                    "consecutive_failures": int(state.get("consecutive_failures") or 0),
+                    "circuit_open": bool(state.get("circuit_open", False)),
+                    "circuit_reason": str(state.get("circuit_reason") or ""),
+                    "last_error_code": str(state.get("last_error_code") or ""),
+                    "last_error_message": err_msg,
+                    "last_attempt_at": state.get("last_attempt_at"),
+                    "last_success_at": state.get("last_success_at"),
+                }
+
+            pending_doc = (
+                self._read_json_if_exists(self.acme_dir / "pending_txt_cleanups.json")
+                if self.acme_dir.is_dir()
+                else None
+            )
+            raw_entries = (
+                pending_doc.get("entries")
+                if isinstance(pending_doc, dict) and isinstance(pending_doc.get("entries"), list)
+                else []
+            )
+            pending_summary: list[dict[str, Any]] = []
+            for item in raw_entries:
+                if not isinstance(item, dict):
+                    continue
+                pending_summary.append(
+                    {
+                        "id": str(item.get("id") or ""),
+                        "provider": str(item.get("provider") or ""),
+                        "zone_name": str(item.get("zone_name") or ""),
+                        "challenge_fqdn": str(item.get("challenge_fqdn") or ""),
+                        "environment": str(item.get("environment") or ""),
+                        "created_at": item.get("created_at"),
+                    }
+                )
+
+            staging_summary = _env_summary("staging")
+            production_summary = _env_summary("production")
+            norm_target = str(target_fqdn or "").strip().lower().rstrip(".")
+            prod_ready = bool(
+                production_summary["cert_valid"]
+                and production_summary["active_generation"]
+                and (not norm_target or production_summary["fqdn"].lower() == norm_target)
+            )
+            return {
+                "staging": staging_summary,
+                "production": production_summary,
+                "pending_txt_cleanup_count": len(pending_summary),
+                "pending_txt_cleanups": pending_summary,
+                "production_ready_for_fqdn": prod_ready,
+            }
+
     def build_sanitized_state(
         self,
         *,
@@ -3214,6 +3561,10 @@ class RemoteAccessStore:
                 },
                 "dns_credentials_summary": self.get_dns_credentials_summary(),
                 "ddns_status": self.get_ddns_status_summary(),
+                "acme_status": self.get_acme_status_summary(
+                    gateway_status=caps.get("gateway_status"),
+                    target_fqdn=active_cfg.fqdn if (active_cfg.enabled and active_cfg.mode == "managed") else draft.fqdn,
+                ),
                 "locked": locked,
                 "lock_code": "RA_ADMIN_AUTH_MISSING" if locked else None,
             }

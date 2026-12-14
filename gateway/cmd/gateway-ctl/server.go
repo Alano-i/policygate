@@ -68,6 +68,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/remote-access/preflight", s.handleRemoteAccessPreflight)
 	s.mux.HandleFunc("/v1/remote-access/probe", s.handleRemoteAccessProbe)
 	s.mux.HandleFunc("/v1/remote-access/cert-refresh", s.handleRemoteAccessCertRefresh)
+	s.mux.HandleFunc("/v1/remote-access/certs/stage-managed", s.handleRemoteAccessStageManagedCert)
+	s.mux.HandleFunc("/v1/remote-access/certs/install-managed", s.handleRemoteAccessInstallManagedCert)
 	s.mux.HandleFunc("/v1/remote-access/wan-probe", s.handleRemoteAccessWANProbe)
 	s.mux.HandleFunc("/v1/validate", s.handleValidate)
 	s.mux.HandleFunc("/v1/config/check", s.handleValidate)
@@ -127,6 +129,13 @@ func (s *Server) decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, ds
 	if limit <= 0 {
 		limit = defaultMaxRequestBytes
 	}
+	return s.decodeStrictBoundedJSONBody(w, r, dst, limit)
+}
+
+func (s *Server) decodeStrictBoundedJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	if limit <= 0 {
+		limit = defaultMaxRequestBytes
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -138,6 +147,23 @@ func (s *Server) decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, ds
 		return errors.New("unexpected trailing JSON content")
 	}
 	return nil
+}
+
+func writeManagedCertDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"ok":         false,
+			"error_code": "RA_CERT_PAYLOAD_TOO_LARGE",
+			"error":      fmt.Sprintf("managed certificate request exceeds strict limit of %d bytes", maxBytesErr.Limit),
+		})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"ok":         false,
+		"error_code": "RA_REQUEST_INVALID",
+		"error":      "invalid JSON payload for managed certificate endpoint",
+	})
 }
 
 func (s *Server) handleRemoteAccessPreflight(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +227,57 @@ func (s *Server) handleRemoteAccessCertRefresh(w http.ResponseWriter, r *http.Re
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	res := s.supervisor.certManager.RefreshOnce(r.Context(), true)
-	writeJSON(w, http.StatusOK, res)
+	status := http.StatusOK
+	if res.ErrorCode == "RA_CERT_INTENT_PENDING" {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleRemoteAccessStageManagedCert(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access stage-managed requires local Unix domain socket transport",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var req StageManagedCertRequest
+	if err := s.decodeStrictBoundedJSONBody(w, r, &req, maxManagedCertRequestBytes); err != nil {
+		writeManagedCertDecodeError(w, err)
+		return
+	}
+	res, status := s.supervisor.certManager.StageManagedCert(r.Context(), req)
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleRemoteAccessInstallManagedCert(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "RA_UDS_ONLY",
+			"error":      "remote-access install-managed requires local Unix domain socket transport",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var req InstallManagedCertRequest
+	if err := s.decodeStrictBoundedJSONBody(w, r, &req, maxManagedCertRequestBytes); err != nil {
+		writeManagedCertDecodeError(w, err)
+		return
+	}
+	res, status := s.supervisor.certManager.InstallManagedCert(r.Context(), req)
+	writeJSON(w, status, res)
 }
 
 func (s *Server) handleRemoteAccessWANProbe(w http.ResponseWriter, r *http.Request) {

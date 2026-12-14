@@ -9,12 +9,16 @@ from typing import Any
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 
+from ..acme_manager import ACMEError, ACMEManager
 from ..auth import verify_write_same_origin
 from ..dns_providers import DNSProviderError, create_dns_provider_adapter, preview_dns_provider_for_fqdn
 from ..remote_access import (
     ERROR_CODE_MESSAGES,
     EmergencyDisableRequest,
     IssueDeviceTokenRequest,
+    ManagedACMECleanupTxtRequest,
+    ManagedACMEIssueRequest,
+    ManagedACMERenewNowRequest,
     ManagedDDNSSyncRequest,
     ManagedDNSCredentialsUpdateRequest,
     ManagedVerifyProviderRequest,
@@ -25,6 +29,7 @@ from ..remote_access import (
     RevokeGrantRequest,
     _extract_port_from_addr,
     build_gateway_preflight_payload,
+    build_gateway_stage_managed_payload,
     build_port_forwarding_guide,
     classify_dns_answers_ssrf_safe,
     has_missing_external_cert_source,
@@ -361,6 +366,8 @@ async def check_remote_access(
     settings = request.app.state.settings
     rt = getattr(request.app.state, "runtime_settings", None)
     driver = getattr(request.app.state, "gateway_driver", None)
+    acme_mgr = getattr(request.app.state, "acme_manager", None)
+    ddns_mgr = getattr(request.app.state, "ddns_manager", None)
 
     def _run_check_sync() -> dict[str, Any]:
         cfg = store.remote_access.load_active() if payload.use_active else store.remote_access.load_draft()
@@ -404,7 +411,84 @@ async def check_remote_access(
         forwarding_guide = build_port_forwarding_guide(cfg)
 
         gateway_preflight: dict[str, Any] | None = None
-        if (
+        cert_binding: dict[str, Any] | None = None
+        dns_zone_summary: dict[str, Any] | None = None
+        managed_prod_cert: dict[str, Any] | None = None
+
+        if cfg.mode == "managed":
+            eff_acme = acme_mgr if isinstance(acme_mgr, ACMEManager) else ACMEManager(
+                store=store,
+                gateway_driver_getter=lambda: driver,
+            )
+            creds_doc = store.remote_access.get_dns_credentials_raw()
+            if not isinstance(creds_doc, dict):
+                config_errors.append(
+                    {
+                        "code": "DNS_CREDENTIALS_MISSING",
+                        "message": ERROR_CODE_MESSAGES["DNS_CREDENTIALS_MISSING"],
+                    }
+                )
+            elif cfg.fqdn:
+                adapter_factory = (
+                    eff_acme._adapter_factory
+                    if callable(getattr(eff_acme, "_adapter_factory", None))
+                    else (
+                        ddns_mgr._adapter_factory
+                        if ddns_mgr is not None and callable(getattr(ddns_mgr, "_adapter_factory", None))
+                        else create_dns_provider_adapter
+                    )
+                )
+                try:
+                    adapter = adapter_factory(str(creds_doc["provider"]), dict(creds_doc["credentials"]))
+                    zone = adapter.verify_and_discover_zone(cfg.fqdn)
+                    dns_zone_summary = zone.to_summary()
+                except DNSProviderError as exc:
+                    safe_msg = sanitize_sensitive_text(exc.message, store.collect_known_secrets())
+                    config_errors.append({"code": exc.code, "message": safe_msg})
+
+            if cfg.fqdn:
+                try:
+                    managed_prod_cert = eff_acme.load_cert_for_gateway(cfg.fqdn, environment="production")
+                except ACMEError as exc:
+                    config_errors.append({"code": exc.code, "message": exc.detail})
+            else:
+                config_errors.append(
+                    {
+                        "code": "RA_ACME_PRODUCTION_CERT_REQUIRED",
+                        "message": ERROR_CODE_MESSAGES["RA_ACME_PRODUCTION_CERT_REQUIRED"],
+                    }
+                )
+
+            if (
+                caps["ready_to_enable"]
+                and managed_prod_cert is not None
+                and driver is not None
+                and hasattr(driver, "stage_managed_cert")
+                and cfg.fqdn
+                and cfg.endpoints
+            ):
+                stage_payload = build_gateway_stage_managed_payload(
+                    cfg,
+                    chain_pem=managed_prod_cert["chain_pem"],
+                    key_pem=managed_prod_cert["key_pem"],
+                    source_generation=managed_prod_cert["generation"],
+                    overlay=overlay,
+                )
+                gateway_preflight = driver.stage_managed_cert(stage_payload)
+                if isinstance(gateway_preflight, dict) and gateway_preflight.get("ok"):
+                    cand_gen = str(
+                        gateway_preflight.get("candidate_generation")
+                        or gateway_preflight.get("cert_generation")
+                        or ""
+                    ).strip()
+                    if cand_gen:
+                        cert_binding = {
+                            "mode": "managed",
+                            "generation": cand_gen,
+                            "fqdn": cfg.fqdn,
+                            "source_generation": managed_prod_cert["generation"],
+                        }
+        elif (
             caps["ready_to_enable"]
             and not missing_cert_source
             and driver is not None
@@ -419,6 +503,16 @@ async def check_remote_access(
                 stage_cert=bool(payload.install_cert),
             )
             gateway_preflight = driver.preflight_remote_access(pf_payload)
+            if isinstance(gateway_preflight, dict) and gateway_preflight.get("ok"):
+                cand_gen = str(gateway_preflight.get("cert_generation") or "").strip()
+                if cand_gen:
+                    cert_binding = {
+                        "mode": cfg.mode,
+                        "generation": cand_gen,
+                        "fqdn": cfg.fqdn,
+                        "external_chain_relpath": cfg.cert_source.external_chain_relpath,
+                        "external_key_relpath": cfg.cert_source.external_key_relpath,
+                    }
 
         blocking_error_code = ""
         if not caps["ready_to_enable"] and caps["blocking_reasons"]:
@@ -439,9 +533,13 @@ async def check_remote_access(
                 "source": "check",
                 "ok": overall_ok,
                 "error_code": blocking_error_code,
-                "cert_leaf_sha256": ((gateway_preflight or {}).get("cert") or {}).get("leaf_sha256"),
-                "cert_status": ((gateway_preflight or {}).get("cert") or {}).get("status"),
-                "cert_days_remaining": ((gateway_preflight or {}).get("cert") or {}).get("days_remaining"),
+                "cert_leaf_sha256": ((gateway_preflight or {}).get("cert") or {}).get("leaf_sha256")
+                or (gateway_preflight or {}).get("leaf_sha256"),
+                "cert_status": ((gateway_preflight or {}).get("cert") or {}).get("status")
+                or (gateway_preflight or {}).get("status"),
+                "cert_days_remaining": ((gateway_preflight or {}).get("cert") or {}).get("days_remaining")
+                if isinstance((gateway_preflight or {}).get("cert"), dict)
+                else (gateway_preflight or {}).get("days_remaining"),
                 "quic_supported": (gateway_preflight or {}).get("quic_supported"),
                 "conflict_count": len(client_conflicts),
             }
@@ -453,6 +551,9 @@ async def check_remote_access(
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "capabilities": caps,
             "config_errors": config_errors,
+            "dns_zone": dns_zone_summary,
+            "cert_binding": cert_binding,
+            "acme_status": store.remote_access.get_acme_status_summary(target_fqdn=cfg.fqdn),
             "gateway_preflight": gateway_preflight,
             "client_overlay_conflicts": client_conflicts,
             "legacy_inventory": legacy_inventory,
@@ -836,5 +937,116 @@ async def sync_managed_ddns(
     response.headers["Cache-Control"] = "no-store"
     try:
         return await asyncio.to_thread(_run_sync_in_thread)
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
+
+
+# ---------------- Phase 2B: Built-in RFC 8555 ACME DNS-01 Certificate APIs ----------------
+
+
+def _get_or_create_acme_manager(request: Request) -> ACMEManager:
+    mgr = getattr(request.app.state, "acme_manager", None)
+    if isinstance(mgr, ACMEManager):
+        return mgr
+    mgr = ACMEManager(
+        store=request.app.state.store,
+        gateway_driver_getter=lambda: getattr(request.app.state, "gateway_driver", None),
+    )
+    request.app.state.acme_manager = mgr
+    return mgr
+
+
+@router.post("/managed/acme/issue")
+async def issue_managed_acme_cert(
+    payload: ManagedACMEIssueRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """Issue a Staging or Production RFC 8555 DNS-01 certificate (strictly enforces ToS, backoff & circuit)."""
+    await _enforce_managed_admin_write_async(request)
+    store = request.app.state.store
+    ra_store = store.remote_access
+    acme_mgr = _get_or_create_acme_manager(request)
+
+    def _run_issue_in_thread() -> dict[str, Any]:
+        if ra_store.is_emergency_disabled():
+            raise RemoteAccessError("RA_EMERGENCY_DISABLED_LOCKED", status_code=409)
+        if not ra_store.has_dns_credentials():
+            raise RemoteAccessError("DNS_CREDENTIALS_MISSING", status_code=400)
+
+        active = ra_store.load_active()
+        draft = ra_store.load_draft()
+        raw_fqdn = payload.fqdn
+        if raw_fqdn is None:
+            raw_fqdn = active.fqdn if (active.enabled and active.mode == "managed" and active.fqdn) else draft.fqdn
+        try:
+            fqdn = normalize_and_validate_fqdn(raw_fqdn or "", allow_empty=False)
+        except ValueError as exc:
+            safe = sanitize_sensitive_text(exc, store.collect_known_secrets())
+            raise RemoteAccessError("RA_VALIDATION_FAILED", safe, status_code=422) from exc
+
+        return acme_mgr.issue_certificate(
+            environment=payload.environment,
+            fqdn=fqdn,
+            tos_accepted=bool(payload.tos_accepted),
+            contact_email=payload.contact_email,
+            force_renew=bool(payload.force_renew),
+            reset_circuit=bool(payload.reset_circuit),
+            deliver_if_active=True,
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(_run_issue_in_thread)
+    except ACMEError as exc:
+        hdrs = {"Cache-Control": "no-store"}
+        if exc.retry_after is not None:
+            hdrs["Retry-After"] = str(exc.retry_after)
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload(), headers=hdrs) from exc
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
+
+
+@router.post("/managed/acme/renew-now")
+async def renew_managed_acme_cert_now(
+    request: Request,
+    response: Response,
+    payload: ManagedACMERenewNowRequest = Body(default_factory=ManagedACMERenewNowRequest),
+) -> dict[str, Any]:
+    """Check Production certificate renewal window or retry pending gateway delivery without wasting ACME quota."""
+    await _enforce_managed_admin_write_async(request)
+    acme_mgr = _get_or_create_acme_manager(request)
+
+    def _run_renew_in_thread() -> dict[str, Any]:
+        return acme_mgr.renew_now(
+            force_renew=bool(payload.force_renew),
+            reset_circuit=bool(payload.reset_circuit),
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(_run_renew_in_thread)
+    except ACMEError as exc:
+        hdrs = {"Cache-Control": "no-store"}
+        if exc.retry_after is not None:
+            hdrs["Retry-After"] = str(exc.retry_after)
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload(), headers=hdrs) from exc
+    except RemoteAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
+
+
+@router.post("/managed/acme/cleanup-txt")
+async def cleanup_managed_acme_txt(
+    request: Request,
+    response: Response,
+    _payload: ManagedACMECleanupTxtRequest = Body(default_factory=ManagedACMECleanupTxtRequest),
+) -> dict[str, Any]:
+    """Manually trigger recovery cleanup for any pending `_acme-challenge` TXT entries in `pending_txt_cleanups.json`."""
+    await _enforce_managed_admin_write_async(request)
+    acme_mgr = _get_or_create_acme_manager(request)
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(acme_mgr.cleanup_pending_txt_records)
     except RemoteAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc

@@ -251,9 +251,9 @@ func (s *Supervisor) ValidateConfigWithBinding(
 				}
 			}
 		} else if managedRemoteAccess && usesActiveCertPaths {
-			// Mode A active certificate paths require an explicit cert_binding on validate/apply
+			// Managed TLS active certificate paths require an explicit cert_binding on validate/apply
 			// so an old domain's active certificate can never be silently reused for a new domain.
-			errMsg := "managed Mode A TLS inbound requires an explicit staged cert_binding"
+			errMsg := "managed TLS inbound requires an explicit staged cert_binding"
 			resp.ErrorCode = "RA_CERT_BINDING_REQUIRED"
 			resp.Error = &errMsg
 			resp.DurationMS = time.Since(start).Milliseconds()
@@ -531,7 +531,7 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	needsCertActivation := req.ManagedRemoteAccess && s.certManager != nil && (req.CertBinding != nil || hasManagedTLSUsingActiveCertPaths(parsedCand, s.cfg.TLSActiveChainPath(), s.cfg.TLSActiveKeyPath()))
 	if needsCertActivation {
 		if req.CertBinding == nil || strings.TrimSpace(req.CertBinding.Generation) == "" || strings.TrimSpace(req.CertBinding.FQDN) == "" {
-			msg := "managed Mode A apply with active TLS certificate paths requires cert_binding with generation and fqdn"
+			msg := "managed apply with active TLS certificate paths requires cert_binding with generation and fqdn"
 			s.logs.Append("agent", "error", msg)
 			return ApplyResponse{
 				OK:           false,
@@ -553,7 +553,9 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			msg := s.logs.Redact(fmt.Sprintf("failed to activate staged certificate: %v", certErr))
 			s.logs.Append("agent", "error", msg)
 			status := 500
-			if certErrCode == "RA_CERT_STAGED_MISMATCH" || certErrCode == "RA_CERT_MISSING" || certErrCode == "RA_CERT_BINDING_REQUIRED" {
+			if certErrCode == "RA_CERT_INTENT_PENDING" {
+				status = 409
+			} else if certErrCode == "RA_CERT_STAGED_MISMATCH" || certErrCode == "RA_CERT_MISSING" || certErrCode == "RA_CERT_BINDING_REQUIRED" {
 				status = 422
 			}
 			return ApplyResponse{
@@ -659,6 +661,9 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			rolledBack = certRollbackOK && certFinalized
 			if !rolledBack {
 				errCode = "RA_CERT_ROLLBACK_FAILED"
+				s.mu.Lock()
+				s.raErrorCode = errCode
+				s.mu.Unlock()
 				if certRollbackOK && !certFinalized {
 					rollbackNote += "; rollback consistency verification or intent cleanup failed"
 				}
@@ -752,6 +757,38 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 	}, 200
 }
 
+func isCertValidationRejectCode(code string) bool {
+	switch code {
+	case "RA_CERT_MISSING",
+		"RA_CERT_STAGED_MISMATCH",
+		"RA_CERT_INVALID",
+		"RA_CERT_EXPIRED",
+		"RA_CERT_NOT_YET_VALID",
+		"RA_CERT_SAN_MISMATCH",
+		"RA_CERT_EKU_INVALID",
+		"RA_CERT_CHAIN_INVALID",
+		"RA_CERT_KEY_MISMATCH",
+		"RA_CERT_PEM_INVALID",
+		"RA_CERT_PARSE_FAILED",
+		"RA_CERT_KEY_INVALID",
+		"RA_CERT_FQDN_INVALID",
+		"RA_LKG_CERT_META_MISSING":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Supervisor) writeLKGMeta(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error {
+	s.mu.Lock()
+	fn := s.lkgMetaWriteFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(metaPath, raw, generation, appliedAt, certGen, watchCfg)
+	}
+	return writeGenerationMetaWithCert(metaPath, raw, generation, appliedAt, certGen, watchCfg)
+}
+
 // Rollback restores config.json.lkg to config.json and restarts sing-box.
 func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) (ApplyResponse, int) {
 	start := time.Now()
@@ -789,13 +826,200 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 		msg := s.logs.Redact(fmt.Sprintf("cannot restore LKG: %v", err))
 		return ApplyResponse{ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), ErrorCode: errCode, Error: &msg}, status
 	}
+
+	// Strict P1-06 gate: if target LKG config depends on managed TLS active paths, REQUIRE valid LKG
+	// metadata binding both `cert_generation` and a valid `watch_config` BEFORE mutating anything!
+	var parsedLKG map[string]any
+	lkgUsesManagedTLS := json.Unmarshal(backup.raw, &parsedLKG) == nil &&
+		hasManagedTLSUsingActiveCertPaths(parsedLKG, s.cfg.TLSActiveChainPath(), s.cfg.TLSActiveKeyPath())
+	if s.certManager != nil && lkgUsesManagedTLS {
+		if !backup.metaValid || backup.certGeneration == "" || !isValidWatchConfig(backup.watchConfig) {
+			msg := "cannot rollback to TLS-enabled LKG: missing or invalid LKG certificate generation / watch_config metadata"
+			s.logs.Append("agent", "error", "RA_LKG_CERT_META_MISSING: "+msg)
+			s.recordLastApply(false, backup.commit, false, msg)
+			return ApplyResponse{
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "RA_LKG_CERT_META_MISSING",
+				Error:        &msg,
+			}, 422
+		}
+	}
+
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
+
+	// Capture FULL current active config + cert snapshot BEFORE mutating so manual rollback failure/timeout
+	// atomically restores original config + original active cert + original watch_config + live process!
+	hadCurCfg := fileExists(s.cfg.ConfigPath)
+	var curActiveSnap *configSnapshot
+	if curRaw, curErr := os.ReadFile(s.cfg.ConfigPath); curErr == nil && len(curRaw) > 0 {
+		s.mu.Lock()
+		curCommit := s.commitSHA
+		curGen := s.activeGeneration
+		curApplied := s.appliedAt
+		s.mu.Unlock()
+		var curCertGen string
+		var curWatchCfg *CertWatchConfig
+		if s.certManager != nil {
+			curCertGen, curWatchCfg = s.certManager.SnapshotActiveCertMeta()
+		}
+		curActiveSnap = &configSnapshot{
+			raw:            curRaw,
+			commit:         curCommit,
+			generation:     curGen,
+			appliedAt:      curApplied,
+			certGeneration: curCertGen,
+			watchConfig:    curWatchCfg,
+		}
+	}
+
+	// If LKG binds a prior certificate generation (e.g. rolling back Mode B -> Mode A), validate the target LKG
+	// certificate against current time (`validateCertKeyPair`) and atomically swap active cert pair BEFORE restarting!
+	var rbCertSnap *CertActivationSnapshot
+	if s.certManager != nil && backup.certGeneration != "" {
+		var certErrCode string
+		var certErr error
+		rbCertSnap, certErrCode, certErr = s.certManager.PrepareManualRollbackCert(
+			backup.certGeneration,
+			backup.watchConfig,
+			curActiveSnap,
+			hadCurCfg,
+		)
+		if certErr != nil {
+			if certErrCode == "" {
+				certErrCode = "RA_CERT_INSTALL_FAILED"
+			}
+			msg := s.logs.Redact(fmt.Sprintf("rollback failed to prepare LKG certificate %s: %v", backup.certGeneration, certErr))
+			s.logs.Append("agent", "error", msg)
+			s.recordLastApply(false, backup.commit, false, msg)
+			status := 500
+			if certErrCode == "RA_CERT_INTENT_PENDING" {
+				status = 409
+			} else if isCertValidationRejectCode(certErrCode) {
+				status = 422
+			}
+			return ApplyResponse{
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    certErrCode,
+				Error:        &msg,
+			}, status
+		}
+	}
+
 	if err := s.restoreSnapshot(*backup, verifyTimeout, true); err != nil {
-		msg := s.logs.Redact(fmt.Sprintf("rollback failed: %v", err))
+		// P1-07 atomic rollback recovery: LKG restart/probe failed -> restore ORIGINAL active cert,
+		// watch_config, config.json, AND restart/probe original process so we NEVER leave Config A + Cert B + PID 0!
+		certRollbackOK := true
+		if rbCertSnap != nil && s.certManager != nil {
+			certRollbackOK = s.certManager.RollbackApplyCertActivation(rbCertSnap)
+		}
+		recoveryNote := ""
+		recoveryOK := false
+		if curActiveSnap != nil && len(curActiveSnap.raw) > 0 {
+			recTimeout := s.cfg.VerifyTimeout
+			if recTimeout <= 0 {
+				recTimeout = defaultVerifyTimeout
+			}
+			if recErr := s.restoreSnapshot(*curActiveSnap, recTimeout, false); recErr != nil {
+				recoveryNote = fmt.Sprintf("; failed to restore previous active config/process: %v", recErr)
+			} else if rbCertSnap != nil && s.certManager != nil {
+				if certRollbackOK && s.certManager.FinalizeApplyCertRollback(rbCertSnap, curActiveSnap.raw, curActiveSnap.generation) {
+					recoveryOK = true
+				} else {
+					recoveryNote = "; previous active certificate consistency check or intent cleanup failed"
+				}
+			} else {
+				recoveryOK = certRollbackOK
+			}
+		} else {
+			recoveryNote = "; no previous active config snapshot available for recovery"
+		}
+		errCode := "RA_ROLLBACK_FAILED"
+		if !recoveryOK {
+			errCode = "RA_ROLLBACK_RECOVERY_FAILED"
+			s.mu.Lock()
+			s.raErrorCode = errCode
+			s.mu.Unlock()
+		}
+		msg := s.logs.Redact(fmt.Sprintf("rollback failed: %v%s", err, recoveryNote))
 		s.logs.Append("agent", "error", msg)
 		s.recordLastApply(false, backup.commit, false, msg)
-		return ApplyResponse{ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), DurationMS: time.Since(start).Milliseconds(), Error: &msg}, 500
+		return ApplyResponse{
+			OK:           false,
+			Applied:      false,
+			RolledBack:   false,
+			ActiveSHA256: s.currentCommittedSHA256(),
+			Generation:   s.currentCommittedGeneration(),
+			PID:          s.CurrentPID(),
+			DurationMS:   time.Since(start).Milliseconds(),
+			ErrorCode:    errCode,
+			Error:        &msg,
+		}, 500
+	}
+
+	if rbCertSnap != nil && s.certManager != nil {
+		if err := s.certManager.CommitApplyCertActivation(rbCertSnap); err != nil {
+			// P1-07 post-commit metadata failure: retain `.install_intent.json` AND mark gateway NOT ready!
+			s.mu.Lock()
+			s.raErrorCode = "RA_CERT_COMMIT_FAILED"
+			s.mu.Unlock()
+			s.certManager.SetLastError("RA_CERT_COMMIT_FAILED")
+			msg := s.logs.Redact(fmt.Sprintf("rollback restored config but failed committing LKG certificate metadata: %v", err))
+			s.logs.Append("agent", "error", msg)
+			s.recordLastApply(false, backup.commit, false, msg)
+			return ApplyResponse{
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "RA_CERT_COMMIT_FAILED",
+				Error:        &msg,
+			}, 500
+		}
+	} else if s.certManager != nil {
+		if backup.watchConfig != nil {
+			if err := s.certManager.restoreWatchConfig(backup.watchConfig); err != nil {
+				s.mu.Lock()
+				s.raErrorCode = "RA_CERT_COMMIT_FAILED"
+				s.mu.Unlock()
+				s.certManager.SetLastError("RA_CERT_COMMIT_FAILED")
+				msg := s.logs.Redact(fmt.Sprintf("rollback restored config but failed restoring watch_config: %v", err))
+				s.logs.Append("agent", "error", msg)
+				s.recordLastApply(false, backup.commit, false, msg)
+				return ApplyResponse{
+					ActiveSHA256: s.currentCommittedSHA256(),
+					Generation:   s.currentCommittedGeneration(),
+					PID:          s.CurrentPID(),
+					DurationMS:   time.Since(start).Milliseconds(),
+					ErrorCode:    "RA_CERT_COMMIT_FAILED",
+					Error:        &msg,
+				}, 500
+			}
+		} else if !lkgUsesManagedTLS {
+			if err := s.certManager.restoreWatchConfig(nil); err != nil {
+				s.mu.Lock()
+				s.raErrorCode = "RA_CERT_COMMIT_FAILED"
+				s.mu.Unlock()
+				s.certManager.SetLastError("RA_CERT_COMMIT_FAILED")
+				msg := s.logs.Redact(fmt.Sprintf("rollback restored non-TLS config but failed clearing watch_config: %v", err))
+				s.logs.Append("agent", "error", msg)
+				s.recordLastApply(false, backup.commit, false, msg)
+				return ApplyResponse{
+					ActiveSHA256: s.currentCommittedSHA256(),
+					Generation:   s.currentCommittedGeneration(),
+					PID:          s.CurrentPID(),
+					DurationMS:   time.Since(start).Milliseconds(),
+					ErrorCode:    "RA_CERT_COMMIT_FAILED",
+					Error:        &msg,
+				}, 500
+			}
+		}
 	}
 
 	s.logs.Append("agent", "warn", fmt.Sprintf("manual rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
@@ -933,10 +1157,13 @@ func (s *Supervisor) currentAppliedAt() string {
 }
 
 type configSnapshot struct {
-	raw        []byte
-	commit     string
-	generation string
-	appliedAt  string
+	raw            []byte
+	commit         string
+	generation     string
+	appliedAt      string
+	certGeneration string
+	watchConfig    *CertWatchConfig
+	metaValid      bool
 }
 
 func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) {
@@ -978,11 +1205,33 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 			return nil, nil
 		}
 		if s.ValidateConfig(ctx, string(raw), false).OK {
-			snap := configSnapshot{raw: raw, commit: commit, generation: gen, appliedAt: appliedAt}
+			var snapCertGen string
+			var snapWatchCfg *CertWatchConfig
+			if s.certManager != nil {
+				var parsedActive map[string]any
+				if json.Unmarshal(raw, &parsedActive) == nil &&
+					hasManagedTLSUsingActiveCertPaths(parsedActive, s.cfg.TLSActiveChainPath(), s.cfg.TLSActiveKeyPath()) {
+					snapCertGen, snapWatchCfg = s.certManager.SnapshotActiveCertMeta()
+					if snapCertGen == "" || !isValidWatchConfig(snapWatchCfg) {
+						return nil, errors.New("active TLS config lacks committed cert_generation or watch_config metadata for LKG snapshot")
+					}
+				}
+			}
+			snap := configSnapshot{
+				raw:            raw,
+				commit:         commit,
+				generation:     gen,
+				appliedAt:      appliedAt,
+				certGeneration: snapCertGen,
+				watchConfig:    snapWatchCfg,
+				metaValid:      true,
+			}
 			if err := writeSnapshot(s.cfg.LKGPath(), s.cfg.LKGPath()+".commit", snap); err != nil {
 				return nil, err
 			}
-			_ = writeGenerationMeta(s.cfg.LKGPath()+".generation.json", raw, gen, appliedAt)
+			if err := s.writeLKGMeta(s.cfg.LKGPath()+".generation.json", raw, gen, appliedAt, snapCertGen, snapWatchCfg); err != nil {
+				return nil, fmt.Errorf("write LKG generation metadata: %w", err)
+			}
 			return &snap, nil
 		}
 	}
@@ -1021,8 +1270,16 @@ func (s *Supervisor) verifiedLKG(ctx context.Context) (*configSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	gen, appliedAt := readGenerationMeta(path+".generation.json", raw)
-	return &configSnapshot{raw: raw, commit: commit, generation: gen, appliedAt: appliedAt}, nil
+	lkgMeta, metaValid := readGenerationMetaFull(path+".generation.json", raw)
+	return &configSnapshot{
+		raw:            raw,
+		commit:         commit,
+		generation:     lkgMeta.Generation,
+		appliedAt:      lkgMeta.AppliedAt,
+		certGeneration: lkgMeta.CertGeneration,
+		watchConfig:    lkgMeta.WatchConfig,
+		metaValid:      metaValid,
+	}, nil
 }
 
 func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration, clearErrCode bool) error {
@@ -1034,7 +1291,7 @@ func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration,
 	if err := s.restartAndProbe(ctx, s.cfg.ConfigPath, timeout); err != nil {
 		return err
 	}
-	if err := writeGenerationMeta(s.cfg.GenerationMetaPath(), snap.raw, snap.generation, snap.appliedAt); err != nil {
+	if err := writeGenerationMetaWithCert(s.cfg.GenerationMetaPath(), snap.raw, snap.generation, snap.appliedAt, snap.certGeneration, snap.watchConfig); err != nil {
 		return fmt.Errorf("restore generation metadata: %w", err)
 	}
 	s.commitAppliedMetadata(snap.generation, snap.appliedAt, clearErrCode)

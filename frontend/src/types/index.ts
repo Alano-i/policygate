@@ -1429,22 +1429,24 @@ export interface UniFiTestResponse {
   error: string | null;
 }
 
-// ---------------- Managed Remote Access (Phase 1A/1B) ----------------
+// ---------------- Managed Remote Access (Phase 1A/1B + Phase 2A/2B) ----------------
 
 export type RemoteAccessMode = "external" | "managed";
 export type RemoteAccessProtocol = "trojan" | "vmess" | "hysteria2";
 export type RemoteAccessFamily = "ipv4" | "ipv6";
 export type RemoteAccessScope = "lan_only" | "lan_direct_exit";
 export type RemoteAccessTarget = "clash" | "surge";
+export type RemoteAccessDNSProvider = "cloudflare" | "alidns" | "tencentcloud";
+export type RemoteAccessACMEEnvironment = "staging" | "production";
 
 export interface RemoteAccessCertSource {
-  external_chain_relpath: string;
-  external_key_relpath: string;
-  provider?: "" | "cloudflare" | "alidns" | "tencentcloud";
+  external_chain_relpath?: string;
+  external_key_relpath?: string;
+  provider?: "" | RemoteAccessDNSProvider;
   zone?: string;
   record_id?: string;
   account_ref?: string;
-  environment?: "staging" | "production";
+  environment?: RemoteAccessACMEEnvironment;
 }
 
 export interface RemoteAccessEndpoint {
@@ -1500,6 +1502,8 @@ export interface RemoteAccessConfigView {
   mode: RemoteAccessMode;
   fqdn: string;
   families: RemoteAccessFamily[];
+  ddns_enabled?: boolean;
+  ddns_ttl?: number;
   cert_source: RemoteAccessCertSource;
   endpoints: RemoteAccessEndpoint[];
   grants: RemoteAccessGrantView[];
@@ -1514,9 +1518,13 @@ export interface RemoteAccessBlockingReason {
 
 export interface RemoteAccessCertStatusSummary {
   configured: boolean;
+  mode?: RemoteAccessMode | string;
   generation?: string;
+  source_generation?: string;
   fqdn?: string;
   leaf_sha256?: string;
+  disk_leaf_sha256?: string;
+  presented_leaf_sha256?: string;
   not_before?: string;
   not_after?: string;
   days_remaining: number;
@@ -1600,6 +1608,145 @@ export interface RemoteAccessIntentSummary {
   updated_at: string | null;
 }
 
+export interface RemoteAccessDNSCredentialsSummary {
+  configured: boolean;
+  provider: "" | RemoteAccessDNSProvider;
+  fields_present: string[];
+  fingerprint_short: string | null;
+  updated_at: string | null;
+}
+
+export interface RemoteAccessDNSZoneSummary {
+  provider: string;
+  zone_id: string;
+  zone_name: string;
+  rr_name: string;
+  fqdn: string;
+}
+
+export interface RemoteAccessDNSRecordSummary {
+  record_id: string;
+  name: string;
+  rr_name: string;
+  type: string;
+  value: string;
+  ttl: number;
+  proxied: boolean;
+  line: string;
+}
+
+export type RemoteAccessDDNSFamilyStatus =
+  | "disabled"
+  | "idle"
+  | "synced"
+  | "paused_unverified_wan"
+  | "paused_conflict"
+  | "backoff"
+  | "error"
+  | string;
+
+export interface RemoteAccessDDNSFamilyState {
+  family: RemoteAccessFamily;
+  status: RemoteAccessDDNSFamilyStatus;
+  current_ip: string;
+  pending_candidate_ip: string;
+  consecutive_hits: number;
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+  last_updated_at: string | null;
+  last_remote_verified_at: string | null;
+  next_retry_at: string | null;
+  consecutive_errors: number;
+  owned_record_id: string;
+  owned_provider: string;
+  owned_fqdn: string;
+  zone_id: string;
+  zone_name: string;
+  last_error_code: string;
+  last_error_message: string;
+  evidence_level:
+    | "verified_direct"
+    | "unverified_upstream"
+    | "cgnat_or_private"
+    | "inconsistent"
+    | "unavailable"
+    | string;
+  sources_succeeded: number;
+  sources_agreed: number;
+  sources_total: number;
+  direct_interface_match: boolean;
+  matched_interface: string;
+  conflicts: RemoteAccessDNSRecordSummary[];
+}
+
+export interface RemoteAccessDDNSStatus {
+  schema_version: 1;
+  updated_at: string | null;
+  last_sync_at: string | null;
+  fqdn: string;
+  provider: string;
+  provider_next_retry_at: string | null;
+  provider_consecutive_rate_limits: number;
+  provider_last_rate_limit_code: string;
+  families: {
+    ipv4: RemoteAccessDDNSFamilyState;
+    ipv6: RemoteAccessDDNSFamilyState;
+  };
+}
+
+export interface RemoteAccessACMEEnvSummary {
+  environment: RemoteAccessACMEEnvironment;
+  status:
+    | "unconfigured"
+    | "idle"
+    | "valid"
+    | "expired"
+    | "delivery_pending"
+    | "backoff"
+    | "circuit_open"
+    | string;
+  fqdn: string;
+  has_account: boolean;
+  account_registered_at: string | null;
+  active_generation: string;
+  by_fqdn_count: number;
+  leaf_sha256: string;
+  not_before: string | null;
+  not_after: string | null;
+  total_lifetime_days: number | null;
+  days_remaining: number | null;
+  cert_valid: boolean;
+  gateway_installed_sha256: string;
+  gateway_installed_generation: string;
+  pending_delivery_generation: string;
+  delivery_next_retry_at: string | null;
+  next_allowed_at: string | null;
+  consecutive_failures: number;
+  circuit_open: boolean;
+  circuit_reason: string;
+  last_error_code: string;
+  last_error_message: string;
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+}
+
+export interface RemoteAccessACMEPendingTxtEntry {
+  id: string;
+  provider: string;
+  zone_name: string;
+  challenge_fqdn: string;
+  environment: string;
+  created_at: string | null;
+}
+
+export interface RemoteAccessACMEStatus {
+  staging: RemoteAccessACMEEnvSummary;
+  production: RemoteAccessACMEEnvSummary;
+  pending_txt_cleanup_count: number;
+  pending_txt_cleanups: RemoteAccessACMEPendingTxtEntry[];
+  production_ready_for_fqdn: boolean;
+}
+
 export interface RemoteAccessStateResponse {
   draft: RemoteAccessConfigView;
   active: RemoteAccessConfigView;
@@ -1613,6 +1760,9 @@ export interface RemoteAccessStateResponse {
   tokens: RemoteAccessTokenRecord[];
   revocations_summary: RemoteAccessRevocationsSummary;
   intent: RemoteAccessIntentSummary;
+  dns_credentials_summary?: RemoteAccessDNSCredentialsSummary;
+  ddns_status?: RemoteAccessDDNSStatus;
+  acme_status?: RemoteAccessACMEStatus;
   locked: boolean;
   lock_code: string | null;
   etag?: string;
@@ -1625,6 +1775,8 @@ export interface RemoteAccessDraftUpdateRequest {
   mode: RemoteAccessMode;
   fqdn: string;
   families: RemoteAccessFamily[];
+  ddns_enabled?: boolean;
+  ddns_ttl?: number;
   cert_source: RemoteAccessCertSource;
   endpoints: RemoteAccessEndpoint[];
   grants: RemoteAccessGrantInput[];
@@ -1676,6 +1828,14 @@ export interface RemoteAccessGatewayPreflight {
   installed_chain_path?: string;
   installed_key_path?: string;
   cert_generation?: string;
+  candidate_generation?: string;
+  source_generation?: string;
+  leaf_sha256?: string;
+  bundle_sha256?: string;
+  not_before?: string;
+  not_after?: string;
+  days_remaining?: number;
+  status?: string;
   ports?: RemoteAccessPreflightPortResult[];
 }
 
@@ -1745,12 +1905,24 @@ export interface RemoteAccessCheckRequest {
   install_cert?: boolean;
 }
 
+export interface RemoteAccessCertBinding {
+  mode: RemoteAccessMode | string;
+  generation: string;
+  fqdn: string;
+  source_generation?: string;
+  external_chain_relpath?: string;
+  external_key_relpath?: string;
+}
+
 export interface RemoteAccessCheckResponse {
   ok: boolean;
   error_code: string;
   checked_at: string;
   capabilities: RemoteAccessCapabilities;
   config_errors: RemoteAccessBlockingReason[];
+  dns_zone?: RemoteAccessDNSZoneSummary | null;
+  cert_binding?: RemoteAccessCertBinding | null;
+  acme_status?: RemoteAccessACMEStatus | null;
   gateway_preflight: RemoteAccessGatewayPreflight | null;
   client_overlay_conflicts: RemoteAccessClientOverlayConflict[];
   legacy_inventory: RemoteAccessLegacyImportResponse;
@@ -1852,4 +2024,144 @@ export interface RemoteAccessRevokeTokenResponse {
   target: RemoteAccessTarget;
   revoked: boolean;
   revoked_at: string;
+}
+
+// ---------------- Managed Remote Access Mode B (Phase 2A/2B API Contracts) ----------------
+
+export type ManagedDNSCredentialsUpdateRequest =
+  | { provider: "cloudflare"; api_token: string }
+  | { provider: "alidns"; access_key_id: string; access_key_secret: string }
+  | { provider: "tencentcloud"; secret_id: string; secret_key: string };
+
+export interface ManagedDNSCredentialsUpdateResponse {
+  ok: boolean;
+  dns_credentials_summary: RemoteAccessDNSCredentialsSummary;
+}
+
+export interface ManagedDNSCredentialsDeleteResponse {
+  ok: boolean;
+  cleared: boolean;
+  dns_credentials_summary: RemoteAccessDNSCredentialsSummary;
+}
+
+export interface ManagedVerifyProviderRequest {
+  fqdn?: string | null;
+}
+
+export interface ManagedVerifyProviderFamilyPreview {
+  record_type: "A" | "AAAA" | string;
+  existing_count: number;
+  existing_records: RemoteAccessDNSRecordSummary[];
+  owned: boolean;
+  takeover_required: boolean;
+  conflict_code: string;
+  conflicts: RemoteAccessDNSRecordSummary[];
+}
+
+export interface ManagedVerifyProviderResponse {
+  ok: boolean;
+  read_only: boolean;
+  provider: string;
+  fqdn: string;
+  zone?: RemoteAccessDNSZoneSummary;
+  records?: RemoteAccessDNSRecordSummary[];
+  has_cname_conflict?: boolean;
+  has_proxied_conflict?: boolean;
+  families_preview?: Partial<Record<RemoteAccessFamily, ManagedVerifyProviderFamilyPreview>>;
+  error_code?: string;
+  error?: string;
+  retry_after?: number;
+  conflicts?: RemoteAccessDNSRecordSummary[];
+}
+
+export interface ManagedDDNSSyncRequest {
+  allow_takeover?: boolean;
+  families?: RemoteAccessFamily[] | null;
+}
+
+export interface RemoteAccessWanFamilyProbeSummary {
+  candidate_ip: string;
+  sources_succeeded: number;
+  sources_agreed: number;
+  sources_total: number;
+  direct_interface_match: boolean;
+  matched_interface: string;
+  temporary_or_deprecated_only: boolean;
+  explicit_direct_route_verified: boolean;
+  evidence_level: string;
+  reason: string;
+}
+
+export interface RemoteAccessWanProbeSummary {
+  ok: boolean;
+  probed_at?: string | null;
+  error_code?: string;
+  ipv4?: RemoteAccessWanFamilyProbeSummary;
+  ipv6?: RemoteAccessWanFamilyProbeSummary;
+}
+
+export interface ManagedDDNSSyncResponse {
+  ok: boolean;
+  synced_any: boolean;
+  wrote_any: boolean;
+  error_code?: string;
+  ddns_status: RemoteAccessDDNSStatus;
+  wan_probe: RemoteAccessWanProbeSummary | null;
+}
+
+export interface ManagedACMEIssueRequest {
+  environment: RemoteAccessACMEEnvironment;
+  tos_accepted: boolean;
+  contact_email?: string | null;
+  force_renew?: boolean;
+  reset_circuit?: boolean;
+  fqdn?: string | null;
+}
+
+export interface ManagedACMEGatewayDelivery {
+  ok: boolean;
+  delivered: boolean;
+  skipped?: boolean;
+  mode?: string;
+  changed?: boolean;
+  restarted?: boolean;
+  generation?: string;
+  leaf_sha256?: string;
+  verification_status?: string;
+  error_code?: string;
+  gateway_error_code?: string;
+  delivery_next_retry_at?: string;
+}
+
+export interface ManagedACMEIssueResponse {
+  ok: boolean;
+  action: "issued" | "skipped_not_due" | "delivery_retried" | "delivery_backoff_active" | string;
+  environment: RemoteAccessACMEEnvironment;
+  fqdn: string;
+  generation: string;
+  leaf_sha256: string;
+  not_before?: string | null;
+  not_after?: string | null;
+  total_lifetime_days?: number | null;
+  days_remaining?: number | null;
+  recovered_order?: boolean;
+  delivery_next_retry_at?: string | null;
+  gateway_delivery?: ManagedACMEGatewayDelivery | null;
+  acme_status?: RemoteAccessACMEStatus;
+}
+
+export interface ManagedACMERenewNowRequest {
+  force_renew?: boolean;
+  reset_circuit?: boolean;
+}
+
+export interface ManagedACMECleanupTxtResponse {
+  ok: boolean;
+  cleaned: number;
+  already_absent: number;
+  skipped_mismatch: number;
+  skipped_active: number;
+  failed: number;
+  remaining: number;
+  acme_status: RemoteAccessACMEStatus;
 }

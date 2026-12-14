@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Cloud,
   Copy,
   FileKey,
   Globe,
@@ -19,7 +21,9 @@ import {
   Router,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -28,9 +32,14 @@ import { useToast } from "./ToastProvider";
 import type {
   DeviceConfig,
   GatewayCapabilitiesResponse,
+  ManagedVerifyProviderResponse,
+  RemoteAccessACMEEnvironment,
+  RemoteAccessDNSCredentialsSummary,
+  RemoteAccessDNSProvider,
   RemoteAccessFamily,
   RemoteAccessGrantView,
   RemoteAccessLegacyImportResponse,
+  RemoteAccessMode,
   RemoteAccessProbeResponse,
   RemoteAccessProtocol,
   RemoteAccessStateResponse,
@@ -41,29 +50,56 @@ import { copyToClipboard } from "../utils/settingsMeta";
 import {
   CERT_SOURCE_MOUNT_DIR,
   COMPOSE_CERT_MOUNT_SNIPPET,
+  DDNS_TTL_DEFAULT,
+  DDNS_TTL_MAX,
+  DDNS_TTL_MIN,
+  DNS_PROVIDER_OPTIONS,
+  REMOTE_ACCESS_ERROR_LABELS,
+  applyDirectManagedSlicePatch,
   applyLegacyTakeoverToDraft,
   buildLocalPortForwardingGuide,
+  buildManagedDNSCredentialsPayload,
   buildRemoteAccessUpdatePayload,
   clearOneTimeTokenRevealState,
   computeRemoteAccessDraftFingerprint,
   computeRemoteAccessStatusBadges,
   createDefaultEndpointDraft,
   createOneTimeTokenRevealState,
+  emptyDNSCredentialInputs,
+  emptyDdnsTakeoverConfirmMap,
   emptyLegacyTakeover,
+  evaluateAcmeEnvStatus,
   evaluateCertBadge,
   evaluateCheckSnapshotState,
+  evaluateDdnsFamilyStatus,
+  evaluateDdnsTakeoverGuard,
   formatBlockingReasonGuide,
   formatConflictBanner,
+  getDnsProviderLabel,
+  getDnsProviderSpec,
   getProtocolOptions,
-  mergeTokenRefreshState,
+  getSubmittedDNSSecrets,
+  isDdnsTakeoverConfirmed,
+  mergeRemoteAccessSideRefresh,
+  normalizeFamiliesList,
   parseRemoteAccessError,
+  reconcileDdnsTakeoverConfirmMap,
+  reconcileDnsCredentialInputsOnModeChange,
+  reconcileDnsCredentialInputsOnProviderSync,
+  reconcileDnsCredentialsOnRemoteRefresh,
   reconcilePostCheckState,
   resolvePolicyDeviceTargets,
   resolveQuicCapability,
   stateToRemoteAccessDraft,
+  validateAcmeEmailClient,
+  validateDdnsTakeoverSubmission,
   validateExplicitBindAddress,
+  validateFqdnClient,
   type BadgeTone,
   type BoundCheckSnapshot,
+  type DdnsTakeoverConfirmMap,
+  type DirectManagedSlicePatch,
+  type ManagedDNSCredentialInputs,
   type OneTimeTokenRevealState,
   type RemoteAccessEndpointDraft,
   type RemoteAccessFormDraft,
@@ -179,6 +215,32 @@ export function RemoteAccessCard({
 
   const [copiedSnippet, setCopiedSnippet] = useState<"" | "compose" | "guide">("");
 
+  // Mode B Step 1: Write-only DNS provider credentials & read-only verify preview
+  const [dnsProvider, setDnsProvider] = useState<RemoteAccessDNSProvider>("cloudflare");
+  const [dnsCredInputs, setDnsCredInputs] = useState<ManagedDNSCredentialInputs>(() => emptyDNSCredentialInputs());
+  const [savingDnsCreds, setSavingDnsCreds] = useState(false);
+  const [clearingDnsCreds, setClearingDnsCreds] = useState(false);
+  const [clearCredsModalOpen, setClearCredsModalOpen] = useState(false);
+  const [verifyingProvider, setVerifyingProvider] = useState(false);
+  const [dnsActionError, setDnsActionError] = useState("");
+  const [verifyPreview, setVerifyPreview] = useState<ManagedVerifyProviderResponse | null>(null);
+
+  // Mode B Step 2 & Step 3: ACME DNS-01 issuance, renewal & TXT cleanup
+  const [acmeTosAccepted, setAcmeTosAccepted] = useState(false);
+  const [acmeContactEmail, setAcmeContactEmail] = useState("");
+  const [issuingAcmeEnv, setIssuingAcmeEnv] = useState<"" | RemoteAccessACMEEnvironment>("");
+  const [renewingAcme, setRenewingAcme] = useState(false);
+  const [cleaningTxt, setCleaningTxt] = useState(false);
+  const [acmeActionError, setAcmeActionError] = useState("");
+
+  // Mode B Step 4: Anti-pollution DDNS sync & conflict-fingerprint-bound explicit takeover confirmation
+  const [syncingDdns, setSyncingDdns] = useState(false);
+  const [ddnsActionError, setDdnsActionError] = useState("");
+  const [takeoverConfirmByFamily, setTakeoverConfirmByFamily] = useState<DdnsTakeoverConfirmMap>(() =>
+    emptyDdnsTakeoverConfirmMap()
+  );
+  const lastRemoteDnsProviderRef = useRef<RemoteAccessDNSProvider | null>(null);
+
   // Sync policyDevices prop when provided
   useEffect(() => {
     if (policyDevicesProp) {
@@ -186,10 +248,11 @@ export function RemoteAccessCard({
     }
   }, [policyDevicesProp]);
 
-  // Clear one-time plaintext token immediately on unmount / navigation away
+  // Clear one-time plaintext token & write-only DNS credential inputs immediately on unmount / navigation away
   useEffect(() => {
     return () => {
       setOneTimeReveal(clearOneTimeTokenRevealState());
+      setDnsCredInputs(emptyDNSCredentialInputs());
     };
   }, []);
 
@@ -208,6 +271,40 @@ export function RemoteAccessCard({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [oneTimeReveal, closeOneTimeReveal]);
+
+  // Unified remote DNS provider reconciliation across EVERY remote state merge path
+  // (initial load, reload, draft save, post-check accepted/drifted, side-operation refresh).
+  const syncRemoteDnsProviderState = useCallback(
+    (
+      remoteSummary: RemoteAccessDNSCredentialsSummary | null | undefined,
+      opts?: { forceClearOnReload?: boolean; nextMode?: RemoteAccessMode | null }
+    ) => {
+      const prevLast = lastRemoteDnsProviderRef.current;
+      const probe = reconcileDnsCredentialsOnRemoteRefresh({
+        prevLastRemoteProvider: prevLast,
+        remoteSummary,
+        currentSelectedProvider: "cloudflare",
+        currentInputs: emptyDNSCredentialInputs(),
+        forceClearOnReload: opts?.forceClearOnReload,
+        nextMode: opts?.nextMode,
+      });
+      lastRemoteDnsProviderRef.current = probe.nextLastRemoteProvider;
+      setDnsProvider((curProvider) =>
+        reconcileDnsCredentialsOnRemoteRefresh({
+          prevLastRemoteProvider: prevLast,
+          remoteSummary,
+          currentSelectedProvider: curProvider,
+          currentInputs: emptyDNSCredentialInputs(),
+          forceClearOnReload: opts?.forceClearOnReload,
+          nextMode: opts?.nextMode,
+        }).nextSelectedProvider
+      );
+      if (probe.cleared) {
+        setDnsCredInputs(emptyDNSCredentialInputs());
+      }
+    },
+    []
+  );
 
   const loadRemoteAccessState = useCallback(
     async (opts?: { preserveExpanded?: boolean }) => {
@@ -231,6 +328,17 @@ export function RemoteAccessCard({
         setConflictBanner("");
         setValidationErrors([]);
         setEndpointErrors({});
+        setDnsActionError("");
+        setAcmeActionError("");
+        setDdnsActionError("");
+        setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+        syncRemoteDnsProviderState(raRes.dns_credentials_summary, {
+          forceClearOnReload: true,
+          nextMode: nextForm.mode,
+        });
+        if (raRes.acme_status?.production?.has_account || raRes.acme_status?.staging?.has_account) {
+          setAcmeTosAccepted(true);
+        }
         if (legacyRes) {
           setLegacyImport(legacyRes);
         }
@@ -244,7 +352,14 @@ export function RemoteAccessCard({
           setProbeEndpointId("");
         }
         if (!opts?.preserveExpanded) {
-          setExpanded(Boolean(raRes.draft.enabled || raRes.active.enabled || raRes.needs_cert_source));
+          setExpanded(
+            Boolean(
+              raRes.draft.enabled ||
+                raRes.active.enabled ||
+                raRes.needs_cert_source ||
+                raRes.draft.mode === "managed"
+            )
+          );
         }
 
         // Load policy devices if parent didn't pass them
@@ -270,7 +385,7 @@ export function RemoteAccessCard({
         setLoading(false);
       }
     },
-    [policyDevicesProp]
+    [policyDevicesProp, syncRemoteDnsProviderState]
   );
 
   useEffect(() => {
@@ -382,19 +497,56 @@ export function RemoteAccessCard({
     }
     setForm((prev) => {
       if (!prev) return prev;
+      const preferredFamily: RemoteAccessFamily =
+        prev.mode === "managed" && prev.families && prev.families.length > 0 ? prev.families[0] : "ipv4";
       const nextEndpoints =
         nextEnabled && prev.endpoints.length === 0
-          ? [createDefaultEndpointDraft([], gatewayHostHint)]
+          ? [createDefaultEndpointDraft([], gatewayHostHint, preferredFamily)]
           : prev.endpoints;
       return { ...prev, enabled: nextEnabled, endpoints: nextEndpoints };
     });
     if (nextEnabled) setExpanded(true);
   };
 
+  const handleSwitchMode = (nextMode: "external" | "managed") => {
+    const prevMode = form?.mode;
+    setForm((prev) => {
+      if (!prev || prev.mode === nextMode) return prev;
+      const existingFamilies = normalizeFamiliesList(prev.families);
+      return {
+        ...prev,
+        mode: nextMode,
+        families: existingFamilies.length > 0 ? existingFamilies : ["ipv4"],
+        ddns_enabled: prev.ddns_enabled ?? true,
+        ddns_ttl: prev.ddns_ttl ?? DDNS_TTL_DEFAULT,
+      };
+    });
+    const credTransition = reconcileDnsCredentialInputsOnModeChange(prevMode, nextMode, dnsCredInputs);
+    if (credTransition.cleared) {
+      setDnsCredInputs(credTransition.inputs);
+      setDnsActionError("");
+    }
+    if (nextMode !== "managed") {
+      setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+    }
+    setValidationErrors([]);
+  };
+
+  const handleToggleFamily = (family: RemoteAccessFamily, enabled: boolean) => {
+    setForm((prev) => {
+      if (!prev) return prev;
+      const cur = normalizeFamiliesList(prev.families);
+      const next = enabled ? (cur.includes(family) ? cur : [...cur, family]) : cur.filter((f) => f !== family);
+      return { ...prev, families: next };
+    });
+  };
+
   const handleAddEndpoint = () => {
     setForm((prev) => {
       if (!prev) return prev;
-      const nextEp = createDefaultEndpointDraft(prev.endpoints, gatewayHostHint);
+      const preferredFamily: RemoteAccessFamily =
+        prev.mode === "managed" && prev.families && prev.families.length > 0 ? prev.families[0] : "ipv4";
+      const nextEp = createDefaultEndpointDraft(prev.endpoints, gatewayHostHint, preferredFamily);
       return { ...prev, endpoints: [...prev.endpoints, nextEp] };
     });
   };
@@ -482,6 +634,7 @@ export function RemoteAccessCard({
       setFormEtag(updated.etag || `"${nextRev}"`);
       setRemoteDraftRevision(nextRev);
       setSavedFingerprint(computeRemoteAccessDraftFingerprint(nextForm, nextRev));
+      syncRemoteDnsProviderState(updated.dns_credentials_summary, { nextMode: nextForm.mode });
       // Keep boundCheck intact so draftRevision mismatch automatically marks any prior preflight/guide stale until re-checked.
       if (onSettingsChanged) await onSettingsChanged();
       flash(
@@ -529,17 +682,22 @@ export function RemoteAccessCard({
       const res = await api.checkRemoteAccess({ use_active: false, install_cert: false });
       // Immediately verify via read-only GET that server draft revision remained strictly equal to formRevision.
       const latestState = await api.getRemoteAccess(false);
+      syncRemoteDnsProviderState(latestState.dns_credentials_summary);
       const reconciled = reconcilePostCheckState(res, latestState, checkRevision, checkFingerprint);
       if (!reconciled.accepted) {
         setBoundCheck(null);
-        const merged = mergeTokenRefreshState(state, latestState, checkRevision);
-        setState(merged.nextState);
+        setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+        setState((prev) => mergeRemoteAccessSideRefresh(prev, latestState, checkRevision).nextState);
         setRemoteDraftRevision(reconciled.remoteRevision);
         setConflictBanner(reconciled.conflictNotice);
         flash("warn", reconciled.conflictNotice);
         return;
       }
 
+      setState((prev) => {
+        const merged = mergeRemoteAccessSideRefresh(prev, latestState, checkRevision).nextState;
+        return res.acme_status ? applyDirectManagedSlicePatch(merged, { acme_status: res.acme_status }) || merged : merged;
+      });
       setBoundCheck(reconciled.snapshot);
       if (!res.ok) {
         const firstMsg =
@@ -550,7 +708,12 @@ export function RemoteAccessCard({
           "预检存在未通过项";
         flash("warn", `预检完成（存在告警/阻断）：${firstMsg}`);
       } else if (!res.gateway_preflight) {
-        flash("warn", "基础校验通过，但未执行网关预检（请确认已保存完整域名、证书路径与端点后重新预检）");
+        flash(
+          "warn",
+          form?.mode === "managed"
+            ? "基础校验通过，但未执行网关预检（请确认已保存完整域名、生产证书与端点后重新预检）"
+            : "基础校验通过，但未执行网关预检（请确认已保存完整域名、证书路径与端点后重新预检）"
+        );
       } else {
         flash("ok", "远程接入网关证书与端口预检全部通过");
       }
@@ -592,6 +755,361 @@ export function RemoteAccessCard({
     }
   };
 
+  // Drift-safe read-only slice refresh shared by ALL Mode A/B side operations.
+  // NEVER mutates formRevision/formEtag or overwrites local draft edits; immediately flags remote revision drift.
+  const refreshReadOnlySideSlices = useCallback(
+    async (directPatch?: DirectManagedSlicePatch) => {
+      if (directPatch) {
+        setState((prev) => applyDirectManagedSlicePatch(prev, directPatch));
+        if (directPatch.dns_credentials_summary !== undefined) {
+          syncRemoteDnsProviderState(directPatch.dns_credentials_summary);
+        }
+      }
+      try {
+        const refreshed = await api.getRemoteAccess(false);
+        const remoteRev = refreshed.draft.revision;
+        const drifted = formRevision !== null && remoteRev !== formRevision;
+        setState((prev) => mergeRemoteAccessSideRefresh(prev, refreshed, formRevision).nextState);
+        setRemoteDraftRevision(remoteRev);
+        syncRemoteDnsProviderState(refreshed.dns_credentials_summary);
+        if (drifted) {
+          const notice = `检测到远端草稿已更新至 r${remoteRev}（当前编辑表单仍基于 r${formRevision}），为防静默覆盖请先点击「重新加载最新草稿」后再保存。`;
+          setBoundCheck(null);
+          setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+          setConflictBanner(notice);
+        }
+      } catch {
+        // Keep any direct slice patch intact; non-fatal if secondary read-only sync fails.
+      }
+    },
+    [formRevision, syncRemoteDnsProviderState]
+  );
+
+  // ---------------- Mode B Step 1: DNS Provider Credentials & Read-Only Verify ----------------
+
+  const handleSelectDnsProvider = (nextProvider: RemoteAccessDNSProvider) => {
+    const transition = reconcileDnsCredentialInputsOnProviderSync(dnsProvider, nextProvider, dnsCredInputs);
+    setDnsProvider(transition.provider);
+    if (transition.cleared) {
+      setDnsCredInputs(transition.inputs);
+    }
+    setDnsActionError("");
+  };
+
+  const handleSaveDnsCredentials = async () => {
+    setDnsActionError("");
+    const submittedSecrets = getSubmittedDNSSecrets(dnsCredInputs);
+    const built = buildManagedDNSCredentialsPayload(dnsProvider, dnsCredInputs);
+    if (!built.ok) {
+      setDnsActionError(built.errors.join("；"));
+      flash("error", built.errors[0] || "DNS 凭据校验未通过");
+      return;
+    }
+
+    setSavingDnsCreds(true);
+    try {
+      const res = await api.updateManagedDnsCredentials(built.payload);
+      // Write-only discipline: IMMEDIATELY clear all local password inputs upon save!
+      setDnsCredInputs(emptyDNSCredentialInputs());
+      setVerifyPreview(null);
+      await refreshReadOnlySideSlices({ dns_credentials_summary: res.dns_credentials_summary });
+      const fp = res.dns_credentials_summary.fingerprint_short
+        ? `（指纹 ${res.dns_credentials_summary.fingerprint_short}）`
+        : "";
+      flash("ok", `已安全保存 ${getDnsProviderLabel(res.dns_credentials_summary.provider)} 凭据${fp}`);
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err, submittedSecrets);
+      if (parsed.isFailClosedLocked) {
+        setFailClosedLock({
+          message: parsed.message,
+          emergencyDisablePath: parsed.emergencyDisablePath,
+        });
+      }
+      setDnsActionError(parsed.message);
+      flash("error", `保存 DNS 凭据失败：${parsed.message}`);
+    } finally {
+      setSavingDnsCreds(false);
+    }
+  };
+
+  const handleClearDnsCredentials = async () => {
+    setClearingDnsCreds(true);
+    setDnsActionError("");
+    try {
+      const res = await api.deleteManagedDnsCredentials();
+      setDnsCredInputs(emptyDNSCredentialInputs());
+      setVerifyPreview(null);
+      setClearCredsModalOpen(false);
+      await refreshReadOnlySideSlices({ dns_credentials_summary: res.dns_credentials_summary });
+      flash("ok", "已清除已保存的 DNS 托管凭据");
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err);
+      if (parsed.isFailClosedLocked) {
+        setFailClosedLock({
+          message: parsed.message,
+          emergencyDisablePath: parsed.emergencyDisablePath,
+        });
+      }
+      setDnsActionError(parsed.message);
+      flash("error", `清除 DNS 凭据失败：${parsed.message}`);
+    } finally {
+      setClearingDnsCreds(false);
+    }
+  };
+
+  const handleVerifyDnsProvider = async () => {
+    setDnsActionError("");
+    const fqdnCandidate = (form?.fqdn || "").trim();
+    if (fqdnCandidate) {
+      const fqdnErr = validateFqdnClient(fqdnCandidate, false);
+      if (fqdnErr) {
+        setDnsActionError(fqdnErr);
+        flash("warn", fqdnErr);
+        return;
+      }
+    }
+    setVerifyingProvider(true);
+    try {
+      const res = await api.verifyManagedDnsProvider(fqdnCandidate ? { fqdn: fqdnCandidate } : {});
+      setVerifyPreview(res);
+      await refreshReadOnlySideSlices();
+      if (res.ok) {
+        flash("ok", `凭据验证通过，已定位托管区 ${res.zone?.zone_name || ""}`);
+      } else {
+        const msg =
+          res.error || (res.error_code ? REMOTE_ACCESS_ERROR_LABELS[res.error_code] || res.error_code : "验证未通过");
+        flash("warn", `凭据预览发现异常：${msg}`);
+      }
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err);
+      if (parsed.isFailClosedLocked) {
+        setFailClosedLock({
+          message: parsed.message,
+          emergencyDisablePath: parsed.emergencyDisablePath,
+        });
+      }
+      setDnsActionError(parsed.message);
+      flash("error", `验证凭据失败：${parsed.message}`);
+    } finally {
+      setVerifyingProvider(false);
+    }
+  };
+
+  // ---------------- Mode B Step 2 & Step 3: ACME DNS-01 Issuance, Renewal & TXT Cleanup ----------------
+
+  const handleAcmeIssue = async (
+    environment: RemoteAccessACMEEnvironment,
+    opts?: { resetCircuit?: boolean; forceRenew?: boolean }
+  ) => {
+    setAcmeActionError("");
+    if (!acmeTosAccepted) {
+      const msg = "请先勾选同意 Let's Encrypt 服务条款（tos_accepted）后再发起签发";
+      setAcmeActionError(msg);
+      flash("warn", msg);
+      return;
+    }
+    const emailErr = validateAcmeEmailClient(acmeContactEmail);
+    if (emailErr) {
+      setAcmeActionError(emailErr);
+      flash("warn", emailErr);
+      return;
+    }
+    const fqdnCandidate = (form?.fqdn || "").trim();
+    if (fqdnCandidate) {
+      const fqdnErr = validateFqdnClient(fqdnCandidate, false);
+      if (fqdnErr) {
+        setAcmeActionError(fqdnErr);
+        flash("warn", fqdnErr);
+        return;
+      }
+    }
+
+    setIssuingAcmeEnv(environment);
+    try {
+      const res = await api.issueManagedAcmeCert({
+        environment,
+        tos_accepted: true,
+        contact_email: acmeContactEmail.trim() || null,
+        force_renew: Boolean(opts?.forceRenew),
+        reset_circuit: Boolean(opts?.resetCircuit),
+        fqdn: fqdnCandidate || null,
+      });
+      await refreshReadOnlySideSlices(res.acme_status ? { acme_status: res.acme_status } : undefined);
+      const envLabel = environment === "staging" ? "Staging 测试证书" : "生产证书";
+      if (res.action === "skipped_not_due") {
+        flash("ok", `${envLabel}仍在有效期内（剩余 ${res.days_remaining ?? "-"} 天），无需重复向 CA 下单`);
+      } else if (res.action === "delivery_retried") {
+        flash(
+          res.ok ? "ok" : "warn",
+          res.ok ? "已将本地有效生产证书重试交付至网关" : "证书重试交付未完成，请检查网关状态后重试"
+        );
+      } else if (environment === "staging") {
+        flash("ok", "Staging DNS-01 链路测试签发成功（测试证书不会下发至网关）");
+      } else if (res.gateway_delivery && !res.gateway_delivery.ok) {
+        flash("warn", "生产证书已签发并落盘，但交付网关失败；请点击「检查续签 / 重试交付」");
+      } else {
+        flash("ok", `生产证书签发成功（剩余 ${res.days_remaining ?? 90} 天），可执行预检并前往发布`);
+      }
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err);
+      if (parsed.isFailClosedLocked) {
+        setFailClosedLock({
+          message: parsed.message,
+          emergencyDisablePath: parsed.emergencyDisablePath,
+        });
+      }
+      const suffix = parsed.nextAllowedAt ? `（退避截止：${formatDateTimeShort(parsed.nextAllowedAt)}）` : "";
+      const displayMsg = `${parsed.message}${suffix}`;
+      setAcmeActionError(displayMsg);
+      flash("error", `${environment === "staging" ? "Staging 测试签发" : "生产证书签发"}失败：${displayMsg}`);
+      // Refresh read-only slices so persisted backoff / circuit_open / pending TXT count appear immediately
+      await refreshReadOnlySideSlices();
+    } finally {
+      setIssuingAcmeEnv("");
+    }
+  };
+
+  const handleAcmeRenewNow = async (opts?: { forceRenew?: boolean; resetCircuit?: boolean }) => {
+    setAcmeActionError("");
+    setRenewingAcme(true);
+    try {
+      const res = await api.renewManagedAcmeCertNow({
+        force_renew: Boolean(opts?.forceRenew),
+        reset_circuit: Boolean(opts?.resetCircuit),
+      });
+      await refreshReadOnlySideSlices(res.acme_status ? { acme_status: res.acme_status } : undefined);
+      if (res.action === "delivery_retried") {
+        flash(
+          res.ok ? "ok" : "warn",
+          res.ok ? "已将生产证书热更新交付至网关，指纹已对齐" : "重试交付至网关失败，已保留本地证书等待重试"
+        );
+      } else if (res.action === "delivery_backoff_active") {
+        flash("warn", "证书交付处于退避窗口内，请稍后再试");
+      } else if (res.action === "skipped_not_due") {
+        flash("ok", `生产证书健康（剩余 ${res.days_remaining ?? "-"} 天），未进入自动续签窗口`);
+      } else {
+        flash("ok", "生产证书续签检查已完成");
+      }
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err);
+      if (parsed.isFailClosedLocked) {
+        setFailClosedLock({
+          message: parsed.message,
+          emergencyDisablePath: parsed.emergencyDisablePath,
+        });
+      }
+      setAcmeActionError(parsed.message);
+      flash("error", `续签/交付重试失败：${parsed.message}`);
+      await refreshReadOnlySideSlices();
+    } finally {
+      setRenewingAcme(false);
+    }
+  };
+
+  const handleAcmeCleanupTxt = async () => {
+    setAcmeActionError("");
+    setCleaningTxt(true);
+    try {
+      const res = await api.cleanupManagedAcmeTxt();
+      await refreshReadOnlySideSlices(res.acme_status ? { acme_status: res.acme_status } : undefined);
+      if (res.ok) {
+        flash(
+          "ok",
+          `TXT 清理完成：删除 ${res.cleaned} 条，已不存在 ${res.already_absent} 条，剩余 ${res.remaining} 条`
+        );
+      } else {
+        flash(
+          "warn",
+          `TXT 清理部分完成：删除 ${res.cleaned} 条，失败 ${res.failed} 条，剩余 ${res.remaining} 条`
+        );
+      }
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err);
+      setAcmeActionError(parsed.message);
+      flash("error", `清理残留 TXT 失败：${parsed.message}`);
+      await refreshReadOnlySideSlices();
+    } finally {
+      setCleaningTxt(false);
+    }
+  };
+
+  // ---------------- Mode B Step 4: Anti-Pollution DDNS Sync & Explicit Takeover ----------------
+
+  const handleDdnsSync = async (opts?: { allowTakeover?: boolean; families?: RemoteAccessFamily[] }) => {
+    setDdnsActionError("");
+    if (opts?.allowTakeover) {
+      const targetFamilies: RemoteAccessFamily[] =
+        opts.families && opts.families.length > 0 ? opts.families : normalizeFamiliesList(form?.families);
+      const liveGuard = evaluateDdnsTakeoverGuard({
+        state,
+        form,
+        hasRemoteDriftOrConflict,
+      });
+      const validation = validateDdnsTakeoverSubmission({
+        families: targetFamilies,
+        confirmedMap: takeoverConfirmByFamily,
+        currentFingerprints: liveGuard.fingerprints,
+        guardBlockReason: liveGuard.allowed ? undefined : liveGuard.blockReason,
+      });
+      if (!validation.ok) {
+        setTakeoverConfirmByFamily(validation.nextConfirmedMap);
+        setDdnsActionError(validation.reason);
+        flash("warn", validation.reason);
+        return;
+      }
+    }
+    setSyncingDdns(true);
+    try {
+      const res = await api.syncManagedDdns({
+        allow_takeover: Boolean(opts?.allowTakeover),
+        ...(opts?.families && opts.families.length > 0 ? { families: opts.families } : {}),
+      });
+      const postSyncGuard = evaluateDdnsTakeoverGuard({
+        state,
+        ddnsStatusOverride: res.ddns_status,
+        form,
+        hasRemoteDriftOrConflict,
+      });
+      setTakeoverConfirmByFamily((prev) => {
+        const reconciled = reconcileDdnsTakeoverConfirmMap(prev, postSyncGuard.fingerprints);
+        if (opts?.allowTakeover && opts.families) {
+          for (const f of opts.families) reconciled[f] = null;
+        }
+        return reconciled;
+      });
+      await refreshReadOnlySideSlices({ ddns_status: res.ddns_status });
+      if (res.wrote_any) {
+        flash("ok", "DDNS 已完成公网地址核验并同步写入 DNS 记录");
+      } else if (res.synced_any) {
+        flash("ok", "DDNS 地址与远端记录一致，无需写入");
+      } else {
+        const fams = [res.ddns_status?.families?.ipv4, res.ddns_status?.families?.ipv6].filter(Boolean);
+        const pausedUnverified = fams.some((f) => f?.status === "paused_unverified_wan");
+        const pausedConflict = fams.some((f) => f?.status === "paused_conflict");
+        if (pausedUnverified) {
+          flash("warn", "未拿到直连公网证据，DDNS 已自动暂停写入（ACME 自动证书不受影响）");
+        } else if (pausedConflict) {
+          flash("warn", "检测到目标域名存在已有记录冲突，已暂停写入；请查看下方冲突提示");
+        } else {
+          flash("info", "DDNS 探针检查已完成（当前处于防抖观察、冷却期或退避状态）");
+        }
+      }
+    } catch (err) {
+      const parsed = parseRemoteAccessError(err);
+      if (parsed.isFailClosedLocked) {
+        setFailClosedLock({
+          message: parsed.message,
+          emergencyDisablePath: parsed.emergencyDisablePath,
+        });
+      }
+      setDdnsActionError(parsed.message);
+      flash("error", `触发 DDNS 同步失败：${parsed.message}`);
+      await refreshReadOnlySideSlices();
+    } finally {
+      setSyncingDdns(false);
+    }
+  };
+
   const handleIssueToken = async (grant: RemoteAccessGrantView) => {
     const defaultTarget = grant.targets[0] || "clash";
     const target = issueTargetByGrant[grant.id] || defaultTarget;
@@ -607,14 +1125,7 @@ export function RemoteAccessCard({
       setOneTimeReveal(createOneTimeTokenRevealState(issued, subBaseUrl, origin));
       setModalCopied("");
       // Refresh ONLY read-only token/grant state; NEVER overwrite formRevision/formEtag onto an unsaved form
-      const refreshed = await api.getRemoteAccess(false);
-      const merged = mergeTokenRefreshState(state, refreshed, formRevision);
-      setState(merged.nextState);
-      setRemoteDraftRevision(merged.remoteRevision);
-      if (merged.remoteDraftChanged) {
-        setBoundCheck(null);
-        setConflictBanner(merged.conflictNotice);
-      }
+      await refreshReadOnlySideSlices();
       // Toast deliberately contains ZERO plaintext token or secret header/URL
       flash("ok", `已为设备 ${grant.device_id} (${target}) 签发专属令牌，请在弹窗内单次保存`);
     } catch (err) {
@@ -654,14 +1165,7 @@ export function RemoteAccessCard({
     setRevokingTokenId(tok.token_id);
     try {
       await api.revokeRemoteAccessToken(tok.token_id);
-      const refreshed = await api.getRemoteAccess(false);
-      const merged = mergeTokenRefreshState(state, refreshed, formRevision);
-      setState(merged.nextState);
-      setRemoteDraftRevision(merged.remoteRevision);
-      if (merged.remoteDraftChanged) {
-        setBoundCheck(null);
-        setConflictBanner(merged.conflictNotice);
-      }
+      await refreshReadOnlySideSlices();
       flash("ok", `已撤销设备令牌 ${tok.token_id}`);
     } catch (err) {
       const parsed = parseRemoteAccessError(err);
@@ -740,6 +1244,59 @@ export function RemoteAccessCard({
   }, [freshCheckResult, state, probeResult]);
 
   const activeEndpoints = state?.active.enabled ? state.active.endpoints : [];
+
+  // Mode B derived state (strictly sanitized read-only slices)
+  const dnsCredsSummary = state?.dns_credentials_summary || null;
+  const acmeStatus = state?.acme_status || null;
+  const ddnsStatus = state?.ddns_status || null;
+  const selectedProviderSpec = useMemo(() => getDnsProviderSpec(dnsProvider), [dnsProvider]);
+  const managedFamilies = useMemo(() => normalizeFamiliesList(form?.families), [form?.families]);
+  const activeManagedSameFqdn = Boolean(
+    state?.active.enabled &&
+      state.active.mode === "managed" &&
+      state.active.fqdn &&
+      form?.fqdn &&
+      state.active.fqdn.trim().toLowerCase() === form.fqdn.trim().toLowerCase()
+  );
+  const stagingAcmeEval = useMemo(
+    () => evaluateAcmeEnvStatus(acmeStatus?.staging),
+    [acmeStatus?.staging]
+  );
+  const prodAcmeEval = useMemo(
+    () => evaluateAcmeEnvStatus(acmeStatus?.production, { activeManagedSameFqdn }),
+    [acmeStatus?.production, activeManagedSameFqdn]
+  );
+  const ipv4DdnsEval = useMemo(
+    () => evaluateDdnsFamilyStatus(ddnsStatus?.families?.ipv4),
+    [ddnsStatus?.families?.ipv4]
+  );
+  const ipv6DdnsEval = useMemo(
+    () => evaluateDdnsFamilyStatus(ddnsStatus?.families?.ipv6),
+    [ddnsStatus?.families?.ipv6]
+  );
+  const ddnsTakeoverGuard = useMemo(
+    () =>
+      evaluateDdnsTakeoverGuard({
+        state,
+        form,
+        hasRemoteDriftOrConflict,
+      }),
+    [state, form, hasRemoteDriftOrConflict]
+  );
+
+  // Automatically invalidate any stale takeover confirmation whenever drift occurs, target mismatches, or conflict changes.
+  useEffect(() => {
+    setTakeoverConfirmByFamily((prev) => {
+      const next = reconcileDdnsTakeoverConfirmMap(prev, ddnsTakeoverGuard.fingerprints);
+      return prev.ipv4 === next.ipv4 && prev.ipv6 === next.ipv6 ? prev : next;
+    });
+  }, [ddnsTakeoverGuard.fingerprints]);
+  const pendingTxtCount = acmeStatus?.pending_txt_cleanup_count || 0;
+  const ddnsProviderBackoffActive = Boolean(
+    ddnsStatus?.provider_next_retry_at &&
+      !Number.isNaN(Date.parse(ddnsStatus.provider_next_retry_at)) &&
+      Date.parse(ddnsStatus.provider_next_retry_at) > Date.now()
+  );
 
   return (
     <div
@@ -989,7 +1546,7 @@ export function RemoteAccessCard({
                     </ul>
                   )}
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <button
                     type="button"
                     className="pp-btn pp-btn-primary !py-1 !px-2.5 text-xs"
@@ -1026,61 +1583,81 @@ export function RemoteAccessCard({
             </div>
           )}
 
-          {/* ==================== Screen 1: Mode Switcher + FQDN + Mode A Cert Source ==================== */}
+          {/* ==================== Screen 1: Mode Switcher + FQDN + Cert Source ==================== */}
           <div className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {/* Mode A (Default Available) */}
-              <div
-                className="rounded-lg p-3 space-y-1"
+              {/* Mode A (External Cert & DDNS) */}
+              <button
+                type="button"
+                onClick={() => handleSwitchMode("external")}
+                className="rounded-lg p-3 space-y-1 text-left cursor-pointer transition w-full"
                 style={{
-                  background: "var(--accent-soft)",
-                  border: "1.5px solid var(--accent)",
+                  background: form.mode === "external" ? "var(--accent-soft)" : "var(--surface-1)",
+                  border: form.mode === "external" ? "1.5px solid var(--accent)" : "1px solid var(--border)",
                 }}
+                aria-pressed={form.mode === "external"}
+                data-testid="ra-mode-a-card"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold" style={{ color: "var(--accent)" }}>
+                  <span
+                    className="text-xs font-semibold"
+                    style={{ color: form.mode === "external" ? "var(--accent)" : "var(--text-primary)" }}
+                  >
                     模式 A · 挂载已有证书与外部 DDNS
                   </span>
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
-                    style={{ background: "var(--accent)", color: "#ffffff" }}
+                    style={
+                      form.mode === "external"
+                        ? { background: "var(--accent)", color: "#ffffff" }
+                        : { background: "var(--chip)", color: "var(--text-secondary)" }
+                    }
                   >
-                    当前启用
+                    {form.mode === "external" ? "当前已选" : "点击切换"}
                   </span>
                 </div>
                 <p className="text-[11px] m-0" style={{ color: "var(--text-secondary)" }}>
                   复用你现有的外部 DDNS 与 ACME 证书续期流程，以只读方式挂载证书至受控目录，由网关自动校验并热重载。
                 </p>
-              </div>
+              </button>
 
-              {/* Mode B (Disabled Coming Soon — No Fake Submit Form) */}
-              <div
-                className="rounded-lg p-3 space-y-1 opacity-70"
+              {/* Mode B (Managed Anti-Pollution DDNS & Built-in ACME DNS-01) */}
+              <button
+                type="button"
+                onClick={() => handleSwitchMode("managed")}
+                className="rounded-lg p-3 space-y-1 text-left cursor-pointer transition w-full"
                 style={{
-                  background: "var(--surface-1)",
-                  border: "1px dashed var(--border)",
+                  background: form.mode === "managed" ? "var(--accent-soft)" : "var(--surface-1)",
+                  border: form.mode === "managed" ? "1.5px solid var(--accent)" : "1px solid var(--border)",
                 }}
-                aria-disabled="true"
+                aria-pressed={form.mode === "managed"}
                 data-testid="ra-mode-b-card"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+                  <span
+                    className="text-xs font-semibold"
+                    style={{ color: form.mode === "managed" ? "var(--accent)" : "var(--text-primary)" }}
+                  >
                     模式 B · 一键托管 DDNS 与自动证书
                   </span>
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
-                    style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                    style={
+                      form.mode === "managed"
+                        ? { background: "var(--accent)", color: "#ffffff" }
+                        : { background: "var(--chip)", color: "var(--text-secondary)" }
+                    }
                   >
-                    即将推出（Phase 2）
+                    {form.mode === "managed" ? "当前已选" : "点击切换"}
                   </span>
                 </div>
-                <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
-                  将支持面板托管公网域名 DNS-01 自动申请/续期证书及内置动态域名同步，敬请期待。
+                <p className="text-[11px] m-0" style={{ color: "var(--text-secondary)" }}>
+                  面板托管 Cloudflare / 阿里云 / 腾讯云 DNS 凭据，通过内置 DNS-01 自动签发续期证书并运行防污染直连 DDNS。
                 </p>
-              </div>
+              </button>
             </div>
 
-            {/* Public Domain (FQDN) & Mode A Cert Paths */}
+            {/* Public Domain (FQDN) & Mode-Specific Cert Source */}
             <div
               className="rounded-lg p-3.5 space-y-3"
               style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
@@ -1103,62 +1680,109 @@ export function RemoteAccessCard({
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-xs font-semibold inline-flex items-center gap-1">
-                      <FileKey size={13} style={{ color: "var(--accent)" }} />
-                      受控只读证书目录
-                    </span>
-                    <button
-                      type="button"
-                      className="pp-btn !py-0.5 !px-2 text-[11px]"
-                      onClick={() => void handleCopyStatic(COMPOSE_CERT_MOUNT_SNIPPET, "compose", " Compose 挂载片段")}
-                      data-testid="ra-copy-compose-btn"
+                {form.mode === "external" ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-xs font-semibold inline-flex items-center gap-1">
+                        <FileKey size={13} style={{ color: "var(--accent)" }} />
+                        受控只读证书目录
+                      </span>
+                      <button
+                        type="button"
+                        className="pp-btn !py-0.5 !px-2 text-[11px]"
+                        onClick={() => void handleCopyStatic(COMPOSE_CERT_MOUNT_SNIPPET, "compose", " Compose 挂载片段")}
+                        data-testid="ra-copy-compose-btn"
+                      >
+                        {copiedSnippet === "compose" ? <Check size={11} /> : <Copy size={11} />}
+                        {copiedSnippet === "compose" ? "已复制片段" : "复制 Compose 挂载片段"}
+                      </button>
+                    </div>
+                    <div
+                      className="rounded-md px-2.5 py-2 mono text-[11px] overflow-x-auto whitespace-nowrap"
+                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                     >
-                      {copiedSnippet === "compose" ? <Check size={11} /> : <Copy size={11} />}
-                      {copiedSnippet === "compose" ? "已复制片段" : "复制 Compose 挂载片段"}
-                    </button>
+                      {CERT_SOURCE_MOUNT_DIR}
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      网关仅从该受控只读目录读取证书并安装至私有目录，绝不直接读取宿主机任意路径。
+                    </div>
                   </div>
-                  <div
-                    className="rounded-md px-2.5 py-2 mono text-[11px] overflow-x-auto whitespace-nowrap"
-                    style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-                  >
-                    {CERT_SOURCE_MOUNT_DIR}
+                ) : (
+                  <div className="space-y-1" data-testid="ra-mode-b-summary-box">
+                    <span className="text-xs font-semibold inline-flex items-center gap-1">
+                      <Sparkles size={13} style={{ color: "var(--accent)" }} />
+                      托管证书来源（免手动挂载）
+                    </span>
+                    <div
+                      className="rounded-md px-2.5 py-2 text-[11px] space-y-1"
+                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span style={{ color: "var(--text-secondary)" }}>DNS 凭据：</span>
+                        <span
+                          className="pp-chip text-[10px] font-semibold"
+                          style={
+                            dnsCredsSummary?.configured
+                              ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                              : { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                          }
+                        >
+                          {dnsCredsSummary?.configured
+                            ? `已配置 · ${getDnsProviderLabel(dnsCredsSummary.provider)}`
+                            : "待录入"}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span style={{ color: "var(--text-secondary)" }}>生产证书：</span>
+                        <span
+                          className="pp-chip text-[10px] font-semibold"
+                          style={
+                            acmeStatus?.production_ready_for_fqdn
+                              ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                              : { background: "var(--chip)", color: "var(--text-secondary)" }
+                          }
+                        >
+                          {acmeStatus?.production_ready_for_fqdn ? "生产证书就绪" : "待完成正式签发"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      模式 B 无需填写外部证书相对路径；按下方 Step 1–4 依次完成凭据、ACME 证书与 DDNS 配置后保存并发布。
+                    </div>
                   </div>
-                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    网关仅从该受控只读目录读取证书并安装至私有目录，绝不直接读取宿主机任意路径。
-                  </div>
-                </div>
+                )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium" htmlFor="ra-chain-path-input">
-                    证书链相对路径（chain_path）
-                  </label>
-                  <input
-                    id="ra-chain-path-input"
-                    type="text"
-                    className="pp-input w-full mono"
-                    placeholder="fullchain.pem"
-                    value={form.external_chain_relpath}
-                    onChange={(e) => setForm({ ...form, external_chain_relpath: e.target.value })}
-                  />
+              {form.mode === "external" && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium" htmlFor="ra-chain-path-input">
+                      证书链相对路径（chain_path）
+                    </label>
+                    <input
+                      id="ra-chain-path-input"
+                      type="text"
+                      className="pp-input w-full mono"
+                      placeholder="fullchain.pem"
+                      value={form.external_chain_relpath}
+                      onChange={(e) => setForm({ ...form, external_chain_relpath: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium" htmlFor="ra-key-path-input">
+                      私钥相对路径（key_path）
+                    </label>
+                    <input
+                      id="ra-key-path-input"
+                      type="text"
+                      className="pp-input w-full mono"
+                      placeholder="privkey.pem"
+                      value={form.external_key_relpath}
+                      onChange={(e) => setForm({ ...form, external_key_relpath: e.target.value })}
+                    />
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium" htmlFor="ra-key-path-input">
-                    私钥相对路径（key_path）
-                  </label>
-                  <input
-                    id="ra-key-path-input"
-                    type="text"
-                    className="pp-input w-full mono"
-                    placeholder="privkey.pem"
-                    value={form.external_key_relpath}
-                    onChange={(e) => setForm({ ...form, external_key_relpath: e.target.value })}
-                  />
-                </div>
-              </div>
+              )}
 
               {/* Cert Status Detail Strip (if known) */}
               {certSummaryBadge && (
@@ -1176,6 +1800,1239 @@ export function RemoteAccessCard({
                 </div>
               )}
             </div>
+
+            {/* ==================== Mode B Full-Link Managed Panels (Step 1 -> Step 2 & 3 -> Step 4) ==================== */}
+            {form.mode === "managed" && (
+              <div className="space-y-3" data-testid="ra-managed-panels">
+                {/* ---------- STEP 1: Write-Only DNS Provider Credentials & Read-Only Preview ---------- */}
+                <div
+                  className="rounded-lg p-3.5 space-y-3 text-xs"
+                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  data-testid="ra-managed-step1-dns"
+                >
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          Step 1
+                        </span>
+                        <Cloud size={14} style={{ color: "var(--accent)" }} />
+                        <span>DNS 托管凭据录入与只读预览</span>
+                      </div>
+                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        仅支持最小权限 API 密钥；凭据采用 0600 只写隔离落盘，页面绝不回显明文。
+                      </div>
+                    </div>
+
+                    {/* Sanitized dns_credentials_summary badge */}
+                    <div className="flex items-center gap-1.5 flex-wrap" data-testid="ra-dns-creds-summary">
+                      {dnsCredsSummary?.configured ? (
+                        <>
+                          <span
+                            className="pp-chip text-[11px] font-semibold"
+                            style={{
+                              background: "var(--good-soft)",
+                              color: "var(--good-ink)",
+                              border: "1px solid var(--good)",
+                            }}
+                            data-testid="ra-dns-creds-status-badge"
+                          >
+                            已设置 · {getDnsProviderLabel(dnsCredsSummary.provider)}
+                          </span>
+                          {dnsCredsSummary.fingerprint_short && (
+                            <span className="pp-chip mono text-[10px]" data-testid="ra-dns-creds-fingerprint">
+                              指纹 {dnsCredsSummary.fingerprint_short}
+                            </span>
+                          )}
+                          {dnsCredsSummary.updated_at && (
+                            <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              更新于 {formatDateTimeShort(dnsCredsSummary.updated_at)}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span
+                          className="pp-chip text-[11px] font-medium"
+                          style={{
+                            background: "var(--chip)",
+                            color: "var(--text-secondary)",
+                            border: "1px solid var(--border)",
+                          }}
+                          data-testid="ra-dns-creds-status-badge"
+                        >
+                          未配置
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Provider Segmented Selector */}
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium">托管 DNS 服务商</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" data-testid="ra-dns-provider-selector">
+                      {DNS_PROVIDER_OPTIONS.map((opt) => {
+                        const selected = dnsProvider === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => handleSelectDnsProvider(opt.value)}
+                            className="rounded-lg px-3 py-2 text-left cursor-pointer transition flex items-center justify-between gap-2"
+                            style={{
+                              background: selected ? "var(--accent-soft)" : "var(--surface-2)",
+                              border: selected ? "1.5px solid var(--accent)" : "1px solid var(--border)",
+                              color: selected ? "var(--accent)" : "var(--text-primary)",
+                            }}
+                            aria-pressed={selected}
+                            data-testid={`ra-dns-provider-${opt.value}`}
+                          >
+                            <span className="font-semibold text-xs">{opt.label}</span>
+                            <span className="mono text-[10px] opacity-80">{opt.value}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      {selectedProviderSpec.permissionHint}
+                    </div>
+                  </div>
+
+                  {/* Write-Only Provider-Specific Credential Inputs (Strictly 1-2 required fields only) */}
+                  <div
+                    className={`grid grid-cols-1 ${selectedProviderSpec.fields.length > 1 ? "sm:grid-cols-2" : ""} gap-3`}
+                    data-testid="ra-dns-creds-inputs"
+                  >
+                    {selectedProviderSpec.fields.map((field) => (
+                      <div key={field.key} className="space-y-1">
+                        <label
+                          className="block text-xs font-medium"
+                          htmlFor={`ra-dns-field-${field.key}`}
+                        >
+                          {field.label}（只写）
+                        </label>
+                        <input
+                          id={`ra-dns-field-${field.key}`}
+                          type="password"
+                          autoComplete="off"
+                          spellCheck={false}
+                          data-lpignore="true"
+                          className="pp-input w-full mono"
+                          placeholder={
+                            dnsCredsSummary?.configured && dnsCredsSummary.provider === dnsProvider
+                              ? "已配置；留空保持不变，输入新值可轮换覆盖"
+                              : field.placeholder
+                          }
+                          value={dnsCredInputs[field.key]}
+                          onChange={(e) =>
+                            setDnsCredInputs((prev) => ({
+                              ...prev,
+                              [field.key]: e.target.value,
+                            }))
+                          }
+                          data-testid={`ra-dns-input-${field.key}`}
+                        />
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    安全纪律：清空输入框绝不会删除已保存凭据；保存成功后输入框将立即清零，本地存储与界面零明文残留。
+                  </div>
+
+                  {dnsActionError && (
+                    <div
+                      className="rounded-md px-3 py-2 text-[11px] flex items-start gap-2"
+                      style={{
+                        background: "var(--critical-soft)",
+                        color: "var(--critical-ink)",
+                        border: "1px solid var(--critical)",
+                      }}
+                      data-testid="ra-dns-error-banner"
+                    >
+                      <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                      <span className="break-words">{dnsActionError}</span>
+                    </div>
+                  )}
+
+                  {/* Step 1 Action Buttons */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-primary text-xs"
+                      disabled={savingDnsCreds}
+                      onClick={() => void handleSaveDnsCredentials()}
+                      data-testid="ra-dns-save-creds-btn"
+                    >
+                      {savingDnsCreds ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                      保存凭据
+                    </button>
+
+                    <button
+                      type="button"
+                      className="pp-btn text-xs"
+                      disabled={verifyingProvider || !dnsCredsSummary?.configured}
+                      title={!dnsCredsSummary?.configured ? "请先保存 DNS 托管凭据后再验证" : undefined}
+                      onClick={() => void handleVerifyDnsProvider()}
+                      data-testid="ra-dns-verify-btn"
+                    >
+                      {verifyingProvider ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                      验证凭据与预览记录
+                    </button>
+
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-danger text-xs ml-auto"
+                      disabled={clearingDnsCreds || !dnsCredsSummary?.configured}
+                      onClick={() => setClearCredsModalOpen(true)}
+                      data-testid="ra-dns-clear-creds-btn"
+                    >
+                      <Trash2 size={12} />
+                      清除凭据
+                    </button>
+                  </div>
+
+                  {/* Read-Only verify-provider Preview Result */}
+                  {verifyPreview && (
+                    <div
+                      className="rounded-md p-3 space-y-2.5"
+                      style={{
+                        background: "var(--surface-2)",
+                        border: `1px solid ${verifyPreview.ok ? "var(--good)" : "var(--critical)"}`,
+                      }}
+                      data-testid="ra-dns-verify-preview"
+                    >
+                      {!verifyPreview.ok ? (
+                        <div className="space-y-1.5">
+                          <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--critical-ink)" }}>
+                            <XCircle size={13} />
+                            凭据验证未通过（只读检查，零写入）
+                          </div>
+                          <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
+                            {verifyPreview.error_code && (
+                              <span className="mono font-semibold">[{verifyPreview.error_code}] </span>
+                            )}
+                            {verifyPreview.error ||
+                              (verifyPreview.error_code ? REMOTE_ACCESS_ERROR_LABELS[verifyPreview.error_code] : "验证失败")}
+                          </div>
+                          {typeof verifyPreview.retry_after === "number" && (
+                            <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                              服务商建议等待 {verifyPreview.retry_after} 秒后再试。
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--good-ink)" }}>
+                              <CheckCircle2 size={13} />
+                              只读验证通过 · 自动发现权威托管区
+                            </div>
+                            <span className="pp-chip mono text-[10px]">
+                              {getDnsProviderLabel(verifyPreview.provider)} · ZERO WRITES
+                            </span>
+                          </div>
+
+                          {verifyPreview.zone && (
+                            <div
+                              className="rounded px-2.5 py-2 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]"
+                              style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                            >
+                              <div className="min-w-0">
+                                <span style={{ color: "var(--text-muted)" }}>权威托管区：</span>
+                                <span className="mono font-semibold break-all">{verifyPreview.zone.zone_name}</span>
+                              </div>
+                              <div className="min-w-0">
+                                <span style={{ color: "var(--text-muted)" }}>Zone ID：</span>
+                                <span className="mono break-all">{verifyPreview.zone.zone_id}</span>
+                              </div>
+                              <div className="min-w-0">
+                                <span style={{ color: "var(--text-muted)" }}>记录前缀 (RR)：</span>
+                                <span className="mono font-semibold">{verifyPreview.zone.rr_name}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {(verifyPreview.has_cname_conflict || verifyPreview.has_proxied_conflict) && (
+                            <div
+                              className="rounded px-2.5 py-2 text-[11px] space-y-0.5"
+                              style={{
+                                background: "var(--critical-soft)",
+                                color: "var(--critical-ink)",
+                                border: "1px solid var(--critical)",
+                              }}
+                            >
+                              {verifyPreview.has_cname_conflict && (
+                                <div>• 检测到 CNAME 冲突：目标域名已存在 CNAME 记录，DDNS 将停止写入 A/AAAA 记录。</div>
+                              )}
+                              {verifyPreview.has_proxied_conflict && (
+                                <div>• 检测到 Cloudflare 代理开启 (proxied=true)：系统禁止自动关闭代理，请手动改为仅 DNS 解析。</div>
+                              )}
+                            </div>
+                          )}
+
+                          {verifyPreview.families_preview && Object.keys(verifyPreview.families_preview).length > 0 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {(["ipv4", "ipv6"] as const).map((fam) => {
+                                const fp = verifyPreview.families_preview?.[fam];
+                                if (!fp) return null;
+                                const badgeTone: BadgeTone = fp.owned
+                                  ? "ok"
+                                  : fp.takeover_required
+                                  ? "warn"
+                                  : fp.conflict_code
+                                  ? "error"
+                                  : "neutral";
+                                const st = toneStyles(badgeTone);
+                                const badgeLabel = fp.owned
+                                  ? "本系统已归属"
+                                  : fp.takeover_required
+                                  ? "已有非托管记录（需显式接管）"
+                                  : fp.conflict_code
+                                  ? fp.conflict_code
+                                  : "尚无记录（首次同步新建）";
+                                return (
+                                  <div
+                                    key={fam}
+                                    className="rounded p-2.5 space-y-1.5"
+                                    style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                                  >
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span className="font-semibold text-[11px]">
+                                        {fam.toUpperCase()}（{fp.record_type} 记录 · 现有 {fp.existing_count} 条）
+                                      </span>
+                                      <span className="pp-chip text-[10px]" style={{ background: st.bg, color: st.fg }}>
+                                        {badgeLabel}
+                                      </span>
+                                    </div>
+                                    {fp.existing_records.length > 0 ? (
+                                      <div className="space-y-1">
+                                        {fp.existing_records.map((rec) => (
+                                          <div
+                                            key={rec.record_id || `${rec.type}-${rec.value}`}
+                                            className="mono text-[10px] rounded px-2 py-1 break-all"
+                                            style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                                          >
+                                            {rec.type} {rec.value} · TTL {rec.ttl}s
+                                            {rec.proxied ? " · proxied=true" : ""}
+                                            {rec.line ? ` · 线路 ${rec.line}` : ""}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                        目标域名当前无 {fp.record_type} 记录。
+                                      </div>
+                                    )}
+                                    {fp.conflict_code && !fp.takeover_required && (
+                                      <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
+                                        {REMOTE_ACCESS_ERROR_LABELS[fp.conflict_code] || fp.conflict_code}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* ---------- STEP 2 & STEP 3: Built-in ACME DNS-01 Certificate Engine ---------- */}
+                <div
+                  className="rounded-lg p-3.5 space-y-3 text-xs"
+                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  data-testid="ra-managed-step23-acme"
+                >
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          Step 2 &amp; 3
+                        </span>
+                        <ShieldCheck size={14} style={{ color: "var(--accent)" }} />
+                        <span>ACME DNS-01 自动证书（Let&apos;s Encrypt）</span>
+                      </div>
+                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        内置 RFC 8555 客户端，Staging 与 Production 目录物理隔离；单域名签发，到期前 ≤30 天（或 1/3 生命周期）自动续签并热更新网关。
+                      </div>
+                    </div>
+
+                    <span
+                      className="pp-chip text-[11px] font-semibold"
+                      style={
+                        acmeStatus?.production_ready_for_fqdn
+                          ? {
+                              background: "var(--good-soft)",
+                              color: "var(--good-ink)",
+                              border: "1px solid var(--good)",
+                            }
+                          : {
+                              background: "var(--chip)",
+                              color: "var(--text-secondary)",
+                              border: "1px solid var(--border)",
+                            }
+                      }
+                      data-testid="ra-acme-ready-badge"
+                    >
+                      {acmeStatus?.production_ready_for_fqdn ? "生产证书已就绪" : "尚未就绪"}
+                    </span>
+                  </div>
+
+                  {/* ToS & Optional Contact Email */}
+                  <div
+                    className="rounded-md p-3 space-y-2.5"
+                    style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  >
+                    <label className="flex items-start gap-2 cursor-pointer text-xs">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={acmeTosAccepted}
+                        onChange={(e) => setAcmeTosAccepted(e.target.checked)}
+                        data-testid="ra-acme-tos-checkbox"
+                      />
+                      <span>
+                        我已阅读并同意 <strong>Let&apos;s Encrypt 服务条款（Subscriber Agreement / ToS）</strong>
+                        ，允许面板自动注册 ACME 账户并通过 DNS-01 写入/清理临时 TXT 挑战记录。
+                      </span>
+                    </label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium" htmlFor="ra-acme-email-input">
+                          ACME 联系邮箱（contact_email，可选）
+                        </label>
+                        <input
+                          id="ra-acme-email-input"
+                          type="email"
+                          className="pp-input w-full mono"
+                          placeholder="可选，例如 admin@example.com"
+                          value={acmeContactEmail}
+                          onChange={(e) => setAcmeContactEmail(e.target.value)}
+                          data-testid="ra-acme-email-input"
+                        />
+                      </div>
+                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        联系邮箱仅在首次注册 ACME 账户时向 Let&apos;s Encrypt 提交，用于接收证书到期或安全通知。
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Two-Step Guided Issuance Buttons */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div
+                      className="rounded-md p-3 space-y-2 flex flex-col justify-between"
+                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                    >
+                      <div className="space-y-1">
+                        <div className="font-semibold text-xs flex items-center justify-between gap-2">
+                          <span>Step 2 · Staging 测试签发</span>
+                          {acmeStatus?.staging?.cert_valid && (
+                            <span
+                              className="pp-chip text-[10px]"
+                              style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
+                            >
+                              链路已验证
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          仅验证 DNS-01 传播与凭据链路，不会签发受信任证书，也绝不会下发或暂存给网关。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="pp-btn text-xs w-full"
+                        disabled={Boolean(issuingAcmeEnv) || !dnsCredsSummary?.configured}
+                        onClick={() => void handleAcmeIssue("staging")}
+                        data-testid="ra-acme-issue-staging-btn"
+                      >
+                        {issuingAcmeEnv === "staging" ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <ShieldCheck size={12} />
+                        )}
+                        Staging 测试签发
+                      </button>
+                    </div>
+
+                    <div
+                      className="rounded-md p-3 space-y-2 flex flex-col justify-between"
+                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                    >
+                      <div className="space-y-1">
+                        <div className="font-semibold text-xs flex items-center justify-between gap-2">
+                          <span>Step 3 · 签发生产证书</span>
+                          <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            建议先完成 Staging 验证
+                          </span>
+                        </div>
+                        <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          向 Let&apos;s Encrypt Production 正式签发受信任证书；若当前已发布托管模式将自动热更新至网关。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="pp-btn pp-btn-primary text-xs w-full"
+                        disabled={Boolean(issuingAcmeEnv) || !dnsCredsSummary?.configured}
+                        onClick={() => void handleAcmeIssue("production")}
+                        data-testid="ra-acme-issue-prod-btn"
+                      >
+                        {issuingAcmeEnv === "production" ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        签发生产证书
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* ACME Error Feedback */}
+                  {acmeActionError && (
+                    <div
+                      className="rounded-md px-3 py-2 text-[11px] flex items-start gap-2"
+                      style={{
+                        background: "var(--critical-soft)",
+                        color: "var(--critical-ink)",
+                        border: "1px solid var(--critical)",
+                      }}
+                      data-testid="ra-acme-error-banner"
+                    >
+                      <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                      <span className="break-words">{acmeActionError}</span>
+                    </div>
+                  )}
+
+                  {/* ACME Status Cards: Staging & Production Separated */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    {/* Staging Status Card */}
+                    {(() => {
+                      const stg = acmeStatus?.staging;
+                      const stgStyle = toneStyles(stagingAcmeEval.statusBadge.tone);
+                      return (
+                        <div
+                          className="rounded-md p-3 space-y-2"
+                          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                          data-testid="ra-acme-staging-card"
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-semibold text-xs">Staging 测试环境状态</span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className="pp-chip text-[10px] font-semibold"
+                                style={{ background: stgStyle.bg, color: stgStyle.fg }}
+                                data-testid="ra-acme-staging-status"
+                              >
+                                {stagingAcmeEval.statusBadge.label}
+                              </span>
+                              <span className="pp-chip text-[10px]">绝不下发网关</span>
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span>目标域名：{stg?.fqdn ? <span className="mono">{stg.fqdn}</span> : "-"}</span>
+                              <span>账户：{stg?.has_account ? "已注册" : "未注册"}</span>
+                            </div>
+                            {stg?.not_after && (
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span>到期时间：<span className="mono">{formatDateTimeShort(stg.not_after)}</span></span>
+                                {stagingAcmeEval.expiryBadge && (
+                                  <span
+                                    className="pp-chip text-[10px]"
+                                    style={{
+                                      background: toneStyles(stagingAcmeEval.expiryBadge.tone).bg,
+                                      color: toneStyles(stagingAcmeEval.expiryBadge.tone).fg,
+                                    }}
+                                  >
+                                    {stagingAcmeEval.expiryBadge.label}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {stg?.leaf_sha256 && (
+                              <div className="truncate" title={stg.leaf_sha256}>
+                                测试叶指纹：<span className="mono">{stg.leaf_sha256.slice(0, 24)}…</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Staging Backoff Notice */}
+                          {stagingAcmeEval.backoffActive && stagingAcmeEval.backoffDeadline && (
+                            <div
+                              className="rounded px-2.5 py-2 text-[11px] space-y-0.5"
+                              style={{
+                                background: "var(--warning-soft)",
+                                color: "var(--warning-ink)",
+                                border: "1px solid var(--warning)",
+                              }}
+                              data-testid="ra-acme-staging-backoff"
+                            >
+                              <div className="font-semibold flex items-center gap-1">
+                                <Clock size={12} /> Staging 退避窗口截止：{formatDateTimeShort(stagingAcmeEval.backoffDeadline)}
+                              </div>
+                              <div>退避期内禁止重复下单（手动点击亦不可绕过退避）。</div>
+                            </div>
+                          )}
+
+                          {/* Staging Circuit Open Alert */}
+                          {stagingAcmeEval.circuitOpen && (
+                            <div
+                              className="rounded px-2.5 py-2 text-[11px] space-y-1.5"
+                              style={{
+                                background: "var(--critical-soft)",
+                                color: "var(--critical-ink)",
+                                border: "1px solid var(--critical)",
+                              }}
+                              data-testid="ra-acme-staging-circuit"
+                            >
+                              <div className="font-semibold flex items-center gap-1">
+                                <ShieldAlert size={13} /> Staging 签发已熔断（{stg?.circuit_reason || "CIRCUIT_OPEN"}）
+                              </div>
+                              <div>{stagingAcmeEval.circuitReasonLabel}</div>
+                              <button
+                                type="button"
+                                className="pp-btn !py-1 !px-2 text-[11px]"
+                                disabled={Boolean(issuingAcmeEnv)}
+                                onClick={() => void handleAcmeIssue("staging", { resetCircuit: true })}
+                                data-testid="ra-acme-reset-staging-circuit-btn"
+                              >
+                                <Wrench size={11} /> 重置熔断并重试
+                              </button>
+                            </div>
+                          )}
+
+                          {stg?.last_error_code && !stagingAcmeEval.circuitOpen && (
+                            <div className="text-[11px] break-words" style={{ color: "var(--critical-ink)" }}>
+                              最近异常：<span className="mono font-semibold">[{stg.last_error_code}]</span>{" "}
+                              {stg.last_error_message || REMOTE_ACCESS_ERROR_LABELS[stg.last_error_code] || ""}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* Production Status Card */}
+                    {(() => {
+                      const prod = acmeStatus?.production;
+                      const prodStyle = toneStyles(prodAcmeEval.statusBadge.tone);
+                      const align = prodAcmeEval.gatewayAlignment;
+                      const alignStyle = toneStyles(align.tone);
+                      return (
+                        <div
+                          className="rounded-md p-3 space-y-2"
+                          style={{
+                            background: "var(--surface-2)",
+                            border: `1px solid ${
+                              prodAcmeEval.circuitOpen
+                                ? "var(--critical)"
+                                : align.canRetryDelivery
+                                ? "var(--warning)"
+                                : "var(--border)"
+                            }`,
+                          }}
+                          data-testid="ra-acme-production-card"
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-semibold text-xs">Production 生产环境状态</span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className="pp-chip text-[10px] font-semibold"
+                                style={{ background: prodStyle.bg, color: prodStyle.fg }}
+                                data-testid="ra-acme-prod-status"
+                              >
+                                {prodAcmeEval.statusBadge.label}
+                              </span>
+                              {prodAcmeEval.expiryBadge && (
+                                <span
+                                  className="pp-chip text-[10px] font-semibold"
+                                  style={{
+                                    background: toneStyles(prodAcmeEval.expiryBadge.tone).bg,
+                                    color: toneStyles(prodAcmeEval.expiryBadge.tone).fg,
+                                  }}
+                                  data-testid="ra-acme-prod-expiry"
+                                >
+                                  {prodAcmeEval.expiryBadge.label}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span>目标域名：{prod?.fqdn ? <span className="mono">{prod.fqdn}</span> : "-"}</span>
+                              <span>到期时间：<span className="mono">{formatDateTimeShort(prod?.not_after)}</span></span>
+                            </div>
+
+                            {/* Leaf SHA-256 vs Gateway Installed SHA-256 Fingerprint Alignment */}
+                            <div
+                              className="rounded px-2.5 py-2 space-y-1"
+                              style={{ background: "var(--surface-1)", border: `1px solid ${alignStyle.border}` }}
+                              data-testid="ra-acme-fingerprint-align"
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="font-semibold text-[11px]" style={{ color: "var(--text-primary)" }}>
+                                  证书与网关指纹对账
+                                </span>
+                                <span
+                                  className="pp-chip text-[10px] font-semibold"
+                                  style={{ background: alignStyle.bg, color: alignStyle.fg }}
+                                  data-testid="ra-acme-align-badge"
+                                >
+                                  {align.label}
+                                </span>
+                              </div>
+                              <div className="mono text-[10px] truncate" title={prod?.leaf_sha256 || ""}>
+                                本地叶指纹 (leaf_sha256)：{prod?.leaf_sha256 ? `${prod.leaf_sha256.slice(0, 24)}…` : "未签发"}
+                              </div>
+                              <div className="mono text-[10px] truncate" title={prod?.gateway_installed_sha256 || ""}>
+                                网关已安装 (gateway_installed_sha256)：
+                                {prod?.gateway_installed_sha256
+                                  ? `${prod.gateway_installed_sha256.slice(0, 24)}…`
+                                  : "尚未安装"}
+                              </div>
+                              <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                                {align.detail}
+                              </div>
+                              {prod?.delivery_next_retry_at && align.canRetryDelivery && (
+                                <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
+                                  自动交付重试窗口：{formatDateTimeShort(prod.delivery_next_retry_at)}
+                                </div>
+                              )}
+                              {align.canRetryDelivery && (
+                                <div className="pt-1">
+                                  <button
+                                    type="button"
+                                    className="pp-btn !py-0.5 !px-2 text-[11px]"
+                                    disabled={renewingAcme}
+                                    onClick={() => void handleAcmeRenewNow()}
+                                    data-testid="ra-acme-inline-retry-delivery-btn"
+                                  >
+                                    {renewingAcme ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                                    重试交付到网关
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Production Backoff Notice (Unbypassable) */}
+                          {prodAcmeEval.backoffActive && prodAcmeEval.backoffDeadline && (
+                            <div
+                              className="rounded px-2.5 py-2 text-[11px] space-y-0.5"
+                              style={{
+                                background: "var(--warning-soft)",
+                                color: "var(--warning-ink)",
+                                border: "1px solid var(--warning)",
+                              }}
+                              data-testid="ra-acme-prod-backoff"
+                            >
+                              <div className="font-semibold flex items-center gap-1">
+                                <Clock size={12} /> 限流/失败退避截止：{formatDateTimeShort(prodAcmeEval.backoffDeadline)}
+                              </div>
+                              <div>
+                                已累计失败 {prod?.consecutive_failures || 1} 次；退避期满前拒绝向 ACME 重复下单，手动触发不可绕过退避。
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Production Circuit Breaker Alert + Explicit Reset & Retry */}
+                          {prodAcmeEval.circuitOpen && (
+                            <div
+                              className="rounded px-2.5 py-2 text-[11px] space-y-1.5"
+                              style={{
+                                background: "var(--critical-soft)",
+                                color: "var(--critical-ink)",
+                                border: "1px solid var(--critical)",
+                              }}
+                              data-testid="ra-acme-prod-circuit"
+                            >
+                              <div className="font-semibold flex items-center gap-1">
+                                <ShieldAlert size={13} /> 生产签发已熔断（{prod?.circuit_reason || "RA_ACME_CIRCUIT_OPEN"}）
+                              </div>
+                              <div>{prodAcmeEval.circuitReasonLabel}</div>
+                              {prod?.last_error_message && (
+                                <div className="opacity-90 break-words">{prod.last_error_message}</div>
+                              )}
+                              <button
+                                type="button"
+                                className="pp-btn !py-1 !px-2.5 text-[11px]"
+                                disabled={Boolean(issuingAcmeEnv)}
+                                onClick={() => void handleAcmeIssue("production", { resetCircuit: true })}
+                                data-testid="ra-acme-reset-prod-circuit-btn"
+                              >
+                                {issuingAcmeEnv === "production" ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Wrench size={11} />
+                                )}
+                                重置熔断并重试
+                              </button>
+                            </div>
+                          )}
+
+                          {prod?.last_error_code && !prodAcmeEval.circuitOpen && (
+                            <div className="text-[11px] break-words" style={{ color: "var(--critical-ink)" }}>
+                              最近异常：<span className="mono font-semibold">[{prod.last_error_code}]</span>{" "}
+                              {prod.last_error_message || REMOTE_ACCESS_ERROR_LABELS[prod.last_error_code] || ""}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Pending TXT Cleanups Warning Box (if any leftover challenge records exist) */}
+                  {pendingTxtCount > 0 && (
+                    <div
+                      className="rounded-md p-2.5 space-y-1.5 text-[11px]"
+                      style={{
+                        background: "var(--warning-soft)",
+                        color: "var(--warning-ink)",
+                        border: "1px solid var(--warning)",
+                      }}
+                      data-testid="ra-acme-pending-txt-box"
+                    >
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle size={13} />
+                        检测到 {pendingTxtCount} 条待清理的 ACME 残留 TXT 挑战记录（仅清理本系统归属记录）
+                      </div>
+                      <div className="space-y-1">
+                        {(acmeStatus?.pending_txt_cleanups || []).map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="mono text-[10px] rounded px-2 py-1 break-all"
+                            style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
+                          >
+                            {entry.challenge_fqdn} ({entry.environment} · {entry.zone_name}) · {formatDateTimeShort(entry.created_at)}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* ACME Maintenance Actions */}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      className="pp-btn text-xs"
+                      disabled={renewingAcme}
+                      onClick={() => void handleAcmeRenewNow()}
+                      data-testid="ra-acme-renew-now-btn"
+                    >
+                      {renewingAcme ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                      检查续签 / 重试交付
+                    </button>
+
+                    <button
+                      type="button"
+                      className="pp-btn text-xs"
+                      disabled={cleaningTxt || !dnsCredsSummary?.configured}
+                      onClick={() => void handleAcmeCleanupTxt()}
+                      data-testid="ra-acme-cleanup-txt-btn"
+                    >
+                      {cleaningTxt ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                      清理残留 TXT
+                      {pendingTxtCount > 0 && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                          style={{ background: "var(--warning)", color: "#191919" }}
+                          data-testid="ra-acme-pending-txt-badge"
+                        >
+                          {pendingTxtCount}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* ---------- STEP 4: Anti-Pollution DDNS Config & WAN Evidence Status ---------- */}
+                <div
+                  className="rounded-lg p-3.5 space-y-3 text-xs"
+                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  data-testid="ra-managed-step4-ddns"
+                >
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          Step 4
+                        </span>
+                        <Globe size={14} style={{ color: "var(--accent)" }} />
+                        <span>防污染 DDNS 配置与 WAN 证据分级状态</span>
+                      </div>
+                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        交叉排除上游代理节点与非公网地址段，严格执行两轮 ≥60s 防抖与 300s 冷却期；关闭 DDNS 时仅冻结记录不删除。
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="pp-btn text-xs shrink-0"
+                      disabled={syncingDdns || !dnsCredsSummary?.configured}
+                      title={!dnsCredsSummary?.configured ? "请先在 Step 1 保存 DNS 凭据" : undefined}
+                      onClick={() => void handleDdnsSync({ allowTakeover: false })}
+                      data-testid="ra-ddns-sync-btn"
+                    >
+                      {syncingDdns ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                      立即同步 DDNS
+                    </button>
+                  </div>
+
+                  {/* Form-Bound DDNS Settings (Saved via PUT /api/remote-access) */}
+                  <div
+                    className="rounded-md p-3 space-y-2.5"
+                    style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  >
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={form.ddns_enabled ?? true}
+                        onChange={(e) => setForm({ ...form, ddns_enabled: e.target.checked })}
+                        data-testid="ra-ddns-enabled-checkbox"
+                      />
+                      <span>启用托管 DDNS 自动同步（修改后请点击下方「保存草稿」）</span>
+                    </label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+                      <label
+                        className="rounded-md px-2.5 py-2 flex items-start gap-2 cursor-pointer"
+                        style={{
+                          background: managedFamilies.includes("ipv4") ? "var(--accent-soft)" : "var(--surface-1)",
+                          border: `1px solid ${managedFamilies.includes("ipv4") ? "var(--accent)" : "var(--border)"}`,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          className="mt-0.5"
+                          checked={managedFamilies.includes("ipv4")}
+                          onChange={(e) => handleToggleFamily("ipv4", e.target.checked)}
+                          data-testid="ra-ddns-ipv4-toggle"
+                        />
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-xs">启用 IPv4（A 记录）</div>
+                          <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                            需多源直连公网证据一致
+                          </div>
+                        </div>
+                      </label>
+
+                      <label
+                        className="rounded-md px-2.5 py-2 flex items-start gap-2 cursor-pointer"
+                        style={{
+                          background: managedFamilies.includes("ipv6") ? "var(--accent-soft)" : "var(--surface-1)",
+                          border: `1px solid ${managedFamilies.includes("ipv6") ? "var(--accent)" : "var(--border)"}`,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          className="mt-0.5"
+                          checked={managedFamilies.includes("ipv6")}
+                          onChange={(e) => handleToggleFamily("ipv6", e.target.checked)}
+                          data-testid="ra-ddns-ipv6-toggle"
+                        />
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-xs">启用 IPv6（AAAA 记录）</div>
+                          <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                            默认关闭；需稳定非临时宿主接口
+                          </div>
+                        </div>
+                      </label>
+
+                      <div className="space-y-1">
+                        <label className="block text-xs font-medium" htmlFor="ra-ddns-ttl-input">
+                          记录 TTL（秒，{DDNS_TTL_MIN}–{DDNS_TTL_MAX}）
+                        </label>
+                        <input
+                          id="ra-ddns-ttl-input"
+                          type="number"
+                          min={DDNS_TTL_MIN}
+                          max={DDNS_TTL_MAX}
+                          className="pp-input w-full mono"
+                          value={form.ddns_ttl ?? DDNS_TTL_DEFAULT}
+                          onChange={(e) => setForm({ ...form, ddns_ttl: Number(e.target.value) })}
+                          data-testid="ra-ddns-ttl-input"
+                        />
+                        <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          默认 600s；阿里云与腾讯云免费套餐需 ≥ 600s。
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Provider-Wide DDNS Rate Limit Banner */}
+                  {ddnsProviderBackoffActive && ddnsStatus?.provider_next_retry_at && (
+                    <div
+                      className="rounded-md px-3 py-2 text-[11px] flex items-start gap-2"
+                      style={{
+                        background: "var(--warning-soft)",
+                        color: "var(--warning-ink)",
+                        border: "1px solid var(--warning)",
+                      }}
+                      data-testid="ra-ddns-provider-backoff"
+                    >
+                      <Clock size={13} className="shrink-0 mt-0.5" />
+                      <span>
+                        DNS 服务商触发限流退避（{ddnsStatus.provider_last_rate_limit_code || "DNS_RATE_LIMITED"}），IPv4/IPv6 共享退避至{" "}
+                        <span className="mono font-semibold">{formatDateTimeShort(ddnsStatus.provider_next_retry_at)}</span>，期间保持旧解析不变。
+                      </span>
+                    </div>
+                  )}
+
+                  {ddnsActionError && (
+                    <div
+                      className="rounded-md px-3 py-2 text-[11px] flex items-start gap-2"
+                      style={{
+                        background: "var(--critical-soft)",
+                        color: "var(--critical-ink)",
+                        border: "1px solid var(--critical)",
+                      }}
+                      data-testid="ra-ddns-error-banner"
+                    >
+                      <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                      <span className="break-words">{ddnsActionError}</span>
+                    </div>
+                  )}
+
+                  {/* Per-Family DDNS Runtime Status Cards (IPv4 & IPv6) */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    {(
+                      [
+                        { fam: "ipv4" as const, title: "IPv4（A 记录）运行态", evalRes: ipv4DdnsEval, fstate: ddnsStatus?.families?.ipv4 },
+                        { fam: "ipv6" as const, title: "IPv6（AAAA 记录）运行态", evalRes: ipv6DdnsEval, fstate: ddnsStatus?.families?.ipv6 },
+                      ] as const
+                    ).map(({ fam, title, evalRes, fstate }) => {
+                      const statusSt = toneStyles(evalRes.statusBadge.tone);
+                      const evSt = toneStyles(evalRes.evidenceBadge.tone);
+                      const currentTakeoverFp = ddnsTakeoverGuard.allowed
+                        ? ddnsTakeoverGuard.fingerprints[fam]
+                        : null;
+                      const takeoverConfirmed =
+                        ddnsTakeoverGuard.allowed &&
+                        isDdnsTakeoverConfirmed(takeoverConfirmByFamily, fam, currentTakeoverFp);
+                      return (
+                        <div
+                          key={fam}
+                          className="rounded-md p-3 space-y-2"
+                          style={{
+                            background: "var(--surface-2)",
+                            border: `1px solid ${
+                              evalRes.isPausedUnverifiedWan
+                                ? "var(--warning)"
+                                : evalRes.canExplicitTakeover || evalRes.isHardConflict
+                                ? "var(--critical)"
+                                : "var(--border)"
+                            }`,
+                          }}
+                          data-testid={`ra-ddns-family-${fam}`}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-semibold text-xs">{title}</span>
+                            <span
+                              className="pp-chip text-[10px] font-semibold"
+                              style={{ background: statusSt.bg, color: statusSt.fg }}
+                              data-testid={`ra-ddns-status-${fam}`}
+                            >
+                              {evalRes.statusBadge.label}
+                            </span>
+                          </div>
+
+                          {/* WAN Evidence Tier Badge */}
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className="pp-chip text-[10px] font-medium"
+                              style={{ background: evSt.bg, color: evSt.fg, border: `1px solid ${evSt.border}` }}
+                              data-testid={`ra-ddns-evidence-${fam}`}
+                            >
+                              {evalRes.evidenceBadge.label}
+                            </span>
+                            <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              {evalRes.evidenceBadge.detail}
+                            </span>
+                          </div>
+
+                          {/* Plain-Language Callout for paused_unverified_wan */}
+                          {evalRes.isPausedUnverifiedWan && (
+                            <div
+                              className="rounded px-2.5 py-2 text-[11px] space-y-1"
+                              style={{
+                                background: "var(--warning-soft)",
+                                color: "var(--warning-ink)",
+                                border: "1px solid var(--warning)",
+                              }}
+                              data-testid={`ra-ddns-paused-unverified-${fam}`}
+                            >
+                              <div className="font-semibold flex items-center gap-1">
+                                <ShieldAlert size={13} /> 防污染保护已自动触发
+                              </div>
+                              <div>{evalRes.pausedUnverifiedExplanation}</div>
+                            </div>
+                          )}
+
+                          {/* Synced IP, Debounce Candidate & Cooldown Metadata */}
+                          <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span>
+                                当前已同步 IP：
+                                <span className="mono font-semibold" style={{ color: "var(--text-primary)" }}>
+                                  {fstate?.current_ip || "尚未同步"}
+                                </span>
+                              </span>
+                              {fstate?.last_updated_at && (
+                                <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                  更新于 {formatDateTimeShort(fstate.last_updated_at)}
+                                </span>
+                              )}
+                            </div>
+
+                            {evalRes.hasDebounceCandidate && (
+                              <div
+                                className="rounded px-2 py-1 text-[10px]"
+                                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                                data-testid={`ra-ddns-debounce-${fam}`}
+                              >
+                                两轮防抖观察：{evalRes.debounceText}
+                                {fstate?.first_seen_at ? ` · 首见 ${formatDateTimeShort(fstate.first_seen_at)}` : ""}
+                              </div>
+                            )}
+
+                            {evalRes.inCooldown && (
+                              <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
+                                冷却期生效中（300s 防抖动保护
+                                {evalRes.cooldownRemainingSec > 0 ? `，约剩余 ${evalRes.cooldownRemainingSec} 秒` : ""}），暂缓重复写入。
+                              </div>
+                            )}
+
+                            {evalRes.backoffActive && fstate?.next_retry_at && (
+                              <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
+                                退避重试截止：{formatDateTimeShort(fstate.next_retry_at)}（连续异常 {fstate.consecutive_errors} 次）
+                              </div>
+                            )}
+
+                            {evalRes.errorSummary && (
+                              <div className="text-[11px] break-words" style={{ color: "var(--critical-ink)" }}>
+                                最近错误：{evalRes.errorSummary}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Explicit Inline Takeover Confirmation for Non-Owned / Externally Modified Records */}
+                          {evalRes.canExplicitTakeover && (
+                            <div
+                              className="rounded p-2.5 space-y-2 text-[11px]"
+                              style={{
+                                background: "var(--warning-soft)",
+                                color: "var(--warning-ink)",
+                                border: "1px solid var(--warning)",
+                              }}
+                              data-testid={`ra-ddns-takeover-box-${fam}`}
+                            >
+                              <div className="font-semibold flex items-center gap-1">
+                                <AlertTriangle size={13} /> 检测到已有非托管记录冲突（默认绝不静默覆盖）
+                              </div>
+                              {fstate?.conflicts && fstate.conflicts.length > 0 && (
+                                <div className="space-y-1">
+                                  {fstate.conflicts.map((rec) => (
+                                    <div
+                                      key={rec.record_id || `${rec.type}-${rec.value}`}
+                                      className="mono text-[10px] rounded px-2 py-1 break-all"
+                                      style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
+                                    >
+                                      {rec.type} {rec.name} → {rec.value}（TTL {rec.ttl}s · ID {rec.record_id}）
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {!currentTakeoverFp && (
+                                <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
+                                  {ddnsTakeoverGuard.blockReason ||
+                                    "当前服务商、目标域名或冲突记录快照已变更，请先点击「立即同步 DDNS」刷新最新冲突记录后再确认接管。"}
+                                </div>
+                              )}
+                              <label
+                                className={`flex items-start gap-1.5 ${
+                                  ddnsTakeoverGuard.allowed && currentTakeoverFp
+                                    ? "cursor-pointer"
+                                    : "cursor-not-allowed opacity-60"
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="mt-0.5"
+                                  disabled={!ddnsTakeoverGuard.allowed || !currentTakeoverFp}
+                                  checked={takeoverConfirmed}
+                                  onChange={(e) =>
+                                    setTakeoverConfirmByFamily((prev) => ({
+                                      ...prev,
+                                      [fam]:
+                                        e.target.checked && ddnsTakeoverGuard.allowed && currentTakeoverFp
+                                          ? currentTakeoverFp
+                                          : null,
+                                    }))
+                                  }
+                                  data-testid={`ra-ddns-takeover-confirm-${fam}`}
+                                />
+                                <span>我确认上述已有 {fam.toUpperCase()} 记录可由本系统接管并更新为最新直连公网 IP。</span>
+                              </label>
+                              <button
+                                type="button"
+                                className="pp-btn pp-btn-primary !py-1 !px-2.5 text-[11px]"
+                                disabled={syncingDdns || !ddnsTakeoverGuard.allowed || !takeoverConfirmed}
+                                onClick={() => void handleDdnsSync({ allowTakeover: true, families: [fam] })}
+                                data-testid={`ra-ddns-takeover-btn-${fam}`}
+                              >
+                                {syncingDdns ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                                接管已有记录并同步
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Hard Conflict Notice (CNAME / Proxied / Multiple / Line — Cannot Auto-Takeover) */}
+                          {evalRes.isHardConflict && fstate?.conflicts && fstate.conflicts.length > 0 && (
+                            <div
+                              className="rounded p-2 text-[11px] space-y-1"
+                              style={{
+                                background: "var(--critical-soft)",
+                                color: "var(--critical-ink)",
+                                border: "1px solid var(--critical)",
+                              }}
+                            >
+                              <div className="font-semibold">硬性解析冲突（请前往 DNS 服务商控制台手动清理后再同步）：</div>
+                              {fstate.conflicts.map((rec) => (
+                                <div key={rec.record_id || `${rec.type}-${rec.value}`} className="mono text-[10px] break-all">
+                                  • {rec.type} {rec.name} → {rec.value}
+                                  {rec.proxied ? " (proxied=true)" : ""}
+                                  {rec.line ? ` (线路: ${rec.line})` : ""}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {ddnsStatus?.last_sync_at && (
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      最近同步检测：{formatDateTimeShort(ddnsStatus.last_sync_at)}
+                      {ddnsStatus.fqdn ? ` · 目标域名 ${ddnsStatus.fqdn}` : ""}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* ==================== Inbound Endpoints Editor ==================== */}
@@ -1723,8 +3580,29 @@ export function RemoteAccessCard({
                 >
                   <AlertTriangle size={14} className="shrink-0 mt-0.5" />
                   <span>
-                    未执行网关预检：本次检查仅完成了基础配置校验，尚未调用内置网关校验外部证书与端口占用（通常因草稿未启用、缺少公网域名/证书路径/入站端点或前置条件未满足）。请补全并保存草稿后重新预检。
+                    {form.mode === "managed"
+                      ? "未执行网关预检：本次检查仅完成了基础配置校验，尚未调用内置网关暂存校验托管证书与端口占用（通常因草稿未启用、尚未签发匹配生产证书或缺少公网域名/入站端点）。请补全并保存草稿后重新预检。"
+                      : "未执行网关预检：本次检查仅完成了基础配置校验，尚未调用内置网关校验外部证书与端口占用（通常因草稿未启用、缺少公网域名/证书路径/入站端点或前置条件未满足）。请补全并保存草稿后重新预检。"}
                   </span>
+                </div>
+              )}
+
+              {freshCheckResult.dns_zone && (
+                <div
+                  className="rounded-md px-2.5 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  data-testid="ra-check-dns-zone"
+                >
+                  <span>
+                    权威 DNS 托管区：<span className="mono font-semibold">{freshCheckResult.dns_zone.zone_name}</span>（
+                    {getDnsProviderLabel(freshCheckResult.dns_zone.provider)} · RR{" "}
+                    <span className="mono">{freshCheckResult.dns_zone.rr_name}</span>）
+                  </span>
+                  {freshCheckResult.cert_binding?.generation && (
+                    <span className="pp-chip mono text-[10px]">
+                      候选证书代 {freshCheckResult.cert_binding.generation}
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -1753,7 +3631,7 @@ export function RemoteAccessCard({
                       style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                     >
                       <div className="font-semibold flex items-center justify-between gap-2">
-                        <span>外部证书校验</span>
+                        <span>{form.mode === "managed" ? "托管证书校验（Mode B）" : "外部证书校验"}</span>
                         <span
                           className="pp-chip text-[10px]"
                           style={(() => {
@@ -1780,6 +3658,11 @@ export function RemoteAccessCard({
                         {freshCheckResult.gateway_preflight.cert.leaf_sha256 && (
                           <div className="truncate">
                             叶指纹：<span className="mono">{freshCheckResult.gateway_preflight.cert.leaf_sha256.slice(0, 24)}…</span>
+                          </div>
+                        )}
+                        {freshCheckResult.gateway_preflight.source_generation && (
+                          <div className="truncate">
+                            来源证书代：<span className="mono">{freshCheckResult.gateway_preflight.source_generation}</span>
                           </div>
                         )}
                         {freshCheckResult.gateway_preflight.cert.error && (
@@ -2174,7 +4057,7 @@ export function RemoteAccessCard({
                         </div>
 
                         {canIssue && (
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
                             {grant.targets.length > 1 && (
                               <select
                                 className="pp-input !py-1 !px-2 text-xs"
@@ -2285,6 +4168,56 @@ export function RemoteAccessCard({
           </div>
         </div>
       )}
+
+      {/* ==================== MODAL: Confirm Clear DNS Provider Credentials ==================== */}
+      <Modal
+        open={clearCredsModalOpen}
+        title="确认清除已保存的 DNS 托管凭据"
+        onClose={() => {
+          if (!clearingDnsCreds) setClearCredsModalOpen(false);
+        }}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-3 text-xs" data-testid="ra-dns-clear-modal">
+          <div
+            className="rounded-lg p-3 space-y-1.5"
+            style={{
+              background: "var(--critical-soft)",
+              color: "var(--critical-ink)",
+              border: "1px solid var(--critical)",
+            }}
+          >
+            <div className="font-semibold flex items-center gap-1.5">
+              <AlertTriangle size={14} /> 清除后影响说明
+            </div>
+            <ul className="m-0 pl-4 space-y-1">
+              <li>将立即删除受控私有目录中的 DNS 服务商 API 凭据文件。</li>
+              <li>已签发的本地证书与现有 DNS 解析记录不会被删除，但后续 ACME 自动续签与 DDNS 同步将暂停，直到重新录入凭据。</li>
+            </ul>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              className="pp-btn"
+              disabled={clearingDnsCreds}
+              onClick={() => setClearCredsModalOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="pp-btn pp-btn-danger"
+              disabled={clearingDnsCreds}
+              onClick={() => void handleClearDnsCredentials()}
+              data-testid="ra-dns-clear-confirm-btn"
+            >
+              {clearingDnsCreds ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+              确认清除凭据
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       {/* ==================== MODAL: Explicit Secondary Confirmation for lan_direct_exit ==================== */}
       <Modal
