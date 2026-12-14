@@ -10,7 +10,8 @@ import (
 
 // wanProbeDialControl enforces Linux SO_MARK (anti-transparent-proxy loopback) and optional
 // SO_BINDTODEVICE on direct WAN probe sockets. Fails closed if the requested sockopt fails.
-func wanProbeDialControl(mark int, bindIface string) func(network, address string, c syscall.RawConn) error {
+// Calls onMarkApplied(mark) only after setsockopt(SO_MARK) genuinely succeeds.
+func wanProbeDialControl(mark int, bindIface string, onMarkApplied func(int)) func(network, address string, c syscall.RawConn) error {
 	if mark <= 0 && bindIface == "" {
 		return nil
 	}
@@ -21,6 +22,9 @@ func wanProbeDialControl(mark int, bindIface string) func(network, address strin
 				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, mark); err != nil {
 					sockErr = fmt.Errorf("setsockopt SO_MARK(0x%x): %w", mark, err)
 					return
+				}
+				if onMarkApplied != nil {
+					onMarkApplied(mark)
 				}
 			}
 			if bindIface != "" {

@@ -2839,6 +2839,194 @@ def test_r3_pre_write_guard_final_lock_check_after_get_enabled_outbounds(
     assert cf.write_count == 0, f"HTTP POST/PATCH must NEVER execute after concurrent {mutation} during get_enabled_outbounds!"
 
 
+def test_ddns_nat_consensus_public_ipv4_syncs_while_keeping_all_safety_gates(tmp_path: Path):
+    """NAT-behind IPv4 (`consensus_public` with >=2 agreed China sources, no GATEWAY_WAN_PROBE_DIRECT_VERIFIED)
+    passes 2-round debounce and syncs DNS normally, while ALL anti-pollution gates remain strict:
+    - <2 sources / source disagreement / local CGNAT / RFC1918 / CGNAT candidate / proxy node IP -> 0 writes
+    - IPv6 still strictly requires `verified_direct` + `direct_interface_match=True` + non-temporary interface."""
+    proxy_exit_ip = "1.1.1.1"
+    env = _build_phase2a_env(
+        tmp_path / "nat_consensus_public",
+        extra_nodes=[
+            {
+                "id": "node-proxy-nat-trap",
+                "enabled": True,
+                "note": "proxy exit IP trap",
+                "outbound": {
+                    "tag": "Proxy-NAT-Trap",
+                    "type": "trojan",
+                    "server": proxy_exit_ip,
+                    "server_port": 443,
+                    "password": "synth-proxy-nat-pass",
+                    "tls": {"enabled": True, "server_name": "proxy.example.test"},
+                },
+            }
+        ],
+    )
+    _setup_managed_draft_and_creds(env, fqdn="nat-home.example.com", families=["ipv4", "ipv6"])
 
+    cf = _CloudflareMockBackend(
+        expected_token=SYNTH_DNS_SECRET,
+        zones=[{"id": "z1", "name": "example.com", "status": "active"}],
+    )
+    mock_driver = _MockWANProbeDriver(
+        initial_probe={
+            "ok": True,
+            "ipv4": {
+                "candidate_ip": PUBLIC_V4_A,
+                "sources_succeeded": 2,
+                "sources_agreed": 2,
+                "sources_total": 3,
+                "direct_interface_match": False,
+                "explicit_direct_route_verified": False,
+                "local_cgnat_detected": False,
+                "evidence_level": "consensus_public",
+                "reason": "consistent_multi_source_public_ipv4",
+            },
+            "ipv6": {
+                "candidate_ip": PUBLIC_V6_A,
+                "sources_succeeded": 3,
+                "sources_agreed": 3,
+                "sources_total": 3,
+                "direct_interface_match": False,
+                "temporary_or_deprecated_only": False,
+                "explicit_direct_route_verified": False,
+                "evidence_level": "consensus_public",  # IPv6 MUST NOT accept consensus_public!
+                "reason": "ipv6_not_assigned_to_local_service_interface",
+            },
+        }
+    )
+    env["app"].state.gateway_driver = mock_driver
+    mgr: DDNSManager = env["app"].state.ddns_manager
+    mgr._adapter_factory = lambda prov, creds: create_dns_provider_adapter(prov, creds, transport=cf.transport())
+    cfg = env["app"].state.store.remote_access.load_draft()
+    t0 = datetime(2026, 12, 15, 1, 0, 0, tzinfo=timezone.utc)
 
+    # 1. Round 1 debounce for NAT-behind IPv4 `consensus_public` (2/3 sources): enters idle with 1 hit, 0 writes.
+    #    Meanwhile IPv6 `consensus_public` without direct interface match MUST stay paused_unverified_wan!
+    r1 = mgr.sync_once(cfg, now=t0)
+    assert r1["ddns_status"]["families"]["ipv4"]["status"] == "idle"
+    assert r1["ddns_status"]["families"]["ipv4"]["evidence_level"] == "consensus_public"
+    assert r1["ddns_status"]["families"]["ipv4"]["consecutive_hits"] == 1
+    assert r1["ddns_status"]["families"]["ipv6"]["status"] == "paused_unverified_wan"
+    assert r1["ddns_status"]["families"]["ipv6"]["last_error_code"] == "DDNS_IPV6_UNVERIFIED_INTERFACE"
+    assert cf.write_count == 0
+
+    # 2. Round 2 (>=60s later): NAT-behind IPv4 `consensus_public` writes A record cleanly!
+    #    IPv6 still paused_unverified_wan with ZERO AAAA records written.
+    r2 = mgr.sync_once(cfg, now=t0 + timedelta(seconds=65))
+    v4_synced = r2["ddns_status"]["families"]["ipv4"]
+    assert v4_synced["status"] == "synced"
+    assert v4_synced["current_ip"] == PUBLIC_V4_A
+    assert v4_synced["evidence_level"] == "consensus_public"
+    assert v4_synced["direct_interface_match"] is False
+    assert r2["ddns_status"]["families"]["ipv6"]["status"] == "paused_unverified_wan"
+    assert cf.write_count == 1
+    assert any(r["type"] == "A" and r["content"] == PUBLIC_V4_A for r in cf.records["z1"])
+    assert not any(r["type"] == "AAAA" for r in cf.records["z1"])
+
+    # 3. Cooldown (300s) is STILL enforced for `consensus_public` IP changes!
+    mock_driver.probe_response["ipv4"]["candidate_ip"] = PUBLIC_V4_B
+    mgr.sync_once(cfg, now=t0 + timedelta(seconds=100))  # debounce hit 1
+    r_cool = mgr.sync_once(cfg, now=t0 + timedelta(seconds=170))  # <300s cooldown since t0+65s
+    assert r_cool["ddns_status"]["families"]["ipv4"]["last_error_code"] == "DDNS_COOLDOWN_ACTIVE"
+    assert r_cool["ddns_status"]["families"]["ipv4"]["current_ip"] == PUBLIC_V4_A
+    assert cf.write_count == 1
+
+    # 4. Anti-pollution guards remain Fail-Closed even with `evidence_level == "consensus_public"`:
+    # 4a. Proxy node IP -> DDNS_PROXY_IP_DETECTED
+    mock_driver.probe_response["ipv4"] = {
+        "candidate_ip": proxy_exit_ip,
+        "sources_succeeded": 3,
+        "sources_agreed": 3,
+        "sources_total": 3,
+        "direct_interface_match": False,
+        "local_cgnat_detected": False,
+        "evidence_level": "consensus_public",
+    }
+    r_proxy = mgr.sync_once(cfg, now=t0 + timedelta(seconds=500))
+    assert r_proxy["ddns_status"]["families"]["ipv4"]["status"] == "paused_unverified_wan"
+    assert r_proxy["ddns_status"]["families"]["ipv4"]["last_error_code"] == "DDNS_PROXY_IP_DETECTED"
+    assert cf.write_count == 1
+
+    # 4b. Private / CGNAT candidate IP -> DDNS_NON_PUBLIC_IP_REJECTED
+    for bad_ip in ("100.64.20.30", "192.168.10.20", "10.0.0.8"):
+        mock_driver.probe_response["ipv4"] = {
+            "candidate_ip": bad_ip,
+            "sources_succeeded": 3,
+            "sources_agreed": 3,
+            "sources_total": 3,
+            "direct_interface_match": False,
+            "local_cgnat_detected": False,
+            "evidence_level": "consensus_public",
+        }
+        r_bad = mgr.sync_once(cfg, now=t0 + timedelta(seconds=520))
+        assert r_bad["ddns_status"]["families"]["ipv4"]["status"] == "paused_unverified_wan"
+        assert r_bad["ddns_status"]["families"]["ipv4"]["last_error_code"] == "DDNS_NON_PUBLIC_IP_REJECTED"
+        assert cf.write_count == 1
+
+    # 4c. Single source (<2) -> DDNS_WAN_UNAVAILABLE
+    mock_driver.probe_response["ipv4"] = {
+        "candidate_ip": PUBLIC_V4_B,
+        "sources_succeeded": 1,
+        "sources_agreed": 1,
+        "sources_total": 3,
+        "direct_interface_match": False,
+        "local_cgnat_detected": False,
+        "evidence_level": "consensus_public",
+    }
+    r_one = mgr.sync_once(cfg, now=t0 + timedelta(seconds=540))
+    assert r_one["ddns_status"]["families"]["ipv4"]["status"] == "paused_unverified_wan"
+    assert r_one["ddns_status"]["families"]["ipv4"]["last_error_code"] == "DDNS_WAN_UNAVAILABLE"
+    assert cf.write_count == 1
+
+    # 4d. Source disagreement (2 of 3 agreed, 3 succeeded) -> DDNS_WAN_INCONSISTENT
+    mock_driver.probe_response["ipv4"] = {
+        "candidate_ip": PUBLIC_V4_B,
+        "sources_succeeded": 3,
+        "sources_agreed": 2,
+        "sources_total": 3,
+        "direct_interface_match": False,
+        "local_cgnat_detected": False,
+        "evidence_level": "consensus_public",
+    }
+    r_disagree = mgr.sync_once(cfg, now=t0 + timedelta(seconds=560))
+    assert r_disagree["ddns_status"]["families"]["ipv4"]["status"] == "paused_unverified_wan"
+    assert r_disagree["ddns_status"]["families"]["ipv4"]["last_error_code"] == "DDNS_WAN_INCONSISTENT"
+    assert cf.write_count == 1
+
+    # 4e. Local CGNAT detected -> DDNS_WAN_CGNAT_OR_PRIVATE
+    mock_driver.probe_response["ipv4"] = {
+        "candidate_ip": PUBLIC_V4_B,
+        "sources_succeeded": 3,
+        "sources_agreed": 3,
+        "sources_total": 3,
+        "direct_interface_match": False,
+        "local_cgnat_detected": True,
+        "evidence_level": "consensus_public",
+    }
+    r_cgnat = mgr.sync_once(cfg, now=t0 + timedelta(seconds=580))
+    assert r_cgnat["ddns_status"]["families"]["ipv4"]["status"] == "paused_unverified_wan"
+    assert r_cgnat["ddns_status"]["families"]["ipv4"]["last_error_code"] == "DDNS_WAN_CGNAT_OR_PRIVATE"
+    assert cf.write_count == 1
+
+    # 5. Stable IPv6 with direct_interface_match=True + verified_direct syncs AAAA cleanly
+    mock_driver.probe_response["ipv6"] = {
+        "candidate_ip": PUBLIC_V6_A,
+        "sources_succeeded": 3,
+        "sources_agreed": 3,
+        "sources_total": 3,
+        "direct_interface_match": True,
+        "matched_interface": "eth0",
+        "temporary_or_deprecated_only": False,
+        "explicit_direct_route_verified": True,
+        "evidence_level": "verified_direct",
+        "reason": "local_stable_ipv6_interface_verified",
+    }
+    mgr.sync_once(cfg, now=t0 + timedelta(seconds=600))
+    r_v6 = mgr.sync_once(cfg, now=t0 + timedelta(seconds=670))
+    assert r_v6["ddns_status"]["families"]["ipv6"]["status"] == "synced"
+    assert r_v6["ddns_status"]["families"]["ipv6"]["current_ip"] == PUBLIC_V6_A
+    assert cf.write_count == 2
+    assert any(r["type"] == "AAAA" and r["content"] == PUBLIC_V6_A for r in cf.records["z1"])
 

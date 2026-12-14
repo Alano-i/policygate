@@ -1087,7 +1087,7 @@ export function RemoteAccessCard({
         const pausedUnverified = fams.some((f) => f?.status === "paused_unverified_wan");
         const pausedConflict = fams.some((f) => f?.status === "paused_conflict");
         if (pausedUnverified) {
-          flash("warn", "未拿到直连公网证据，DDNS 已自动暂停写入（ACME 自动证书不受影响）");
+          flash("warn", "未能确认有效公网出口 IP，DDNS 已自动暂停写入（ACME 自动证书不受影响）");
         } else if (pausedConflict) {
           flash("warn", "检测到目标域名存在已有记录冲突，已暂停写入；请查看下方冲突提示");
         } else {
@@ -1652,7 +1652,7 @@ export function RemoteAccessCard({
                   </span>
                 </div>
                 <p className="text-[11px] m-0" style={{ color: "var(--text-secondary)" }}>
-                  面板托管 Cloudflare / 阿里云 / 腾讯云 DNS 凭据，通过内置 DNS-01 自动签发续期证书并运行防污染直连 DDNS。
+                  面板托管 Cloudflare / 阿里云 / 腾讯云 DNS 凭据，通过内置 DNS-01 自动签发续期证书并运行防污染 DDNS。
                 </p>
               </button>
             </div>
@@ -2671,10 +2671,10 @@ export function RemoteAccessCard({
                           Step 4
                         </span>
                         <Globe size={14} style={{ color: "var(--accent)" }} />
-                        <span>防污染 DDNS 配置与 WAN 证据分级状态</span>
+                        <span>防污染 DDNS 配置与公网探测状态</span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        交叉排除上游代理节点与非公网地址段，严格执行两轮 ≥60s 防抖与 300s 冷却期；关闭 DDNS 时仅冻结记录不删除。
+                        通过国内多源探测并自动绕过本机代理，交叉排除上游节点与非公网段，执行两轮 ≥60s 防抖与 300s 冷却；关闭时仅冻结记录不删除。
                       </div>
                     </div>
 
@@ -2724,7 +2724,7 @@ export function RemoteAccessCard({
                         <div className="space-y-0.5">
                           <div className="font-semibold text-xs">启用 IPv4（A 记录）</div>
                           <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                            需多源直连公网证据一致
+                            国内多源公网 IP 一致即自动同步
                           </div>
                         </div>
                       </label>
@@ -2746,7 +2746,7 @@ export function RemoteAccessCard({
                         <div className="space-y-0.5">
                           <div className="font-semibold text-xs">启用 IPv6（AAAA 记录）</div>
                           <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                            默认关闭；需稳定非临时宿主接口
+                            默认关闭；需匹配本机固定公网 IPv6
                           </div>
                         </div>
                       </label>
@@ -2984,7 +2984,7 @@ export function RemoteAccessCard({
                                   }
                                   data-testid={`ra-ddns-takeover-confirm-${fam}`}
                                 />
-                                <span>我确认上述已有 {fam.toUpperCase()} 记录可由本系统接管并更新为最新直连公网 IP。</span>
+                                <span>我确认上述已有 {fam.toUpperCase()} 记录可由本系统接管并更新为最新公网 IP。</span>
                               </label>
                               <button
                                 type="button"

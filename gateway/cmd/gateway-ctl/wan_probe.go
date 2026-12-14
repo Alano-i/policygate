@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -25,20 +29,20 @@ const (
 	defaultWANProbeTotalWait   = 8 * time.Second
 	defaultWANProbeMinInterval = 2 * time.Second
 	defaultWANProbeBurst       = 3
-	maxWANProbeBodyBytes       = 256
+	maxWANProbeBodyBytes       = 512
 )
 
-// Fixed audited independent HTTPS pure-IP echo sources (NEVER configurable via request params).
+// Fixed audited independent China HTTPS WAN IP echo sources (NEVER configurable via request params).
 var (
 	defaultWANProbeV4Sources = []wanEchoSource{
-		{Name: "ipify-v4", URL: "https://api4.ipify.org/"},
-		{Name: "icanhazip-v4", URL: "https://ipv4.icanhazip.com/"},
-		{Name: "ident-v4", URL: "https://v4.ident.me/"},
+		{Name: "pubyun-v4", URL: "https://ip.3322.net/"},
+		{Name: "ipip-v4", URL: "https://myip.ipip.net/s"},
+		{Name: "oray-v4", URL: "https://ddns.oray.com/checkip"},
 	}
 	defaultWANProbeV6Sources = []wanEchoSource{
-		{Name: "ipify-v6", URL: "https://api6.ipify.org/"},
-		{Name: "icanhazip-v6", URL: "https://ipv6.icanhazip.com/"},
-		{Name: "ident-v6", URL: "https://v6.ident.me/"},
+		{Name: "ipw-v6", URL: "https://6.ipw.cn/"},
+		{Name: "neu6-v6", URL: "https://speed.neu6.edu.cn/getIP.php"},
+		{Name: "yinghualuo-v6", URL: "https://v6.yinghualuo.cn/bejson"},
 	}
 )
 
@@ -84,8 +88,9 @@ type wanProbeOptions struct {
 	socketMark        int
 	bindIfaceSet      bool
 	bindIface         string
-	directVerifiedSet bool
-	directVerified    bool
+	directVerifiedSet  bool
+	directVerified     bool
+	dialControlFactory func(mark int, bindIface string, onMarkApplied func(int)) func(network, address string, c syscall.RawConn) error
 }
 
 // WANProbeConfigSummary reports non-secret probe transport settings.
@@ -296,9 +301,10 @@ func (p *WANProber) probeFamily(
 	}
 
 	type echoOutcome struct {
-		addr netip.Addr
-		ok   bool
-		err  string
+		addr              netip.Addr
+		ok                bool
+		bypassMarkApplied bool
+		err               string
 	}
 	outcomes := make([]echoOutcome, len(sources))
 	var wg sync.WaitGroup
@@ -306,9 +312,9 @@ func (p *WANProber) probeFamily(
 		wg.Add(1)
 		go func(idx int, s wanEchoSource) {
 			defer wg.Done()
-			addr, errCode := p.queryEchoSource(ctx, family, s, mark, bindIface, localBindIP)
+			addr, bypassApplied, errCode := p.queryEchoSource(ctx, family, s, mark, bindIface, localBindIP)
 			if errCode == "" && addr.IsValid() {
-				outcomes[idx] = echoOutcome{addr: addr, ok: true}
+				outcomes[idx] = echoOutcome{addr: addr, ok: true, bypassMarkApplied: bypassApplied}
 			} else {
 				outcomes[idx] = echoOutcome{ok: false, err: errCode}
 			}
@@ -318,12 +324,16 @@ func (p *WANProber) probeFamily(
 
 	counts := make(map[netip.Addr]int)
 	succeeded := 0
+	bypassAppliedCount := 0
 	var responded []netip.Addr
 	for _, out := range outcomes {
 		if !out.ok || !out.addr.IsValid() {
 			continue
 		}
 		succeeded++
+		if out.bypassMarkApplied {
+			bypassAppliedCount++
+		}
 		counts[out.addr]++
 		responded = append(responded, out.addr)
 	}
@@ -410,28 +420,45 @@ func (p *WANProber) probeFamily(
 		return res
 	}
 
-	// IPv4: verified_direct requires either direct local WAN interface holding the IP,
-	// OR explicit operator-verified direct route (GATEWAY_WAN_PROBE_DIRECT_VERIFIED=1) without local CGNAT on bound iface.
+	// IPv4:
+	// 1. Direct non-virtual local WAN interface match -> verified_direct.
+	// 2. Local non-virtual interface holds ISP CGNAT (100.64.0.0/10) -> stay unverified_upstream.
+	// 3. Explicit operator-verified direct route (GATEWAY_WAN_PROBE_DIRECT_VERIFIED=1) -> verified_direct.
+	// 4. Standard home deployment behind main router NAT: requires transparent-proxy bypass bit (0x0200)
+	//    configured AND actually applied by the dialer on all agreed sources (>=2) -> consensus_public;
+	//    otherwise fail closed to unverified_upstream (bypass_mark_not_applied).
 	if stableMatch {
 		res.ExplicitDirectRouteVerified = true
 		res.EvidenceLevel = "verified_direct"
 		res.Reason = "local_direct_wan_interface_verified"
 		return res
 	}
-	if directVerified && !localCGNAT {
+	if localCGNAT {
+		res.ExplicitDirectRouteVerified = false
+		res.EvidenceLevel = "unverified_upstream"
+		res.Reason = "local_interface_cgnat_detected"
+		return res
+	}
+	if directVerified {
 		res.ExplicitDirectRouteVerified = true
 		res.EvidenceLevel = "verified_direct"
 		res.Reason = "explicit_direct_route_verified"
 		return res
 	}
+	if hasBypassMarkBit(mark) && bypassAppliedCount == succeeded && bypassAppliedCount >= 2 {
+		res.ExplicitDirectRouteVerified = false
+		res.EvidenceLevel = "consensus_public"
+		res.Reason = "consistent_multi_source_public_ipv4"
+		return res
+	}
 	res.ExplicitDirectRouteVerified = false
 	res.EvidenceLevel = "unverified_upstream"
-	if localCGNAT {
-		res.Reason = "local_interface_cgnat_detected"
-	} else {
-		res.Reason = "observed_public_ip_without_direct_wan_evidence"
-	}
+	res.Reason = "bypass_mark_not_applied"
 	return res
+}
+
+func hasBypassMarkBit(mark int) bool {
+	return mark > 0 && (mark&defaultWANProbeMark) == defaultWANProbeMark
 }
 
 func (p *WANProber) queryEchoSource(
@@ -441,10 +468,10 @@ func (p *WANProber) queryEchoSource(
 	mark int,
 	bindIface string,
 	localBindIP netip.Addr,
-) (netip.Addr, string) {
+) (netip.Addr, bool, string) {
 	parsedURL, err := url.Parse(src.URL)
 	if err != nil || !strings.EqualFold(parsedURL.Scheme, "https") || parsedURL.Hostname() == "" {
-		return netip.Addr{}, "invalid_source_url"
+		return netip.Addr{}, false, "invalid_source_url"
 	}
 
 	sourceWait := p.opts.sourceTimeout
@@ -466,10 +493,23 @@ func (p *WANProber) queryEchoSource(
 		localTCPAddr = &net.TCPAddr{IP: net.IP(localBindIP.AsSlice())}
 	}
 
+	var (
+		markApplied atomic.Bool
+		appliedMark atomic.Int64
+	)
+	onMarkApplied := func(applied int) {
+		appliedMark.Store(int64(applied))
+		markApplied.Store(true)
+	}
+	dialControlBuilder := wanProbeDialControl
+	if p.opts.dialControlFactory != nil {
+		dialControlBuilder = p.opts.dialControlFactory
+	}
+
 	dialer := &net.Dialer{
 		Timeout:   minDuration(sourceWait, 3*time.Second),
 		LocalAddr: localTCPAddr,
-		Control:   wanProbeDialControl(mark, bindIface),
+		Control:   dialControlBuilder(mark, bindIface, onMarkApplied),
 	}
 
 	tlsCfg := &tls.Config{
@@ -486,6 +526,8 @@ func (p *WANProber) queryEchoSource(
 		ResponseHeaderTimeout: sourceWait,
 		TLSClientConfig:       tlsCfg,
 		DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
+			markApplied.Store(false)
+			appliedMark.Store(0)
 			host, port, splitErr := net.SplitHostPort(addr)
 			if splitErr != nil {
 				return nil, splitErr
@@ -544,54 +586,138 @@ func (p *WANProber) queryEchoSource(
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, src.URL, nil)
 	if err != nil {
-		return netip.Addr{}, "request_build_failed"
+		return netip.Addr{}, false, "request_build_failed"
 	}
 	req.Header.Set("User-Agent", "PolicyGate-WANProbe/1")
-	req.Header.Set("Accept", "text/plain")
+	req.Header.Set("Accept", "text/plain, application/json;q=0.9, */*;q=0.1")
 	req.Header.Set("Connection", "close")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return netip.Addr{}, "request_failed"
+		return netip.Addr{}, false, "request_failed"
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
-		return netip.Addr{}, "redirect_blocked"
+		return netip.Addr{}, false, "redirect_blocked"
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
-		return netip.Addr{}, "non_200_status"
+		return netip.Addr{}, false, "non_200_status"
 	}
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWANProbeBodyBytes+1))
 	if readErr != nil {
-		return netip.Addr{}, "body_read_failed"
+		return netip.Addr{}, false, "body_read_failed"
 	}
 	if len(raw) > maxWANProbeBodyBytes {
-		return netip.Addr{}, "body_too_large"
+		return netip.Addr{}, false, "body_too_large"
 	}
 
-	addr, ok := parsePureIPBody(raw, family)
+	addr, ok := parseWANProbeBody(raw, family)
 	if !ok {
-		return netip.Addr{}, "invalid_ip_body"
+		return netip.Addr{}, false, "invalid_ip_body"
 	}
-	return addr, ""
+	bypassOK := markApplied.Load() &&
+		hasBypassMarkBit(mark) &&
+		int(appliedMark.Load()) == mark &&
+		hasBypassMarkBit(int(appliedMark.Load()))
+	return addr, bypassOK, ""
 }
 
-func parsePureIPBody(raw []byte, family string) (netip.Addr, bool) {
+const currentIPAddressPrefix = "current ip address:"
+
+// parseWANProbeBody strictly parses an echo response matching one of three controlled formats:
+//  1. Pure single-line IP text (e.g. "93.184.216.34")
+//  2. Case-insensitive "Current IP Address: <IP>" prefix format
+//  3. Controlled small JSON object containing a single string "ip" field (e.g. {"ip":"..."})
+//
+// It NEVER scrapes IPs from arbitrary HTML or multi-line prose, and strictly validates target family.
+func parseWANProbeBody(raw []byte, family string) (netip.Addr, bool) {
 	if len(raw) == 0 || len(raw) > maxWANProbeBodyBytes {
 		return netip.Addr{}, false
 	}
 	text := strings.TrimSpace(string(raw))
-	if text == "" || len(text) > 64 {
+	if text == "" {
 		return netip.Addr{}, false
 	}
-	if strings.ContainsAny(text, " \t\r\n<>\"'{}[];,") {
+
+	var candidate string
+	switch {
+	case strings.HasPrefix(text, "{") && strings.HasSuffix(text, "}"):
+		extracted, ok := extractJSONIPField(text)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		candidate = extracted
+	case len(text) > len(currentIPAddressPrefix) && strings.EqualFold(text[:len(currentIPAddressPrefix)], currentIPAddressPrefix):
+		candidate = strings.TrimSpace(text[len(currentIPAddressPrefix):])
+	default:
+		candidate = text
+	}
+
+	return parseStrictFamilyIP(candidate, family)
+}
+
+func extractJSONIPField(text string) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", false
+	}
+	var ipVal string
+	foundIP := false
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return "", false
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return "", false
+		}
+		if strings.EqualFold(key, "ip") {
+			if foundIP {
+				return "", false
+			}
+			trimmedVal := bytes.TrimSpace(rawVal)
+			if len(trimmedVal) == 0 || bytes.Equal(trimmedVal, []byte("null")) {
+				return "", false
+			}
+			var s string
+			if err := json.Unmarshal(trimmedVal, &s); err != nil {
+				return "", false
+			}
+			ipVal = strings.TrimSpace(s)
+			foundIP = true
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return "", false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", false
+	}
+	if !foundIP || ipVal == "" {
+		return "", false
+	}
+	return ipVal, true
+}
+
+func parseStrictFamilyIP(candidate, family string) (netip.Addr, bool) {
+	if candidate == "" || len(candidate) > 64 {
 		return netip.Addr{}, false
 	}
-	addr, err := netip.ParseAddr(text)
+	if strings.ContainsAny(candidate, " \t\r\n<>\"'{}[];,") {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(candidate)
 	if err != nil || !addr.IsValid() || addr.Zone() != "" {
 		return netip.Addr{}, false
 	}

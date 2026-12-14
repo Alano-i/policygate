@@ -1162,7 +1162,49 @@ test("Phase 2B: DDNS evaluator covers paused_unverified_wan, debounce/cooldown, 
   assert.equal(pausedWan.pausedUnverifiedExplanation, DDNS_PAUSED_UNVERIFIED_EXPLANATION);
   assert.ok(pausedWan.pausedUnverifiedExplanation.includes("ACME 自动证书不受影响"));
   assert.equal(pausedWan.evidenceBadge.tone, "warn");
+  assert.equal(pausedWan.evidenceBadge.label.includes("NAT"), false);
+  assert.equal(pausedWan.evidenceBadge.detail.includes("NAT"), false);
   assert.equal(pausedWan.canExplicitTakeover, false);
+
+  // 1b. consensus_public (normal home router NAT with >=2 consistent China HTTPS sources) renders normal green ok badge
+  const consensusPublic = evaluateDdnsFamilyStatus(
+    {
+      family: "ipv4",
+      status: "synced",
+      current_ip: "93.184.216.34",
+      pending_candidate_ip: "",
+      consecutive_hits: 0,
+      first_seen_at: null,
+      last_seen_at: "2026-12-14T11:59:00Z",
+      last_updated_at: "2026-12-14T11:50:00Z",
+      last_remote_verified_at: "2026-12-14T11:50:00Z",
+      next_retry_at: null,
+      consecutive_errors: 0,
+      owned_record_id: "rec-nat-1",
+      owned_provider: "cloudflare",
+      owned_fqdn: "home.example.test",
+      zone_id: "zone-1",
+      zone_name: "example.test",
+      last_error_code: "",
+      last_error_message: "",
+      evidence_level: "consensus_public",
+      sources_succeeded: 3,
+      sources_agreed: 3,
+      sources_total: 3,
+      direct_interface_match: false,
+      matched_interface: "",
+      conflicts: [],
+    },
+    { nowMs }
+  );
+  assert.equal(consensusPublic.statusBadge.tone, "ok");
+  assert.equal(consensusPublic.statusBadge.label, "已同步");
+  assert.equal(consensusPublic.evidenceBadge.tone, "ok");
+  assert.equal(consensusPublic.evidenceBadge.label, "多源公网 IP 已确认");
+  assert.ok(consensusPublic.evidenceBadge.detail.includes("3/3 国内源一致"));
+  assert.equal(consensusPublic.evidenceBadge.label.includes("NAT"), false);
+  assert.equal(consensusPublic.evidenceBadge.detail.includes("NAT"), false);
+  assert.equal(consensusPublic.isPausedUnverifiedWan, false);
 
   // 2. Non-owned record conflict enables explicit takeover ONLY (not hard conflicts)
   const takeoverEval = evaluateDdnsFamilyStatus(

@@ -1666,6 +1666,7 @@ export interface RemoteAccessDDNSFamilyState {
   last_error_message: string;
   evidence_level:
     | "verified_direct"
+    | "consensus_public"
     | "unverified_upstream"
     | "cgnat_or_private"
     | "inconsistent"

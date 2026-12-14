@@ -4,9 +4,10 @@ package main
 
 import "syscall"
 
-func wanProbeDialControl(mark int, bindIface string) func(network, address string, c syscall.RawConn) error {
+func wanProbeDialControl(mark int, bindIface string, onMarkApplied func(int)) func(network, address string, c syscall.RawConn) error {
 	_ = mark
 	_ = bindIface
+	_ = onMarkApplied
 	return nil
 }
 

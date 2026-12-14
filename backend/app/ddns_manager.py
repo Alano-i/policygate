@@ -6,12 +6,15 @@ Strict safety guarantees:
   (`DDNS_PROXY_LIST_UNAVAILABLE`), and independently rejects RFC1918, CGNAT, loopback,
   link-local, multicast, documentation, and reserved IP ranges.
 - Strict WAN evidence gate:
-  - IPv4 requires `evidence_level == "verified_direct"` AND >=2 consistent echo sources.
-  - IPv6 is disabled by default (`families: ["ipv4"]`), and when explicitly enabled requires
+  - IPv4 accepts `evidence_level in {"verified_direct", "consensus_public"}` (excluding local CGNAT
+    for `consensus_public`) with >=2 consistent China HTTPS echo sources after `SO_MARK=0x0200`
+    proxy bypass, supporting home deployments behind a main router NAT out of the box.
+  - IPv6 is disabled by default (`families: ["ipv4"]`), and when explicitly enabled still requires
     `direct_interface_match == True`, non-temporary/non-deprecated interface, `verified_direct`,
     AND >=2 consistent echo sources.
-  - Missing direct WAN evidence automatically pauses DDNS (`paused_unverified_wan`) while
-    keeping existing DNS records intact and NEVER blocking DNS-01 certificate flows.
+  - Missing, inconsistent, private/CGNAT, or proxy-IP WAN results automatically pause DDNS
+    (`paused_unverified_wan`) while keeping existing DNS records intact and NEVER blocking
+    DNS-01 certificate flows.
 - Strict pre-write re-verification under store lock: re-checks credential fingerprint/version,
   emergency-disable flag, live config enablement, and shutdown signal immediately before DNS write.
 - Strict `(provider, fqdn, zone_id)` ownership triple binding for `owned_record_id`.
@@ -271,6 +274,14 @@ def _map_unverified_error_code(fam_probe: dict[str, Any], family: str) -> str:
     if family == "ipv6":
         if fam_probe.get("temporary_or_deprecated_only") or not fam_probe.get("direct_interface_match"):
             return "DDNS_IPV6_UNVERIFIED_INTERFACE"
+    if fam_probe.get("local_cgnat_detected"):
+        return "DDNS_WAN_CGNAT_OR_PRIVATE"
+    src_succ = int(fam_probe.get("sources_succeeded") or 0)
+    src_agreed = int(fam_probe.get("sources_agreed") or 0)
+    if src_succ < 2:
+        return "DDNS_WAN_UNAVAILABLE"
+    if src_agreed < 2 or src_agreed != src_succ:
+        return "DDNS_WAN_INCONSISTENT"
     return "DDNS_WAN_UNVERIFIED_UPSTREAM"
 
 
@@ -305,6 +316,7 @@ def _sanitize_wan_probe_summary(probe: dict[str, Any] | None) -> dict[str, Any] 
                 "direct_interface_match": bool(fp.get("direct_interface_match", False)),
                 "matched_interface": str(fp.get("matched_interface") or ""),
                 "temporary_or_deprecated_only": bool(fp.get("temporary_or_deprecated_only", False)),
+                "local_cgnat_detected": bool(fp.get("local_cgnat_detected", False)),
                 "explicit_direct_route_verified": bool(fp.get("explicit_direct_route_verified", False)),
                 "evidence_level": str(fp.get("evidence_level") or "unavailable"),
                 "reason": str(fp.get("reason") or ""),
@@ -804,7 +816,7 @@ class DDNSManager:
                 fstate["evidence_level"] = "unavailable"
                 fstate["last_error_code"] = err_code
                 fstate["last_error_message"] = ERROR_CODE_MESSAGES.get(
-                    err_code, "无法从同机网关获取直连 WAN 探针结果，已暂停写 DDNS"
+                    err_code, "无法从同机网关获取公网 IP 探测结果，已暂停写入 DDNS"
                 )
                 fstate["pending_candidate_ip"] = ""
                 fstate["consecutive_hits"] = 0
@@ -819,6 +831,7 @@ class DDNSManager:
             direct_if_match = bool(fam_probe.get("direct_interface_match", False))
             matched_if = str(fam_probe.get("matched_interface") or "")
             temp_or_dep = bool(fam_probe.get("temporary_or_deprecated_only", False))
+            local_cgnat = bool(fam_probe.get("local_cgnat_detected", False))
             raw_candidate = str(fam_probe.get("candidate_ip") or "").strip()
 
             fstate["evidence_level"] = ev_level
@@ -854,9 +867,16 @@ class DDNSManager:
                 continue
 
             # Strict anti-pollution WAN evidence gate
-            consensus_ok = src_succ >= 2 and src_agreed == src_succ
+            consensus_ok = src_succ >= 2 and src_agreed >= 2 and src_agreed == src_succ
             if fam == "ipv4":
-                evidence_verified = bool(norm_ip and consensus_ok and ev_level == "verified_direct")
+                evidence_verified = bool(
+                    norm_ip
+                    and consensus_ok
+                    and (
+                        ev_level == "verified_direct"
+                        or (ev_level == "consensus_public" and not local_cgnat)
+                    )
+                )
             else:
                 evidence_verified = bool(
                     norm_ip
@@ -871,7 +891,7 @@ class DDNSManager:
                 fstate["status"] = "paused_unverified_wan"
                 fstate["last_error_code"] = err_code
                 fstate["last_error_message"] = ERROR_CODE_MESSAGES.get(
-                    err_code, "缺少可信直连 WAN 证据，已暂停写入 DDNS"
+                    err_code, "未能确认有效公网出口地址，已暂停写入 DDNS"
                 )
                 fstate["pending_candidate_ip"] = ""
                 fstate["consecutive_hits"] = 0

@@ -114,11 +114,11 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   DDNS_CONFIG_CHANGED: "远程接入配置在同步期间已停用或变更，已中止本次写入",
   DDNS_ABORTED_SHUTDOWN: "面板正在关闭停机，已中止本次 DDNS 写入",
   DDNS_NON_PUBLIC_IP_REJECTED: "探测到的地址为私网、CGNAT、文档或保留网段，已拒绝写入 DDNS",
-  DDNS_WAN_UNVERIFIED_UPSTREAM: "缺少可信直连 WAN 证据（宿主机位于 NAT/主路由后），已自动暂停写入 DDNS",
-  DDNS_WAN_CGNAT_OR_PRIVATE: "WAN 探针观测到私网或 CGNAT 地址，已暂停写入 DDNS",
-  DDNS_WAN_INCONSISTENT: "多源 WAN 探针返回地址不一致，已暂停写入 DDNS",
-  DDNS_WAN_UNAVAILABLE: "无法获取有效直连 WAN 探针结果，已暂停写入 DDNS",
-  DDNS_IPV6_UNVERIFIED_INTERFACE: "IPv6 地址未匹配宿主机稳定非临时服务接口，已拒绝写入 AAAA",
+  DDNS_WAN_UNVERIFIED_UPSTREAM: "未能确认稳定的公网出口地址（可能为运营商内网/CGNAT），已暂停写入 DDNS",
+  DDNS_WAN_CGNAT_OR_PRIVATE: "探测到私网或运营商内网 (CGNAT) 地址，已暂停写入 DDNS",
+  DDNS_WAN_INCONSISTENT: "多个国内公网探测源返回结果不一致，已暂停写入 DDNS",
+  DDNS_WAN_UNAVAILABLE: "未能获取足够的国内公网探测结果，已暂停写入 DDNS",
+  DDNS_IPV6_UNVERIFIED_INTERFACE: "IPv6 地址未匹配本机固定公网接口，已暂缓写入 AAAA",
   DDNS_COOLDOWN_ACTIVE: "距离上次成功更新尚未满冷却期（300 秒），暂缓写入",
   RA_WAN_PROBE_RATE_LIMITED: "网关直连 WAN 探针触发限流，请稍后重试",
   RA_WAN_PROBE_PARAMS_FORBIDDEN: "网关直连 WAN 探针禁止传入自定义参数",
@@ -586,7 +586,7 @@ export const DDNS_TTL_MAX = 86400;
 export const DDNS_TTL_DEFAULT = 600;
 export const DDNS_COOLDOWN_SEC = 300;
 export const DDNS_PAUSED_UNVERIFIED_EXPLANATION =
-  "当前未拿到直连公网证据，DDNS 已自动暂停写入以防被出口节点 IP 污染，但 ACME 自动证书不受影响。";
+  "当前公网出口尚未通过多源一致性或防污染核验，DDNS 已自动暂停写入以防误写代理或内网地址，但 ACME 自动证书不受影响。";
 
 export function normalizeFamiliesList(families?: readonly RemoteAccessFamily[] | null): RemoteAccessFamily[] {
   const out: RemoteAccessFamily[] = [];
@@ -1229,7 +1229,7 @@ export function computeRemoteAccessStatusBadges(
       .map((f) => state.ddns_status?.families?.[f])
       .filter((fs): fs is RemoteAccessDDNSFamilyState => Boolean(fs));
     if (activeFamilyStates.some((fs) => fs.status === "paused_unverified_wan")) {
-      badges.push({ id: "ddns", tone: "warn", label: "DDNS 已暂停（无直连证据）" });
+      badges.push({ id: "ddns", tone: "warn", label: "DDNS 已暂停（公网 IP 未确认）" });
     } else if (activeFamilyStates.some((fs) => fs.status === "paused_conflict")) {
       badges.push({ id: "ddns", tone: "error", label: "DDNS 记录冲突" });
     } else if (activeFamilyStates.some((fs) => fs.status === "synced")) {
@@ -2036,7 +2036,7 @@ export function evaluateDdnsFamilyStatus(
   if (!fstate) {
     return {
       statusBadge: { tone: "neutral", label: "未启用" },
-      evidenceBadge: { tone: "neutral", label: "暂无直连证据", detail: "尚未触发直连 WAN 探针" },
+      evidenceBadge: { tone: "neutral", label: "暂无探测结果", detail: "尚未触发公网 IP 探测" },
       isPausedUnverifiedWan: false,
       pausedUnverifiedExplanation: "",
       hasDebounceCandidate: false,
@@ -2057,7 +2057,7 @@ export function evaluateDdnsFamilyStatus(
       statusBadge = { tone: "ok", label: "已同步" };
       break;
     case "paused_unverified_wan":
-      statusBadge = { tone: "warn", label: "已暂停（无直连公网证据）" };
+      statusBadge = { tone: "warn", label: "已暂停（公网 IP 未确认）" };
       break;
     case "paused_conflict":
       statusBadge = { tone: "error", label: "记录冲突已暂停" };
@@ -2085,41 +2085,53 @@ export function evaluateDdnsFamilyStatus(
         fstate.direct_interface_match && fstate.matched_interface
           ? ` · 接口 ${fstate.matched_interface}`
           : fstate.direct_interface_match
-          ? " · 宿主接口匹配"
+          ? " · 本机公网接口匹配"
           : "";
       evidenceBadge = {
         tone: "ok",
-        label: "WAN 证据：直连公网已验证",
+        label: "直连公网 IP 已确认",
         detail: `${agreed}${iface}`,
+      };
+      break;
+    }
+    case "consensus_public": {
+      const agreed = `${fstate.sources_agreed || 0}/${fstate.sources_total || 3} 国内源一致`;
+      evidenceBadge = {
+        tone: "ok",
+        label: "多源公网 IP 已确认",
+        detail: `${agreed} · 已绕过本机代理`,
       };
       break;
     }
     case "unverified_upstream":
       evidenceBadge = {
         tone: "warn",
-        label: "WAN 证据：未证实直连（NAT/上游）",
-        detail: "宿主机位于主路由 NAT 后或缺少直连路由证据",
+        label: "公网出口未确认",
+        detail:
+          fstate.family === "ipv6"
+            ? "IPv6 未匹配本机固定公网网卡地址"
+            : "检测到运营商内网或未确认公网出口",
       };
       break;
     case "cgnat_or_private":
       evidenceBadge = {
         tone: "error",
-        label: "WAN 证据：私网 / CGNAT 地址",
-        detail: "探测到非公网地址段，严禁写入公网 DNS",
+        label: "检测到私网 / CGNAT 地址",
+        detail: "非公网地址段，已拒绝写入 DNS",
       };
       break;
     case "inconsistent":
       evidenceBadge = {
         tone: "warn",
-        label: "WAN 证据：多源结果不一致",
+        label: "多源探测结果不一致",
         detail: `仅 ${fstate.sources_agreed || 0}/${fstate.sources_succeeded || 0} 源一致，暂缓采信`,
       };
       break;
     default:
       evidenceBadge = {
         tone: "neutral",
-        label: "WAN 证据：暂无有效探针结果",
-        detail: "尚未拿到可用直连 WAN 探针响应",
+        label: "暂无公网探测结果",
+        detail: "尚未获取有效的公网 IP 探测响应",
       };
       break;
   }
