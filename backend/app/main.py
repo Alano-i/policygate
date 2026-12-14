@@ -127,6 +127,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ddns_manager = DDNSManager(
         store=store,
         gateway_driver_getter=lambda: getattr(app.state, "gateway_driver", None),
+        unifi_env_path=cfg.effective_unifi_env_path(),
     )
     acme_manager = ACMEManager(
         store=store,
@@ -330,9 +331,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.agh_client = agh_client
 
     # Install secret/query-token redacting filter on panel & access loggers
-    redacting_filter = SecretRedactingLogFilter(store.collect_known_secrets)
+    def _collect_runtime_secrets() -> list[str]:
+        found = store.collect_known_secrets()
+        if cfg.admin_auth_token:
+            found.append(cfg.admin_auth_token)
+        try:
+            from .device_registry import parse_unifi_env
+
+            _, unifi_key = parse_unifi_env(cfg.effective_unifi_env_path())
+            if unifi_key:
+                found.append(unifi_key)
+        except Exception:
+            pass
+        return found
+
+    redacting_filter = SecretRedactingLogFilter(_collect_runtime_secrets)
     for log_name in (
         "policy-panel",
+        "policy-panel.devices",
         "policy-panel.gateway",
         "policy-panel.remote-access",
         "policy-panel.dns",

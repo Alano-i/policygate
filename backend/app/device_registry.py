@@ -11,9 +11,11 @@ UNIFI_API_KEY is NEVER logged, printed, or exposed in API responses.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -42,7 +44,305 @@ def _sanitize_unifi_error(exc: Exception, api_key: str = "") -> str:
     msg = str(exc) or exc.__class__.__name__
     if api_key:
         msg = msg.replace(api_key, "***")
+        encoded_key = quote(api_key, safe="")
+        if encoded_key and encoded_key != api_key:
+            msg = msg.replace(encoded_key, "***")
     return msg
+
+
+def _sanitize_unifi_text(value: Any, api_key: str = "") -> str:
+    """Sanitize UniFi text fields by redacting any echoed API key before and after control-char stripping."""
+    text = str(value or "")
+    if not text:
+        return ""
+    encoded_key = quote(api_key, safe="") if api_key else ""
+
+    def _redact(s: str) -> str:
+        if not api_key:
+            return s
+        out = s.replace(api_key, "***")
+        if encoded_key and encoded_key != api_key:
+            out = out.replace(encoded_key, "***")
+        return out
+
+    text = _redact(text)
+    text = "".join(
+        " " if ch in ("\r", "\n", "\t") else ("" if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch)
+        for ch in text
+    )
+    text = re.sub(r"\s+", " ", text).strip()
+    return _redact(text)
+
+
+def _parse_unifi_bool(value: Any, *, default: bool = False) -> bool:
+    """Strictly parse UniFi bool/int/str flags using an explicit Fail-Closed allowlist."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on"}
+    return False
+
+
+_UNIFI_WAN_KEY_RE = re.compile(r"^wan([1-9][0-9]?)$")
+_UNIFI_GATEWAY_TYPES = frozenset({"udm", "ugw", "uxg"})
+
+_CGNAT_V4_NET = ipaddress.ip_network("100.64.0.0/10")
+_PRIVATE_V4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_RESERVED_V4_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.0.2.0/24"),       # TEST-NET-1
+    ipaddress.ip_network("198.18.0.0/15"),      # Benchmarking / FakeIP
+    ipaddress.ip_network("198.51.100.0/24"),    # TEST-NET-2
+    ipaddress.ip_network("203.0.113.0/24"),     # TEST-NET-3
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+)
+_GLOBAL_V6_ROOT = ipaddress.ip_network("2000::/3")
+_EXCLUDED_V6_NETS = (
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::ffff:0:0/96"),
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("2001::/32"),
+    ipaddress.ip_network("2001:2::/48"),
+    ipaddress.ip_network("2001:10::/28"),
+    ipaddress.ip_network("2001:20::/28"),
+    ipaddress.ip_network("2001:db8::/32"),      # Documentation
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+def classify_wan_ipv4(raw: Any) -> tuple[str, str]:
+    """Normalize IPv4 and classify strictly as public / cgnat / private / reserved / none."""
+    if raw is None:
+        return "", "none"
+    cleaned = _clean_ip(str(raw))
+    if not cleaned:
+        return "", "none"
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return "", "none"
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return "", "none"
+    norm = addr.compressed
+    if addr in _CGNAT_V4_NET:
+        return norm, "cgnat"
+    if any(addr in net for net in _PRIVATE_V4_NETS):
+        return norm, "private"
+    if any(addr in net for net in _RESERVED_V4_NETS) or not addr.is_global:
+        return norm, "reserved"
+    return norm, "public"
+
+
+def _extract_public_ipv6_list(wan_obj: dict[str, Any]) -> list[str]:
+    """Extract normalized strict global unicast public IPv6 addresses from UniFi WAN dict."""
+    raw_candidates: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, str):
+            for tok in re.split(r"[\s,]+", val.strip()):
+                if tok:
+                    raw_candidates.append(tok)
+            return
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                _collect(item)
+            return
+        if isinstance(val, dict):
+            for key in ("ip", "address", "ipv6", "ip6"):
+                if val.get(key):
+                    _collect(val.get(key))
+
+    for field in ("ipv6", "ip6", "ipv6_addresses"):
+        if field in wan_obj:
+            _collect(wan_obj.get(field))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        cleaned = _clean_ip(raw)
+        if "%" in cleaned:
+            cleaned = cleaned.split("%", 1)[0].strip()
+        if not cleaned:
+            continue
+        try:
+            addr = ipaddress.ip_address(cleaned)
+        except ValueError:
+            continue
+        if not isinstance(addr, ipaddress.IPv6Address) or addr.ipv4_mapped is not None:
+            continue
+        if addr not in _GLOBAL_V6_ROOT:
+            continue
+        if any(addr in net for net in _EXCLUDED_V6_NETS) or not addr.is_global:
+            continue
+        norm = addr.compressed
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _device_has_wan_dict(dev: dict[str, Any]) -> bool:
+    for k, v in dev.items():
+        if isinstance(v, dict) and _UNIFI_WAN_KEY_RE.fullmatch(str(k).strip().lower()):
+            return True
+    return False
+
+
+def _select_unifi_gateway_device(devices: list[Any]) -> dict[str, Any] | None:
+    dict_devs = [d for d in devices if isinstance(d, dict)]
+    for d in dict_devs:
+        if str(d.get("type") or "").strip().lower() in _UNIFI_GATEWAY_TYPES and _device_has_wan_dict(d):
+            return d
+    for d in dict_devs:
+        if _device_has_wan_dict(d):
+            return d
+    for d in dict_devs:
+        if str(d.get("type") or "").strip().lower() in _UNIFI_GATEWAY_TYPES:
+            return d
+    return None
+
+
+def fetch_unifi_wan_interfaces(
+    unifi_env_path: Path,
+    *,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Read sanitized WAN interfaces (wan1, wan2, ...) from the configured UniFi local gateway API.
+
+    UNIFI_API_KEY is NEVER returned, logged, or leaked in error messages.
+    """
+    cfg = parse_unifi_env_full(Path(unifi_env_path))
+    host = str(cfg.get("host") or "").strip().rstrip("/")
+    api_key = str(cfg.get("api_key") or "").strip()
+    site = str(cfg.get("site") or "default").strip() or "default"
+    verify_ssl = bool(cfg.get("verify_ssl", False))
+    if not host or not api_key:
+        return {"configured": False, "wans": []}
+
+    headers = {"X-API-KEY": api_key, "Accept": "application/json"}
+    safe_site = quote(site, safe="")
+    device_url = f"{host}/proxy/network/api/s/{safe_site}/stat/device"
+    health_url = f"{host}/proxy/network/api/s/{safe_site}/stat/health"
+
+    def _run_with_client(active_client: httpx.Client) -> dict[str, Any]:
+        try:
+            r_dev = active_client.get(device_url, headers=headers, follow_redirects=False)
+            if r_dev.status_code != 200:
+                raise RuntimeError(f"UniFi stat/device HTTP {r_dev.status_code}")
+            payload = r_dev.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise RuntimeError("UniFi stat/device 响应格式异常")
+        except Exception as exc:
+            raise RuntimeError(_sanitize_unifi_error(exc, api_key)) from None
+
+        gw_dev = _select_unifi_gateway_device(payload["data"])
+        device_name = _sanitize_unifi_text(gw_dev.get("name") or gw_dev.get("model") or "", api_key) if gw_dev else ""
+
+        health_isp_name = ""
+        health_wan_ip = ""
+        try:
+            r_health = active_client.get(health_url, headers=headers, follow_redirects=False)
+            if r_health.status_code == 200:
+                h_payload = r_health.json()
+                if isinstance(h_payload, dict) and isinstance(h_payload.get("data"), list):
+                    for item in h_payload["data"]:
+                        if isinstance(item, dict) and str(item.get("subsystem") or "").strip().lower() == "wan":
+                            health_isp_name = _sanitize_unifi_text(
+                                item.get("isp_name") or item.get("isp_organization") or "",
+                                api_key,
+                            )
+                            health_wan_ip = _clean_ip(item.get("wan_ip"))
+                            break
+        except Exception:
+            pass
+
+        wan_entries: list[tuple[int, str, dict[str, Any]]] = []
+        seen_keys: set[str] = set()
+        if isinstance(gw_dev, dict):
+            for raw_k, raw_v in gw_dev.items():
+                if not isinstance(raw_v, dict):
+                    continue
+                k_lower = str(raw_k).strip().lower()
+                m = _UNIFI_WAN_KEY_RE.fullmatch(k_lower)
+                if not m or k_lower in seen_keys:
+                    continue
+                seen_keys.add(k_lower)
+                wan_entries.append((int(m.group(1)), k_lower, raw_v))
+        wan_entries.sort(key=lambda item: (item[0], item[1]))
+
+        wans: list[dict[str, Any]] = []
+        for _idx, wan_key, w in wan_entries:
+            ifname = _sanitize_unifi_text(w.get("ifname") or w.get("name") or "", api_key)
+            raw_port = w.get("port_idx")
+            port_idx = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) else None
+            up = _parse_unifi_bool(w.get("up"), default=False)
+            enable = _parse_unifi_bool(w.get("enable"), default=True) if "enable" in w else True
+            ipv4, ipv4_category = classify_wan_ipv4(w.get("ip") or w.get("ipv4"))
+            ipv6_list = _extract_public_ipv6_list(w)
+            wans.append(
+                {
+                    "wan_key": wan_key,
+                    "ifname": ifname,
+                    "port_idx": port_idx,
+                    "up": up,
+                    "enable": enable,
+                    "ipv4": ipv4,
+                    "ipv4_category": ipv4_category,
+                    "is_public_ipv4": ipv4_category == "public",
+                    "ipv6": ipv6_list,
+                    "is_public_ipv6": bool(ipv6_list),
+                    "device_name": device_name,
+                    "isp_name": _sanitize_unifi_text(w.get("isp_name") or "", api_key),
+                }
+            )
+
+        if health_isp_name and wans:
+            matched_health = False
+            if health_wan_ip:
+                for item in wans:
+                    if item["ipv4"] and item["ipv4"] == health_wan_ip:
+                        if not item["isp_name"]:
+                            item["isp_name"] = health_isp_name
+                        matched_health = True
+                        break
+            if not matched_health:
+                primary = next((item for item in wans if item["wan_key"] == "wan1"), wans[0])
+                if not primary["isp_name"]:
+                    primary["isp_name"] = health_isp_name
+
+        return {
+            "configured": True,
+            "device_name": device_name,
+            "wans": wans,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    if client is not None:
+        return _run_with_client(client)
+
+    with httpx.Client(verify=verify_ssl, timeout=6.0, trust_env=False, follow_redirects=False) as own_client:
+        return _run_with_client(own_client)
 
 
 def parse_unifi_env_full(path: Path) -> dict[str, Any]:

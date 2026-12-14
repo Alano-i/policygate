@@ -34,6 +34,7 @@ import type {
   GatewayCapabilitiesResponse,
   ManagedVerifyProviderResponse,
   RemoteAccessACMEEnvironment,
+  RemoteAccessDDNSIpSource,
   RemoteAccessDNSCredentialsSummary,
   RemoteAccessDNSProvider,
   RemoteAccessFamily,
@@ -45,6 +46,7 @@ import type {
   RemoteAccessStateResponse,
   RemoteAccessTarget,
   RemoteAccessTokenRecord,
+  RemoteAccessUnifiWanItem,
 } from "../types";
 import { copyToClipboard } from "../utils/settingsMeta";
 import {
@@ -73,6 +75,7 @@ import {
   evaluateCheckSnapshotState,
   evaluateDdnsFamilyStatus,
   evaluateDdnsTakeoverGuard,
+  evaluateUnifiWanOption,
   formatBlockingReasonGuide,
   formatConflictBanner,
   getDnsProviderLabel,
@@ -81,7 +84,9 @@ import {
   getSubmittedDNSSecrets,
   isDdnsTakeoverConfirmed,
   mergeRemoteAccessSideRefresh,
+  normalizeDdnsIpSource,
   normalizeFamiliesList,
+  normalizeUnifiWanKey,
   parseRemoteAccessError,
   reconcileDdnsTakeoverConfirmMap,
   reconcileDnsCredentialInputsOnModeChange,
@@ -239,6 +244,12 @@ export function RemoteAccessCard({
   const [takeoverConfirmByFamily, setTakeoverConfirmByFamily] = useState<DdnsTakeoverConfirmMap>(() =>
     emptyDdnsTakeoverConfirmMap()
   );
+  // Mode B Step 4 (Progressive Disclosure): Optional UniFi gateway WAN selector
+  const [unifiWans, setUnifiWans] = useState<RemoteAccessUnifiWanItem[]>([]);
+  const [unifiDeviceName, setUnifiDeviceName] = useState("");
+  const [loadingUnifiWans, setLoadingUnifiWans] = useState(false);
+  const [unifiWansError, setUnifiWansError] = useState("");
+  const [unifiWansLoadedOnce, setUnifiWansLoadedOnce] = useState(false);
   const lastRemoteDnsProviderRef = useRef<RemoteAccessDNSProvider | null>(null);
 
   // Sync policyDevices prop when provided
@@ -331,6 +342,8 @@ export function RemoteAccessCard({
         setDnsActionError("");
         setAcmeActionError("");
         setDdnsActionError("");
+        setUnifiWansError("");
+        setUnifiWansLoadedOnce(false);
         setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
         syncRemoteDnsProviderState(raRes.dns_credentials_summary, {
           forceClearOnReload: true,
@@ -519,6 +532,8 @@ export function RemoteAccessCard({
         families: existingFamilies.length > 0 ? existingFamilies : ["ipv4"],
         ddns_enabled: prev.ddns_enabled ?? true,
         ddns_ttl: prev.ddns_ttl ?? DDNS_TTL_DEFAULT,
+        ddns_ip_source: normalizeDdnsIpSource(prev.ddns_ip_source),
+        ddns_unifi_wan: normalizeUnifiWanKey(prev.ddns_unifi_wan),
       };
     });
     const credTransition = reconcileDnsCredentialInputsOnModeChange(prevMode, nextMode, dnsCredInputs);
@@ -1245,12 +1260,119 @@ export function RemoteAccessCard({
 
   const activeEndpoints = state?.active.enabled ? state.active.endpoints : [];
 
+  const loadManagedUnifiWans = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      setLoadingUnifiWans(true);
+      setUnifiWansError("");
+      try {
+        const res = await api.getManagedUnifiWans();
+        setUnifiWansLoadedOnce(true);
+        if (!res.configured) {
+          setUnifiWans([]);
+          setUnifiDeviceName("");
+          return;
+        }
+        if (!res.ok) {
+          setUnifiWans([]);
+          setUnifiDeviceName("");
+          const msg =
+            res.error ||
+            (res.error_code ? REMOTE_ACCESS_ERROR_LABELS[res.error_code] || res.error_code : "") ||
+            "无法从 UniFi 网关读取 WAN 接口列表";
+          setUnifiWansError(msg);
+          if (!opts?.silent) {
+            flash("warn", `刷新 UniFi WAN 口失败：${msg}`);
+          }
+          return;
+        }
+        setUnifiWans(res.wans || []);
+        setUnifiDeviceName(res.device_name || "");
+      } catch (err) {
+        setUnifiWansLoadedOnce(true);
+        const parsed = parseRemoteAccessError(err);
+        if (parsed.isFailClosedLocked) {
+          setFailClosedLock({
+            message: parsed.message,
+            emergencyDisablePath: parsed.emergencyDisablePath,
+          });
+        }
+        setUnifiWansError(parsed.message);
+        if (!opts?.silent) {
+          flash("error", `刷新 UniFi WAN 口失败：${parsed.message}`);
+        }
+      } finally {
+        setLoadingUnifiWans(false);
+      }
+    },
+    [flash]
+  );
+
+  const handleSelectDdnsIpSource = (nextSource: RemoteAccessDDNSIpSource) => {
+    setForm((prev) => {
+      if (!prev) return prev;
+      let nextWan = nextSource === "unifi_wan" ? normalizeUnifiWanKey(prev.ddns_unifi_wan) : "";
+      if (nextSource === "unifi_wan" && !nextWan && unifiWans.length > 0) {
+        const firstPublic = unifiWans.find((w) => w.enable && w.up && w.is_public_ipv4);
+        if (firstPublic) {
+          nextWan = firstPublic.wan_key;
+        }
+      }
+      return {
+        ...prev,
+        ddns_ip_source: nextSource,
+        ddns_unifi_wan: nextWan,
+      };
+    });
+    setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+    if (
+      nextSource === "unifi_wan" &&
+      Boolean(state?.capabilities?.unifi_configured) &&
+      !unifiWansLoadedOnce &&
+      !loadingUnifiWans
+    ) {
+      void loadManagedUnifiWans({ silent: true });
+    }
+  };
+
   // Mode B derived state (strictly sanitized read-only slices)
   const dnsCredsSummary = state?.dns_credentials_summary || null;
   const acmeStatus = state?.acme_status || null;
   const ddnsStatus = state?.ddns_status || null;
   const selectedProviderSpec = useMemo(() => getDnsProviderSpec(dnsProvider), [dnsProvider]);
   const managedFamilies = useMemo(() => normalizeFamiliesList(form?.families), [form?.families]);
+  const unifiConfigured = Boolean(state?.capabilities?.unifi_configured);
+  const ddnsIpSource: RemoteAccessDDNSIpSource = normalizeDdnsIpSource(form?.ddns_ip_source);
+  const ddnsUnifiWan = normalizeUnifiWanKey(form?.ddns_unifi_wan);
+  const showDdnsIpSourceControls = unifiConfigured || ddnsIpSource === "unifi_wan";
+  const selectedUnifiWanObj = useMemo(
+    () => unifiWans.find((w) => w.wan_key.toLowerCase() === ddnsUnifiWan) || null,
+    [unifiWans, ddnsUnifiWan]
+  );
+  const selectedUnifiWanEval = useMemo(
+    () => (selectedUnifiWanObj ? evaluateUnifiWanOption(selectedUnifiWanObj) : null),
+    [selectedUnifiWanObj]
+  );
+
+  useEffect(() => {
+    if (
+      expanded &&
+      form?.mode === "managed" &&
+      ddnsIpSource === "unifi_wan" &&
+      unifiConfigured &&
+      !unifiWansLoadedOnce &&
+      !loadingUnifiWans
+    ) {
+      void loadManagedUnifiWans({ silent: true });
+    }
+  }, [
+    expanded,
+    form?.mode,
+    ddnsIpSource,
+    unifiConfigured,
+    unifiWansLoadedOnce,
+    loadingUnifiWans,
+    loadManagedUnifiWans,
+  ]);
   const activeManagedSameFqdn = Boolean(
     state?.active.enabled &&
       state.active.mode === "managed" &&
@@ -2674,7 +2796,9 @@ export function RemoteAccessCard({
                         <span>防污染 DDNS 配置与公网探测状态</span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        通过国内多源探测并自动绕过本机代理，交叉排除上游节点与非公网段，执行两轮 ≥60s 防抖与 300s 冷却；关闭时仅冻结记录不删除。
+                        {ddnsIpSource === "unifi_wan"
+                          ? "当前已选择从已对接的 UniFi 网关直读指定 WAN 口公网 IP，仍执行上游代理节点 IP 交叉排除、两轮 ≥60s 防抖与 300s 冷却；关闭时仅冻结记录不删除。"
+                          : "通过国内多源探测并自动绕过本机代理，交叉排除上游节点与非公网段，执行两轮 ≥60s 防抖与 300s 冷却；关闭时仅冻结记录不删除。"}
                       </div>
                     </div>
 
@@ -2770,6 +2894,281 @@ export function RemoteAccessCard({
                         </div>
                       </div>
                     </div>
+
+                    {/* Progressive Disclosure: Public IP Source Selector (only visible when UniFi is configured or already selected) */}
+                    {showDdnsIpSourceControls && (
+                      <div
+                        className="pt-2.5 space-y-2.5"
+                        style={{ borderTop: "1px solid var(--grid)" }}
+                        data-testid="ra-ddns-ip-source-section"
+                      >
+                        <div className="space-y-1">
+                          <div className="text-xs font-medium">公网 IP 获取方式</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectDdnsIpSource("public_probe")}
+                              className="rounded-md px-3 py-2 text-left cursor-pointer transition space-y-0.5"
+                              style={{
+                                background: ddnsIpSource === "public_probe" ? "var(--accent-soft)" : "var(--surface-1)",
+                                border:
+                                  ddnsIpSource === "public_probe"
+                                    ? "1.5px solid var(--accent)"
+                                    : "1px solid var(--border)",
+                              }}
+                              aria-pressed={ddnsIpSource === "public_probe"}
+                              data-testid="ra-ddns-source-public-probe"
+                            >
+                              <div
+                                className="font-semibold text-xs"
+                                style={{
+                                  color: ddnsIpSource === "public_probe" ? "var(--accent)" : "var(--text-primary)",
+                                }}
+                              >
+                                国内多源公网探测（默认）
+                              </div>
+                              <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                                开箱即用，经多源一致校验并自动绕过本机代理
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleSelectDdnsIpSource("unifi_wan")}
+                              className="rounded-md px-3 py-2 text-left cursor-pointer transition space-y-0.5"
+                              style={{
+                                background: ddnsIpSource === "unifi_wan" ? "var(--accent-soft)" : "var(--surface-1)",
+                                border:
+                                  ddnsIpSource === "unifi_wan"
+                                    ? "1.5px solid var(--accent)"
+                                    : "1px solid var(--border)",
+                              }}
+                              aria-pressed={ddnsIpSource === "unifi_wan"}
+                              data-testid="ra-ddns-source-unifi-wan"
+                            >
+                              <div
+                                className="font-semibold text-xs"
+                                style={{
+                                  color: ddnsIpSource === "unifi_wan" ? "var(--accent)" : "var(--text-primary)",
+                                }}
+                              >
+                                已对接的 UniFi 网关 WAN 口
+                              </div>
+                              <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                                复用系统设置 UniFi 本地接口，精确读取指定 WAN 口公网 IP
+                              </div>
+                            </button>
+                          </div>
+                        </div>
+
+                        {ddnsIpSource === "unifi_wan" && (
+                          <div className="space-y-2">
+                            {!unifiConfigured ? (
+                              <div
+                                className="rounded-md p-2.5 text-[11px] space-y-2"
+                                style={{
+                                  background: "var(--warning-soft)",
+                                  color: "var(--warning-ink)",
+                                  border: "1px solid var(--warning)",
+                                }}
+                                data-testid="ra-ddns-unifi-unconfigured-warning"
+                              >
+                                <div className="font-semibold flex items-center gap-1.5">
+                                  <AlertTriangle size={13} />
+                                  系统设置中尚未配置 UniFi 本地接口
+                                </div>
+                                <div>
+                                  当前草稿仍指向 UniFi 网关 WAN 口（
+                                  <span className="mono font-semibold">{ddnsUnifiWan || "未选择"}</span>
+                                  ），同步时将自动暂停写入且不删除既有 DNS 记录。请前往「系统设置 → UniFi 控制器」完成配置，或切回「国内多源公网探测（默认）」。
+                                </div>
+                                <button
+                                  type="button"
+                                  className="pp-btn !py-1 !px-2.5 text-[11px]"
+                                  onClick={() => handleSelectDdnsIpSource("public_probe")}
+                                  data-testid="ra-ddns-fallback-public-probe-btn"
+                                >
+                                  切回国内多源公网探测
+                                </button>
+                              </div>
+                            ) : (
+                              <div
+                                className="rounded-md p-2.5 space-y-2"
+                                style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                                data-testid="ra-ddns-unifi-wan-picker"
+                              >
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <Router size={13} style={{ color: "var(--accent)" }} />
+                                    <span className="font-semibold text-xs">目标 UniFi WAN 接口</span>
+                                    {unifiDeviceName && (
+                                      <span className="pp-chip text-[10px]">{unifiDeviceName}</span>
+                                    )}
+                                    {ddnsUnifiWan && (
+                                      <span
+                                        className="pp-chip mono text-[10px] font-semibold"
+                                        style={{
+                                          background: "var(--accent-soft)",
+                                          color: "var(--accent)",
+                                        }}
+                                      >
+                                        已选 {ddnsUnifiWan}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="pp-btn !py-0.5 !px-2 text-[11px]"
+                                    disabled={loadingUnifiWans}
+                                    onClick={() => void loadManagedUnifiWans({ silent: false })}
+                                    data-testid="ra-ddns-unifi-refresh-btn"
+                                  >
+                                    <RefreshCw size={11} className={loadingUnifiWans ? "animate-spin" : ""} />
+                                    刷新 WAN 口
+                                  </button>
+                                </div>
+
+                                {unifiWansError && (
+                                  <div
+                                    className="rounded px-2.5 py-1.5 text-[11px] flex items-start gap-1.5"
+                                    style={{
+                                      background: "var(--critical-soft)",
+                                      color: "var(--critical-ink)",
+                                      border: "1px solid var(--critical)",
+                                    }}
+                                    data-testid="ra-ddns-unifi-error"
+                                  >
+                                    <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                                    <span className="break-words">{unifiWansError}</span>
+                                  </div>
+                                )}
+
+                                {loadingUnifiWans && unifiWans.length === 0 ? (
+                                  <div
+                                    className="text-[11px] flex items-center gap-1.5 py-1"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    <Loader2 size={12} className="animate-spin" />
+                                    正在从 UniFi 网关读取 WAN 接口列表...
+                                  </div>
+                                ) : unifiWans.length > 0 ? (
+                                  <div className="space-y-1.5">
+                                    {unifiWans.map((wan) => {
+                                      const evalOpt = evaluateUnifiWanOption(wan);
+                                      const badgeSt = toneStyles(evalOpt.badgeTone);
+                                      const selected = ddnsUnifiWan === wan.wan_key.toLowerCase();
+                                      return (
+                                        <button
+                                          key={wan.wan_key}
+                                          type="button"
+                                          onClick={() => {
+                                            setForm({ ...form, ddns_unifi_wan: wan.wan_key });
+                                            setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+                                          }}
+                                          className="w-full rounded-md px-2.5 py-2 text-left cursor-pointer transition flex items-center justify-between gap-2 flex-wrap"
+                                          style={{
+                                            background: selected ? "var(--accent-soft)" : "var(--surface-2)",
+                                            border: selected
+                                              ? "1.5px solid var(--accent)"
+                                              : "1px solid var(--border)",
+                                            opacity: evalOpt.isRecommendedPublic || selected ? 1 : 0.82,
+                                          }}
+                                          aria-pressed={selected}
+                                          data-testid={`ra-ddns-unifi-wan-${wan.wan_key}`}
+                                        >
+                                          <div className="min-w-0 space-y-0.5">
+                                            <div className="mono text-[11px] font-semibold break-all">
+                                              {evalOpt.summaryText}
+                                            </div>
+                                            {(wan.isp_name || wan.port_idx !== null || wan.is_public_ipv6) && (
+                                              <div
+                                                className="text-[10px] flex items-center gap-2 flex-wrap"
+                                                style={{ color: "var(--text-muted)" }}
+                                              >
+                                                {wan.isp_name && <span>运营商：{wan.isp_name}</span>}
+                                                {wan.port_idx !== null && <span>端口 #{wan.port_idx}</span>}
+                                                {wan.is_public_ipv6 && (
+                                                  <span className="mono">IPv6: {wan.ipv6[0]}</span>
+                                                )}
+                                              </div>
+                                            )}
+                                          </div>
+                                          <span
+                                            className="pp-chip text-[10px] font-semibold shrink-0"
+                                            style={{
+                                              background: badgeSt.bg,
+                                              color: badgeSt.fg,
+                                              border: `1px solid ${badgeSt.border}`,
+                                            }}
+                                          >
+                                            {evalOpt.badgeLabel}
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1.5">
+                                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                      暂未拉取到 UniFi 网关 WAN 接口列表，可点击「刷新 WAN 口」重试或手动指定接口键名（如 wan1、wan2）：
+                                    </div>
+                                    <input
+                                      type="text"
+                                      className="pp-input w-40 mono text-xs"
+                                      placeholder="wan1"
+                                      value={form.ddns_unifi_wan || ""}
+                                      onChange={(e) => {
+                                        setForm({ ...form, ddns_unifi_wan: e.target.value.toLowerCase() });
+                                        setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
+                                      }}
+                                      data-testid="ra-ddns-unifi-wan-input"
+                                    />
+                                  </div>
+                                )}
+
+                                {unifiWansLoadedOnce &&
+                                  unifiWans.length > 0 &&
+                                  ddnsUnifiWan &&
+                                  !selectedUnifiWanObj && (
+                                    <div
+                                      className="rounded px-2.5 py-1.5 text-[11px]"
+                                      style={{
+                                        background: "var(--warning-soft)",
+                                        color: "var(--warning-ink)",
+                                        border: "1px solid var(--warning)",
+                                      }}
+                                    >
+                                      当前草稿配置的接口 <span className="mono font-semibold">{ddnsUnifiWan}</span>{" "}
+                                      未出现在网关 WAN 列表中，请在上方重新选择可用接口。
+                                    </div>
+                                  )}
+
+                                {selectedUnifiWanEval &&
+                                  !selectedUnifiWanEval.isRecommendedPublic &&
+                                  selectedUnifiWanEval.cautionMessage && (
+                                    <div
+                                      className="rounded px-2.5 py-1.5 text-[11px] flex items-start gap-1.5"
+                                      style={{
+                                        background: "var(--warning-soft)",
+                                        color: "var(--warning-ink)",
+                                        border: "1px solid var(--warning)",
+                                      }}
+                                      data-testid="ra-ddns-unifi-nonpublic-warning"
+                                    >
+                                      <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                                      <span>{selectedUnifiWanEval.cautionMessage}</span>
+                                    </div>
+                                  )}
+
+                                <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                  请选择标注「在线公网」的 WAN 接口，避免选择 CGNAT 非公网、内网接口或离线口；切换来源或 WAN 口后请点击下方「保存草稿」。
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Provider-Wide DDNS Rate Limit Banner */}
@@ -3603,6 +4002,29 @@ export function RemoteAccessCard({
                       候选证书代 {freshCheckResult.cert_binding.generation}
                     </span>
                   )}
+                </div>
+              )}
+
+              {freshCheckResult.unifi_wan_check && (
+                <div
+                  className="rounded-md px-2.5 py-2 text-[11px] space-y-1"
+                  style={{
+                    background: freshCheckResult.unifi_wan_check.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                    color: freshCheckResult.unifi_wan_check.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                    border: `1px solid ${freshCheckResult.unifi_wan_check.ok ? "var(--good)" : "var(--critical)"}`,
+                  }}
+                  data-testid="ra-check-unifi-wan"
+                >
+                  <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                    <Router size={12} />
+                    <span>UniFi WAN 预检：</span>
+                    <span>{freshCheckResult.unifi_wan_check.message || (freshCheckResult.unifi_wan_check.ok ? "正常" : "异常")}</span>
+                  </div>
+                  {(freshCheckResult.unifi_wan_check.warnings || []).map((w, i) => (
+                    <div key={i} className="opacity-90">
+                      • {w}
+                    </div>
+                  ))}
                 </div>
               )}
 

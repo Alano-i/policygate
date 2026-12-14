@@ -1438,6 +1438,8 @@ export type RemoteAccessScope = "lan_only" | "lan_direct_exit";
 export type RemoteAccessTarget = "clash" | "surge";
 export type RemoteAccessDNSProvider = "cloudflare" | "alidns" | "tencentcloud";
 export type RemoteAccessACMEEnvironment = "staging" | "production";
+export type RemoteAccessDDNSIpSource = "public_probe" | "unifi_wan";
+export type UniFiWanIPv4Category = "public" | "cgnat" | "private" | "reserved" | "none" | string;
 
 export interface RemoteAccessCertSource {
   external_chain_relpath?: string;
@@ -1504,6 +1506,8 @@ export interface RemoteAccessConfigView {
   families: RemoteAccessFamily[];
   ddns_enabled?: boolean;
   ddns_ttl?: number;
+  ddns_ip_source?: RemoteAccessDDNSIpSource;
+  ddns_unifi_wan?: string;
   cert_source: RemoteAccessCertSource;
   endpoints: RemoteAccessEndpoint[];
   grants: RemoteAccessGrantView[];
@@ -1577,6 +1581,7 @@ export interface RemoteAccessCapabilities {
   deployment_mode: DeploymentMode | string;
   deployment_mode_supported: boolean;
   transport_is_uds: boolean;
+  unifi_configured?: boolean;
   panel_platform: string;
   is_linux: boolean;
   blocking_reasons: RemoteAccessBlockingReason[];
@@ -1667,6 +1672,7 @@ export interface RemoteAccessDDNSFamilyState {
   evidence_level:
     | "verified_direct"
     | "consensus_public"
+    | "unifi_gateway_api"
     | "unverified_upstream"
     | "cgnat_or_private"
     | "inconsistent"
@@ -1677,6 +1683,7 @@ export interface RemoteAccessDDNSFamilyState {
   sources_total: number;
   direct_interface_match: boolean;
   matched_interface: string;
+  source_reverify_required?: boolean;
   conflicts: RemoteAccessDNSRecordSummary[];
 }
 
@@ -1686,6 +1693,8 @@ export interface RemoteAccessDDNSStatus {
   last_sync_at: string | null;
   fqdn: string;
   provider: string;
+  ip_source?: RemoteAccessDDNSIpSource | string;
+  unifi_wan?: string;
   provider_next_retry_at: string | null;
   provider_consecutive_rate_limits: number;
   provider_last_rate_limit_code: string;
@@ -1778,6 +1787,8 @@ export interface RemoteAccessDraftUpdateRequest {
   families: RemoteAccessFamily[];
   ddns_enabled?: boolean;
   ddns_ttl?: number;
+  ddns_ip_source?: RemoteAccessDDNSIpSource;
+  ddns_unifi_wan?: string;
   cert_source: RemoteAccessCertSource;
   endpoints: RemoteAccessEndpoint[];
   grants: RemoteAccessGrantInput[];
@@ -1915,6 +1926,41 @@ export interface RemoteAccessCertBinding {
   external_key_relpath?: string;
 }
 
+export interface RemoteAccessUnifiWanItem {
+  wan_key: string;
+  ifname: string;
+  port_idx: number | null;
+  up: boolean;
+  enable: boolean;
+  ipv4: string;
+  ipv4_category: UniFiWanIPv4Category;
+  is_public_ipv4: boolean;
+  ipv6: string[];
+  is_public_ipv6: boolean;
+  device_name: string;
+  isp_name?: string;
+}
+
+export interface ManagedUnifiWansResponse {
+  ok: boolean;
+  configured: boolean;
+  device_name: string;
+  wans: RemoteAccessUnifiWanItem[];
+  fetched_at: string | null;
+  error_code?: string;
+  error: string | null;
+}
+
+export interface RemoteAccessUnifiWanCheckSummary {
+  ok: boolean;
+  configured: boolean;
+  wan_key: string;
+  error_code?: string;
+  message?: string;
+  warnings?: string[];
+  wan?: RemoteAccessUnifiWanItem | null;
+}
+
 export interface RemoteAccessCheckResponse {
   ok: boolean;
   error_code: string;
@@ -1922,6 +1968,7 @@ export interface RemoteAccessCheckResponse {
   capabilities: RemoteAccessCapabilities;
   config_errors: RemoteAccessBlockingReason[];
   dns_zone?: RemoteAccessDNSZoneSummary | null;
+  unifi_wan_check?: RemoteAccessUnifiWanCheckSummary | null;
   cert_binding?: RemoteAccessCertBinding | null;
   acme_status?: RemoteAccessACMEStatus | null;
   gateway_preflight: RemoteAccessGatewayPreflight | null;

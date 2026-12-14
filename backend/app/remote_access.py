@@ -54,6 +54,7 @@ _ALL_DNS_CRED_FIELDS: frozenset[str] = frozenset(
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _LONG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _GEN_ID_RE = re.compile(r"^gen-[0-9]{14}-[0-9a-f]{8}$")
+_UNIFI_WAN_KEY_RE = re.compile(r"^wan[1-9][0-9]?$")
 _FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _FORBIDDEN_FQDN_CHARS = frozenset({"*", "/", "\\", "?", "#", "@", ":", ",", ";", "'", '"', "`", "$", "!", "%"})
 
@@ -157,6 +158,11 @@ ERROR_CODE_MESSAGES: dict[str, str] = {
     "DDNS_WAN_CGNAT_OR_PRIVATE": "探测到私网或运营商内网 (CGNAT) 地址，已暂停写入 DDNS",
     "DDNS_WAN_INCONSISTENT": "多个国内公网探测源返回结果不一致，已暂停写入 DDNS",
     "DDNS_WAN_UNAVAILABLE": "未能获取足够的国内公网探测结果，已暂停写入 DDNS",
+    "DDNS_UNIFI_UNCONFIGURED": "尚未在系统设置中配置 UniFi 本地接口，无法从 UniFi 网关读取 WAN 口公网 IP，已暂停写入 DDNS",
+    "DDNS_UNIFI_API_ERROR": "请求 UniFi 本地网关接口失败，已进入退避并保持既有 DNS 记录不变",
+    "DDNS_UNIFI_WAN_NOT_FOUND": "在 UniFi 网关中未找到指定的 WAN 接口，已暂停写入 DDNS",
+    "DDNS_UNIFI_WAN_DOWN": "所选 UniFi 网关 WAN 接口当前处于离线或停用状态，已暂停写入 DDNS",
+    "DDNS_UNIFI_WAN_NOT_PUBLIC": "所选 UniFi 网关 WAN 接口当前无合法公网 IP（可能为 CGNAT、私网或未获取地址），已拒绝写入 DDNS",
     "DDNS_IPV6_UNVERIFIED_INTERFACE": "IPv6 地址未匹配本机固定公网接口，已暂缓写入 AAAA",
     "DDNS_COOLDOWN_ACTIVE": "距离上次成功更新尚未满冷却期，暂缓写入",
     "RA_WAN_PROBE_RATE_LIMITED": "网关直连 WAN 探针触发限流，请稍后重试",
@@ -406,6 +412,20 @@ def atomic_write_private_json(path: Path, data: Any, mode: int = 0o600) -> None:
 
 def _has_control_or_ws(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def normalize_and_validate_unifi_wan(value: str) -> str:
+    """Normalize UniFi WAN key to lowercase and allow only '' or ^wan[1-9][0-9]?$."""
+    if not isinstance(value, str):
+        raise ValueError("UniFi WAN 接口名必须是字符串")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("UniFi WAN 接口名不能包含控制字符")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return ""
+    if not _UNIFI_WAN_KEY_RE.fullmatch(cleaned):
+        raise ValueError("UniFi WAN 接口名格式无效，仅允许留空或填写 wan1–wan99（如 wan1、wan2）")
+    return cleaned
 
 
 def normalize_and_validate_fqdn(value: str, *, allow_empty: bool = False) -> str:
@@ -1028,10 +1048,17 @@ class RemoteAccessConfigV1(BaseModel):
     families: list[Literal["ipv4", "ipv6"]] = Field(default_factory=lambda: ["ipv4"])
     ddns_enabled: bool = True
     ddns_ttl: int = Field(default=600, ge=60, le=86400)
+    ddns_ip_source: Literal["public_probe", "unifi_wan"] = "public_probe"
+    ddns_unifi_wan: str = ""
     cert_source: RemoteAccessCertSource = Field(default_factory=RemoteAccessCertSource)
     endpoints: list[RemoteAccessEndpoint] = Field(default_factory=list)
     grants: list[RemoteAccessGrant] = Field(default_factory=list)
     legacy_takeover: RemoteAccessLegacyTakeover = Field(default_factory=RemoteAccessLegacyTakeover)
+
+    @field_validator("ddns_unifi_wan")
+    @classmethod
+    def _v_ddns_unifi_wan(cls, v: str) -> str:
+        return normalize_and_validate_unifi_wan(v)
 
     @field_validator("families")
     @classmethod
@@ -1045,6 +1072,14 @@ class RemoteAccessConfigV1(BaseModel):
     @model_validator(mode="after")
     def _validate_cross_fields(self) -> RemoteAccessConfigV1:
         self.fqdn = normalize_and_validate_fqdn(self.fqdn, allow_empty=not self.enabled)
+        if (
+            self.enabled
+            and self.mode == "managed"
+            and self.ddns_enabled
+            and self.ddns_ip_source == "unifi_wan"
+            and not self.ddns_unifi_wan
+        ):
+            raise ValueError("启用托管 DDNS 且选择 UniFi 网关 WAN 口来源时，必须指定有效的 WAN 接口（如 wan1、wan2）")
         if self.enabled and not self.families:
             raise ValueError("启用远程接入时 families 不能为空")
         if self.enabled and not self.endpoints:
@@ -1116,10 +1151,17 @@ class RemoteAccessDraftUpdateRequest(BaseModel):
     families: list[Literal["ipv4", "ipv6"]] = Field(default_factory=lambda: ["ipv4"])
     ddns_enabled: bool = True
     ddns_ttl: int = Field(default=600, ge=60, le=86400)
+    ddns_ip_source: Literal["public_probe", "unifi_wan"] = "public_probe"
+    ddns_unifi_wan: str = ""
     cert_source: RemoteAccessCertSource = Field(default_factory=RemoteAccessCertSource)
     endpoints: list[RemoteAccessEndpoint] = Field(default_factory=list)
     grants: list[RemoteAccessGrant] = Field(default_factory=list)
     legacy_takeover: RemoteAccessLegacyTakeover | None = None
+
+    @field_validator("ddns_unifi_wan")
+    @classmethod
+    def _v_ddns_unifi_wan(cls, v: str) -> str:
+        return normalize_and_validate_unifi_wan(v)
 
     def to_config(
         self,
@@ -1149,6 +1191,8 @@ class RemoteAccessDraftUpdateRequest(BaseModel):
             families=list(self.families),
             ddns_enabled=self.ddns_enabled,
             ddns_ttl=self.ddns_ttl,
+            ddns_ip_source=self.ddns_ip_source,
+            ddns_unifi_wan=self.ddns_unifi_wan,
             cert_source=self.cert_source,
             endpoints=list(self.endpoints),
             grants=list(self.grants),
@@ -1521,6 +1565,7 @@ def _default_ddns_family_state(family: str) -> dict[str, Any]:
         "sources_total": 3,
         "direct_interface_match": False,
         "matched_interface": "",
+        "source_reverify_required": False,
         "conflicts": [],
     }
 
@@ -1532,6 +1577,8 @@ def default_ddns_state() -> dict[str, Any]:
         "last_sync_at": None,
         "fqdn": "",
         "provider": "",
+        "ip_source": "public_probe",
+        "unifi_wan": "",
         "provider_next_retry_at": None,
         "provider_consecutive_rate_limits": 0,
         "provider_last_rate_limit_code": "",
@@ -1836,6 +1883,8 @@ class RemoteAccessStore:
                 families=list(candidate.families),
                 ddns_enabled=candidate.ddns_enabled,
                 ddns_ttl=candidate.ddns_ttl,
+                ddns_ip_source=candidate.ddns_ip_source,
+                ddns_unifi_wan=candidate.ddns_unifi_wan,
                 cert_source=candidate.cert_source,
                 endpoints=list(candidate.endpoints),
                 grants=normalized_grants,
@@ -1987,6 +2036,8 @@ class RemoteAccessStore:
                 families=list(draft.families),
                 ddns_enabled=draft.ddns_enabled,
                 ddns_ttl=draft.ddns_ttl,
+                ddns_ip_source=draft.ddns_ip_source,
+                ddns_unifi_wan=draft.ddns_unifi_wan,
                 cert_source=draft.cert_source,
                 endpoints=list(draft.endpoints),
                 grants=list(draft.grants),
@@ -2021,6 +2072,8 @@ class RemoteAccessStore:
                 families=list(active_cfg.families),
                 ddns_enabled=active_cfg.ddns_enabled,
                 ddns_ttl=active_cfg.ddns_ttl,
+                ddns_ip_source=active_cfg.ddns_ip_source,
+                ddns_unifi_wan=active_cfg.ddns_unifi_wan,
                 cert_source=active_cfg.cert_source,
                 endpoints=list(active_cfg.endpoints),
                 grants=list(active_cfg.grants),
@@ -2372,6 +2425,15 @@ class RemoteAccessStore:
                         joined_body = "".join(body_lines)
                         if len(joined_body) >= 16:
                             secrets_found.append(joined_body)
+            # Also register UNIFI_API_KEY from SECRETS_DIR/unifi.env if present (defense-in-depth redaction)
+            try:
+                from .device_registry import parse_unifi_env
+
+                _, unifi_key = parse_unifi_env(self.secrets_dir / "unifi.env")
+                if unifi_key:
+                    secrets_found.append(unifi_key)
+            except Exception:
+                pass
             return secrets_found
 
     # ---------------- Mode B Write-Only DNS Credentials (SECRETS_DIR/remote-access/dns_credentials.json) ----------------
@@ -2507,6 +2569,9 @@ class RemoteAccessStore:
             base["last_sync_at"] = raw.get("last_sync_at")
             base["fqdn"] = str(raw.get("fqdn") or "")
             base["provider"] = str(raw.get("provider") or "")
+            raw_ip_source = str(raw.get("ip_source") or "public_probe").strip().lower()
+            base["ip_source"] = raw_ip_source if raw_ip_source in {"public_probe", "unifi_wan"} else "public_probe"
+            base["unifi_wan"] = str(raw.get("unifi_wan") or "").strip().lower()
             base["provider_next_retry_at"] = raw.get("provider_next_retry_at")
             try:
                 base["provider_consecutive_rate_limits"] = max(
@@ -2524,6 +2589,7 @@ class RemoteAccessStore:
                         if k in f_raw:
                             f_default[k] = f_raw[k]
                 f_default["family"] = fam
+                f_default["source_reverify_required"] = bool(f_default.get("source_reverify_required", False))
                 base["families"][fam] = f_default
             return base
 
@@ -2849,6 +2915,8 @@ class RemoteAccessStore:
                     families=list(draft.families),
                     ddns_enabled=draft.ddns_enabled,
                     ddns_ttl=draft.ddns_ttl,
+                    ddns_ip_source=draft.ddns_ip_source,
+                    ddns_unifi_wan=draft.ddns_unifi_wan,
                     cert_source=draft.cert_source,
                     endpoints=list(draft.endpoints),
                     grants=list(draft.grants),
@@ -3211,6 +3279,26 @@ class RemoteAccessStore:
                 except Exception:
                     gateway_status_info = {"ok": False, "error_code": "GW_UNREACHABLE"}
 
+        unifi_configured = False
+        try:
+            from .device_registry import parse_unifi_env_full
+
+            unifi_env_path: Path | None = None
+            if settings is not None:
+                eff_fn = getattr(settings, "effective_unifi_env_path", None)
+                if callable(eff_fn):
+                    unifi_env_path = Path(eff_fn())
+                elif getattr(settings, "unifi_env_path", None) is not None:
+                    unifi_env_path = Path(settings.unifi_env_path)
+                elif getattr(settings, "secrets_dir", None) is not None:
+                    unifi_env_path = Path(settings.secrets_dir) / "unifi.env"
+            if unifi_env_path is None:
+                unifi_env_path = self.secrets_dir / "unifi.env"
+            unifi_cfg = parse_unifi_env_full(unifi_env_path)
+            unifi_configured = bool(unifi_cfg.get("host") and unifi_cfg.get("api_key"))
+        except Exception:
+            unifi_configured = False
+
         return {
             "ready_to_enable": len(blocking_reasons) == 0,
             "admin_auth_configured": admin_auth_configured,
@@ -3219,6 +3307,7 @@ class RemoteAccessStore:
             "deployment_mode": deployment_mode,
             "deployment_mode_supported": deployment_supported,
             "transport_is_uds": transport_is_uds,
+            "unifi_configured": unifi_configured,
             "panel_platform": sys.platform,
             "is_linux": sys.platform.startswith("linux"),
             "blocking_reasons": blocking_reasons,
@@ -3272,6 +3361,8 @@ class RemoteAccessStore:
             "families": list(config.families),
             "ddns_enabled": config.ddns_enabled,
             "ddns_ttl": config.ddns_ttl,
+            "ddns_ip_source": config.ddns_ip_source,
+            "ddns_unifi_wan": config.ddns_unifi_wan,
             "cert_source": config.cert_source.model_dump(mode="json"),
             "endpoints": [ep.model_dump(mode="json") for ep in config.endpoints],
             "grants": sanitized_grants,

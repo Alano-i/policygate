@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { api, ApiError } from "../src/api/client.ts";
 import {
   DDNS_PAUSED_UNVERIFIED_EXPLANATION,
+  REMOTE_ACCESS_ERROR_LABELS,
   applyDirectManagedSlicePatch,
   applyLegacyTakeoverToDraft,
   buildBearerAuthHeader,
@@ -26,6 +27,7 @@ import {
   evaluateCheckSnapshotState,
   evaluateDdnsFamilyStatus,
   evaluateDdnsTakeoverGuard,
+  evaluateUnifiWanOption,
   formatBlockingReasonGuide,
   formatConflictBanner,
   getDnsProviderLabel,
@@ -1241,7 +1243,8 @@ test("Phase 2B: DDNS evaluator covers paused_unverified_wan, debounce/cooldown, 
   );
   assert.equal(takeoverEval.canExplicitTakeover, true);
   assert.equal(takeoverEval.isHardConflict, false);
-  assert.equal(takeoverEval.evidenceBadge.tone, "ok");
+  assert.notEqual(takeoverEval.evidenceBadge.tone, "ok");
+  assert.equal(takeoverEval.evidenceBadge.tone, "warn");
 
   // 3. Proxied / CNAME conflict MUST NOT allow takeover
   const proxiedEval = evaluateDdnsFamilyStatus(
@@ -1949,4 +1952,555 @@ test("DDNS takeover guard uses server-authoritative target only and blocks takeo
   });
   assert.equal(reuseOnDomainB.ok, false);
   assert.deepEqual(reuseOnDomainB.nextConfirmedMap, { ipv4: null, ipv6: null });
+});
+
+// ---------------- Item 442: Mode B DDNS Optional UniFi Local API WAN Source Tests ----------------
+
+test("Item 442: Mode B UniFi WAN draft serialization, validation, and fingerprint invalidation", () => {
+  const state = makeBaseState();
+  state.capabilities.unifi_configured = true;
+  state.draft.mode = "managed";
+  state.draft.ddns_enabled = true;
+  state.draft.ddns_ip_source = "unifi_wan";
+  state.draft.ddns_unifi_wan = "WAN1";
+
+  const form = stateToRemoteAccessDraft(state);
+  assert.equal(form.ddns_ip_source, "unifi_wan");
+  assert.equal(form.ddns_unifi_wan, "wan1");
+
+  // Valid serialization normalizes ddns_unifi_wan to lowercase
+  const built = buildRemoteAccessUpdatePayload({ ...form, ddns_unifi_wan: " WAN2 " }, 3, SAMPLE_DEVICES);
+  assert.equal(built.ok, true);
+  if (built.ok) {
+    assert.equal(built.payload.ddns_ip_source, "unifi_wan");
+    assert.equal(built.payload.ddns_unifi_wan, "wan2");
+  }
+
+  // Enabled + managed + ddns_enabled + unifi_wan with empty ddns_unifi_wan -> rejected
+  const emptyWan = buildRemoteAccessUpdatePayload({ ...form, enabled: true, ddns_unifi_wan: "" }, 3, SAMPLE_DEVICES);
+  assert.equal(emptyWan.ok, false);
+  if (!emptyWan.ok) {
+    assert.ok(emptyWan.errors.some((e) => e.includes("WAN")));
+  }
+
+  // Invalid WAN format rejected even when disabled
+  for (const badWan of ["wan0", "wan100", "eth4", "wan-1"]) {
+    const res = buildRemoteAccessUpdatePayload({ ...form, enabled: false, ddns_unifi_wan: badWan }, 3, SAMPLE_DEVICES);
+    assert.equal(res.ok, false, `expected ${badWan} to be rejected`);
+  }
+
+  // Disabled draft with empty ddns_unifi_wan allowed
+  const disabledEmpty = buildRemoteAccessUpdatePayload(
+    { ...form, enabled: false, ddns_unifi_wan: "" },
+    3,
+    SAMPLE_DEVICES
+  );
+  assert.equal(disabledEmpty.ok, true);
+
+  // Fingerprint changes when ddns_ip_source or ddns_unifi_wan changes, invalidating old preflight & guide copy
+  const savedFp = computeRemoteAccessDraftFingerprint(form, 3);
+  const changedSourceFp = computeRemoteAccessDraftFingerprint({ ...form, ddns_ip_source: "public_probe" }, 3);
+  const changedWanFp = computeRemoteAccessDraftFingerprint({ ...form, ddns_unifi_wan: "wan2" }, 3);
+  assert.notEqual(savedFp, changedSourceFp);
+  assert.notEqual(savedFp, changedWanFp);
+
+  const boundSnapshot = {
+    draftFingerprint: savedFp,
+    draftRevision: 3,
+    result: {
+      ok: true,
+      error_code: "",
+      checked_at: "2026-12-15T01:00:00Z",
+      capabilities: state.capabilities,
+      config_errors: [],
+      gateway_preflight: { ok: true, quic_supported: false },
+      client_overlay_conflicts: [],
+      legacy_inventory: {
+        found: false,
+        overlay_file: "singbox-overlay.json",
+        inbounds: [],
+        takeover_state: emptyLegacyTakeover(),
+      },
+      port_forwarding_guide: buildLocalPortForwardingGuide(form.fqdn, form.endpoints),
+    },
+  };
+  const freshEval = evaluateCheckSnapshotState(boundSnapshot, savedFp, 3, savedFp);
+  assert.equal(freshEval.canCopyForwardingGuide, true);
+
+  const staleAfterWanSwitch = evaluateCheckSnapshotState(boundSnapshot, changedWanFp, 3, savedFp);
+  assert.equal(staleAfterWanSwitch.isStale, true);
+  assert.equal(staleAfterWanSwitch.canCopyForwardingGuide, false);
+});
+
+test("Item 442: DDNS evaluator recognizes unifi_gateway_api green badge, DDNS_UNIFI_* errors, and WAN option labels", () => {
+  const baseFam = {
+    family: "ipv4",
+    status: "synced",
+    current_ip: "203.0.114.10",
+    pending_candidate_ip: "",
+    consecutive_hits: 0,
+    first_seen_at: null,
+    last_seen_at: "2026-12-15T01:00:00Z",
+    last_updated_at: "2026-12-15T00:00:00Z",
+    last_remote_verified_at: "2026-12-15T01:00:00Z",
+    next_retry_at: null,
+    consecutive_errors: 0,
+    owned_record_id: "cf-rec-1",
+    owned_provider: "cloudflare",
+    owned_fqdn: "home.example.test",
+    zone_id: "z1",
+    zone_name: "example.test",
+    last_error_code: "",
+    last_error_message: "",
+    evidence_level: "unifi_gateway_api",
+    sources_succeeded: 1,
+    sources_agreed: 1,
+    sources_total: 1,
+    direct_interface_match: true,
+    matched_interface: "wan1 (eth4)",
+    conflicts: [],
+  };
+
+  const evOk = evaluateDdnsFamilyStatus(baseFam, { nowMs: Date.parse("2026-12-15T01:10:00Z") });
+  assert.equal(evOk.evidenceBadge.tone, "ok");
+  assert.equal(evOk.evidenceBadge.label, "UniFi 网关接口直读");
+  assert.ok(evOk.evidenceBadge.detail.includes("wan1 (eth4)"));
+
+  // All DDNS_UNIFI_* error codes mapped in Chinese
+  for (const code of [
+    "DDNS_UNIFI_UNCONFIGURED",
+    "DDNS_UNIFI_API_ERROR",
+    "DDNS_UNIFI_WAN_NOT_FOUND",
+    "DDNS_UNIFI_WAN_DOWN",
+    "DDNS_UNIFI_WAN_NOT_PUBLIC",
+  ]) {
+    assert.ok(REMOTE_ACCESS_ERROR_LABELS[code], `missing error label for ${code}`);
+    const parsed = parseRemoteAccessError({ status: 400, code, detail: code });
+    assert.equal(parsed.code, code);
+    assert.equal(parsed.message, REMOTE_ACCESS_ERROR_LABELS[code]);
+  }
+
+  // Paused UniFi non-public WAN explanation
+  const evPaused = evaluateDdnsFamilyStatus({
+    ...baseFam,
+    status: "paused_unverified_wan",
+    evidence_level: "cgnat_or_private",
+    last_error_code: "DDNS_UNIFI_WAN_NOT_PUBLIC",
+    last_error_message: "所选 UniFi WAN 口 wan2 (eth3) 无公网 IPv4（CGNAT 运营商内网），已拒绝写入 DDNS",
+  });
+  assert.equal(evPaused.isPausedUnverifiedWan, true);
+  assert.ok(evPaused.pausedUnverifiedExplanation.includes("CGNAT"));
+  assert.ok(evPaused.pausedUnverifiedExplanation.includes("ACME"));
+
+  // WAN option formatting labels
+  const pubOpt = evaluateUnifiWanOption({
+    wan_key: "wan1",
+    ifname: "eth4",
+    port_idx: 5,
+    up: true,
+    enable: true,
+    ipv4: "203.0.114.10",
+    ipv4_category: "public",
+    is_public_ipv4: true,
+    ipv6: [],
+    is_public_ipv6: false,
+    device_name: "Lab-Gateway",
+  });
+  assert.equal(pubOpt.summaryText, "wan1 (eth4) · 203.0.114.10 · 在线公网");
+  assert.equal(pubOpt.badgeTone, "ok");
+  assert.equal(pubOpt.isRecommendedPublic, true);
+
+  const cgnatOpt = evaluateUnifiWanOption({
+    wan_key: "wan2",
+    ifname: "eth3",
+    port_idx: 4,
+    up: true,
+    enable: true,
+    ipv4: "100.64.20.5",
+    ipv4_category: "cgnat",
+    is_public_ipv4: false,
+    ipv6: [],
+    is_public_ipv6: false,
+    device_name: "Lab-Gateway",
+  });
+  assert.equal(cgnatOpt.badgeLabel, "CGNAT 非公网");
+  assert.equal(cgnatOpt.isRecommendedPublic, false);
+  assert.ok(cgnatOpt.cautionMessage.includes("非公网"));
+
+  const privOpt = evaluateUnifiWanOption({
+    wan_key: "wan3",
+    ifname: "eth2",
+    port_idx: 3,
+    up: true,
+    enable: true,
+    ipv4: "192.168.10.2",
+    ipv4_category: "private",
+    is_public_ipv4: false,
+    ipv6: [],
+    is_public_ipv6: false,
+    device_name: "Lab-Gateway",
+  });
+  assert.equal(privOpt.badgeLabel, "内网接口");
+  assert.equal(privOpt.isRecommendedPublic, false);
+
+  const downOpt = evaluateUnifiWanOption({
+    wan_key: "wan4",
+    ifname: "eth1",
+    port_idx: 2,
+    up: false,
+    enable: true,
+    ipv4: "198.51.101.20",
+    ipv4_category: "public",
+    is_public_ipv4: true,
+    ipv6: [],
+    is_public_ipv6: false,
+    device_name: "Lab-Gateway",
+  });
+  assert.equal(downOpt.badgeLabel, "离线");
+  assert.equal(downOpt.badgeTone, "error");
+  assert.equal(downOpt.isRecommendedPublic, false);
+});
+
+test("Item 442: api.getManagedUnifiWans calls GET /api/remote-access/managed/unifi-wans", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method || "GET" });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        device_name: "Lab-Gateway",
+        wans: [
+          {
+            wan_key: "wan1",
+            ifname: "eth4",
+            port_idx: 5,
+            up: true,
+            enable: true,
+            ipv4: "203.0.114.10",
+            ipv4_category: "public",
+            is_public_ipv4: true,
+            ipv6: [],
+            is_public_ipv6: false,
+            device_name: "Lab-Gateway",
+          },
+        ],
+        fetched_at: "2026-12-15T01:00:00Z",
+        error_code: "",
+        error: null,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  try {
+    const res = await api.getManagedUnifiWans();
+    assert.equal(res.configured, true);
+    assert.equal(res.wans.length, 1);
+    assert.equal(res.wans[0].wan_key, "wan1");
+    assert.deepEqual(calls, [{ url: "/api/remote-access/managed/unifi-wans", method: "GET" }]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("R1-Review P1-3: evaluateDdnsFamilyStatus NEVER displays green ok badge when proxy exclusion fails or status is blocked/error", () => {
+  const baseFam = {
+    family: "ipv4",
+    status: "paused_unverified_wan",
+    current_ip: "",
+    pending_candidate_ip: "",
+    consecutive_hits: 0,
+    first_seen_at: null,
+    last_seen_at: "2026-12-15T01:00:00Z",
+    last_updated_at: null,
+    last_remote_verified_at: null,
+    next_retry_at: null,
+    consecutive_errors: 0,
+    owned_record_id: "",
+    owned_provider: "",
+    owned_fqdn: "",
+    zone_id: "",
+    zone_name: "",
+    last_error_code: "DDNS_PROXY_IP_DETECTED",
+    last_error_message: "探测到的公网 IP 命中已知上游代理节点地址，已拒绝写入 DDNS",
+    evidence_level: "unifi_gateway_api",
+    sources_succeeded: 1,
+    sources_agreed: 1,
+    sources_total: 1,
+    direct_interface_match: true,
+    matched_interface: "wan1 (eth4)",
+    conflicts: [],
+  };
+
+  // 1. unifi_gateway_api + DDNS_PROXY_IP_DETECTED -> error badge, never green ok
+  const unifiProxy = evaluateDdnsFamilyStatus(baseFam);
+  assert.equal(unifiProxy.evidenceBadge.tone, "error");
+  assert.notEqual(unifiProxy.evidenceBadge.tone, "ok");
+  assert.ok(unifiProxy.evidenceBadge.label.includes("代理"));
+
+  // 2. unifi_gateway_api + DDNS_PROXY_LIST_UNAVAILABLE -> error badge, never green ok
+  const unifiProxyList = evaluateDdnsFamilyStatus({
+    ...baseFam,
+    last_error_code: "DDNS_PROXY_LIST_UNAVAILABLE",
+    last_error_message: "无法读取已知上游代理节点列表",
+  });
+  assert.equal(unifiProxyList.evidenceBadge.tone, "error");
+  assert.ok(unifiProxyList.evidenceBadge.label.includes("Fail-Closed"));
+
+  // 3. consensus_public + DDNS_PROXY_IP_DETECTED -> error badge, never green ok
+  const consensusProxy = evaluateDdnsFamilyStatus({
+    ...baseFam,
+    evidence_level: "consensus_public",
+  });
+  assert.equal(consensusProxy.evidenceBadge.tone, "error");
+
+  // 4. unifi_gateway_api / consensus_public with error or paused_unverified_wan status -> never green ok
+  const errStatus = evaluateDdnsFamilyStatus({
+    ...baseFam,
+    status: "error",
+    last_error_code: "DNS_AUTH_FAILED",
+    last_error_message: "凭据认证失败",
+  });
+  assert.notEqual(errStatus.evidenceBadge.tone, "ok");
+  assert.equal(errStatus.evidenceBadge.tone, "error");
+
+  const pausedConsensus = evaluateDdnsFamilyStatus({
+    ...baseFam,
+    status: "paused_unverified_wan",
+    evidence_level: "consensus_public",
+    last_error_code: "",
+    last_error_message: "",
+  });
+  assert.notEqual(pausedConsensus.evidenceBadge.tone, "ok");
+  assert.equal(pausedConsensus.evidenceBadge.tone, "warn");
+});
+
+test("R1-Review P1-4: switching back to public_probe ignores hidden invalid WAN and takeover confirmation binds IP source & WAN", () => {
+  const state = makeBaseState();
+  state.draft.mode = "managed";
+  state.draft.enabled = true;
+  state.draft.ddns_enabled = true;
+  state.draft.ddns_ip_source = "unifi_wan";
+  state.draft.ddns_unifi_wan = "wan1";
+
+  const form = stateToRemoteAccessDraft(state);
+
+  // Switching back to public_probe while a hidden invalid ddns_unifi_wan lingers MUST NOT block save and MUST emit ""
+  const switchedBack = buildRemoteAccessUpdatePayload(
+    { ...form, ddns_ip_source: "public_probe", ddns_unifi_wan: "bad-eth4!" },
+    3,
+    SAMPLE_DEVICES
+  );
+  assert.equal(switchedBack.ok, true);
+  if (switchedBack.ok) {
+    assert.equal(switchedBack.payload.ddns_ip_source, "public_probe");
+    assert.equal(switchedBack.payload.ddns_unifi_wan, "");
+  }
+
+  // Fingerprint under public_probe also ignores hidden dirty ddns_unifi_wan
+  const fpClean = computeRemoteAccessDraftFingerprint(
+    { ...form, ddns_ip_source: "public_probe", ddns_unifi_wan: "" },
+    3
+  );
+  const fpHiddenDirty = computeRemoteAccessDraftFingerprint(
+    { ...form, ddns_ip_source: "public_probe", ddns_unifi_wan: "bad-eth4!" },
+    3
+  );
+  assert.equal(fpClean, fpHiddenDirty);
+
+  // DDNS takeover confirmation binds ddns_ip_source + ddns_unifi_wan
+  const conflictFamily = {
+    family: "ipv4",
+    status: "paused_conflict",
+    current_ip: "",
+    pending_candidate_ip: "203.0.114.10",
+    consecutive_hits: 2,
+    first_seen_at: "2026-12-15T00:50:00Z",
+    last_seen_at: "2026-12-15T01:00:00Z",
+    last_updated_at: null,
+    last_remote_verified_at: null,
+    next_retry_at: null,
+    consecutive_errors: 0,
+    owned_record_id: "",
+    owned_provider: "",
+    owned_fqdn: "",
+    zone_id: "z1",
+    zone_name: "example.test",
+    last_error_code: "DNS_RECORD_TAKEOVER_REQUIRED",
+    last_error_message: "需显式确认接管",
+    evidence_level: "unifi_gateway_api",
+    sources_succeeded: 1,
+    sources_agreed: 1,
+    sources_total: 1,
+    direct_interface_match: true,
+    matched_interface: "wan1 (eth4)",
+    conflicts: [
+      {
+        record_id: "rec-ext-1",
+        name: "home.example.test",
+        rr_name: "home",
+        type: "A",
+        value: "198.51.101.20",
+        ttl: 600,
+        proxied: false,
+        line: "default",
+      },
+    ],
+  };
+
+  const makeTakeoverState = (cfgSource, cfgWan, statusSource, statusWan) => {
+    const s = makeBaseState({
+      dns_credentials_summary: {
+        configured: true,
+        provider: "cloudflare",
+        fields_present: ["api_token"],
+        fingerprint_short: "a1b2c3d4",
+        updated_at: "2026-12-15T00:00:00Z",
+      },
+      ddns_status: {
+        schema_version: 1,
+        updated_at: "2026-12-15T01:00:00Z",
+        last_sync_at: "2026-12-15T01:00:00Z",
+        fqdn: "home.example.test",
+        provider: "cloudflare",
+        ip_source: statusSource,
+        unifi_wan: statusWan,
+        provider_next_retry_at: null,
+        provider_consecutive_rate_limits: 0,
+        provider_last_rate_limit_code: "",
+        families: {
+          ipv4: conflictFamily,
+          ipv6: { ...conflictFamily, family: "ipv6", status: "disabled", conflicts: [] },
+        },
+      },
+    });
+    s.active.enabled = false;
+    s.draft.mode = "managed";
+    s.draft.fqdn = "home.example.test";
+    s.draft.ddns_ip_source = cfgSource;
+    s.draft.ddns_unifi_wan = cfgWan;
+    return s;
+  };
+
+  const wan1State = makeTakeoverState("unifi_wan", "wan1", "unifi_wan", "wan1");
+  const wan1Guard = evaluateDdnsTakeoverGuard({
+    state: wan1State,
+    form: { mode: "managed", fqdn: "home.example.test", ddns_ip_source: "unifi_wan", ddns_unifi_wan: "wan1" },
+  });
+  assert.equal(wan1Guard.allowed, true);
+  assert.ok(wan1Guard.fingerprints.ipv4);
+  const confirmedWan1 = { ...emptyDdnsTakeoverConfirmMap(), ipv4: wan1Guard.fingerprints.ipv4 };
+
+  // 1. Local form switches to wan2 or public_probe before saving -> guard blocks & clears confirmation
+  const localSwitchWan2 = evaluateDdnsTakeoverGuard({
+    state: wan1State,
+    form: { mode: "managed", fqdn: "home.example.test", ddns_ip_source: "unifi_wan", ddns_unifi_wan: "wan2" },
+  });
+  assert.equal(localSwitchWan2.allowed, false);
+  assert.deepEqual(localSwitchWan2.fingerprints, { ipv4: null, ipv6: null });
+
+  const localSwitchPublic = evaluateDdnsTakeoverGuard({
+    state: wan1State,
+    form: { mode: "managed", fqdn: "home.example.test", ddns_ip_source: "public_probe", ddns_unifi_wan: "" },
+  });
+  assert.equal(localSwitchPublic.allowed, false);
+  assert.deepEqual(localSwitchPublic.fingerprints, { ipv4: null, ipv6: null });
+
+  // 2. Server draft saved to wan2 while ddns_status still reflects wan1 -> blocked!
+  const staleStatusWan2 = makeTakeoverState("unifi_wan", "wan2", "unifi_wan", "wan1");
+  const staleGuard = evaluateDdnsTakeoverGuard({
+    state: staleStatusWan2,
+    form: { mode: "managed", fqdn: "home.example.test", ddns_ip_source: "unifi_wan", ddns_unifi_wan: "wan2" },
+  });
+  assert.equal(staleGuard.allowed, false);
+  assert.deepEqual(staleGuard.fingerprints, { ipv4: null, ipv6: null });
+
+  // 3. Even after wan2 syncs and reproduces the same conflict record, old wan1 confirmation CANNOT be reused!
+  const freshWan2State = makeTakeoverState("unifi_wan", "wan2", "unifi_wan", "wan2");
+  const freshWan2Guard = evaluateDdnsTakeoverGuard({
+    state: freshWan2State,
+    form: { mode: "managed", fqdn: "home.example.test", ddns_ip_source: "unifi_wan", ddns_unifi_wan: "wan2" },
+  });
+  assert.equal(freshWan2Guard.allowed, true);
+  assert.notEqual(freshWan2Guard.fingerprints.ipv4, wan1Guard.fingerprints.ipv4);
+  const reuseSubmit = validateDdnsTakeoverSubmission({
+    families: ["ipv4"],
+    confirmedMap: confirmedWan1,
+    currentFingerprints: freshWan2Guard.fingerprints,
+  });
+  assert.equal(reuseSubmit.ok, false);
+  assert.deepEqual(reuseSubmit.nextConfirmedMap, { ipv4: null, ipv6: null });
+});
+
+test("R2-Review: paused_conflict and any paused_* status NEVER display green ok evidence badge", () => {
+  const baseFam = {
+    family: "ipv4",
+    status: "paused_conflict",
+    current_ip: "203.0.114.10",
+    pending_candidate_ip: "203.0.114.10",
+    consecutive_hits: 2,
+    first_seen_at: "2026-12-15T00:50:00Z",
+    last_seen_at: "2026-12-15T01:00:00Z",
+    last_updated_at: null,
+    last_remote_verified_at: null,
+    next_retry_at: null,
+    consecutive_errors: 0,
+    owned_record_id: "",
+    owned_provider: "",
+    owned_fqdn: "",
+    zone_id: "z1",
+    zone_name: "example.test",
+    last_error_code: "DNS_RECORD_TAKEOVER_REQUIRED",
+    last_error_message: "目标域名已存在非本系统归属的 A 记录",
+    evidence_level: "unifi_gateway_api",
+    sources_succeeded: 1,
+    sources_agreed: 1,
+    sources_total: 1,
+    direct_interface_match: true,
+    matched_interface: "wan1 (eth4)",
+    conflicts: [
+      {
+        record_id: "rec-ext-1",
+        name: "home.example.test",
+        rr_name: "home",
+        type: "A",
+        value: "198.51.101.20",
+        ttl: 600,
+        proxied: false,
+        line: "default",
+      },
+    ],
+  };
+
+  for (const evLevel of ["unifi_gateway_api", "consensus_public", "verified_direct"]) {
+    const conflictRes = evaluateDdnsFamilyStatus({ ...baseFam, evidence_level: evLevel });
+    assert.notEqual(conflictRes.evidenceBadge.tone, "ok", `${evLevel} paused_conflict must not be green`);
+    assert.equal(conflictRes.evidenceBadge.tone, "warn");
+    assert.ok(conflictRes.evidenceBadge.label.includes("记录冲突已暂停"));
+    assert.equal(conflictRes.canExplicitTakeover, true);
+
+    // Arbitrary future paused_* status MUST also be blocked from green ok
+    const genericPausedRes = evaluateDdnsFamilyStatus({
+      ...baseFam,
+      status: "paused_source_reverify",
+      evidence_level: evLevel,
+      last_error_code: "",
+      last_error_message: "",
+      conflicts: [],
+    });
+    assert.notEqual(genericPausedRes.evidenceBadge.tone, "ok", `${evLevel} paused_* must not be green`);
+    assert.equal(genericPausedRes.evidenceBadge.tone, "warn");
+  }
+
+  // Healthy synced state remains green ok
+  const healthyRes = evaluateDdnsFamilyStatus({
+    ...baseFam,
+    status: "synced",
+    last_error_code: "",
+    last_error_message: "",
+    conflicts: [],
+  });
+  assert.equal(healthyRes.evidenceBadge.tone, "ok");
+  assert.equal(healthyRes.evidenceBadge.label, "UniFi 网关接口直读");
 });

@@ -34,6 +34,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal
 
+from .device_registry import (
+    _parse_unifi_bool,
+    _sanitize_unifi_error,
+    _sanitize_unifi_text,
+    fetch_unifi_wan_interfaces,
+    parse_unifi_env_full,
+)
 from .dns_providers import (
     DNSProviderAdapter,
     DNSProviderError,
@@ -302,6 +309,10 @@ def _sanitize_wan_probe_summary(probe: dict[str, Any] | None) -> dict[str, Any] 
         "ok": bool(probe.get("ok", False)),
         "probed_at": probe.get("probed_at"),
     }
+    if probe.get("source"):
+        out["source"] = str(probe.get("source"))
+    if probe.get("wan_key"):
+        out["wan_key"] = str(probe.get("wan_key"))
     if not out["ok"]:
         out["error_code"] = str(probe.get("error_code") or "GW_UNREACHABLE")
         return out
@@ -346,6 +357,7 @@ def _reset_family_for_target_change(fstate: dict[str, Any]) -> None:
     fstate["consecutive_errors"] = 0
     fstate["last_error_code"] = ""
     fstate["last_error_message"] = ""
+    fstate["source_reverify_required"] = False
     fstate["conflicts"] = []
     if fstate.get("status") != "disabled":
         fstate["status"] = "idle"
@@ -381,6 +393,8 @@ class DDNSManager:
         gateway_driver_getter: Callable[[], Any],
         *,
         adapter_factory: Callable[[str, dict[str, str]], DNSProviderAdapter] | None = None,
+        unifi_env_path: Path | None = None,
+        unifi_wan_fetcher: Callable[[Path], dict[str, Any]] | None = None,
         debounce_min_interval_sec: int = DEFAULT_DEBOUNCE_MIN_INTERVAL_SEC,
         cooldown_sec: int = DEFAULT_COOLDOWN_SEC,
         remote_verify_interval_sec: int = DEFAULT_REMOTE_VERIFY_INTERVAL_SEC,
@@ -391,6 +405,12 @@ class DDNSManager:
         self._adapter_factory = adapter_factory or (
             lambda provider, creds: create_dns_provider_adapter(provider, creds)
         )
+        if unifi_env_path is not None:
+            self._unifi_env_path = Path(unifi_env_path).resolve()
+        else:
+            secrets_dir = getattr(store, "secrets_dir", None)
+            self._unifi_env_path = (Path(secrets_dir).resolve() / "unifi.env") if secrets_dir is not None else Path("unifi.env")
+        self._unifi_wan_fetcher = unifi_wan_fetcher
         self.debounce_min_interval_sec = max(0, int(debounce_min_interval_sec))
         self.cooldown_sec = max(0, int(cooldown_sec))
         self.remote_verify_interval_sec = max(0, int(remote_verify_interval_sec))
@@ -475,6 +495,8 @@ class DDNSManager:
         expected_fqdn: str,
         family: str,
         candidate_ip: str = "",
+        expected_ip_source: str = "public_probe",
+        expected_unifi_wan: str = "",
     ) -> tuple[bool, str, str]:
         """Re-check proxy node IPs first, then hold ra_store.lock as the final pre-write gate for shutdown, emergency disable, credentials version, and live config."""
         if self._shutdown_event.is_set():
@@ -517,25 +539,219 @@ class DDNSManager:
 
             if source == "active":
                 latest_cfg = ra_store.load_active()
+                latest_ip_source = str(getattr(latest_cfg, "ddns_ip_source", "public_probe") or "public_probe").strip().lower()
+                latest_unifi_wan = (
+                    str(getattr(latest_cfg, "ddns_unifi_wan", "") or "").strip().lower()
+                    if latest_ip_source == "unifi_wan"
+                    else ""
+                )
                 if (
                     not latest_cfg.enabled
                     or latest_cfg.mode != "managed"
                     or not latest_cfg.ddns_enabled
                     or str(latest_cfg.fqdn or "").strip().lower() != expected_fqdn
                     or family not in set(latest_cfg.families or [])
+                    or latest_ip_source != expected_ip_source
+                    or (expected_ip_source == "unifi_wan" and latest_unifi_wan != expected_unifi_wan)
                 ):
                     return False, "DDNS_CONFIG_CHANGED", ERROR_CODE_MESSAGES["DDNS_CONFIG_CHANGED"]
             elif source == "draft":
                 latest_cfg = ra_store.load_draft()
+                latest_ip_source = str(getattr(latest_cfg, "ddns_ip_source", "public_probe") or "public_probe").strip().lower()
+                latest_unifi_wan = (
+                    str(getattr(latest_cfg, "ddns_unifi_wan", "") or "").strip().lower()
+                    if latest_ip_source == "unifi_wan"
+                    else ""
+                )
                 if (
                     latest_cfg.mode != "managed"
                     or not latest_cfg.ddns_enabled
                     or str(latest_cfg.fqdn or "").strip().lower() != expected_fqdn
                     or family not in set(latest_cfg.families or [])
+                    or latest_ip_source != expected_ip_source
+                    or (expected_ip_source == "unifi_wan" and latest_unifi_wan != expected_unifi_wan)
                 ):
                     return False, "DDNS_CONFIG_CHANGED", ERROR_CODE_MESSAGES["DDNS_CONFIG_CHANGED"]
 
         return True, "", ""
+
+    def _probe_unifi_wan(
+        self,
+        config: RemoteAccessConfigV1,
+        known_secrets: list[str],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Read specified UniFi gateway WAN interface and normalize into the anti-pollution DDNS probe contract."""
+        wan_key = str(getattr(config, "ddns_unifi_wan", "") or "").strip().lower()
+        probed_at = self._now_utc(now).isoformat()
+        unifi_cfg_raw = parse_unifi_env_full(self._unifi_env_path)
+        unifi_api_key = str(unifi_cfg_raw.get("api_key") or "")
+        extra_secrets = list(known_secrets)
+        if unifi_api_key:
+            extra_secrets.append(unifi_api_key)
+
+        fetcher = self._unifi_wan_fetcher
+        try:
+            data = fetcher(self._unifi_env_path) if callable(fetcher) else fetch_unifi_wan_interfaces(self._unifi_env_path)
+        except Exception as exc:
+            safe_err = sanitize_sensitive_text(_sanitize_unifi_error(exc, unifi_api_key), extra_secrets)
+            logger.warning("DDNS UniFi WAN probe failed (%s): %s", wan_key or "-", safe_err)
+            return {
+                "ok": False,
+                "source": "unifi_wan",
+                "wan_key": wan_key,
+                "probed_at": probed_at,
+                "error_code": "DDNS_UNIFI_API_ERROR",
+                "error_message": (
+                    f"{ERROR_CODE_MESSAGES['DDNS_UNIFI_API_ERROR']}（{safe_err}）"
+                    if safe_err
+                    else ERROR_CODE_MESSAGES["DDNS_UNIFI_API_ERROR"]
+                ),
+                "enter_backoff": True,
+            }
+
+        if not isinstance(data, dict) or not data.get("configured"):
+            return {
+                "ok": False,
+                "source": "unifi_wan",
+                "wan_key": wan_key,
+                "probed_at": probed_at,
+                "error_code": "DDNS_UNIFI_UNCONFIGURED",
+                "error_message": ERROR_CODE_MESSAGES["DDNS_UNIFI_UNCONFIGURED"],
+                "enter_backoff": False,
+            }
+
+        if not wan_key:
+            return {
+                "ok": False,
+                "source": "unifi_wan",
+                "wan_key": "",
+                "probed_at": probed_at,
+                "error_code": "DDNS_UNIFI_WAN_NOT_FOUND",
+                "error_message": ERROR_CODE_MESSAGES["DDNS_UNIFI_WAN_NOT_FOUND"],
+                "enter_backoff": False,
+            }
+
+        wans = data.get("wans") if isinstance(data.get("wans"), list) else []
+        target_wan = next(
+            (w for w in wans if isinstance(w, dict) and str(w.get("wan_key") or "").strip().lower() == wan_key),
+            None,
+        )
+        if target_wan is None:
+            return {
+                "ok": False,
+                "source": "unifi_wan",
+                "wan_key": wan_key,
+                "probed_at": probed_at,
+                "error_code": "DDNS_UNIFI_WAN_NOT_FOUND",
+                "error_message": f"在 UniFi 网关中未找到指定的 WAN 接口 {wan_key}，已暂停写入 DDNS",
+                "enter_backoff": False,
+            }
+
+        if not _parse_unifi_bool(target_wan.get("enable"), default=True) or not _parse_unifi_bool(
+            target_wan.get("up"), default=False
+        ):
+            return {
+                "ok": False,
+                "source": "unifi_wan",
+                "wan_key": wan_key,
+                "probed_at": probed_at,
+                "error_code": "DDNS_UNIFI_WAN_DOWN",
+                "error_message": f"所选 UniFi 网关接口 {wan_key} 当前处于离线或停用状态，已暂停写入 DDNS",
+                "enter_backoff": False,
+            }
+
+        ifname = _sanitize_unifi_text(target_wan.get("ifname") or "", unifi_api_key)
+        matched_label = f"{wan_key} ({ifname})" if ifname else wan_key
+
+        raw_v4 = str(target_wan.get("ipv4") or "").strip()
+        v4_cat = str(target_wan.get("ipv4_category") or ("none" if not raw_v4 else "")).strip().lower()
+        is_pub_v4, norm_v4 = is_strict_public_ip(raw_v4, "ipv4")
+        if is_pub_v4 and bool(target_wan.get("is_public_ipv4", True)):
+            ipv4_probe: dict[str, Any] = {
+                "candidate_ip": norm_v4,
+                "sources_succeeded": 1,
+                "sources_agreed": 1,
+                "sources_total": 1,
+                "direct_interface_match": True,
+                "matched_interface": matched_label,
+                "temporary_or_deprecated_only": False,
+                "local_cgnat_detected": False,
+                "explicit_direct_route_verified": True,
+                "evidence_level": "unifi_gateway_api",
+                "reason": f"unifi_{wan_key}",
+            }
+        else:
+            cat_text_map = {
+                "cgnat": "CGNAT 运营商内网",
+                "private": "私网地址",
+                "reserved": "保留/文档地址",
+                "none": "未获取 IPv4",
+            }
+            cat_desc = cat_text_map.get(v4_cat, "非公网地址")
+            ipv4_probe = {
+                "candidate_ip": raw_v4,
+                "sources_succeeded": 0,
+                "sources_agreed": 0,
+                "sources_total": 1,
+                "direct_interface_match": False,
+                "matched_interface": matched_label,
+                "temporary_or_deprecated_only": False,
+                "local_cgnat_detected": v4_cat == "cgnat",
+                "explicit_direct_route_verified": False,
+                "evidence_level": "cgnat_or_private" if raw_v4 else "unavailable",
+                "reason": f"unifi_{wan_key}_not_public",
+                "unifi_error_code": "DDNS_UNIFI_WAN_NOT_PUBLIC",
+                "unifi_error_message": f"所选 UniFi WAN 口 {matched_label} 无公网 IPv4（{cat_desc}），已拒绝写入 DDNS",
+            }
+
+        raw_v6_list = target_wan.get("ipv6") if isinstance(target_wan.get("ipv6"), list) else []
+        norm_v6 = ""
+        for item in raw_v6_list:
+            ok_v6, cand_v6 = is_strict_public_ip(str(item or ""), "ipv6")
+            if ok_v6 and cand_v6:
+                norm_v6 = cand_v6
+                break
+        if norm_v6 and bool(target_wan.get("is_public_ipv6", True)):
+            ipv6_probe: dict[str, Any] = {
+                "candidate_ip": norm_v6,
+                "sources_succeeded": 1,
+                "sources_agreed": 1,
+                "sources_total": 1,
+                "direct_interface_match": True,
+                "matched_interface": matched_label,
+                "temporary_or_deprecated_only": False,
+                "local_cgnat_detected": False,
+                "explicit_direct_route_verified": True,
+                "evidence_level": "unifi_gateway_api",
+                "reason": f"unifi_{wan_key}",
+            }
+        else:
+            ipv6_probe = {
+                "candidate_ip": "",
+                "sources_succeeded": 0,
+                "sources_agreed": 0,
+                "sources_total": 1,
+                "direct_interface_match": False,
+                "matched_interface": matched_label,
+                "temporary_or_deprecated_only": False,
+                "local_cgnat_detected": False,
+                "explicit_direct_route_verified": False,
+                "evidence_level": "unavailable",
+                "reason": f"unifi_{wan_key}_not_public",
+                "unifi_error_code": "DDNS_UNIFI_WAN_NOT_PUBLIC",
+                "unifi_error_message": f"所选 UniFi WAN 口 {matched_label} 无全局公网 IPv6，已拒绝写入 AAAA 记录",
+            }
+
+        return {
+            "ok": True,
+            "source": "unifi_wan",
+            "wan_key": wan_key,
+            "probed_at": data.get("fetched_at") or probed_at,
+            "ipv4": ipv4_probe,
+            "ipv6": ipv6_probe,
+        }
 
     def _apply_provider_rate_limit(
         self,
@@ -654,6 +870,25 @@ class DDNSManager:
             state["provider"] = provider
         state["last_sync_at"] = now_iso
 
+        # Detect IP source / UniFi WAN switch: preserve owned_record_id for the same (provider, fqdn, zone_id)
+        # while resetting debounce candidates to prevent cross-source mis-confirmation.
+        cur_ip_source = str(getattr(config, "ddns_ip_source", "public_probe") or "public_probe").strip().lower()
+        if cur_ip_source not in {"public_probe", "unifi_wan"}:
+            cur_ip_source = "public_probe"
+        cur_unifi_wan = (
+            str(getattr(config, "ddns_unifi_wan", "") or "").strip().lower()
+            if cur_ip_source == "unifi_wan"
+            else ""
+        )
+        prev_ip_source = str(state.get("ip_source") or "public_probe").strip().lower()
+        prev_unifi_wan = str(state.get("unifi_wan") or "").strip().lower()
+        ip_source_changed = bool(
+            prev_ip_source != cur_ip_source
+            or (cur_ip_source == "unifi_wan" and prev_unifi_wan != cur_unifi_wan)
+        )
+        state["ip_source"] = cur_ip_source
+        state["unifi_wan"] = cur_unifi_wan
+
         # Reset family ownership, debounce candidate, and family-level retry backoff whenever
         # target (provider, fqdn) changes — REGARDLESS of whether owned_record_id is empty!
         for fam in ("ipv4", "ipv6"):
@@ -668,6 +903,29 @@ class DDNSManager:
             )
             if target_changed:
                 _reset_family_for_target_change(fstate)
+            elif ip_source_changed:
+                # Preserve (provider, fqdn, zone_id) owned_record_id for smooth update, while
+                # clearing debounce candidates & stale conflicts and forcing fresh 2-round debounce
+                # so neither unchanged-IP fast path nor allow_takeover can bypass debounce across sources.
+                fstate["pending_candidate_ip"] = ""
+                fstate["consecutive_hits"] = 0
+                fstate["first_seen_at"] = None
+                fstate["conflicts"] = []
+                fstate["source_reverify_required"] = True
+                prev_err_code = str(fstate.get("last_error_code") or "")
+                if prev_err_code.startswith("DDNS_UNIFI_"):
+                    fstate["next_retry_at"] = None
+                    fstate["consecutive_errors"] = 0
+                    fstate["last_error_code"] = ""
+                    fstate["last_error_message"] = ""
+                    if fstate.get("status") in {"backoff", "paused_unverified_wan"}:
+                        fstate["status"] = "idle"
+                elif fstate.get("status") in {"paused_conflict", "paused_unverified_wan"}:
+                    fstate["last_error_code"] = ""
+                    fstate["last_error_message"] = ""
+                    fstate["status"] = "idle"
+                elif fstate.get("status") == "synced":
+                    fstate["status"] = "idle"
 
         cfg_families = set(config.families or ["ipv4"])
         if families_override is not None:
@@ -765,15 +1023,21 @@ class DDNSManager:
                 "wan_probe": None,
             }
 
-        # 1. Probe host-direct WAN via gateway-ctl UDS+Bearer ONLY
-        driver = self._gateway_driver_getter()
-        if driver is None or not hasattr(driver, "probe_wan"):
-            wan_probe: dict[str, Any] = {"ok": False, "error_code": "RA_NATIVE_DRIVER_REQUIRED"}
+        # 1. Obtain WAN IP from configured source:
+        #    - public_probe (default): host-direct domestic HTTPS WAN probe via gateway-ctl UDS+Bearer (unchanged)
+        #    - unifi_wan (optional): read specified WAN interface from configured SECRETS_DIR/unifi.env
+        use_unifi_wan = cur_ip_source == "unifi_wan"
+        if use_unifi_wan:
+            wan_probe = self._probe_unifi_wan(config, known_secrets, now=now)
         else:
-            try:
-                wan_probe = driver.probe_wan()
-            except Exception:
-                wan_probe = {"ok": False, "error_code": "GW_UNREACHABLE"}
+            driver = self._gateway_driver_getter()
+            if driver is None or not hasattr(driver, "probe_wan"):
+                wan_probe = {"ok": False, "error_code": "RA_NATIVE_DRIVER_REQUIRED"}
+            else:
+                try:
+                    wan_probe = driver.probe_wan()
+                except Exception:
+                    wan_probe = {"ok": False, "error_code": "GW_UNREACHABLE"}
 
         if self._shutdown_event.is_set():
             return {
@@ -812,22 +1076,31 @@ class DDNSManager:
 
             if not probe_ok:
                 err_code = str((wan_probe or {}).get("error_code") or "GW_UNREACHABLE")
-                fstate["status"] = "paused_unverified_wan"
-                fstate["evidence_level"] = "unavailable"
-                fstate["last_error_code"] = err_code
-                fstate["last_error_message"] = ERROR_CODE_MESSAGES.get(
+                err_msg = str((wan_probe or {}).get("error_message") or "") or ERROR_CODE_MESSAGES.get(
                     err_code, "无法从同机网关获取公网 IP 探测结果，已暂停写入 DDNS"
                 )
+                fstate["evidence_level"] = "unavailable"
+                fstate["last_error_code"] = err_code
+                fstate["last_error_message"] = sanitize_sensitive_text(err_msg, known_secrets)
                 fstate["pending_candidate_ip"] = ""
                 fstate["consecutive_hits"] = 0
                 fstate["first_seen_at"] = None
+                if bool((wan_probe or {}).get("enter_backoff")):
+                    resp_now = self._now_utc(now)
+                    errs = int(fstate.get("consecutive_errors") or 0) + 1
+                    delay = _compute_backoff_seconds(errs, None)
+                    fstate["status"] = "backoff"
+                    fstate["consecutive_errors"] = errs
+                    fstate["next_retry_at"] = (resp_now + timedelta(seconds=delay)).isoformat()
+                else:
+                    fstate["status"] = "paused_unverified_wan"
                 continue
 
             fam_probe = wan_probe.get(fam) if isinstance(wan_probe.get(fam), dict) else {}
             ev_level = str(fam_probe.get("evidence_level") or "unavailable").strip().lower()
             src_succ = int(fam_probe.get("sources_succeeded") or 0)
             src_agreed = int(fam_probe.get("sources_agreed") or 0)
-            src_total = int(fam_probe.get("sources_total") or 3)
+            src_total = int(fam_probe.get("sources_total") or (1 if use_unifi_wan else 3))
             direct_if_match = bool(fam_probe.get("direct_interface_match", False))
             matched_if = str(fam_probe.get("matched_interface") or "")
             temp_or_dep = bool(fam_probe.get("temporary_or_deprecated_only", False))
@@ -847,8 +1120,15 @@ class DDNSManager:
                 if not is_pub:
                     fstate["status"] = "paused_unverified_wan"
                     fstate["evidence_level"] = "cgnat_or_private"
-                    fstate["last_error_code"] = "DDNS_NON_PUBLIC_IP_REJECTED"
-                    fstate["last_error_message"] = ERROR_CODE_MESSAGES["DDNS_NON_PUBLIC_IP_REJECTED"]
+                    if use_unifi_wan:
+                        fstate["last_error_code"] = "DDNS_UNIFI_WAN_NOT_PUBLIC"
+                        fstate["last_error_message"] = str(
+                            fam_probe.get("unifi_error_message")
+                            or ERROR_CODE_MESSAGES["DDNS_UNIFI_WAN_NOT_PUBLIC"]
+                        )
+                    else:
+                        fstate["last_error_code"] = "DDNS_NON_PUBLIC_IP_REJECTED"
+                        fstate["last_error_message"] = ERROR_CODE_MESSAGES["DDNS_NON_PUBLIC_IP_REJECTED"]
                     fstate["pending_candidate_ip"] = ""
                     fstate["consecutive_hits"] = 0
                     fstate["first_seen_at"] = None
@@ -867,32 +1147,41 @@ class DDNSManager:
                 continue
 
             # Strict anti-pollution WAN evidence gate
-            consensus_ok = src_succ >= 2 and src_agreed >= 2 and src_agreed == src_succ
-            if fam == "ipv4":
-                evidence_verified = bool(
-                    norm_ip
-                    and consensus_ok
-                    and (
-                        ev_level == "verified_direct"
-                        or (ev_level == "consensus_public" and not local_cgnat)
-                    )
-                )
+            if use_unifi_wan:
+                evidence_verified = bool(norm_ip and ev_level == "unifi_gateway_api")
             else:
-                evidence_verified = bool(
-                    norm_ip
-                    and consensus_ok
-                    and ev_level == "verified_direct"
-                    and direct_if_match
-                    and not temp_or_dep
-                )
+                consensus_ok = src_succ >= 2 and src_agreed >= 2 and src_agreed == src_succ
+                if fam == "ipv4":
+                    evidence_verified = bool(
+                        norm_ip
+                        and consensus_ok
+                        and (
+                            ev_level == "verified_direct"
+                            or (ev_level == "consensus_public" and not local_cgnat)
+                        )
+                    )
+                else:
+                    evidence_verified = bool(
+                        norm_ip
+                        and consensus_ok
+                        and ev_level == "verified_direct"
+                        and direct_if_match
+                        and not temp_or_dep
+                    )
 
             if not evidence_verified:
-                err_code = _map_unverified_error_code(fam_probe, fam)
+                if use_unifi_wan:
+                    err_code = str(fam_probe.get("unifi_error_code") or "DDNS_UNIFI_WAN_NOT_PUBLIC")
+                    err_msg = str(
+                        fam_probe.get("unifi_error_message")
+                        or ERROR_CODE_MESSAGES.get(err_code, ERROR_CODE_MESSAGES["DDNS_UNIFI_WAN_NOT_PUBLIC"])
+                    )
+                else:
+                    err_code = _map_unverified_error_code(fam_probe, fam)
+                    err_msg = ERROR_CODE_MESSAGES.get(err_code, "未能确认有效公网出口地址，已暂停写入 DDNS")
                 fstate["status"] = "paused_unverified_wan"
                 fstate["last_error_code"] = err_code
-                fstate["last_error_message"] = ERROR_CODE_MESSAGES.get(
-                    err_code, "未能确认有效公网出口地址，已暂停写入 DDNS"
-                )
+                fstate["last_error_message"] = err_msg
                 fstate["pending_candidate_ip"] = ""
                 fstate["consecutive_hits"] = 0
                 fstate["first_seen_at"] = None
@@ -905,7 +1194,8 @@ class DDNSManager:
             skip_debounce_for_takeover = False
 
             if (
-                fstate.get("current_ip") == norm_ip
+                not bool(fstate.get("source_reverify_required", False))
+                and fstate.get("current_ip") == norm_ip
                 and fstate.get("status") in {"synced", "paused_conflict"}
                 and _family_ownership_matches(fstate, provider=provider, fqdn=fqdn, zone_id=None)
             ):
@@ -1088,6 +1378,8 @@ class DDNSManager:
                     fstate["first_seen_at"] = post_probe_iso
                     fstate["last_seen_at"] = post_probe_iso
                     fstate["status"] = "idle"
+                    fstate["next_retry_at"] = None
+                    fstate["consecutive_errors"] = 0
                     fstate["last_error_code"] = ""
                     fstate["last_error_message"] = ""
                     fstate["conflicts"] = []
@@ -1169,6 +1461,8 @@ class DDNSManager:
                         expected_fqdn=fqdn,
                         family=_fam,
                         candidate_ip=_norm_ip,
+                        expected_ip_source=cur_ip_source,
+                        expected_unifi_wan=cur_unifi_wan,
                     )
                     if not ok_w:
                         raise _DDNSPreWriteAbort(a_code, a_msg)
@@ -1215,6 +1509,7 @@ class DDNSManager:
                 fstate["consecutive_errors"] = 0
                 fstate["last_error_code"] = ""
                 fstate["last_error_message"] = ""
+                fstate["source_reverify_required"] = False
                 fstate["conflicts"] = []
                 synced_any = True
             except _DDNSPreWriteAbort as abort_exc:
@@ -1257,6 +1552,7 @@ class DDNSManager:
                     provider_rate_limit_code = exc.code
                 elif exc.code in _CONFLICT_ERROR_CODES:
                     fstate["status"] = "paused_conflict"
+                    fstate["source_reverify_required"] = False
                     fstate["last_error_code"] = exc.code
                     fstate["last_error_message"] = safe_msg
                     fstate["conflicts"] = exc.conflicts or []

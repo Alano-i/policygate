@@ -36,6 +36,7 @@ import type {
   ManagedDNSCredentialsDeleteResponse,
   ManagedDNSCredentialsUpdateRequest,
   ManagedDNSCredentialsUpdateResponse,
+  ManagedUnifiWansResponse,
   ManagedVerifyProviderRequest,
   ManagedVerifyProviderResponse,
   NodesResponse,
@@ -770,6 +771,7 @@ export const api = {
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(payload),
     }),
+  getManagedUnifiWans: () => req<ManagedUnifiWansResponse>("/api/remote-access/managed/unifi-wans"),
   issueManagedAcmeCert: (payload: ManagedACMEIssueRequest) =>
     req<ManagedACMEIssueResponse>("/api/remote-access/managed/acme/issue", {
       method: "POST",

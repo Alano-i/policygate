@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import socket
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from ..acme_manager import ACMEError, ACMEManager
 from ..auth import verify_write_same_origin
+from ..device_registry import _parse_unifi_bool, _sanitize_unifi_error, fetch_unifi_wan_interfaces, parse_unifi_env_full
 from ..dns_providers import DNSProviderError, create_dns_provider_adapter, preview_dns_provider_for_fqdn
 from ..remote_access import (
     ERROR_CODE_MESSAGES,
@@ -107,6 +109,34 @@ async def _enforce_managed_admin_write_async(request: Request) -> None:
     if not str(settings.admin_auth_token or "").strip():
         _raise_ra("RA_ADMIN_AUTH_REQUIRED", status_code=403)
     _enforce_write_csrf(request)
+
+
+async def _enforce_managed_admin_read_async(request: Request) -> None:
+    """Async event-loop-safe read-only guard for Mode B APIs (Fail-Closed lock + mandatory ADMIN_TOKEN)."""
+    await _enforce_not_locked_async(request)
+    settings = request.app.state.settings
+    if not str(settings.admin_auth_token or "").strip():
+        _raise_ra("RA_ADMIN_AUTH_REQUIRED", status_code=403)
+
+
+def _resolve_unifi_env_path(request: Request) -> Path:
+    reg = getattr(request.app.state, "device_registry", None)
+    if reg is not None and getattr(reg, "unifi_env_path", None) is not None:
+        return Path(reg.unifi_env_path)
+    settings = getattr(request.app.state, "settings", None)
+    if settings is not None:
+        eff_fn = getattr(settings, "effective_unifi_env_path", None)
+        if callable(eff_fn):
+            return Path(eff_fn())
+    return Path(request.app.state.store.secrets_dir) / "unifi.env"
+
+
+def _fetch_unifi_wans_sync(request: Request, unifi_env_path: Path) -> dict[str, Any]:
+    ddns_mgr = getattr(request.app.state, "ddns_manager", None)
+    fetcher = getattr(ddns_mgr, "_unifi_wan_fetcher", None) if ddns_mgr is not None else None
+    if callable(fetcher):
+        return fetcher(unifi_env_path)
+    return fetch_unifi_wan_interfaces(unifi_env_path)
 
 
 def _parse_if_match_revision(if_match: str | None) -> int | None:
@@ -414,6 +444,7 @@ async def check_remote_access(
         cert_binding: dict[str, Any] | None = None
         dns_zone_summary: dict[str, Any] | None = None
         managed_prod_cert: dict[str, Any] | None = None
+        unifi_wan_check: dict[str, Any] | None = None
 
         if cfg.mode == "managed":
             eff_acme = acme_mgr if isinstance(acme_mgr, ACMEManager) else ACMEManager(
@@ -445,6 +476,145 @@ async def check_remote_access(
                 except DNSProviderError as exc:
                     safe_msg = sanitize_sensitive_text(exc.message, store.collect_known_secrets())
                     config_errors.append({"code": exc.code, "message": safe_msg})
+
+            if cfg.ddns_enabled and cfg.ddns_ip_source == "unifi_wan":
+                unifi_env_path = _resolve_unifi_env_path(request)
+                unifi_cfg_raw = parse_unifi_env_full(unifi_env_path)
+                unifi_api_key = str(unifi_cfg_raw.get("api_key") or "")
+                wan_key = str(cfg.ddns_unifi_wan or "").strip().lower()
+                if not caps.get("unifi_configured"):
+                    msg = ERROR_CODE_MESSAGES["DDNS_UNIFI_UNCONFIGURED"]
+                    config_errors.append({"code": "DDNS_UNIFI_UNCONFIGURED", "message": msg})
+                    unifi_wan_check = {
+                        "ok": False,
+                        "configured": False,
+                        "wan_key": wan_key,
+                        "error_code": "DDNS_UNIFI_UNCONFIGURED",
+                        "message": msg,
+                        "warnings": [],
+                        "wan": None,
+                    }
+                elif not wan_key:
+                    msg = "已选择 UniFi 网关 WAN 口作为 DDNS 来源，但尚未指定目标 WAN 接口（如 wan1、wan2）"
+                    config_errors.append({"code": "DDNS_UNIFI_WAN_NOT_FOUND", "message": msg})
+                    unifi_wan_check = {
+                        "ok": False,
+                        "configured": True,
+                        "wan_key": "",
+                        "error_code": "DDNS_UNIFI_WAN_NOT_FOUND",
+                        "message": msg,
+                        "warnings": [],
+                        "wan": None,
+                    }
+                else:
+                    try:
+                        wan_resp = _fetch_unifi_wans_sync(request, unifi_env_path)
+                    except Exception as exc:
+                        safe_err = sanitize_sensitive_text(
+                            _sanitize_unifi_error(exc, unifi_api_key),
+                            store.collect_known_secrets() + ([unifi_api_key] if unifi_api_key else []),
+                        )
+                        msg = f"{ERROR_CODE_MESSAGES['DDNS_UNIFI_API_ERROR']}（{safe_err}）"
+                        config_errors.append({"code": "DDNS_UNIFI_API_ERROR", "message": msg})
+                        unifi_wan_check = {
+                            "ok": False,
+                            "configured": True,
+                            "wan_key": wan_key,
+                            "error_code": "DDNS_UNIFI_API_ERROR",
+                            "message": msg,
+                            "warnings": [],
+                            "wan": None,
+                        }
+                    else:
+                        if not isinstance(wan_resp, dict) or not wan_resp.get("configured"):
+                            msg = ERROR_CODE_MESSAGES["DDNS_UNIFI_UNCONFIGURED"]
+                            config_errors.append({"code": "DDNS_UNIFI_UNCONFIGURED", "message": msg})
+                            unifi_wan_check = {
+                                "ok": False,
+                                "configured": False,
+                                "wan_key": wan_key,
+                                "error_code": "DDNS_UNIFI_UNCONFIGURED",
+                                "message": msg,
+                                "warnings": [],
+                                "wan": None,
+                            }
+                        else:
+                            wans = wan_resp.get("wans") if isinstance(wan_resp.get("wans"), list) else []
+                            target_wan = next(
+                                (w for w in wans if isinstance(w, dict) and str(w.get("wan_key") or "").lower() == wan_key),
+                                None,
+                            )
+                            if target_wan is None:
+                                msg = f"在 UniFi 网关中未找到指定的 WAN 接口 {wan_key}"
+                                config_errors.append({"code": "DDNS_UNIFI_WAN_NOT_FOUND", "message": msg})
+                                unifi_wan_check = {
+                                    "ok": False,
+                                    "configured": True,
+                                    "wan_key": wan_key,
+                                    "error_code": "DDNS_UNIFI_WAN_NOT_FOUND",
+                                    "message": msg,
+                                    "warnings": [],
+                                    "wan": None,
+                                }
+                            elif not _parse_unifi_bool(target_wan.get("enable"), default=True) or not _parse_unifi_bool(
+                                target_wan.get("up"), default=False
+                            ):
+                                msg = f"所选 UniFi 网关接口 {wan_key} 当前处于离线或停用状态"
+                                config_errors.append({"code": "DDNS_UNIFI_WAN_DOWN", "message": msg})
+                                unifi_wan_check = {
+                                    "ok": False,
+                                    "configured": True,
+                                    "wan_key": wan_key,
+                                    "error_code": "DDNS_UNIFI_WAN_DOWN",
+                                    "message": msg,
+                                    "warnings": [],
+                                    "wan": target_wan,
+                                }
+                            else:
+                                cfg_fams = set(cfg.families or ["ipv4"])
+                                has_pub_v4 = bool(target_wan.get("is_public_ipv4"))
+                                has_pub_v6 = bool(target_wan.get("is_public_ipv6"))
+                                wan_warnings: list[str] = []
+                                if "ipv4" in cfg_fams and not has_pub_v4:
+                                    cat = str(target_wan.get("ipv4_category") or "none")
+                                    msg = f"所选 UniFi 网关接口 {wan_key} 当前无公网 IPv4（类型：{cat}），DDNS 将拒绝写入"
+                                    config_errors.append({"code": "DDNS_UNIFI_WAN_NOT_PUBLIC", "message": msg})
+                                    unifi_wan_check = {
+                                        "ok": False,
+                                        "configured": True,
+                                        "wan_key": wan_key,
+                                        "error_code": "DDNS_UNIFI_WAN_NOT_PUBLIC",
+                                        "message": msg,
+                                        "warnings": wan_warnings,
+                                        "wan": target_wan,
+                                    }
+                                elif "ipv6" in cfg_fams and not has_pub_v6 and "ipv4" not in cfg_fams:
+                                    msg = f"所选 UniFi 网关接口 {wan_key} 当前无全局公网 IPv6 地址，DDNS 将拒绝写入"
+                                    config_errors.append({"code": "DDNS_UNIFI_WAN_NOT_PUBLIC", "message": msg})
+                                    unifi_wan_check = {
+                                        "ok": False,
+                                        "configured": True,
+                                        "wan_key": wan_key,
+                                        "error_code": "DDNS_UNIFI_WAN_NOT_PUBLIC",
+                                        "message": msg,
+                                        "warnings": wan_warnings,
+                                        "wan": target_wan,
+                                    }
+                                else:
+                                    if "ipv6" in cfg_fams and not has_pub_v6:
+                                        wan_warnings.append(
+                                            f"所选 UniFi 网关接口 {wan_key} 当前未检测到全局公网 IPv6，IPv6 (AAAA) 记录将暂缓写入"
+                                        )
+                                    ip_hint = str(target_wan.get("ipv4") or ((target_wan.get("ipv6") or [""])[0]))
+                                    unifi_wan_check = {
+                                        "ok": True,
+                                        "configured": True,
+                                        "wan_key": wan_key,
+                                        "error_code": "",
+                                        "message": f"UniFi 网关 {wan_key} 在线且具备公网 IP（{ip_hint}）",
+                                        "warnings": wan_warnings,
+                                        "wan": target_wan,
+                                    }
 
             if cfg.fqdn:
                 try:
@@ -552,6 +722,7 @@ async def check_remote_access(
             "capabilities": caps,
             "config_errors": config_errors,
             "dns_zone": dns_zone_summary,
+            "unifi_wan_check": unifi_wan_check,
             "cert_binding": cert_binding,
             "acme_status": store.remote_access.get_acme_status_summary(target_fqdn=cfg.fqdn),
             "gateway_preflight": gateway_preflight,
@@ -885,6 +1056,60 @@ async def verify_managed_dns_provider(
         raise HTTPException(status_code=exc.status_code, detail=exc.to_payload()) from exc
 
 
+@router.get("/managed/unifi-wans")
+async def get_managed_unifi_wans(
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """Read-only sanitized list of UniFi gateway WAN interfaces for Mode B DDNS selection."""
+    await _enforce_managed_admin_read_async(request)
+    store = request.app.state.store
+    unifi_env_path = _resolve_unifi_env_path(request)
+
+    def _run_fetch_sync() -> dict[str, Any]:
+        unifi_cfg_raw = parse_unifi_env_full(unifi_env_path)
+        api_key = str(unifi_cfg_raw.get("api_key") or "")
+        try:
+            data = _fetch_unifi_wans_sync(request, unifi_env_path)
+        except Exception as exc:
+            safe_err = sanitize_sensitive_text(
+                _sanitize_unifi_error(exc, api_key),
+                store.collect_known_secrets() + ([api_key] if api_key else []),
+            )
+            return {
+                "ok": False,
+                "configured": bool(unifi_cfg_raw.get("host") and api_key),
+                "device_name": "",
+                "wans": [],
+                "fetched_at": None,
+                "error_code": "DDNS_UNIFI_API_ERROR",
+                "error": safe_err,
+            }
+        if not isinstance(data, dict) or not data.get("configured"):
+            return {
+                "ok": True,
+                "configured": False,
+                "device_name": "",
+                "wans": [],
+                "fetched_at": None,
+                "error_code": "",
+                "error": None,
+            }
+        return {
+            "ok": True,
+            "configured": True,
+            "device_name": str(data.get("device_name") or ""),
+            "wans": list(data.get("wans") or []),
+            "fetched_at": data.get("fetched_at"),
+            "error_code": "",
+            "error": None,
+        }
+
+    result = await asyncio.to_thread(_run_fetch_sync)
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
 @router.post("/managed/ddns/sync")
 async def sync_managed_ddns(
     request: Request,
@@ -902,6 +1127,7 @@ async def sync_managed_ddns(
         ddns_mgr = DDNSManager(
             store=store,
             gateway_driver_getter=lambda: getattr(request.app.state, "gateway_driver", None),
+            unifi_env_path=_resolve_unifi_env_path(request),
         )
         request.app.state.ddns_manager = ddns_mgr
 

@@ -9,6 +9,7 @@ import type {
   RemoteAccessCertValidationResult,
   RemoteAccessCheckResponse,
   RemoteAccessDDNSFamilyState,
+  RemoteAccessDDNSIpSource,
   RemoteAccessDDNSStatus,
   RemoteAccessDNSCredentialsSummary,
   RemoteAccessDNSProvider,
@@ -30,6 +31,7 @@ import type {
   RemoteAccessScope,
   RemoteAccessStateResponse,
   RemoteAccessTarget,
+  RemoteAccessUnifiWanItem,
 } from "../types";
 
 export const CERT_SOURCE_MOUNT_DIR = "/run/policygate-cert-source:ro";
@@ -118,6 +120,11 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   DDNS_WAN_CGNAT_OR_PRIVATE: "探测到私网或运营商内网 (CGNAT) 地址，已暂停写入 DDNS",
   DDNS_WAN_INCONSISTENT: "多个国内公网探测源返回结果不一致，已暂停写入 DDNS",
   DDNS_WAN_UNAVAILABLE: "未能获取足够的国内公网探测结果，已暂停写入 DDNS",
+  DDNS_UNIFI_UNCONFIGURED: "尚未在系统设置中配置 UniFi 本地接口，无法从 UniFi 网关读取 WAN 口公网 IP，已暂停写入 DDNS",
+  DDNS_UNIFI_API_ERROR: "请求 UniFi 本地网关接口失败，已进入退避并保持既有 DNS 记录不变",
+  DDNS_UNIFI_WAN_NOT_FOUND: "在 UniFi 网关中未找到指定的 WAN 接口，已暂停写入 DDNS",
+  DDNS_UNIFI_WAN_DOWN: "所选 UniFi 网关 WAN 接口当前处于离线或停用状态，已暂停写入 DDNS",
+  DDNS_UNIFI_WAN_NOT_PUBLIC: "所选 UniFi 网关 WAN 接口当前无合法公网 IP（可能为 CGNAT、私网或未获取地址），已拒绝写入 DDNS",
   DDNS_IPV6_UNVERIFIED_INTERFACE: "IPv6 地址未匹配本机固定公网接口，已暂缓写入 AAAA",
   DDNS_COOLDOWN_ACTIVE: "距离上次成功更新尚未满冷却期（300 秒），暂缓写入",
   RA_WAN_PROBE_RATE_LIMITED: "网关直连 WAN 探针触发限流，请稍后重试",
@@ -569,6 +576,8 @@ export interface RemoteAccessFormDraft {
   families?: RemoteAccessFamily[];
   ddns_enabled?: boolean;
   ddns_ttl?: number;
+  ddns_ip_source?: RemoteAccessDDNSIpSource;
+  ddns_unifi_wan?: string;
   external_chain_relpath: string;
   external_key_relpath: string;
   cert_source_provider?: "" | RemoteAccessDNSProvider;
@@ -596,6 +605,34 @@ export function normalizeFamiliesList(families?: readonly RemoteAccessFamily[] |
     }
   }
   return out;
+}
+
+const UNIFI_WAN_KEY_RE = /^wan[1-9][0-9]?$/;
+
+export function normalizeDdnsIpSource(value?: string | null): RemoteAccessDDNSIpSource {
+  return value === "unifi_wan" ? "unifi_wan" : "public_probe";
+}
+
+export function normalizeUnifiWanKey(value?: string | null): string {
+  return String(value || "").trim().toLowerCase();
+}
+
+export function validateUnifiWanKeyClient(value: string, required = false): string | null {
+  if (typeof value !== "string") return "UniFi WAN 接口名格式无效";
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value.charCodeAt(i);
+    if (ch < 0x20 || ch === 0x7f) {
+      return "UniFi WAN 接口名不能包含控制字符";
+    }
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned) {
+    return required ? "已选择 UniFi 网关 WAN 口作为 DDNS 公网 IP 来源，请先选择目标 WAN 接口（如 wan1、wan2）" : null;
+  }
+  if (!UNIFI_WAN_KEY_RE.test(cleaned)) {
+    return "UniFi WAN 接口名格式无效，仅允许留空或填写 wan1–wan99（如 wan1、wan2）";
+  }
+  return null;
 }
 
 export function validateDdnsTtlClient(value: number): string | null {
@@ -714,6 +751,8 @@ export function stateToRemoteAccessDraft(state: RemoteAccessStateResponse): Remo
     families: families.length > 0 ? families : ["ipv4"],
     ddns_enabled: draft.ddns_enabled ?? true,
     ddns_ttl: typeof draft.ddns_ttl === "number" ? draft.ddns_ttl : DDNS_TTL_DEFAULT,
+    ddns_ip_source: normalizeDdnsIpSource(draft.ddns_ip_source),
+    ddns_unifi_wan: normalizeUnifiWanKey(draft.ddns_unifi_wan),
     external_chain_relpath: draft.cert_source?.external_chain_relpath || "",
     external_key_relpath: draft.cert_source?.external_key_relpath || "",
     cert_source_provider: draft.cert_source?.provider || "",
@@ -757,9 +796,16 @@ export function buildRemoteAccessUpdatePayload(
 
   const ddnsEnabled = form.ddns_enabled ?? true;
   const ddnsTtl = form.ddns_ttl === undefined ? DDNS_TTL_DEFAULT : Number(form.ddns_ttl);
+  const ddnsIpSource = normalizeDdnsIpSource(form.ddns_ip_source);
+  const ddnsUnifiWan = ddnsIpSource === "unifi_wan" ? normalizeUnifiWanKey(form.ddns_unifi_wan) : "";
   if (isManaged) {
     const ttlErr = validateDdnsTtlClient(ddnsTtl);
     if (ttlErr) errors.push(ttlErr);
+  }
+  if (ddnsIpSource === "unifi_wan") {
+    const requireUnifiWan = Boolean(form.enabled && isManaged && ddnsEnabled);
+    const wanErr = validateUnifiWanKeyClient(form.ddns_unifi_wan || "", requireUnifiWan);
+    if (wanErr) errors.push(wanErr);
   }
 
   if (form.enabled && form.endpoints.length === 0) {
@@ -927,6 +973,8 @@ export function buildRemoteAccessUpdatePayload(
     families,
     ddns_enabled: ddnsEnabled,
     ddns_ttl: Number.isInteger(ddnsTtl) && ddnsTtl >= DDNS_TTL_MIN && ddnsTtl <= DDNS_TTL_MAX ? ddnsTtl : DDNS_TTL_DEFAULT,
+    ddns_ip_source: ddnsIpSource,
+    ddns_unifi_wan: ddnsUnifiWan,
     cert_source: certSource,
     endpoints: builtEndpoints,
     grants: builtGrants,
@@ -1332,6 +1380,7 @@ export function computeRemoteAccessDraftFingerprint(
     form.families !== undefined
       ? normalizeFamiliesList(form.families).sort()
       : Array.from(new Set(form.endpoints.map((e) => e.family))).sort();
+  const ddnsIpSourceNorm = normalizeDdnsIpSource(form.ddns_ip_source);
   const canonical = {
     revision: revision ?? null,
     enabled: Boolean(form.enabled),
@@ -1340,6 +1389,8 @@ export function computeRemoteAccessDraftFingerprint(
     families: familiesNorm,
     ddns_enabled: form.ddns_enabled ?? true,
     ddns_ttl: form.ddns_ttl === undefined ? DDNS_TTL_DEFAULT : Number(form.ddns_ttl),
+    ddns_ip_source: ddnsIpSourceNorm,
+    ddns_unifi_wan: ddnsIpSourceNorm === "unifi_wan" ? normalizeUnifiWanKey(form.ddns_unifi_wan) : "",
     external_chain_relpath: (form.external_chain_relpath || "").trim(),
     external_key_relpath: (form.external_key_relpath || "").trim(),
     legacy_takeover: {
@@ -2076,64 +2127,150 @@ export function evaluateDdnsFamilyStatus(
       break;
   }
 
+  const errCode = String(fstate.last_error_code || "");
   const ev = String(fstate.evidence_level || "unavailable").toLowerCase();
+  const isBlockedOrErrorStatus =
+    st === "paused_conflict" || st.startsWith("paused_") || st === "error" || st === "backoff";
   let evidenceBadge: { tone: BadgeTone; label: string; detail: string };
-  switch (ev) {
-    case "verified_direct": {
-      const agreed = `${fstate.sources_agreed || 0}/${fstate.sources_total || 3} 源一致`;
-      const iface =
-        fstate.direct_interface_match && fstate.matched_interface
-          ? ` · 接口 ${fstate.matched_interface}`
-          : fstate.direct_interface_match
-          ? " · 本机公网接口匹配"
-          : "";
-      evidenceBadge = {
-        tone: "ok",
-        label: "直连公网 IP 已确认",
-        detail: `${agreed}${iface}`,
-      };
-      break;
+  if (errCode === "DDNS_PROXY_IP_DETECTED") {
+    evidenceBadge = {
+      tone: "error",
+      label: "命中上游代理节点 IP（已拦截）",
+      detail: "探测结果命中已启用的上游代理节点地址，防污染校验未通过，已拒绝写入 DNS",
+    };
+  } else if (errCode === "DDNS_PROXY_LIST_UNAVAILABLE") {
+    evidenceBadge = {
+      tone: "error",
+      label: "代理节点排除校验不可用（Fail-Closed）",
+      detail: "无法读取上游代理节点列表，防污染校验未通过，已暂停写入 DNS",
+    };
+  } else if (errCode === "DDNS_NON_PUBLIC_IP_REJECTED") {
+    evidenceBadge = {
+      tone: "error",
+      label: "检测到私网 / CGNAT 地址",
+      detail: "非公网地址段，已拒绝写入 DNS",
+    };
+  } else if (errCode.startsWith("DDNS_UNIFI_")) {
+    evidenceBadge = {
+      tone: errCode === "DDNS_UNIFI_WAN_NOT_PUBLIC" || errCode === "DDNS_UNIFI_WAN_DOWN" ? "error" : "warn",
+      label: "UniFi WAN 核验受阻",
+      detail:
+        fstate.last_error_message ||
+        REMOTE_ACCESS_ERROR_LABELS[errCode] ||
+        "无法从 UniFi 网关确认有效公网 IP",
+    };
+  } else {
+    switch (ev) {
+      case "verified_direct": {
+        if (isBlockedOrErrorStatus) {
+          evidenceBadge = {
+            tone: st === "error" ? "error" : "warn",
+            label:
+              st === "error"
+                ? "同步异常（未验证生效）"
+                : st === "paused_conflict"
+                ? "记录冲突已暂停（未写入）"
+                : "公网出口核验受阻（已暂停）",
+            detail:
+              fstate.last_error_message ||
+              (errCode ? REMOTE_ACCESS_ERROR_LABELS[errCode] || errCode : "当前同步未通过全部防污染校验"),
+          };
+          break;
+        }
+        const agreed = `${fstate.sources_agreed || 0}/${fstate.sources_total || 3} 源一致`;
+        const iface =
+          fstate.direct_interface_match && fstate.matched_interface
+            ? ` · 接口 ${fstate.matched_interface}`
+            : fstate.direct_interface_match
+            ? " · 本机公网接口匹配"
+            : "";
+        evidenceBadge = {
+          tone: "ok",
+          label: "直连公网 IP 已确认",
+          detail: `${agreed}${iface}`,
+        };
+        break;
+      }
+      case "consensus_public": {
+        if (isBlockedOrErrorStatus) {
+          evidenceBadge = {
+            tone: st === "error" ? "error" : "warn",
+            label:
+              st === "error"
+                ? "同步异常（未验证生效）"
+                : st === "paused_conflict"
+                ? "记录冲突已暂停（未写入）"
+                : "公网出口核验受阻（已暂停）",
+            detail:
+              fstate.last_error_message ||
+              (errCode ? REMOTE_ACCESS_ERROR_LABELS[errCode] || errCode : "当前同步未通过全部防污染校验"),
+          };
+          break;
+        }
+        const agreed = `${fstate.sources_agreed || 0}/${fstate.sources_total || 3} 国内源一致`;
+        evidenceBadge = {
+          tone: "ok",
+          label: "多源公网 IP 已确认",
+          detail: `${agreed} · 已绕过本机代理`,
+        };
+        break;
+      }
+      case "unifi_gateway_api": {
+        if (isBlockedOrErrorStatus) {
+          evidenceBadge = {
+            tone: st === "error" ? "error" : "warn",
+            label:
+              st === "error"
+                ? "UniFi WAN 同步异常"
+                : st === "paused_conflict"
+                ? "记录冲突已暂停（未写入）"
+                : "UniFi WAN 核验受阻（已暂停）",
+            detail:
+              fstate.last_error_message ||
+              (errCode ? REMOTE_ACCESS_ERROR_LABELS[errCode] || errCode : "当前同步未通过全部防污染校验"),
+          };
+          break;
+        }
+        const iface = fstate.matched_interface ? `接口 ${fstate.matched_interface}` : "UniFi 网关指定 WAN 口";
+        evidenceBadge = {
+          tone: "ok",
+          label: "UniFi 网关接口直读",
+          detail: `${iface} · 已通过防污染与代理排除校验`,
+        };
+        break;
+      }
+      case "unverified_upstream":
+        evidenceBadge = {
+          tone: "warn",
+          label: "公网出口未确认",
+          detail:
+            fstate.family === "ipv6"
+              ? "IPv6 未匹配本机固定公网网卡地址"
+              : "检测到运营商内网或未确认公网出口",
+        };
+        break;
+      case "cgnat_or_private":
+        evidenceBadge = {
+          tone: "error",
+          label: "检测到私网 / CGNAT 地址",
+          detail: "非公网地址段，已拒绝写入 DNS",
+        };
+        break;
+      case "inconsistent":
+        evidenceBadge = {
+          tone: "warn",
+          label: "多源探测结果不一致",
+          detail: `仅 ${fstate.sources_agreed || 0}/${fstate.sources_succeeded || 0} 源一致，暂缓采信`,
+        };
+        break;
+      default:
+        evidenceBadge = {
+          tone: "neutral",
+          label: "暂无公网探测结果",
+          detail: "尚未获取有效的公网 IP 探测响应",
+        };
+        break;
     }
-    case "consensus_public": {
-      const agreed = `${fstate.sources_agreed || 0}/${fstate.sources_total || 3} 国内源一致`;
-      evidenceBadge = {
-        tone: "ok",
-        label: "多源公网 IP 已确认",
-        detail: `${agreed} · 已绕过本机代理`,
-      };
-      break;
-    }
-    case "unverified_upstream":
-      evidenceBadge = {
-        tone: "warn",
-        label: "公网出口未确认",
-        detail:
-          fstate.family === "ipv6"
-            ? "IPv6 未匹配本机固定公网网卡地址"
-            : "检测到运营商内网或未确认公网出口",
-      };
-      break;
-    case "cgnat_or_private":
-      evidenceBadge = {
-        tone: "error",
-        label: "检测到私网 / CGNAT 地址",
-        detail: "非公网地址段，已拒绝写入 DNS",
-      };
-      break;
-    case "inconsistent":
-      evidenceBadge = {
-        tone: "warn",
-        label: "多源探测结果不一致",
-        detail: `仅 ${fstate.sources_agreed || 0}/${fstate.sources_succeeded || 0} 源一致，暂缓采信`,
-      };
-      break;
-    default:
-      evidenceBadge = {
-        tone: "neutral",
-        label: "暂无公网探测结果",
-        detail: "尚未获取有效的公网 IP 探测响应",
-      };
-      break;
   }
 
   const isPausedUnverifiedWan = st === "paused_unverified_wan";
@@ -2157,7 +2294,6 @@ export function evaluateDdnsFamilyStatus(
   const retryTs = fstate.next_retry_at ? Date.parse(fstate.next_retry_at) : Number.NaN;
   const backoffActive = Boolean(fstate.next_retry_at && !Number.isNaN(retryTs) && retryTs > nowMs);
 
-  const errCode = String(fstate.last_error_code || "");
   const canExplicitTakeover = st === "paused_conflict" && TAKEOVER_ELIGIBLE_ERROR_CODES.has(errCode);
   const isHardConflict = st === "paused_conflict" && HARD_CONFLICT_ERROR_CODES.has(errCode);
 
@@ -2167,11 +2303,17 @@ export function evaluateDdnsFamilyStatus(
       : `[${errCode}] ${REMOTE_ACCESS_ERROR_LABELS[errCode] || errCode}`
     : "";
 
+  const pausedUnverifiedExplanation = isPausedUnverifiedWan
+    ? errCode.startsWith("DDNS_UNIFI_")
+      ? `${fstate.last_error_message || REMOTE_ACCESS_ERROR_LABELS[errCode] || "UniFi 网关 WAN 口状态异常，已暂停写入 DDNS"}；ACME 自动证书不受影响。`
+      : DDNS_PAUSED_UNVERIFIED_EXPLANATION
+    : "";
+
   return {
     statusBadge,
     evidenceBadge,
     isPausedUnverifiedWan,
-    pausedUnverifiedExplanation: isPausedUnverifiedWan ? DDNS_PAUSED_UNVERIFIED_EXPLANATION : "",
+    pausedUnverifiedExplanation,
     hasDebounceCandidate,
     debounceText,
     inCooldown,
@@ -2180,6 +2322,70 @@ export function evaluateDdnsFamilyStatus(
     canExplicitTakeover,
     isHardConflict,
     errorSummary,
+  };
+}
+
+export interface EvaluatedUnifiWanOption {
+  summaryText: string;
+  ifaceText: string;
+  ipText: string;
+  badgeLabel: string;
+  badgeTone: BadgeTone;
+  isRecommendedPublic: boolean;
+  cautionMessage: string;
+}
+
+export function evaluateUnifiWanOption(wan: RemoteAccessUnifiWanItem): EvaluatedUnifiWanOption {
+  const ifaceText = wan.ifname ? `${wan.wan_key} (${wan.ifname})` : wan.wan_key;
+  const ipText = wan.ipv4 || (wan.is_public_ipv6 && wan.ipv6.length > 0 ? wan.ipv6[0] : "无 IP");
+
+  let badgeLabel: string;
+  let badgeTone: BadgeTone;
+  let isRecommendedPublic = false;
+  let cautionMessage = "";
+
+  if (!wan.enable) {
+    badgeLabel = "已停用";
+    badgeTone = "neutral";
+    cautionMessage = `接口 ${ifaceText} 在 UniFi 网关中已停用，DDNS 将暂停写入，请勿选择此口。`;
+  } else if (!wan.up) {
+    badgeLabel = "离线";
+    badgeTone = "error";
+    cautionMessage = `接口 ${ifaceText} 当前离线，DDNS 将暂停写入，请选择在线公网接口。`;
+  } else if (wan.is_public_ipv4) {
+    badgeLabel = "在线公网";
+    badgeTone = "ok";
+    isRecommendedPublic = true;
+  } else if (wan.ipv4_category === "cgnat") {
+    badgeLabel = "CGNAT 非公网";
+    badgeTone = "warn";
+    cautionMessage = `接口 ${ifaceText} 获取的是运营商内网 (CGNAT) 地址，DDNS 防污染机制会拒绝写入，请勿选择非公网口。`;
+  } else if (wan.ipv4_category === "private") {
+    badgeLabel = "内网接口";
+    badgeTone = "warn";
+    cautionMessage = `接口 ${ifaceText} 为私网/内网地址，DDNS 防污染机制会拒绝写入，请勿选择非公网口。`;
+  } else if (wan.ipv4_category === "reserved") {
+    badgeLabel = "保留地址非公网";
+    badgeTone = "warn";
+    cautionMessage = `接口 ${ifaceText} 为保留网段地址，DDNS 会拒绝写入，请勿选择非公网口。`;
+  } else if (wan.is_public_ipv6) {
+    badgeLabel = "仅公网 IPv6";
+    badgeTone = "accent";
+    cautionMessage = `接口 ${ifaceText} 无公网 IPv4（仅检测到全局公网 IPv6），如启用了 IPv4 A 记录请改选公网 IPv4 接口。`;
+  } else {
+    badgeLabel = "无公网 IP";
+    badgeTone = "warn";
+    cautionMessage = `接口 ${ifaceText} 未获取到公网地址，DDNS 将拒绝写入，请勿选择非公网口。`;
+  }
+
+  return {
+    summaryText: `${ifaceText} · ${ipText} · ${badgeLabel}`,
+    ifaceText,
+    ipText,
+    badgeLabel,
+    badgeTone,
+    isRecommendedPublic,
+    cautionMessage,
   };
 }
 
@@ -2237,7 +2443,7 @@ export function resolveAuthoritativeDdnsTarget(
 
 /**
  * Build an exact canonical fingerprint binding a takeover-eligible DDNS conflict to:
- * `(provider, fqdn, family, sorted conflict records [record_id, value, type, name])`.
+ * `(provider, fqdn, family, ddns_ip_source, ddns_unifi_wan, sorted conflict records [record_id, value, type, name])`.
  * Returns null if the family is not in a takeover-eligible conflict state or lacks identifiable conflict records.
  */
 export function buildDdnsTakeoverConflictFingerprint(opts: {
@@ -2245,6 +2451,8 @@ export function buildDdnsTakeoverConflictFingerprint(opts: {
   fqdn?: string | null;
   family: RemoteAccessFamily;
   fstate?: RemoteAccessDDNSFamilyState | null;
+  ddnsIpSource?: RemoteAccessDDNSIpSource | string | null;
+  ddnsUnifiWan?: string | null;
 }): string | null {
   const fstate = opts.fstate;
   if (!fstate) return null;
@@ -2256,6 +2464,9 @@ export function buildDdnsTakeoverConflictFingerprint(opts: {
     .toLowerCase();
   const normFqdn = normalizeFqdnKey(opts.fqdn || fstate.owned_fqdn || "");
   if (!normProvider || !normFqdn) return null;
+
+  const normIpSource = normalizeDdnsIpSource(opts.ddnsIpSource);
+  const normUnifiWan = normIpSource === "unifi_wan" ? normalizeUnifiWanKey(opts.ddnsUnifiWan) : "";
 
   const rawConflicts = Array.isArray(fstate.conflicts) ? fstate.conflicts : [];
   const normalizedRecords = rawConflicts
@@ -2287,6 +2498,8 @@ export function buildDdnsTakeoverConflictFingerprint(opts: {
     provider: normProvider,
     fqdn: normFqdn,
     family: opts.family,
+    ddns_ip_source: normIpSource,
+    ddns_unifi_wan: normUnifiWan,
     records: normalizedRecords,
   });
 }
@@ -2295,6 +2508,8 @@ export function buildDdnsTakeoverFingerprintsForState(opts: {
   ddnsStatus?: RemoteAccessDDNSStatus | null;
   dnsCredsSummary?: RemoteAccessDNSCredentialsSummary | null;
   targetFqdn?: string | null;
+  targetIpSource?: RemoteAccessDDNSIpSource | string | null;
+  targetUnifiWan?: string | null;
 }): DdnsTakeoverConfirmMap {
   const statusProvider = String(opts.ddnsStatus?.provider || "")
     .trim()
@@ -2330,18 +2545,38 @@ export function buildDdnsTakeoverFingerprintsForState(opts: {
     return emptyDdnsTakeoverConfirmMap();
   }
 
+  const statusIpSource = normalizeDdnsIpSource(opts.ddnsStatus?.ip_source);
+  const statusUnifiWan = statusIpSource === "unifi_wan" ? normalizeUnifiWanKey(opts.ddnsStatus?.unifi_wan) : "";
+  let effectiveIpSource: RemoteAccessDDNSIpSource = statusIpSource;
+  let effectiveUnifiWan = statusUnifiWan;
+  if (opts.targetIpSource !== undefined) {
+    const targetIpSource = normalizeDdnsIpSource(opts.targetIpSource);
+    const targetUnifiWan = targetIpSource === "unifi_wan" ? normalizeUnifiWanKey(opts.targetUnifiWan) : "";
+    if (opts.ddnsStatus?.ip_source !== undefined) {
+      if (targetIpSource !== statusIpSource || (targetIpSource === "unifi_wan" && targetUnifiWan !== statusUnifiWan)) {
+        return emptyDdnsTakeoverConfirmMap();
+      }
+    }
+    effectiveIpSource = targetIpSource;
+    effectiveUnifiWan = targetUnifiWan;
+  }
+
   return {
     ipv4: buildDdnsTakeoverConflictFingerprint({
       provider,
       fqdn,
       family: "ipv4",
       fstate: opts.ddnsStatus?.families?.ipv4,
+      ddnsIpSource: effectiveIpSource,
+      ddnsUnifiWan: effectiveUnifiWan,
     }),
     ipv6: buildDdnsTakeoverConflictFingerprint({
       provider,
       fqdn,
       family: "ipv6",
       fstate: opts.ddnsStatus?.families?.ipv6,
+      ddnsIpSource: effectiveIpSource,
+      ddnsUnifiWan: effectiveUnifiWan,
     }),
   };
 }
@@ -2355,24 +2590,27 @@ export interface DdnsTakeoverGuardState {
 
 /**
  * Evaluate whether DDNS explicit takeover confirmation & submission are allowed for the current state,
- * strictly anchoring to the server-authoritative target (`active.fqdn` if active managed, else saved `draft.fqdn`).
+ * strictly anchoring to the server-authoritative target (`active` if active managed, else saved `draft`).
  *
  * Takeover is forbidden (returning `allowed: false` and `{ ipv4: null, ipv6: null }`) whenever:
  * - Remote draft drift or concurrency conflict exists;
  * - Server-authoritative managed target FQDN is empty;
- * - Local form `mode`/`fqdn` diverges from the server-authoritative target;
- * - `ddns_status.fqdn` is missing or diverges from the server-authoritative target;
+ * - Local form `mode`/`fqdn`/`ddns_ip_source`/`ddns_unifi_wan` diverges from the server-authoritative target;
+ * - `ddns_status.fqdn` or `ddns_status.ip_source`/`unifi_wan` diverges from the server-authoritative target;
  * - DNS credentials are unconfigured or diverge from `ddns_status.provider`.
  */
 export function evaluateDdnsTakeoverGuard(opts: {
   state?: Pick<RemoteAccessStateResponse, "active" | "draft" | "ddns_status" | "dns_credentials_summary"> | null;
   ddnsStatusOverride?: RemoteAccessDDNSStatus | null;
-  form?: Pick<RemoteAccessFormDraft, "mode" | "fqdn"> | null;
+  form?: Pick<RemoteAccessFormDraft, "mode" | "fqdn" | "ddns_ip_source" | "ddns_unifi_wan"> | null;
   hasRemoteDriftOrConflict?: boolean;
 }): DdnsTakeoverGuardState {
   const authoritativeTarget = resolveAuthoritativeDdnsTarget(opts.state);
   const ddnsStatus = opts.ddnsStatusOverride !== undefined ? opts.ddnsStatusOverride : opts.state?.ddns_status;
   const dnsCredsSummary = opts.state?.dns_credentials_summary ?? null;
+  const authCfg = authoritativeTarget.source === "active" ? opts.state?.active : opts.state?.draft;
+  const authIpSource = normalizeDdnsIpSource(authCfg?.ddns_ip_source);
+  const authUnifiWan = authIpSource === "unifi_wan" ? normalizeUnifiWanKey(authCfg?.ddns_unifi_wan) : "";
 
   if (opts.hasRemoteDriftOrConflict) {
     return {
@@ -2404,6 +2642,17 @@ export function evaluateDdnsTakeoverGuard(opts: {
         fingerprints: emptyDdnsTakeoverConfirmMap(),
       };
     }
+    const localIpSource = normalizeDdnsIpSource(opts.form.ddns_ip_source);
+    const localUnifiWan = localIpSource === "unifi_wan" ? normalizeUnifiWanKey(opts.form.ddns_unifi_wan) : "";
+    if (localIpSource !== authIpSource || (authIpSource === "unifi_wan" && localUnifiWan !== authUnifiWan)) {
+      return {
+        allowed: false,
+        blockReason:
+          "当前编辑表单的 DDNS 公网 IP 来源或 UniFi WAN 接口与服务端已保存配置不一致，已禁用并清除 DDNS 接管确认；请先保存草稿并重新同步。",
+        authoritativeTarget,
+        fingerprints: emptyDdnsTakeoverConfirmMap(),
+      };
+    }
   }
 
   const statusFqdn = normalizeFqdnKey(ddnsStatus?.fqdn);
@@ -2414,6 +2663,20 @@ export function evaluateDdnsTakeoverGuard(opts: {
       authoritativeTarget,
       fingerprints: emptyDdnsTakeoverConfirmMap(),
     };
+  }
+
+  if (ddnsStatus?.ip_source !== undefined) {
+    const statusIpSource = normalizeDdnsIpSource(ddnsStatus.ip_source);
+    const statusUnifiWan = statusIpSource === "unifi_wan" ? normalizeUnifiWanKey(ddnsStatus.unifi_wan) : "";
+    if (statusIpSource !== authIpSource || (authIpSource === "unifi_wan" && statusUnifiWan !== authUnifiWan)) {
+      return {
+        allowed: false,
+        blockReason:
+          "当前冲突快照对应的公网 IP 来源或 UniFi WAN 接口已变更，已禁用并清除 DDNS 接管确认；请先点击「立即同步 DDNS」刷新最新冲突记录。",
+        authoritativeTarget,
+        fingerprints: emptyDdnsTakeoverConfirmMap(),
+      };
+    }
   }
 
   const credsProvider = normalizeRemoteDnsProvider(dnsCredsSummary);
@@ -2434,6 +2697,8 @@ export function evaluateDdnsTakeoverGuard(opts: {
     ddnsStatus,
     dnsCredsSummary,
     targetFqdn: authoritativeTarget.fqdn,
+    targetIpSource: authIpSource,
+    targetUnifiWan: authUnifiWan,
   });
 
   return {
