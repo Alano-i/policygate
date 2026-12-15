@@ -1988,7 +1988,7 @@ async def run_validation_pipeline(
     yield _emit_step(0, "ok", summary_1)
 
     # ---------------- Step 2: Render ----------------
-    yield _emit_step(1, "running", "正在通过 generator.js 渲染三端配置 ...")
+    yield _emit_step(1, "running", "正在通过 policygate-render 渲染三端配置 ...")
     devices = draft_policy.get("devices") or {}
     target_kernel: dict[str, Any] = {
         "driver": kernel_snapshot["driver"],

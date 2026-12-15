@@ -1,0 +1,271 @@
+package render
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+type compat struct {
+	version                                       string
+	modern, typed, resolver, tunArray             bool
+	removeInbound, removeOutbound                 bool
+	removeStrategy, removeDNSOutbound, removeRDRC bool
+	ktls, evaluate, optimistic, initialPath       bool
+	tags                                          set
+	tagsKnown                                     bool
+}
+
+func (c compat) prefix() string { return "目标内核 sing-box " + c.version }
+
+var versionPattern = regexp.MustCompile(`(\d+)\.(\d+)(?:\.\d+)?`)
+
+func compatibility(v any) compat {
+	input := asObj(v)
+	version := input.trim("semver")
+	if s, ok := v.(string); ok {
+		version = versionPattern.FindString(s)
+	}
+	major, minor := 1, 12
+	m := versionPattern.FindStringSubmatch(version)
+	if m == nil && !input.has("major") && !input.has("minor") {
+		m = versionPattern.FindStringSubmatch(input.s("profile"))
+	}
+	if m != nil {
+		major, _ = strconv.Atoi(m[1])
+		minor, _ = strconv.Atoi(m[2])
+	}
+	if version == "" {
+		version = "1.12.0"
+	}
+	major = int(input.num("major", float64(major)))
+	minor = int(input.num("minor", float64(minor)))
+	ge := func(n int) bool { return major > 1 || major == 1 && minor >= n }
+	features := input.sub("features")
+	explicitOpt := features.yes("dns_optimistic")
+	if features == nil {
+		features = input
+	}
+	flag := func(key string, def bool) bool {
+		if b, ok := features.get(key).(bool); ok {
+			return b
+		}
+		return def
+	}
+	tags := names()
+	for _, t := range input.list("tags") {
+		tags.add(strings.ToLower(strings.TrimSpace(t)))
+	}
+	return compat{
+		version:           version,
+		modern:            ge(14),
+		typed:             flag("typed_dns_servers", flag("typed_dns", ge(12))),
+		resolver:          flag("default_domain_resolver", ge(12)),
+		tunArray:          flag("tun_address_array", ge(11)),
+		removeInbound:     flag("legacy_inbound_fields_removed", ge(13)),
+		removeOutbound:    flag("legacy_outbound_fields_removed", ge(13)),
+		removeStrategy:    flag("legacy_domain_strategy_removed", ge(14)),
+		removeDNSOutbound: flag("legacy_dns_outbound_rule_removed", ge(14)),
+		removeRDRC:        flag("store_rdrc_deprecated", ge(14)),
+		ktls:              flag("tls_ktls", flag("ktls", ge(13))),
+		evaluate:          flag("dns_evaluate", ge(14)),
+		optimistic:        explicitOpt,
+		initialPath:       flag("ruleset_initial_path", ge(14)),
+		tags:              tags,
+		tagsKnown:         len(tags) > 0 || input.yes("tags_known"),
+	}
+}
+
+func (j job) adapt(doc obj, c compat) {
+	dns, r := doc.sub("dns"), doc.sub("route")
+	if !c.typed {
+		for _, s := range dns.objects("servers") {
+			if s.trim("type") != "" {
+				j.degrade("typed_dns_servers", "block_with_warning", "dns.servers", c.prefix()+" 低于 1.12.0，不支持强类型 DNS 服务器语法，请升级目标内核")
+				break
+			}
+		}
+	}
+	if !c.resolver && r.truth("default_domain_resolver") {
+		r.del("default_domain_resolver")
+		j.degrade("default_domain_resolver", "omit_safely", "route.default_domain_resolver", c.prefix()+" 不支持 route.default_domain_resolver，已在渲染输出中安全剥离")
+	}
+	adaptInbounds(doc, c)
+	adaptOutbounds(doc, c)
+	if c.removeRDRC {
+		doc.sub("experimental").sub("cache_file").del("store_rdrc", "rdrc_timeout")
+	}
+	j.adaptDNSRules(dns, c)
+	if !c.modern {
+		r.del("find_neighbor")
+	}
+	if !c.initialPath {
+		n := 0
+		for _, rs := range r.objects("rule_set") {
+			if rs.has("initial_path") {
+				rs.del("initial_path")
+				n++
+			}
+		}
+		if n > 0 {
+			j.degrade("ruleset_initial_path", "omit_safely", "route.rule_set[].initial_path", c.prefix()+" 未启用规则集本地预置，已安全剥离 "+strconv.Itoa(n)+" 项 initial_path")
+		}
+	}
+	if !c.ktls {
+		n := 0
+		for _, ob := range doc.objects("outbounds") {
+			tls := ob.sub("tls")
+			if tls.has("kernel_tx") || tls.has("kernel_rx") {
+				tls.del("kernel_tx", "kernel_rx")
+				n++
+			}
+		}
+		if n > 0 {
+			j.degrade("tls_ktls", "omit_safely", "outbounds[].tls.kernel_tx", "目标环境不支持 Linux kTLS，已安全剥离 "+strconv.Itoa(n)+" 个节点的 kTLS 字段")
+		}
+	}
+}
+
+func adaptInbounds(doc obj, c compat) {
+	sniff, timeout := false, ""
+	for _, ib := range doc.objects("inbounds") {
+		if !c.tunArray && ib.s("type") == "tun" {
+			addr, ok := ib.get("address").([]string)
+			if ib.arr("address") != nil {
+				addr = ib.list("address")
+				ok = true
+			}
+			if ok {
+				for _, family := range []string{"inet4_address", "inet6_address"} {
+					var values []string
+					for _, s := range addr {
+						if strings.Contains(s, ":") == (family == "inet6_address") {
+							values = append(values, s)
+						}
+					}
+					if len(values) == 1 {
+						ib.set(family, values[0])
+					} else if len(values) > 1 {
+						ib.set(family, values)
+					}
+				}
+				ib.del("address")
+			}
+		}
+		if c.removeInbound {
+			if ib.yes("sniff") {
+				sniff = true
+				if timeout == "" {
+					timeout = ib.trim("sniff_timeout")
+				}
+			}
+			ib.del("sniff", "sniff_override_destination", "sniff_timeout", "domain_strategy", "udp_disable_domain_unmapping")
+		}
+	}
+	r := doc.sub("route")
+	rules := r.objects("rules")
+	if sniff && find(rules, "action", "sniff") == nil {
+		rule := newObj("action", "sniff")
+		if timeout != "" {
+			rule.set("timeout", timeout)
+		}
+		i := 0
+		for i < len(rules) && rules[i].s("action") == "hijack-dns" {
+			i++
+		}
+		r.set("rules", append(rules[:i:i], append([]obj{rule}, rules[i:]...)...))
+	}
+}
+
+func adaptOutbounds(doc obj, c compat) {
+	def := strings.TrimSpace(resolverTag(doc.sub("route").get("default_domain_resolver")))
+	var out []obj
+	for _, ob := range doc.objects("outbounds") {
+		t := ob.s("type")
+		if c.removeOutbound && t == "dns" {
+			continue
+		}
+		if c.removeStrategy && ob.has("domain_strategy") {
+			strategy := ob.trim("domain_strategy")
+			ob.del("domain_strategy")
+			if strategy != "" && t != "direct" && t != "block" && t != "selector" && t != "urltest" {
+				if v := ob.sub("domain_resolver"); v != nil {
+					if !v.truth("strategy") {
+						v.set("strategy", strategy)
+					}
+				} else {
+					server := ob.trim("domain_resolver")
+					if !ob.truth("domain_resolver") {
+						server = def
+					}
+					if server != "" {
+						ob.set("domain_resolver", newObj("server", server, "strategy", strategy))
+					}
+				}
+			}
+		} else if c.removeOutbound && (t == "direct" || t == "block") {
+			ob.del("domain_strategy")
+		}
+		out = append(out, ob)
+	}
+	doc.set("outbounds", out)
+}
+
+var dnsActions = names("server", "action", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet", "strategy", "rcode", "no_drop", "invert", "mode", "timeout", "tag", "speculative", "race")
+
+func (j job) adaptDNSRules(dns obj, c compat) {
+	timeouts, opts, eval := 0, 0, 0
+	var adapt func(obj) bool
+	adapt = func(r obj) bool {
+		if (!c.modern || !c.evaluate) && (r.s("action") == "evaluate" || r.s("action") == "respond" || r.has("match_response")) {
+			return false
+		}
+		if !c.modern {
+			if r.has("timeout") {
+				timeouts++
+			}
+			if r.has("disable_optimistic_cache") {
+				opts++
+			}
+			r.del("speculative", "race", "timeout", "disable_optimistic_cache")
+		}
+		for _, child := range r.objects("rules") {
+			if !adapt(child) {
+				return false
+			}
+		}
+		return true
+	}
+	var kept []obj
+	for _, r := range dns.objects("rules") {
+		if c.removeDNSOutbound && r.has("outbound") {
+			r.del("outbound")
+			matcher := false
+			for _, k := range r.keys {
+				if !dnsActions[k] {
+					matcher = true
+					break
+				}
+			}
+			if !matcher {
+				continue
+			}
+		}
+		if adapt(r) {
+			kept = append(kept, r)
+		} else {
+			eval++
+		}
+	}
+	dns.set("rules", kept)
+	msg := c.prefix() + " 低于 1.14.0，已安全剥离 "
+	if timeouts > 0 {
+		j.degrade("dns_timeout", "omit_safely", "dns.rules[].timeout", msg+strconv.Itoa(timeouts)+" 条 DNS 规则级 timeout 字段")
+	}
+	if opts > 0 {
+		j.degrade("dns_optimistic", "omit_safely", "dns.rules[].disable_optimistic_cache", msg+strconv.Itoa(opts)+" 条 DNS 规则级 disable_optimistic_cache 字段")
+	}
+	if eval > 0 {
+		j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，已安全回退并跳过 "+strconv.Itoa(eval)+" 条 DNS 响应评估规则（evaluate / match_response）")
+	}
+}

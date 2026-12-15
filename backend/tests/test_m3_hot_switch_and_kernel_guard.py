@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.gateway_driver import LegacySSHDriver, NativeAgentDriver
 from app.main import create_app
 from app.renderer import Renderer
@@ -29,11 +29,9 @@ def _make_app(tmp_path: Path, **overrides: Any) -> tuple[Any, TestClient, Path, 
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=tmp_path / "nonexistent_dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="",
@@ -453,11 +451,9 @@ def test_target_first_validation_version_diff_and_missing_quic_tag_warning(tmp_p
             data_dir=tmp_path / "data",
             secrets_dir=tmp_path / "secrets",
             frontend_dist_dir=tmp_path / "dist",
-            engine_dir=BACKEND_ROOT / "engine",
             router_ssh="",
             mihomo_bin="mihomo",
             singbox_bin=str(fake_sb),
-            node_bin="node",
             legacy_sub_prefix="",
             admin_auth_token="",
             sub_base_url="http://192.0.2.50:8080",
@@ -494,7 +490,7 @@ def test_target_first_validation_version_diff_and_missing_quic_tag_warning(tmp_p
 
 
 def test_generator_singbox_compat_parameter():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     rules_json = {
         "settings": {},
         "dns": {
@@ -552,7 +548,7 @@ def test_generator_singbox_compat_parameter():
 
 
 def test_generator_singbox_v114_dual_track_adaptation_and_pcre_region_regex():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     rules_json = {
         "settings": {},
         "dns": {

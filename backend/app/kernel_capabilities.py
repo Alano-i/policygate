@@ -1097,7 +1097,7 @@ class KernelCapabilityResolver:
         }
 
     def build_generator_compat(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Build structured compat payload passed to renderer -> render_bridge.js -> generator.js."""
+        """Build structured compat payload passed to the Go renderer."""
         snap = snapshot if snapshot is not None else self.resolve(refresh=False, allow_probe=False)
         parsed = parse_semver(snap.get("effective_version")) or parse_semver(SAFE_BASELINE_VERSION)
         assert parsed is not None

@@ -122,7 +122,8 @@ def get_system_status(request: Request) -> dict[str, Any]:
         "live": manifest,
         **gateway_status(manifest, gateway_driver),
         "capabilities": {
-            "node": settings.has_node(),
+            "node": False,  # Legacy status field retained for existing clients.
+            "render": request.app.state.renderer.available(),
             "mihomo": settings.has_mihomo(),
             "singbox": settings.has_singbox(),
             "router_ssh_configured": bool(router_ssh) and deployment_mode != "client_only",

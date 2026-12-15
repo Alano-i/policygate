@@ -23,7 +23,7 @@ _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)")
 _MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 
-# Must match generator.js SURGE_CATEGORY_MAP
+# Must match gateway/pkg/render surgeSources
 SURGE_CATEGORY_MAP: dict[str, str | None] = {
     "youtube": "YouTube",
     "google": "Google",
@@ -901,7 +901,7 @@ def _resolve_target_for_client(
     scenes = {s["name"]: s for s in (policy.get("scenes") or []) if isinstance(s, dict) and s.get("name")}
     if norm in scenes:
         opts = [norm_target(o) for o in scenes[norm].get("options") or []]
-        # Skip regions with no compatible nodes on this client (matching generator.js)
+        # Skip regions with no compatible nodes on this client (matching policygate-render)
         regions_map = {r["name"]: r for r in ((policy.get("regions") or {}).get("list") or [])}
         active_opts = []
         for o in opts:

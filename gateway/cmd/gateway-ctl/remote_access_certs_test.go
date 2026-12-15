@@ -1535,8 +1535,8 @@ func TestR2_P1_2_ApplyRejectsActiveModeATLSWithoutCertBinding(t *testing.T) {
 func TestR2_P1_3_SameSecondSameSourceConcurrentRefreshDiscardsStaleA2AfterA3Commit(t *testing.T) {
 	_, sup, udsClient, token, dir := startTestEnv(t, true)
 	ca := newTestCA(t)
-	// Pin clock to a SINGLE FIXED SECOND so watch_config.UpdatedAt is identical across A1 -> A3!
-	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	// Freeze A1 through A3 in one second within the freshly issued test CA's validity.
+	fixedNow := time.Now().UTC().Truncate(time.Second)
 	fqdn := "same-sec.example.test"
 
 	certSource := filepath.Join(dir, "cert-source")

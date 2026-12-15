@@ -1,11 +1,10 @@
-"""Tests for Node.js render_bridge.js + generator.js rendering across all targets and devices."""
+"""Tests for Go rendering across all targets and devices."""
 from __future__ import annotations
 
 import json
 import yaml
 
 from app.compiler import compile_policy
-from app.config import BACKEND_ROOT
 from app.renderer import Renderer
 from tests.conftest import (
     SYNTHETIC_CLIENT_OVERLAY,
@@ -20,7 +19,7 @@ def test_render_all_targets_and_devices(synthetic_policy):
     assert compiled.ok
 
     proxies = [n["outbound"] for n in SYNTHETIC_NODES]
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     rendered = renderer.render_all(
         rules_json=compiled.rules_json,
         proxies=proxies,
@@ -94,11 +93,9 @@ def test_validate_singbox_runs_both_local_and_router_when_enabled(tmp_path, monk
         data_dir=tmp_path / "data",
         secrets_dir=tmp_path / "secrets",
         frontend_dist_dir=tmp_path / "dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="root@192.168.1.2",
         mihomo_bin="mihomo",
         singbox_bin=str(fake_sb),
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="",
@@ -128,7 +125,7 @@ def test_render_singbox_native_gateway_default_mark_and_tun(synthetic_policy):
     assert compiled.ok
 
     proxies = [n["outbound"] for n in SYNTHETIC_NODES]
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     # 1. Legacy overlay without default_mark/native_gateway must NOT inject route.default_mark
     legacy_raw = renderer.render("singbox", compiled.rules_json, proxies, overlay=SYNTHETIC_SINGBOX_OVERLAY)
@@ -184,3 +181,39 @@ def test_render_singbox_native_gateway_default_mark_and_tun(synthetic_policy):
     # Non-tproxy inbounds (e.g. dns-in / mixed-in) are preserved
     assert any(ib.get("tag") == "dns-in" for ib in tun_cfg["inbounds"])
 
+
+
+def test_render_bin_override_and_missing_executable(monkeypatch, tmp_path):
+    import pytest
+    from app.config import load_settings
+    from app.renderer import RenderError
+
+    binary = tmp_path / "custom-render"
+    monkeypatch.setenv("RENDER_BIN", str(binary))
+    assert load_settings().render_bin == str(binary)
+    renderer = Renderer()
+    assert not renderer.available()
+    with pytest.raises(RenderError, match="RENDER_BIN"):
+        renderer.render("surge", {}, [])
+    binary.write_text('#!/bin/sh\nprintf \'%s\' \'{"ok":true,"content":"fixture"}\'\n')
+    binary.chmod(0o700)
+    assert renderer.available()
+    assert renderer.render("surge", {}, []) == "fixture"
+
+
+def test_cli_batch_failure_keeps_credentials_private():
+    import subprocess
+    from app.renderer import _resolve_binary
+
+    binary = _resolve_binary(Renderer().render_bin)
+    data = {"batch": [
+        {"id": "valid", "target": "clash"},
+        {"id": "invalid", "target": "surge", "device": "phone", "remote_access": {
+            "fqdn": "example.test",
+            "endpoints": [{"protocol": "trojan", "secret": "fixture,invalid", "port": 443}],
+        }},
+    ]}
+    proc = subprocess.run([binary], input=json.dumps(data), capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert not proc.stdout
+    assert proc.stderr and "fixture" not in proc.stderr

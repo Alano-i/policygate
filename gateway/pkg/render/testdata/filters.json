@@ -1,0 +1,289 @@
+{
+  "batch": [
+    {
+      "id": "clash",
+      "target": "clash",
+      "config": {
+        "regions": [
+          {
+            "id": "Selected",
+            "filter": "(?i)^(?!.*test)(?=.*EU).*",
+            "prefer": "(?i)^(?=.*pro)"
+          }
+        ],
+        "groups": [
+          {
+            "id": "A",
+            "children": [
+              "B",
+              "Selected"
+            ]
+          },
+          {
+            "id": "B",
+            "children": [
+              "A",
+              "DIRECT"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "google-gemini",
+            "outbound": "Selected",
+            "surge": {
+              "domain_suffix": [
+                "example.test"
+              ]
+            }
+          },
+          {
+            "type": "geosite",
+            "category": "github",
+            "outbound": "Selected",
+            "surge": {
+              "list": [
+                "GitHub",
+                "GitLab"
+              ]
+            }
+          }
+        ],
+        "dns": {
+          "servers": {
+            "public": {
+              "type": "local"
+            },
+            "22": {
+              "type": "local"
+            },
+            "3": {
+              "type": "local"
+            }
+          }
+        }
+      },
+      "proxies": [
+        {
+          "tag": "eu a",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "EU Test",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "EU pro",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "US",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        }
+      ]
+    },
+    {
+      "id": "surge",
+      "target": "surge",
+      "config": {
+        "regions": [
+          {
+            "id": "Selected",
+            "filter": "(?i)^(?!.*test)(?=.*EU).*",
+            "prefer": "(?i)^(?=.*pro)"
+          }
+        ],
+        "groups": [
+          {
+            "id": "A",
+            "children": [
+              "B",
+              "Selected"
+            ]
+          },
+          {
+            "id": "B",
+            "children": [
+              "A",
+              "DIRECT"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "google-gemini",
+            "outbound": "Selected",
+            "surge": {
+              "domain_suffix": [
+                "example.test"
+              ]
+            }
+          },
+          {
+            "type": "geosite",
+            "category": "github",
+            "outbound": "Selected",
+            "surge": {
+              "list": [
+                "GitHub",
+                "GitLab"
+              ]
+            }
+          }
+        ],
+        "dns": {
+          "servers": {
+            "public": {
+              "type": "local"
+            },
+            "22": {
+              "type": "local"
+            },
+            "3": {
+              "type": "local"
+            }
+          }
+        }
+      },
+      "proxies": [
+        {
+          "tag": "eu a",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "EU Test",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "EU pro",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "US",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        }
+      ]
+    },
+    {
+      "id": "singbox",
+      "target": "singbox",
+      "config": {
+        "regions": [
+          {
+            "id": "Selected",
+            "filter": "(?i)^(?!.*test)(?=.*EU).*",
+            "prefer": "(?i)^(?=.*pro)"
+          }
+        ],
+        "groups": [
+          {
+            "id": "A",
+            "children": [
+              "B",
+              "Selected"
+            ]
+          },
+          {
+            "id": "B",
+            "children": [
+              "A",
+              "DIRECT"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "google-gemini",
+            "outbound": "Selected",
+            "surge": {
+              "domain_suffix": [
+                "example.test"
+              ]
+            }
+          },
+          {
+            "type": "geosite",
+            "category": "github",
+            "outbound": "Selected",
+            "surge": {
+              "list": [
+                "GitHub",
+                "GitLab"
+              ]
+            }
+          }
+        ],
+        "dns": {
+          "servers": {
+            "public": {
+              "type": "local"
+            },
+            "22": {
+              "type": "local"
+            },
+            "3": {
+              "type": "local"
+            }
+          }
+        }
+      },
+      "proxies": [
+        {
+          "tag": "eu a",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "EU Test",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "EU pro",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        },
+        {
+          "tag": "US",
+          "type": "trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "dummy"
+        }
+      ]
+    }
+  ]
+}

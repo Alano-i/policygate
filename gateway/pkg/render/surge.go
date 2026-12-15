@@ -1,0 +1,257 @@
+package render
+
+import (
+	"strings"
+)
+
+func assignment(line string) (string, string) {
+	s := strings.TrimSpace(line)
+	if strings.HasPrefix(s, "#") || strings.HasPrefix(s, ";") {
+		return "", ""
+	}
+	k, v, ok := strings.Cut(s, "=")
+	if !ok {
+		return "", ""
+	}
+	return strings.TrimSpace(k), v
+}
+
+func parseProxy(line string) proxyRef {
+	name, rhs := assignment(line)
+	for _, p := range strings.Split(rhs, ",") {
+		k, v := assignment(p)
+		if strings.EqualFold(k, "underlying-proxy") {
+			v = strings.TrimSpace(v)
+			return proxyRef{name, detour(v), v != ""}
+		}
+	}
+	return proxyRef{name: name}
+}
+
+// Quotes can open at token boundaries or immediately after an option's
+// equals sign. Apostrophes inside unquoted proxy names are literal.
+func unquoted(s string, delimiter byte) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		} else if c == delimiter {
+			return i
+		} else if c == '\'' || c == '"' {
+			prefix := strings.TrimSpace(s[:i])
+			k, v, ok := strings.Cut(prefix, "=")
+			if delimiter == '=' || prefix == "" || ok && k != "" && v == "" {
+				quote = c
+			}
+		}
+	}
+	return -1
+}
+
+func parseGroup(line string) group {
+	id, rhs := assignment(line)
+	g := group{id: id, kind: "extra", line: line}
+	for rhs != "" {
+		i := unquoted(rhs, ',')
+		token := rhs
+		if i < 0 {
+			rhs = ""
+		} else {
+			token, rhs = rhs[:i], rhs[i+1:]
+		}
+		token = strings.TrimSpace(token)
+		if token == "" {
+			continue
+		}
+		if g.typ == "" {
+			g.typ = token
+			g.subnet = strings.EqualFold(token, "subnet")
+			continue
+		}
+		i = unquoted(token, '=')
+		if i <= 0 {
+			if !g.subnet {
+				g.children = append(g.children, token)
+			}
+			continue
+		}
+		g.options = append(g.options, token)
+		v := strings.TrimSpace(token[i+1:])
+		if len(v) > 1 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = strings.TrimSpace(v[1 : len(v)-1])
+		}
+		switch strings.ToLower(strings.TrimSpace(token[:i])) {
+		case "policy-path", "policy-regex-filter", "include-other-group":
+			g.dynamic = g.dynamic || v != ""
+		case "include-all-proxies":
+			g.dynamic = g.dynamic || v == "1" || strings.EqualFold(v, "true")
+		}
+	}
+	if g.typ == "" {
+		return group{}
+	}
+	return g
+}
+
+func (j job) surge() string {
+	j.resolve()
+	extra := j.overlay.sub("surge")
+	lines := []string{"[General]"}
+	section := func(o obj) {
+		for _, k := range o.keys {
+			lines = append(lines, k+" = "+o.s(k))
+		}
+	}
+	if general := extra.sub("general_extra"); general != nil {
+		section(general)
+	} else {
+		lines = append(lines, "loglevel = notify", "skip-proxy = 127.0.0.1, localhost", "ipv6 = false")
+	}
+	lines = append(lines, "", "[Proxy]")
+	for _, n := range j.nodes {
+		lines = append(lines, surgeProxy(n))
+	}
+	lines = append(lines, "COMPATIBLE = direct")
+	lines = append(lines, extra.list("extra_proxies")...)
+	for _, n := range j.overlay.sub("nodes").objects("surge") {
+		if n.truth("line") {
+			lines = append(lines, n.s("line"))
+		}
+	}
+	lines = append(lines, "", "[Proxy Group]")
+	groups, raw, known := j.clientGroups()
+	for _, g := range groups {
+		line := g.s("name") + " = " + g.s("type") + ", " + strings.Join(g.get("proxies").([]string), ", ")
+		if g.truth("url") {
+			line += ", url = " + g.s("url") + ", interval = " + g.s("interval")
+			if g.s("type") == "fallback" {
+				line += ", timeout = 5"
+			} else {
+				line += ", tolerance = " + g.s("tolerance")
+			}
+		}
+		lines = append(lines, line)
+	}
+	for _, g := range raw {
+		if g.subnet {
+			lines = append(lines, g.line)
+			continue
+		}
+		if strings.EqualFold(g.typ, "url-test") || strings.EqualFold(g.typ, "fallback") {
+			hasURL := false
+			for _, opt := range g.options {
+				k, _ := assignment(opt)
+				if strings.EqualFold(k, "url") {
+					hasURL = true
+				}
+			}
+			if !hasURL {
+				g.options = append(g.options, "url = "+j.delay(nil))
+			}
+		}
+		lines = append(lines, g.id+" = "+g.typ+", "+strings.Join(append(g.children, g.options...), ", "))
+	}
+	lines = append(lines, "", "[Rule]")
+	rules, _ := j.clientRules(known)
+	lines = append(lines, rules...)
+	if host := extra.sub("host"); host != nil {
+		lines = append(lines, "", "[Host]")
+		section(host)
+	}
+	if mitm := extra.sub("mitm"); mitm != nil {
+		lines = append(lines, "", "[MITM]")
+		section(mitm)
+	}
+	for _, s := range extra.list("wireguard_sections") {
+		lines = append(lines, "", s)
+	}
+	cleanSurge(lines)
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func cleanSurge(lines []string) {
+	sections := make([]string, len(lines))
+	var section string
+	for i, line := range lines {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && len(s) > 2 {
+			section = s[1 : len(s)-1]
+			continue
+		}
+		if s != "" && !strings.HasPrefix(s, "#") && !strings.HasPrefix(s, ";") {
+			sections[i] = section
+		}
+	}
+	for {
+		defined := names()
+		known := names("DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP", "REJECT-NO-DROP")
+		for i, s := range sections {
+			if s == "Proxy" || s == "Proxy Group" {
+				k, _ := assignment(lines[i])
+				if before, _, ok := strings.Cut(lines[i], " = "); ok {
+					k = strings.TrimSpace(before)
+				}
+				if k != "" {
+					defined.add(k)
+					known.add(k)
+				}
+			}
+		}
+		changed := false
+		for i, line := range lines {
+			switch sections[i] {
+			case "Proxy":
+				ref := parseProxy(line)
+				if ref.hasRaw && (!defined[ref.via] || ref.name == ref.via || ref.via == "COMPATIBLE") {
+					lines[i] = "# [skipped: underlying-proxy '" + ref.via + "' not available in Surge] " + line
+					sections[i] = ""
+					changed = true
+				}
+			case "Proxy Group":
+				g := parseGroup(line)
+				if g.id == "" || g.subnet {
+					continue
+				}
+				var kept []string
+				for _, m := range g.children {
+					if m != g.id && known[m] {
+						kept = append(kept, m)
+					}
+				}
+				if len(kept) == 0 && !g.dynamic {
+					lines[i] = "# [skipped: no available members] " + line
+					sections[i] = ""
+					changed = true
+				} else if len(kept) != len(g.children) {
+					lines[i] = g.id + " = " + g.typ + ", " + strings.Join(append(kept, g.options...), ", ")
+					changed = true
+				}
+			}
+		}
+		if changed {
+			continue
+		}
+		for i, line := range lines {
+			if sections[i] != "Rule" {
+				continue
+			}
+			parts := strings.Split(line, ",")
+			idx := 2
+			if parts[0] == "FINAL" {
+				idx = 1
+			}
+			if len(parts) > idx {
+				policy := strings.TrimSpace(parts[idx])
+				if policy != "" && !known[policy] {
+					lines[i] = "# [skipped: policy '" + policy + "' not available in Surge] " + line
+				}
+			}
+		}
+		return
+	}
+}

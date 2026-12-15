@@ -70,7 +70,7 @@ from app.acme_manager import (
     serialize_private_key_pem,
     validate_issued_cert_chain,
 )
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.ddns_manager import DDNSManager
 from app.dns_providers import create_dns_provider_adapter
 from app.gateway_driver import NativeAgentDriver
@@ -1192,9 +1192,7 @@ def _build_phase2b_env(
     settings = Settings(
         data_dir=data_dir,
         secrets_dir=secrets_dir,
-        engine_dir=BACKEND_ROOT / "engine",
         frontend_dist_dir=root / "frontend_dist",
-        node_bin="node",
         singbox_bin="",
         mihomo_bin="",
         router_ssh="",
@@ -2164,9 +2162,7 @@ def test_acme_lifespan_startup_leftover_cleanup_zero_orders_and_fail_closed_lock
         settings = Settings(
             data_dir=data_dir,
             secrets_dir=secrets_dir,
-            engine_dir=BACKEND_ROOT / "engine",
             frontend_dist_dir=root / "frontend_dist",
-            node_bin="node",
             singbox_bin="",
             mihomo_bin="",
             router_ssh="",
@@ -2222,9 +2218,7 @@ def test_acme_lifespan_startup_leftover_cleanup_zero_orders_and_fail_closed_lock
         locked_settings = Settings(
             data_dir=data_dir,
             secrets_dir=secrets_dir,
-            engine_dir=BACKEND_ROOT / "engine",
             frontend_dist_dir=root / "frontend_dist",
-            node_bin="node",
             singbox_bin="",
             mihomo_bin="",
             router_ssh="",

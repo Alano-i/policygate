@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.main import create_app
 from tests.conftest import (
     SYNTHETIC_CLIENT_OVERLAY,
@@ -54,11 +54,9 @@ def _build_spa_app_client(tmp_path: Path, dist_dir: Path) -> TestClient:
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=dist_dir,
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="http://testserver",

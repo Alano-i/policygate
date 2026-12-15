@@ -45,7 +45,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.ddns_manager import (
     DDNSManager,
     ProxyNodeListUnavailableError,
@@ -583,9 +583,7 @@ def _build_phase2a_env(
     settings = Settings(
         data_dir=data_dir,
         secrets_dir=secrets_dir,
-        engine_dir=BACKEND_ROOT / "engine",
         frontend_dist_dir=root / "frontend_dist",
-        node_bin="node",
         singbox_bin="",
         mihomo_bin="",
         router_ssh="",

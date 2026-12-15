@@ -1,0 +1,37 @@
+{
+  "batch": [
+    {
+      "id": "clash0",
+      "target": "clash"
+    },
+    {
+      "id": "surge0",
+      "target": "surge"
+    },
+    {
+      "id": "singbox0",
+      "target": "singbox"
+    },
+    {
+      "id": "clash1",
+      "target": "clash",
+      "remote_access": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "surge1",
+      "target": "surge",
+      "remote_access": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "singbox1",
+      "target": "singbox",
+      "remote_access": {
+        "enabled": false
+      }
+    }
+  ]
+}

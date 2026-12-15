@@ -1,0 +1,444 @@
+{
+  "batch": [
+    {
+      "id": "clashbase",
+      "target": "clash",
+      "device": "",
+      "home_wg": {
+        "endpoint": "wg.example.test",
+        "port": 51820,
+        "public_key": "fixture-public",
+        "devices": {
+          "tablet": {
+            "ip": "192.0.2.42",
+            "private_key": "fixture-private",
+            "dns": "192.0.2.53",
+            "test_url": "https://example.test/"
+          }
+        }
+      },
+      "remote_access": {
+        "device": "tablet",
+        "fqdn": "home.example.test",
+        "endpoints": [
+          {
+            "id": "trojan",
+            "protocol": "trojan",
+            "secret": "fixture",
+            "port": 4443,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "vmess",
+            "protocol": "vmess",
+            "secret": "00000000-0000-4000-8000-000000000001",
+            "port": 4444,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "hysteria2",
+            "protocol": "hysteria2",
+            "secret": "fixture",
+            "port": 4445,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ]
+      },
+      "overlay": {
+        "groups": []
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "Home-trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example"
+        }
+      ]
+    },
+    {
+      "id": "clashsafe",
+      "target": "clash",
+      "device": "TABLET",
+      "home_wg": {
+        "endpoint": "wg.example.test",
+        "port": 51820,
+        "public_key": "fixture-public",
+        "devices": {
+          "tablet": {
+            "ip": "192.0.2.42",
+            "private_key": "fixture-private",
+            "dns": "192.0.2.53",
+            "test_url": "https://example.test/"
+          }
+        }
+      },
+      "remote_access": {
+        "device": "tablet",
+        "fqdn": "home.example.test",
+        "endpoints": [
+          {
+            "id": "trojan",
+            "protocol": "trojan",
+            "secret": "fixture",
+            "port": 4443,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "vmess",
+            "protocol": "vmess",
+            "secret": "00000000-0000-4000-8000-000000000001",
+            "port": 4444,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "hysteria2",
+            "protocol": "hysteria2",
+            "secret": "fixture",
+            "port": 4445,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "🏠 Home",
+            "type": "select",
+            "children": [
+              "🏠 WG"
+            ]
+          }
+        ]
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "Home-trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example"
+        }
+      ]
+    },
+    {
+      "id": "clashconflict",
+      "target": "clash",
+      "device": "tablet",
+      "home_wg": {
+        "endpoint": "wg.example.test",
+        "port": 51820,
+        "public_key": "fixture-public",
+        "devices": {
+          "tablet": {
+            "ip": "192.0.2.42",
+            "private_key": "fixture-private",
+            "dns": "192.0.2.53",
+            "test_url": "https://example.test/"
+          }
+        }
+      },
+      "remote_access": {
+        "device": "tablet",
+        "fqdn": "home.example.test",
+        "endpoints": [
+          {
+            "id": "trojan",
+            "protocol": "trojan",
+            "secret": "fixture",
+            "port": 4443,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "vmess",
+            "protocol": "vmess",
+            "secret": "00000000-0000-4000-8000-000000000001",
+            "port": 4444,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "hysteria2",
+            "protocol": "hysteria2",
+            "secret": "fixture",
+            "port": 4445,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "🏠 Home",
+            "type": "fallback",
+            "children": [
+              "DIRECT"
+            ]
+          },
+          {
+            "id": "🏠 Home (Remote)",
+            "children": [
+              "DIRECT"
+            ]
+          }
+        ]
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "Home-trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example"
+        }
+      ]
+    },
+    {
+      "id": "surgebase",
+      "target": "surge",
+      "device": "",
+      "home_wg": {
+        "endpoint": "wg.example.test",
+        "port": 51820,
+        "public_key": "fixture-public",
+        "devices": {
+          "tablet": {
+            "ip": "192.0.2.42",
+            "private_key": "fixture-private",
+            "dns": "192.0.2.53",
+            "test_url": "https://example.test/"
+          }
+        }
+      },
+      "remote_access": {
+        "device": "tablet",
+        "fqdn": "home.example.test",
+        "endpoints": [
+          {
+            "id": "trojan",
+            "protocol": "trojan",
+            "secret": "fixture",
+            "port": 4443,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "vmess",
+            "protocol": "vmess",
+            "secret": "00000000-0000-4000-8000-000000000001",
+            "port": 4444,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "hysteria2",
+            "protocol": "hysteria2",
+            "secret": "fixture",
+            "port": 4445,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ]
+      },
+      "overlay": {
+        "groups": []
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "Home-trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example"
+        }
+      ]
+    },
+    {
+      "id": "surgesafe",
+      "target": "surge",
+      "device": "TABLET",
+      "home_wg": {
+        "endpoint": "wg.example.test",
+        "port": 51820,
+        "public_key": "fixture-public",
+        "devices": {
+          "tablet": {
+            "ip": "192.0.2.42",
+            "private_key": "fixture-private",
+            "dns": "192.0.2.53",
+            "test_url": "https://example.test/"
+          }
+        }
+      },
+      "remote_access": {
+        "device": "tablet",
+        "fqdn": "home.example.test",
+        "endpoints": [
+          {
+            "id": "trojan",
+            "protocol": "trojan",
+            "secret": "fixture",
+            "port": 4443,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "vmess",
+            "protocol": "vmess",
+            "secret": "00000000-0000-4000-8000-000000000001",
+            "port": 4444,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "hysteria2",
+            "protocol": "hysteria2",
+            "secret": "fixture",
+            "port": 4445,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "🏠 Home",
+            "type": "select",
+            "children": [
+              "🏠 WG"
+            ]
+          }
+        ]
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "Home-trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example"
+        }
+      ]
+    },
+    {
+      "id": "surgeconflict",
+      "target": "surge",
+      "device": "tablet",
+      "home_wg": {
+        "endpoint": "wg.example.test",
+        "port": 51820,
+        "public_key": "fixture-public",
+        "devices": {
+          "tablet": {
+            "ip": "192.0.2.42",
+            "private_key": "fixture-private",
+            "dns": "192.0.2.53",
+            "test_url": "https://example.test/"
+          }
+        }
+      },
+      "remote_access": {
+        "device": "tablet",
+        "fqdn": "home.example.test",
+        "endpoints": [
+          {
+            "id": "trojan",
+            "protocol": "trojan",
+            "secret": "fixture",
+            "port": 4443,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "vmess",
+            "protocol": "vmess",
+            "secret": "00000000-0000-4000-8000-000000000001",
+            "port": 4444,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "id": "hysteria2",
+            "protocol": "hysteria2",
+            "secret": "fixture",
+            "port": 4445,
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "🏠 Home",
+            "type": "fallback",
+            "children": [
+              "DIRECT"
+            ]
+          },
+          {
+            "id": "🏠 Home (Remote)",
+            "children": [
+              "DIRECT"
+            ]
+          }
+        ]
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "Home-trojan",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example"
+        }
+      ]
+    }
+  ]
+}

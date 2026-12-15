@@ -1,17 +1,53 @@
-"""Renderer invoking Node.js render_bridge.js + generator.js for sing-box, Mihomo, and Surge."""
+"""Render sing-box, Mihomo and Surge configurations via policygate-render."""
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .config import DEFAULT_RENDER_BIN, PROJECT_ROOT
 from .device_id import validate_device_id
 
 
 class RenderError(RuntimeError):
-    """Raised when Node.js render_bridge.js fails."""
+    """The renderer could not produce a complete configuration."""
+
+
+_build_lock = threading.Lock()
+_build_dir: tempfile.TemporaryDirectory | None = None
+
+
+def _resolve_binary(binary: str) -> str:
+    """Use the installed executable or build once per development process."""
+    global _build_dir
+    if path := shutil.which(binary):
+        return path
+    gateway = PROJECT_ROOT / "gateway"
+    if binary != DEFAULT_RENDER_BIN or not (gateway / "cmd/policygate-render/main.go").is_file():
+        raise RenderError("policygate-render unavailable, check RENDER_BIN")
+    for path in (gateway / "policygate-render", gateway / "bin/policygate-render", "policygate-render"):
+        if executable := shutil.which(str(path)):
+            return executable
+    with _build_lock:
+        if _build_dir is None:
+            _build_dir = tempfile.TemporaryDirectory(prefix="policygate-render-")
+        target = Path(_build_dir.name) / "policygate-render"
+        if not target.is_file():
+            try:
+                subprocess.run(
+                    ["go", "build", "-trimpath", "-o", str(target), "./cmd/policygate-render"],
+                    cwd=gateway, check=True, timeout=120, capture_output=True,
+                    env={**os.environ, "CGO_ENABLED": "0"},
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RenderError("Cannot build policygate-render, install Go or set RENDER_BIN") from exc
+        return str(target)
 
 
 def _check_blocking(meta: dict[str, Any]) -> None:
@@ -22,31 +58,40 @@ def _check_blocking(meta: dict[str, Any]) -> None:
 
 class Renderer:
     def __init__(
-        self, engine_dir: Path, node_bin: str = "node", *, delay_test_url: Callable[[], str] | None = None
+        self, render_bin: str = "", *, delay_test_url: Callable[[], str] | None = None
     ) -> None:
         self.delay_test_url = delay_test_url
-        self.engine_dir = Path(engine_dir)
-        self.bridge_path = self.engine_dir / "render_bridge.js"
-        self.node_bin = node_bin
+        self.render_bin = render_bin or os.environ.get("RENDER_BIN", "").strip() or DEFAULT_RENDER_BIN
+
+    def available(self) -> bool:
+        try:
+            _resolve_binary(self.render_bin)
+        except RenderError:
+            return False
+        return True
 
     def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if not self.bridge_path.is_file():
-            raise RenderError(f"Missing render_bridge.js at {self.bridge_path}")
         if self.delay_test_url:
             # Take one snapshot for all clients and devices in the batch.
             payload["options"] = {"delayTestUrl": self.delay_test_url()}
-        proc = subprocess.run(
-            [self.node_bin, str(self.bridge_path)],
-            input=json.dumps(payload, ensure_ascii=False),
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
+        try:
+            proc = subprocess.run(
+                [_resolve_binary(self.render_bin)],
+                input=json.dumps(payload, ensure_ascii=False),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RenderError("Cannot run policygate-render") from exc
         if proc.returncode != 0:
-            raise RenderError(f"render_bridge.js failed (rc={proc.returncode}): {proc.stderr.strip()}")
-        data = json.loads(proc.stdout)
-        if not data.get("ok"):
-            raise RenderError(f"render_bridge.js returned error: {data}")
+            raise RenderError(f"policygate-render failed (rc={proc.returncode}): {proc.stderr.strip()}")
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise RenderError("Invalid policygate-render response") from exc
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise RenderError("policygate-render returned an error")
         return data
 
     def render(
@@ -175,7 +220,7 @@ class Renderer:
         singbox_compat: dict[str, Any] | str | None = None,
         remote_access_materials: dict[str, Any] | None = None,
     ) -> dict[str, str]:
-        """Render base singbox/clash/surge plus all per-device variants in one fast Node.js call."""
+        """Render base singbox/clash/surge plus all per-device variants in one renderer invocation."""
         rendered, _meta = self.render_all_with_meta(
             rules_json=rules_json,
             proxies=proxies,

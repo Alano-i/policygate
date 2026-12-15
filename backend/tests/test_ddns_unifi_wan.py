@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.ddns_manager import DDNSManager
 from app.device_registry import (
     _parse_unifi_bool,
@@ -83,11 +83,9 @@ def _build_env(
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=root / "no-dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="",
         singbox_bin="",
-        node_bin="",
         legacy_sub_prefix="",
         admin_auth_token=admin_token,
         sub_base_url="https://panel.example.test",

@@ -1,0 +1,857 @@
+{
+  "batch": [
+    {
+      "id": "clash",
+      "target": "clash",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        }
+      ],
+      "config": {
+        "settings": {
+          "gh_proxy": "https://mirror.example.test/"
+        },
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "rule_set": [
+                "geosite-cn"
+              ],
+              "server": "local"
+            }
+          ]
+        },
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ],
+        "groups": [
+          {
+            "id": "🚀 默认代理",
+            "type": "selector",
+            "children": [
+              "EU",
+              "Auto",
+              "🐸 手动选择",
+              "missing",
+              "🎯 全球直连"
+            ]
+          },
+          {
+            "id": "Stream",
+            "type": "urltest",
+            "children": [
+              "🚀 默认代理",
+              "🎯 全球直连"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geoip-lite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geosite",
+            "category": "category-ai-!cn",
+            "outbound": "🚀 默认代理"
+          },
+          {
+            "tag": "media",
+            "type": "inline",
+            "domain_suffix": [
+              "tv.example.test"
+            ],
+            "domain": [
+              "iptv.example.test"
+            ],
+            "domain_keyword": [
+              "iptv"
+            ],
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "custom",
+            "tag": "ads",
+            "urls": {
+              "singbox": "https://example.test/ads.srs",
+              "clash": "https://example.test/ads.mrs",
+              "surge": "https://example.test/ads.list"
+            },
+            "format": "mrs",
+            "behavior": "ipcidr",
+            "outbound": "REJECT"
+          }
+        ],
+        "final": "Stream",
+        "client_routes": [
+          {
+            "tag": "tablet",
+            "match": {
+              "source_ip_cidr": [
+                "192.0.2.18/32"
+              ],
+              "source_hostname": [
+                "tablet"
+              ],
+              "source_mac_address": [
+                "02:00:00:00:00:AA"
+              ]
+            },
+            "outbound": "EU"
+          }
+        ],
+        "devices": [
+          {
+            "id": "tablet",
+            "clients": [
+              "clash",
+              "surge"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "surge",
+      "target": "surge",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        }
+      ],
+      "config": {
+        "settings": {
+          "gh_proxy": "https://mirror.example.test/"
+        },
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "rule_set": [
+                "geosite-cn"
+              ],
+              "server": "local"
+            }
+          ]
+        },
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ],
+        "groups": [
+          {
+            "id": "🚀 默认代理",
+            "type": "selector",
+            "children": [
+              "EU",
+              "Auto",
+              "🐸 手动选择",
+              "missing",
+              "🎯 全球直连"
+            ]
+          },
+          {
+            "id": "Stream",
+            "type": "urltest",
+            "children": [
+              "🚀 默认代理",
+              "🎯 全球直连"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geoip-lite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geosite",
+            "category": "category-ai-!cn",
+            "outbound": "🚀 默认代理"
+          },
+          {
+            "tag": "media",
+            "type": "inline",
+            "domain_suffix": [
+              "tv.example.test"
+            ],
+            "domain": [
+              "iptv.example.test"
+            ],
+            "domain_keyword": [
+              "iptv"
+            ],
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "custom",
+            "tag": "ads",
+            "urls": {
+              "singbox": "https://example.test/ads.srs",
+              "clash": "https://example.test/ads.mrs",
+              "surge": "https://example.test/ads.list"
+            },
+            "format": "mrs",
+            "behavior": "ipcidr",
+            "outbound": "REJECT"
+          }
+        ],
+        "final": "Stream",
+        "client_routes": [
+          {
+            "tag": "tablet",
+            "match": {
+              "source_ip_cidr": [
+                "192.0.2.18/32"
+              ],
+              "source_hostname": [
+                "tablet"
+              ],
+              "source_mac_address": [
+                "02:00:00:00:00:AA"
+              ]
+            },
+            "outbound": "EU"
+          }
+        ],
+        "devices": [
+          {
+            "id": "tablet",
+            "clients": [
+              "clash",
+              "surge"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "v112",
+      "target": "singbox",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        }
+      ],
+      "config": {
+        "settings": {
+          "gh_proxy": "https://mirror.example.test/"
+        },
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "rule_set": [
+                "geosite-cn"
+              ],
+              "server": "local"
+            }
+          ]
+        },
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ],
+        "groups": [
+          {
+            "id": "🚀 默认代理",
+            "type": "selector",
+            "children": [
+              "EU",
+              "Auto",
+              "🐸 手动选择",
+              "missing",
+              "🎯 全球直连"
+            ]
+          },
+          {
+            "id": "Stream",
+            "type": "urltest",
+            "children": [
+              "🚀 默认代理",
+              "🎯 全球直连"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geoip-lite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geosite",
+            "category": "category-ai-!cn",
+            "outbound": "🚀 默认代理"
+          },
+          {
+            "tag": "media",
+            "type": "inline",
+            "domain_suffix": [
+              "tv.example.test"
+            ],
+            "domain": [
+              "iptv.example.test"
+            ],
+            "domain_keyword": [
+              "iptv"
+            ],
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "custom",
+            "tag": "ads",
+            "urls": {
+              "singbox": "https://example.test/ads.srs",
+              "clash": "https://example.test/ads.mrs",
+              "surge": "https://example.test/ads.list"
+            },
+            "format": "mrs",
+            "behavior": "ipcidr",
+            "outbound": "REJECT"
+          }
+        ],
+        "final": "Stream",
+        "client_routes": [
+          {
+            "tag": "tablet",
+            "match": {
+              "source_ip_cidr": [
+                "192.0.2.18/32"
+              ],
+              "source_hostname": [
+                "tablet"
+              ],
+              "source_mac_address": [
+                "02:00:00:00:00:AA"
+              ]
+            },
+            "outbound": "EU"
+          }
+        ],
+        "devices": [
+          {
+            "id": "tablet",
+            "clients": [
+              "clash",
+              "surge"
+            ]
+          }
+        ]
+      },
+      "compat": "1.12.25"
+    },
+    {
+      "id": "v114",
+      "target": "singbox",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        }
+      ],
+      "config": {
+        "settings": {
+          "gh_proxy": "https://mirror.example.test/"
+        },
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "rule_set": [
+                "geosite-cn"
+              ],
+              "server": "local"
+            }
+          ]
+        },
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ],
+        "groups": [
+          {
+            "id": "🚀 默认代理",
+            "type": "selector",
+            "children": [
+              "EU",
+              "Auto",
+              "🐸 手动选择",
+              "missing",
+              "🎯 全球直连"
+            ]
+          },
+          {
+            "id": "Stream",
+            "type": "urltest",
+            "children": [
+              "🚀 默认代理",
+              "🎯 全球直连"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "type": "geosite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geoip-lite",
+            "category": "cn",
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "geosite",
+            "category": "category-ai-!cn",
+            "outbound": "🚀 默认代理"
+          },
+          {
+            "tag": "media",
+            "type": "inline",
+            "domain_suffix": [
+              "tv.example.test"
+            ],
+            "domain": [
+              "iptv.example.test"
+            ],
+            "domain_keyword": [
+              "iptv"
+            ],
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "type": "custom",
+            "tag": "ads",
+            "urls": {
+              "singbox": "https://example.test/ads.srs",
+              "clash": "https://example.test/ads.mrs",
+              "surge": "https://example.test/ads.list"
+            },
+            "format": "mrs",
+            "behavior": "ipcidr",
+            "outbound": "REJECT"
+          }
+        ],
+        "final": "Stream",
+        "client_routes": [
+          {
+            "tag": "tablet",
+            "match": {
+              "source_ip_cidr": [
+                "192.0.2.18/32"
+              ],
+              "source_hostname": [
+                "tablet"
+              ],
+              "source_mac_address": [
+                "02:00:00:00:00:AA"
+              ]
+            },
+            "outbound": "EU"
+          }
+        ],
+        "devices": [
+          {
+            "id": "tablet",
+            "clients": [
+              "clash",
+              "surge"
+            ]
+          }
+        ]
+      },
+      "compat": "1.14.9"
+    }
+  ],
+  "options": {
+    "delayTestUrl": "https://speed.example.test/check?a=1&b=2"
+  }
+}

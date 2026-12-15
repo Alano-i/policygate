@@ -20,6 +20,7 @@ def parse_dns_provider(value: str) -> DNSProvider:
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_ROOT.parent
+DEFAULT_RENDER_BIN = "/usr/local/bin/policygate-render"
 DEFAULT_DELAY_TEST_URL = "http://cp.cloudflare.com/generate_204"
 
 
@@ -28,14 +29,13 @@ class Settings:
     data_dir: Path
     secrets_dir: Path
     frontend_dist_dir: Path
-    engine_dir: Path
     router_ssh: str
     mihomo_bin: str
     singbox_bin: str
-    node_bin: str
     legacy_sub_prefix: str
     admin_auth_token: str
     sub_base_url: str
+    render_bin: str = DEFAULT_RENDER_BIN
     iptv_msd: str = ""
     iptv_source_url: str = ""
     iptv_playlist_name: str = "playlist.m3u"
@@ -92,9 +92,6 @@ class Settings:
     def has_singbox(self) -> bool:
         return bool(self.singbox_bin and (Path(self.singbox_bin).is_file() or shutil.which(self.singbox_bin)))
 
-    def has_node(self) -> bool:
-        return bool(self.node_bin and (Path(self.node_bin).is_file() or shutil.which(self.node_bin)))
-
 
 def parse_conn_agents(raw: str) -> tuple[tuple[str, str], ...]:
     pairs: list[tuple[str, str]] = []
@@ -116,7 +113,6 @@ def load_settings() -> Settings:
     frontend_dist_dir = Path(
         os.environ.get("FRONTEND_DIST_DIR", str(PROJECT_ROOT / "frontend" / "dist"))
     ).resolve()
-    engine_dir = Path(os.environ.get("ENGINE_DIR", str(BACKEND_ROOT / "engine"))).resolve()
     unifi_env_raw = os.environ.get("UNIFI_ENV_PATH", "").strip()
     unifi_env_path = Path(unifi_env_raw).resolve() if unifi_env_raw else (secrets_dir / "unifi.env")
     agh_env_raw = os.environ.get("AGH_ENV_PATH", "").strip()
@@ -165,11 +161,10 @@ def load_settings() -> Settings:
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=frontend_dist_dir,
-        engine_dir=engine_dir,
         router_ssh=os.environ.get("ROUTER_SSH", "").strip(),
         mihomo_bin=os.environ.get("MIHOMO_BIN", "mihomo").strip(),
         singbox_bin=os.environ.get("SINGBOX_BIN", "sing-box").strip(),
-        node_bin=os.environ.get("NODE_BIN", "node").strip(),
+        render_bin=os.environ.get("RENDER_BIN", "").strip() or DEFAULT_RENDER_BIN,
         legacy_sub_prefix=os.environ.get("LEGACY_SUB_PREFIX", "").strip().strip("/"),
         admin_auth_token=os.environ.get("ADMIN_TOKEN", "").strip() or os.environ.get("ADMIN_AUTH_TOKEN", "").strip(),
         sub_base_url=os.environ.get("SUB_BASE_URL", "").strip().rstrip("/"),

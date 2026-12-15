@@ -14,7 +14,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from app.compiler import analyze_conflicts, compile_policy
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.main import create_app
 from app.renderer import Renderer
 from app.validator import _validate_surge, run_validation_pipeline
@@ -90,11 +90,9 @@ def _make_app(tmp_path: Path, **overrides: Any) -> tuple[Any, TestClient, Path, 
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=tmp_path / "nonexistent_dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="",
@@ -119,7 +117,7 @@ def _make_app(tmp_path: Path, **overrides: Any) -> tuple[Any, TestClient, Path, 
 
 
 def test_dns_optimistic_precedence_conflict_and_downgrade():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     proxies = _sample_proxies()
 
     # 1. Default OFF even on 1.14 when omitted in policy.yaml and Tier B toggle is OFF
@@ -232,7 +230,7 @@ def test_dns_optimistic_precedence_conflict_and_downgrade():
 
 
 def test_dns_timeout_and_rule_level_fields_validation_and_downgrade():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     proxies = _sample_proxies()
 
     # Invalid durations rejected cleanly by compiler
@@ -274,7 +272,7 @@ def test_dns_timeout_and_rule_level_fields_validation_and_downgrade():
 
 
 def test_dns_evaluate_realip_pipeline_114_vs_113_and_112():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     proxies = _sample_proxies()
 
     # Base policy has NO geoip: cn route, so generator MUST auto-inject geoip-cn rule_set on 1.14
@@ -324,7 +322,7 @@ def test_dns_evaluate_realip_pipeline_114_vs_113_and_112():
 
 
 def test_client_routes_validation_ordering_downgrade_and_isolation():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     proxies = _sample_proxies()
 
     # Baseline render WITHOUT client_routes or DNS 1.14 fields for byte-exact Clash/Surge comparison
@@ -580,7 +578,7 @@ def test_dns_template_validation_paths_and_unique_tags():
                     {"action": "respond", "match_response": "pg_cn_resp", "ip_is_private": True}]
     compiled = compile_policy(policy)
     assert compiled.ok
-    config = json.loads(Renderer(BACKEND_ROOT / "engine").render(
+    config = json.loads(Renderer().render(
         "singbox", compiled.rules_json, _sample_proxies(), compat="1.14.9"))
     assert config["dns"]["rules"][-2] == {"action": "evaluate", "tag": "pg_cn_resp_2", "server": "local"}
     assert config["dns"]["rules"][-1]["match_response"] == "pg_cn_resp_2"
@@ -602,7 +600,7 @@ def test_recursive_dns_downgrade_drops_entire_dependent_tree():
     compiled = compile_policy(policy)
     assert compiled.ok
     for version in ("1.12.25", "1.13.5"):
-        result = json.loads(Renderer(BACKEND_ROOT / "engine").render(
+        result = json.loads(Renderer().render(
             "singbox", compiled.rules_json, _sample_proxies(), compat=version))
         assert result["dns"]["rules"] == [
             {"type": "logical", "mode": "or", "server": "local", "rules": [
@@ -621,7 +619,7 @@ def test_dhcp_paths_overlay_policy_and_and_warning(tmp_path):
         "source_ip_cidr": ["192.0.2.1"], "source_hostname": ["desktop"],
     }}]
     compiled = compile_policy(policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     for overlay in ({}, {"route": {"dhcp_lease_files": ["/run/dnsmasq.leases"]}}):
         for version in ("1.12.25", "1.14.9"):
             result = json.loads(renderer.render("singbox", compiled.rules_json, _sample_proxies(),

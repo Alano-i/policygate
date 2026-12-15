@@ -1,0 +1,709 @@
+{
+  "batch": [
+    {
+      "id": "clash",
+      "target": "clash",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        },
+        {
+          "type": "vless",
+          "tag": "Reality",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            },
+            "reality": {
+              "enabled": true,
+              "short_id": "01",
+              "public_key": "example"
+            }
+          },
+          "transport": {
+            "type": "grpc",
+            "service_name": "rpc"
+          }
+        },
+        {
+          "type": "tuic",
+          "tag": "TUIC",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "congestion_control": "bbr_v2",
+          "udp_relay_mode": "native"
+        },
+        {
+          "type": "anytls",
+          "tag": "Any",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "password": "example",
+          "idle_session_timeout": "1h",
+          "min_idle_session": 2
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Hop",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "_tls_pin_sha256": "demo",
+          "server_ports": [
+            "500:600"
+          ],
+          "obfs": {
+            "type": "salamander",
+            "password": "test"
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "SS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "plugin": "v2ray-plugin",
+          "plugin_opts": "tls;host=example.test;mux=0"
+        },
+        {
+          "type": "trojan",
+          "tag": "cycle",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "detour": "cycle"
+        },
+        {
+          "type": "trojan",
+          "tag": "chain",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "detour": "EU"
+        }
+      ],
+      "config": {
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "Chain",
+            "children": [
+              "chain",
+              "unknown"
+            ]
+          }
+        ],
+        "rules_prepend": [
+          {
+            "type": "domain-suffix",
+            "value": "example.test",
+            "outbound": "Chain"
+          }
+        ],
+        "surge": {
+          "extra_groups": [
+            "Dyn = url-test, policy-regex-filter=\"a,b\"",
+            "Net = subnet, default=DIRECT"
+          ],
+          "extra_proxies": [
+            "lost = direct, underlying-proxy=missing"
+          ],
+          "host": {
+            "demo.test": "192.0.2.1"
+          },
+          "mitm": {
+            "hostname": "*.example.test"
+          },
+          "process_rules": [
+            "PROCESS-NAME,test,missing"
+          ],
+          "general_extra": {
+            "ipv6": true,
+            "loglevel": "info"
+          }
+        }
+      }
+    },
+    {
+      "id": "surge",
+      "target": "surge",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        },
+        {
+          "type": "vless",
+          "tag": "Reality",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            },
+            "reality": {
+              "enabled": true,
+              "short_id": "01",
+              "public_key": "example"
+            }
+          },
+          "transport": {
+            "type": "grpc",
+            "service_name": "rpc"
+          }
+        },
+        {
+          "type": "tuic",
+          "tag": "TUIC",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "congestion_control": "bbr_v2",
+          "udp_relay_mode": "native"
+        },
+        {
+          "type": "anytls",
+          "tag": "Any",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "password": "example",
+          "idle_session_timeout": "1h",
+          "min_idle_session": 2
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Hop",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "_tls_pin_sha256": "demo",
+          "server_ports": [
+            "500:600"
+          ],
+          "obfs": {
+            "type": "salamander",
+            "password": "test"
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "SS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "plugin": "v2ray-plugin",
+          "plugin_opts": "tls;host=example.test;mux=0"
+        },
+        {
+          "type": "trojan",
+          "tag": "cycle",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "detour": "cycle"
+        },
+        {
+          "type": "trojan",
+          "tag": "chain",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "detour": "EU"
+        }
+      ],
+      "config": {
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "Chain",
+            "children": [
+              "chain",
+              "unknown"
+            ]
+          }
+        ],
+        "rules_prepend": [
+          {
+            "type": "domain-suffix",
+            "value": "example.test",
+            "outbound": "Chain"
+          }
+        ],
+        "surge": {
+          "extra_groups": [
+            "Dyn = url-test, policy-regex-filter=\"a,b\"",
+            "Net = subnet, default=DIRECT"
+          ],
+          "extra_proxies": [
+            "lost = direct, underlying-proxy=missing"
+          ],
+          "host": {
+            "demo.test": "192.0.2.1"
+          },
+          "mitm": {
+            "hostname": "*.example.test"
+          },
+          "process_rules": [
+            "PROCESS-NAME,test,missing"
+          ],
+          "general_extra": {
+            "ipv6": true,
+            "loglevel": "info"
+          }
+        }
+      }
+    },
+    {
+      "id": "singbox",
+      "target": "singbox",
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "EU one's #1",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "demo'<> & #",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          }
+        },
+        {
+          "type": "vmess",
+          "tag": "EU WS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws",
+            "headers": {
+              "Host": "ws.example.test"
+            }
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "US",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "example",
+          "method": "aes-128-gcm",
+          "plugin": "obfs-local",
+          "plugin_opts": "obfs=http;obfs-host=host.example.test"
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Asia",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "password": "fixture",
+          "tls": {
+            "enabled": true
+          },
+          "down_mbps": 20
+        },
+        {
+          "type": "vless",
+          "tag": "Reality",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            },
+            "reality": {
+              "enabled": true,
+              "short_id": "01",
+              "public_key": "example"
+            }
+          },
+          "transport": {
+            "type": "grpc",
+            "service_name": "rpc"
+          }
+        },
+        {
+          "type": "tuic",
+          "tag": "TUIC",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "congestion_control": "bbr_v2",
+          "udp_relay_mode": "native"
+        },
+        {
+          "type": "anytls",
+          "tag": "Any",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            }
+          },
+          "password": "example",
+          "idle_session_timeout": "1h",
+          "min_idle_session": 2
+        },
+        {
+          "type": "hysteria2",
+          "tag": "Hop",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "_tls_pin_sha256": "demo",
+          "server_ports": [
+            "500:600"
+          ],
+          "obfs": {
+            "type": "salamander",
+            "password": "test"
+          }
+        },
+        {
+          "type": "shadowsocks",
+          "tag": "SS",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "plugin": "v2ray-plugin",
+          "plugin_opts": "tls;host=example.test;mux=0"
+        },
+        {
+          "type": "trojan",
+          "tag": "cycle",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "detour": "cycle"
+        },
+        {
+          "type": "trojan",
+          "tag": "chain",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "detour": "EU"
+        }
+      ],
+      "config": {
+        "regions": [
+          {
+            "id": "EU",
+            "type": "fallback",
+            "filter": "(?i)eu",
+            "prefer": "WS",
+            "interval": "2m"
+          },
+          {
+            "id": "Auto",
+            "filter": ".*",
+            "type": "urltest",
+            "url": "https://probe.example.test/g",
+            "tolerance": 10
+          },
+          {
+            "id": "♻️ 自动选择",
+            "interval": "3m"
+          }
+        ]
+      },
+      "overlay": {
+        "groups": [
+          {
+            "id": "Chain",
+            "children": [
+              "chain",
+              "unknown"
+            ]
+          }
+        ],
+        "rules_prepend": [
+          {
+            "type": "domain-suffix",
+            "value": "example.test",
+            "outbound": "Chain"
+          }
+        ],
+        "surge": {
+          "extra_groups": [
+            "Dyn = url-test, policy-regex-filter=\"a,b\"",
+            "Net = subnet, default=DIRECT"
+          ],
+          "extra_proxies": [
+            "lost = direct, underlying-proxy=missing"
+          ],
+          "host": {
+            "demo.test": "192.0.2.1"
+          },
+          "mitm": {
+            "hostname": "*.example.test"
+          },
+          "process_rules": [
+            "PROCESS-NAME,test,missing"
+          ],
+          "general_extra": {
+            "ipv6": true,
+            "loglevel": "info"
+          }
+        }
+      }
+    }
+  ]
+}

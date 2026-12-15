@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.gateway_driver import (
     LegacySSHDriver,
     NativeAgentDriver,
@@ -18,11 +18,9 @@ def _make_settings(tmp_path, **overrides) -> Settings:
         data_dir=tmp_path / "data",
         secrets_dir=tmp_path / "secrets",
         frontend_dist_dir=tmp_path / "dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="http://testserver",

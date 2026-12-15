@@ -1,0 +1,83 @@
+{
+  "target": "singbox",
+  "proxies": [
+    {
+      "type": "trojan",
+      "tag": "EU one's #1",
+      "server": "192.0.2.12",
+      "server_port": 443,
+      "password": "demo'<> & #",
+      "tls": {
+        "enabled": true,
+        "server_name": "edge.example.test",
+        "alpn": [
+          "h2"
+        ],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      }
+    },
+    {
+      "type": "vmess",
+      "tag": "EU WS",
+      "server": "192.0.2.12",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "tls": {
+        "enabled": true,
+        "server_name": "edge.example.test",
+        "alpn": [
+          "h2"
+        ],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/ws",
+        "headers": {
+          "Host": "ws.example.test"
+        }
+      }
+    }
+  ],
+  "config": {
+    "rules": [
+      {
+        "tag": "media",
+        "type": "inline",
+        "domain_suffix": [
+          "tv.example.test"
+        ],
+        "domain": [
+          "iptv.example.test"
+        ],
+        "domain_keyword": [
+          "iptv"
+        ],
+        "outbound": "🎯 全球直连"
+      }
+    ],
+    "dns": {
+      "servers": {
+        "local": {
+          "type": "udp",
+          "server": "192.0.2.53"
+        },
+        "public": {
+          "type": "https",
+          "server": "1.1.1.1"
+        },
+        "foreign": {
+          "type": "tls",
+          "server": "8.8.8.8"
+        }
+      }
+    }
+  },
+  "compat": "1.12.25"
+}

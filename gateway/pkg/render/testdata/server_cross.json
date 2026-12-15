@@ -1,0 +1,270 @@
+{
+  "batch": [
+    {
+      "id": "external-cross",
+      "compat": {
+        "semver": "1.14.9",
+        "tags": [
+          "with_quic"
+        ]
+      },
+      "overlay": {
+        "inbounds": [
+          {
+            "type": "vmess",
+            "tag": "vmess-in",
+            "listen_port": 443,
+            "users": [
+              {
+                "name": "demo",
+                "uuid": "00000000-0000-4000-8000-000000000001"
+              }
+            ]
+          },
+          {
+            "type": "tproxy",
+            "tag": "tp",
+            "listen": "::",
+            "listen_port": 7893,
+            "sniff": true,
+            "sniff_timeout": "2s"
+          }
+        ],
+        "route_prepend_rules": [
+          {
+            "inbound": [
+              "vmess-in",
+              "tp"
+            ],
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "inbound": "vmess-in",
+            "action": "reject"
+          },
+          {
+            "action": "sniff",
+            "inbound": [
+              "ra-vmess",
+              "tp"
+            ]
+          }
+        ]
+      },
+      "remote_access": {
+        "enabled": true,
+        "mode": "external",
+        "cert_chain_path": "/certs/external/cert.pem",
+        "cert_key_path": "/certs/external/key.pem",
+        "protected_cidrs": [
+          "203.0.113.55"
+        ],
+        "endpoints": [
+          {
+            "tag": "ra-trojan",
+            "protocol": "trojan",
+            "listen_port": 4443,
+            "bind_address": "198.51.100.4",
+            "users": [
+              {
+                "name": "tablet",
+                "secret": "fixture"
+              }
+            ],
+            "scope": "lan_only",
+            "allowed_ports": [
+              80,
+              443
+            ],
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "tag": "ra-vmess",
+            "protocol": "vmess",
+            "listen_port": 4444,
+            "bind_address": "198.51.100.4",
+            "users": [
+              {
+                "name": "tablet",
+                "secret": "00000000-0000-4000-8000-000000000001"
+              }
+            ],
+            "scope": "lan_only",
+            "allowed_ports": [
+              80,
+              443
+            ],
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "tag": "ra-hysteria2",
+            "protocol": "hysteria2",
+            "listen_port": 4445,
+            "bind_address": "198.51.100.4",
+            "users": [
+              {
+                "name": "tablet",
+                "secret": "fixture"
+              }
+            ],
+            "scope": "lan_direct_exit",
+            "allowed_ports": [
+              80,
+              443
+            ],
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ],
+        "legacy_strip_targets": [
+          {
+            "tag": "vmess-in",
+            "type": "vmess",
+            "source_fingerprint": "fe8f1445a6f43d43bad313be62a53bfe0189dc6a2bac438b09d5107f6593fb38"
+          }
+        ]
+      }
+    },
+    {
+      "id": "managed-cross",
+      "compat": {
+        "semver": "1.12.25",
+        "tags": [
+          "with_quic"
+        ]
+      },
+      "overlay": {
+        "inbounds": [
+          {
+            "type": "vmess",
+            "tag": "vmess-in",
+            "listen_port": 443,
+            "users": [
+              {
+                "name": "demo",
+                "uuid": "00000000-0000-4000-8000-000000000001"
+              }
+            ]
+          },
+          {
+            "type": "tproxy",
+            "tag": "tp",
+            "listen": "::",
+            "listen_port": 7893,
+            "sniff": true,
+            "sniff_timeout": "2s"
+          }
+        ],
+        "route_prepend_rules": [
+          {
+            "inbound": [
+              "vmess-in",
+              "tp"
+            ],
+            "outbound": "🎯 全球直连"
+          },
+          {
+            "inbound": "vmess-in",
+            "action": "reject"
+          },
+          {
+            "action": "sniff",
+            "inbound": [
+              "ra-vmess",
+              "tp"
+            ]
+          }
+        ]
+      },
+      "remote_access": {
+        "enabled": true,
+        "mode": "managed",
+        "cert_chain_path": "/certs/managed/cert.pem",
+        "cert_key_path": "/certs/managed/key.pem",
+        "protected_cidrs": [
+          "203.0.113.55"
+        ],
+        "endpoints": [
+          {
+            "tag": "ra-trojan",
+            "protocol": "trojan",
+            "listen_port": 4443,
+            "bind_address": "198.51.100.4",
+            "users": [
+              {
+                "name": "tablet",
+                "secret": "fixture"
+              }
+            ],
+            "scope": "lan_only",
+            "allowed_ports": [
+              80,
+              443
+            ],
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "tag": "ra-vmess",
+            "protocol": "vmess",
+            "listen_port": 4444,
+            "bind_address": "198.51.100.4",
+            "users": [
+              {
+                "name": "tablet",
+                "secret": "00000000-0000-4000-8000-000000000001"
+              }
+            ],
+            "scope": "lan_direct_exit",
+            "allowed_ports": [
+              80,
+              443
+            ],
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          },
+          {
+            "tag": "ra-hysteria2",
+            "protocol": "hysteria2",
+            "listen_port": 4445,
+            "bind_address": "198.51.100.4",
+            "users": [
+              {
+                "name": "tablet",
+                "secret": "fixture"
+              }
+            ],
+            "scope": "lan_direct_exit",
+            "allowed_ports": [
+              80,
+              443
+            ],
+            "lan_cidrs": [
+              "192.0.2.0/24",
+              "2001:db8::/48"
+            ]
+          }
+        ],
+        "legacy_strip_targets": [
+          {
+            "tag": "vmess-in",
+            "type": "vmess",
+            "source_fingerprint": "fe8f1445a6f43d43bad313be62a53bfe0189dc6a2bac438b09d5107f6593fb38"
+          }
+        ]
+      }
+    }
+  ]
+}

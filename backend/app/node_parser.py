@@ -1261,7 +1261,7 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
 
 
 def is_surge_compatible(outbound: dict[str, Any]) -> bool:
-    """Explicit Surge capability allowlist (kept 1:1 with generator.js)."""
+    """Explicit Surge capability allowlist (kept 1:1 with policygate-render)."""
     if not isinstance(outbound, dict):
         return False
     t = str(outbound.get("type") or "").strip().lower()

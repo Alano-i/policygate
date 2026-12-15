@@ -310,7 +310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.runtime_settings = runtime_settings
     app.state.store = store
     app.state.renderer = Renderer(
-        engine_dir=cfg.engine_dir, node_bin=cfg.node_bin, delay_test_url=runtime_settings.delay_test_url
+        render_bin=cfg.render_bin, delay_test_url=runtime_settings.delay_test_url
     )
     app.state.iptv = IPTVService(
         data_dir=cfg.data_dir,

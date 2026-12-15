@@ -9,7 +9,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.main import create_app
 
 # Synthetic policy matching the exact structure of policy.yaml (zero secrets)
@@ -321,11 +321,9 @@ def test_env(tmp_path: Path):
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=tmp_path / "nonexistent_dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="http://testserver",

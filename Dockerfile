@@ -20,7 +20,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     chmod +x /usr/local/bin/sing-box && \
     /usr/local/bin/sing-box version
 
-# Stage 4: Single-container Python 3.12 + Node.js + mihomo + sing-box + git + ssh runtime
+# Stage 4: Static Go renderer for the target platform
+FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS render-builder
+ARG TARGETARCH
+WORKDIR /build/gateway
+COPY gateway/go.mod ./
+COPY gateway/pkg/render ./pkg/render
+COPY gateway/cmd/policygate-render ./cmd/policygate-render
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/policygate-render ./cmd/policygate-render
+
+# Stage 5: Python API, renderer, validation kernels and gateway tools
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -28,20 +37,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     SECRETS_DIR=/secrets \
     FRONTEND_DIST_DIR=/app/frontend/dist \
-    ENGINE_DIR=/app/backend/engine \
+    RENDER_BIN=/usr/local/bin/policygate-render \
     MIHOMO_BIN=/usr/local/bin/mihomo \
-    SINGBOX_BIN=/usr/local/bin/sing-box \
-    NODE_BIN=node
+    SINGBOX_BIN=/usr/local/bin/sing-box
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       git \
       openssh-client \
       ca-certificates \
-      curl \
-      nodejs && \
+      curl && \
     rm -rf /var/lib/apt/lists/*
 
+COPY --from=render-builder /out/policygate-render /usr/local/bin/policygate-render
 COPY --from=mihomo-stage /mihomo /usr/local/bin/mihomo
 COPY --from=singbox-stage /usr/local/bin/sing-box /usr/local/bin/sing-box
 RUN chmod +x /usr/local/bin/mihomo /usr/local/bin/sing-box
@@ -52,9 +60,8 @@ WORKDIR /app
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 
-# Copy backend code, rendering engine (generator.js + render_bridge.js), and built frontend
+# Copy backend code and built frontend
 COPY backend/app /app/backend/app
-COPY backend/engine /app/backend/engine
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
 RUN mkdir -p /data /secrets && chmod 700 /secrets

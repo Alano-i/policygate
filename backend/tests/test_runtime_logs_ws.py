@@ -6,7 +6,7 @@ import json
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.main import create_app
 from fastapi.testclient import TestClient
 
@@ -114,11 +114,9 @@ def test_runtime_logs_ws_enforces_admin_token(tmp_path, monkeypatch):
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=tmp_path / "dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="secret-admin-tok",
         sub_base_url="http://testserver",

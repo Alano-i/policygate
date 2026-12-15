@@ -28,7 +28,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.gateway_driver import NativeAgentDriver
 from app.main import create_app
 from app.remote_access import (
@@ -348,11 +348,9 @@ def _build_managed_env(
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=tmp_path / "nonexistent_dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin=mihomo_bin,
         singbox_bin="nonexistent-singbox-bin",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token=admin_token,
         sub_base_url="https://panel.example.test",

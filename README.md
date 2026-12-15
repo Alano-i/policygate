@@ -104,6 +104,17 @@ flowchart TB
 - [`sandbox/`](sandbox/README.md)：四矩阵全栈隔离测试沙箱（`lite` / `full` / `side-router` × `native_agent` / `legacy_ssh`）。
 - [`examples/`](examples/)：策略文件、Overlay、环境变量与扩展配置示例模板。
 
+## 本地渲染与测试
+
+面板通过 `policygate-render` 生成三端配置。容器已内置静态二进制，Node.js 只用于前端构建。后端默认使用 `/usr/local/bin/policygate-render`，可用 `RENDER_BIN` 指定其他路径。在源码目录中，若默认文件不存在，后端会查找 `gateway/policygate-render`、`gateway/bin/policygate-render` 和 PATH，仍未找到时用 Go 1.23 或更高版本编译至进程专用临时目录。
+
+```sh
+(cd gateway && go vet ./... && go test -race -count=1 ./...)
+(cd backend && uv run --no-project --with-requirements requirements.txt pytest -q)
+```
+
+Go 调用方可直接导入 [`policygate/gateway/pkg/render`](gateway/pkg/render/) 并调用 `render.Render(request)`。输入和返回值均为 JSON 字节，与 CLI 的标准输入和标准输出一致。[单任务样例](gateway/pkg/render/testdata/single.json) 和 [批量样例](gateway/pkg/render/testdata/policy.json) 使用合成数据。真实配置可能包含凭据，请勿记录渲染输入或输出。
+
 ## 开源协议
 
 基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 开源，详见 [LICENSE](LICENSE)。

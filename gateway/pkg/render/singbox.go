@@ -1,0 +1,269 @@
+package render
+
+import (
+	"bytes"
+	"math"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+func (j job) outbounds() []obj {
+	var active []obj
+	for _, n := range j.nodes {
+		if n.truth("_tls_pin_sha256") && !n.sub("tls").yes("insecure") {
+			j.degrade("tls_pin_sha256", "omit_safely", n.s("tag"), "sing-box 不支持 Hysteria2 叶证书 pinSHA256，已跳过节点 "+n.s("tag"))
+			continue
+		}
+		n.del("_tls_pin_sha256")
+		active = append(active, n)
+	}
+	j.nodes = active
+	j.resolve()
+	regions, groups, _ := j.groups()
+	var out []obj
+	aux := []string{direct}
+	for _, g := range append(groups, regions...) {
+		if g.kind == "service" && g.id == primary {
+			aux = []string{primary, direct}
+		}
+		b := newObj("type", "selector", "tag", g.id, "outbounds", g.children)
+		if g.raw.s("type") == "urltest" {
+			b.set("type", "urltest", "url", j.delay(g.raw))
+			if g.kind == "region" {
+				b.set("interval", g.raw.or("interval", "10m"))
+				if n, ok := g.raw.get("tolerance").(float64); ok {
+					b.set("tolerance", n)
+				}
+			}
+		} else if g.kind == "region" && g.raw.s("type") == "fallback" {
+			b.set("default", g.children[0])
+		}
+		out = append(out, b)
+	}
+	a := j.autoRegion()
+	all := tags(j.nodes)
+	if len(all) == 0 {
+		all = []string{"COMPATIBLE"}
+	}
+	var tolerance any = 100
+	if a.truth("tolerance") {
+		tolerance = a.get("tolerance")
+	}
+	out = append(out, newObj("type", "selector", "tag", manual, "outbounds", all),
+		newObj("type", "urltest", "tag", auto, "outbounds", all, "url", j.delay(a), "interval", a.or("interval", "10m"), "tolerance", tolerance),
+		newObj("type", "urltest", "tag", helper, "outbounds", aux, "url", j.delay(nil), "interval", "5m", "tolerance", 50),
+		newObj("type", "selector", "tag", "GLOBAL", "outbounds", all),
+		newObj("type", "direct", "tag", direct))
+	if len(j.nodes) == 0 {
+		out = append(out, newObj("type", "direct", "tag", "COMPATIBLE"))
+	}
+	return append(out, j.nodes...)
+}
+
+func (j job) definitions() []obj {
+	indices := map[string]int{}
+	var out []obj
+	add := func(r obj) {
+		tag := r.s("tag")
+		if tag == "" {
+			fail("rule_set 缺少有效定义")
+		}
+		if i, ok := indices[tag]; ok {
+			if !bytes.Equal(encode(out[i], true), encode(r, true)) {
+				fail("rule_set 定义冲突")
+			}
+			out[i] = r
+			return
+		}
+		indices[tag] = len(out)
+		out = append(out, r)
+	}
+	for _, r := range j.cfg.objects("rules") {
+		add(j.ruleSet(r))
+	}
+	for _, section := range []string{"route", "dns"} {
+		for _, r := range j.cfg.sub(section).objects("rule_set") {
+			add(r)
+		}
+	}
+	return out
+}
+
+func checkReferences(rules []obj, defined set) {
+	for _, r := range rules {
+		for _, tag := range r.oneOrMany("rule_set") {
+			if !defined[tag] {
+				fail("未定义的 rule_set")
+			}
+		}
+		checkReferences(r.objects("rules"), defined)
+	}
+}
+
+func (j job) singbox(version any, ra obj) obj {
+	c := compatibility(version)
+	outbound := j.outbounds()
+	valid := names(tags(outbound)...)
+	dns, route := j.cfg.sub("dns"), j.cfg.sub("route")
+	servers := dns.sub("servers")
+	if servers == nil {
+		servers = newObj()
+	}
+	var entries []obj
+	for _, tag := range servers.keys {
+		e := newObj("tag", tag).merge(servers.sub(tag))
+		if e.truth("detour") && !valid[e.s("detour")] {
+			e.del("detour")
+		}
+		entries = append(entries, e)
+	}
+	sets := j.definitions()
+	dnsRules := dns.objects("rules")
+	if eval := dns.sub("evaluate_cn_fallback"); eval.yes("enabled") {
+		if c.modern && c.evaluate {
+			if find(sets, "tag", "geoip-cn") == nil {
+				sets = append(sets, j.ruleSet(newObj("type", "geoip", "category", "cn")))
+			}
+			dnsRules = appendEvaluation(dnsRules, eval, servers, dns.or("final", "public"))
+		} else {
+			j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，不支持 DNS 响应评估防污染（evaluate / match_response），已自动回退为标准 rule_set 静态 DNS 规则，原配置保留")
+		}
+	}
+	var rules []obj
+	for _, r := range append(j.overlay.objects("route_prepend_rules"), route.objects("rules")...) {
+		if !r.truth("outbound") || valid[r.s("outbound")] {
+			rules = append(rules, r)
+		}
+	}
+	rules = append(rules, newObj("ip_is_private", true, "outbound", direct), newObj("clash_mode", "direct", "outbound", direct), newObj("clash_mode", "global", "outbound", "GLOBAL"))
+	clients, neighbor := j.clientRoutes(c, valid)
+	rules = append(rules, clients...)
+	for _, r := range j.cfg.objects("rules") {
+		out := r.s("outbound")
+		if out == "REJECT" {
+			rules = append(rules, newObj("rule_set", ruleTag(r), "action", "reject"))
+		} else if valid[out] {
+			rules = append(rules, newObj("rule_set", ruleTag(r), "outbound", out))
+		}
+	}
+	defined := names(tags(sets)...)
+	checkReferences(rules, defined)
+	checkReferences(dnsRules, defined)
+	resolver := resolveDNS(servers, route, dns, outbound)
+	d := newObj("servers", entries, "rules", dnsRules, "strategy", dns.or("strategy", "ipv4_only"))
+	final := dns.or("final", resolverTag(resolver))
+	if final == "" && len(servers.keys) > 0 {
+		final = servers.keys[0]
+	}
+	if final != "" {
+		d.set("final", final)
+	}
+	d.set("independent_cache", dns.yes("independent_cache"), "cache_capacity", dns.num("cache_capacity", 10240))
+	d.optional("client_subnet", dns, "client_subnet")
+	for _, k := range []string{"disable_cache", "disable_expire"} {
+		if b, ok := dns.get(k).(bool); ok {
+			d.set(k, b)
+		}
+	}
+	j.dnsOptions(c, dns, d)
+	r := newObj("auto_detect_interface", true, "rule_set", sets, "rules", rules, "final", j.final(valid, direct))
+	if resolver != nil {
+		r.set("default_domain_resolver", resolver)
+	}
+	log := newObj("level", "info", "timestamp", true)
+	if l := j.overlay.sub("log"); l != nil {
+		log = l
+	}
+	inbound := j.applyOverlay(c, r, neighbor)
+	exp := newObj("cache_file", newObj("enabled", true)).merge(j.overlay.sub("experimental"))
+	doc := newObj("log", log, "dns", d, "inbounds", inbound, "outbounds", outbound, "route", r, "experimental", exp)
+	stripLegacy(doc, ra)
+	j.adapt(doc, c)
+	if ra.yes("enabled") {
+		j.remoteServer(doc, ra, c)
+	}
+	return doc
+}
+
+var leasePattern = regexp.MustCompile(`^/[A-Za-z0-9_./-]+$`)
+
+func (j job) applyOverlay(c compat, route obj, neighbor bool) []obj {
+	o := j.overlay
+	leases := o.sub("route").get("dhcp_lease_files")
+	if leases == nil {
+		leases = j.cfg.sub("route").get("dhcp_lease_files")
+	}
+	if leases != nil {
+		items, ok := leases.([]any)
+		if !ok {
+			fail("route.dhcp_lease_files 必须是绝对文件路径列表")
+		}
+		for _, v := range items {
+			s := str(v)
+			if !leasePattern.MatchString(s) || path.Clean(s) != s {
+				fail("route.dhcp_lease_files 必须是无相对路径段的绝对文件路径列表")
+			}
+		}
+		if c.modern {
+			route.set("dhcp_lease_files", items)
+		} else if len(items) > 0 {
+			j.degrade("source_hostname_rule", "omit_safely", "route.dhcp_lease_files", "目标 sing-box 低于 1.14.0，已跳过 route.dhcp_lease_files")
+		}
+	}
+	if neighbor {
+		route.set("find_neighbor", true)
+	}
+	in := o.objects("inbounds")
+	tun := o.low("proxy_engine") == "tun"
+	if tun && find(in, "type", "tun") == nil {
+		addr := o.list("tun_address")
+		if len(addr) == 0 {
+			addr = []string{"172.19.0.1/30"}
+			if s := o.trim("tun_address"); s != "" {
+				addr = []string{s}
+			}
+		}
+		t := newObj(
+			"type", "tun",
+			"tag", o.or("tun_tag", "tun-in"),
+			"interface_name", o.or("tun_interface_name", "tun0"),
+			"address", addr,
+			"auto_route", false,
+			"stack", o.or("tun_stack", "mixed"),
+		)
+		if mtu := o.num("tun_mtu", 0); mtu > 0 {
+			t.set("mtu", math.Floor(mtu))
+		}
+		rest := in
+		in = []obj{t}
+		for _, ib := range rest {
+			if ib.s("type") != "tproxy" {
+				in = append(in, ib)
+			}
+		}
+	}
+	var mark any
+	switch {
+	case o.has("default_mark"):
+		mark = o.get("default_mark")
+	case o.has("route_default_mark"):
+		mark = o.get("route_default_mark")
+	case o.sub("route").has("default_mark"):
+		mark = o.sub("route").get("default_mark")
+	case tun || o.yes("native_gateway"):
+		mark = 512
+	}
+	s := strings.TrimSpace(str(mark))
+	n, e := strconv.ParseFloat(s, 64)
+	if strings.HasPrefix(strings.ToLower(s), "0x") {
+		var i uint64
+		i, e = strconv.ParseUint(s, 0, 64)
+		n = float64(i)
+	}
+	if e == nil && n > 0 && !math.IsInf(n, 0) {
+		route.set("default_mark", math.Floor(n))
+	}
+	return in
+}

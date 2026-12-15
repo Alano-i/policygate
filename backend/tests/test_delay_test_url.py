@@ -9,7 +9,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from app.compiler import compile_policy
-from app.config import BACKEND_ROOT, DEFAULT_DELAY_TEST_URL, load_settings
+from app.config import DEFAULT_DELAY_TEST_URL, load_settings
 from app.gateway_driver import GatewayDriver
 from app.main import create_app
 from app.renderer import Renderer, RenderError
@@ -113,7 +113,7 @@ def test_group_url_precedence_across_clients(test_env, synthetic_policy, version
         {"id": "Failover", "type": "fallback", "children": ["DIRECT"]},
         {"id": "Custom", "type": "urltest", "url": OVERRIDE, "children": ["DIRECT"]},
     ]}
-    standalone = Renderer(BACKEND_ROOT / "engine")
+    standalone = Renderer()
     assert DEFAULT_DELAY_TEST_URL in standalone.render("surge", rules, proxies)
     renderer = test_env["app"].state.renderer
     assert test_env["client"].put(SETTINGS, json={"delay_test_url": PROBE}).status_code == 200
@@ -151,4 +151,4 @@ def test_reject_unsafe_group_urls(synthetic_policy):
     assert not compiled.ok and any("节点测速 URL" in error for error in compiled.errors)
     overlay = {"groups": [{"id": "Unsafe", "type": "fallback", "children": ["DIRECT"], "url": invalid}]}
     with pytest.raises(RenderError, match="节点测速 URL"):
-        Renderer(BACKEND_ROOT / "engine").render("surge", compiled.rules_json, [], overlay)
+        Renderer().render("surge", compiled.rules_json, [], overlay)

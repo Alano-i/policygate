@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.gateway_driver import LegacySSHDriver
 from app.kernel_capabilities import (
     CAPABILITY_REGISTRY,
@@ -39,11 +39,9 @@ def _make_app(tmp_path: Path, **overrides: Any) -> tuple[Any, TestClient, Path, 
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=tmp_path / "nonexistent_dist",
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="",
@@ -168,7 +166,7 @@ def test_parse_singbox_version_output_preserves_tags():
     assert parsed2["tags"] == []
 
 
-def test_dns_evaluate_threshold_is_114_in_python_and_js():
+def test_dns_evaluate_threshold_is_114_in_python_and_go():
     # Python SSoT check: 1.13.1 -> False, 1.14.0 -> True
     items_13, eff_13, _ = evaluate_capabilities(
         effective_version="1.13.1",
@@ -195,18 +193,11 @@ def test_dns_evaluate_threshold_is_114_in_python_and_js():
     assert by_id_14["dns_evaluate"]["supported"] is True
     assert eff_14["dns_evaluate"] is True
 
-    # JS generator.js resolveSingBoxCompat check via node
-    script = (
-        "const fs=require('fs'), vm=require('vm');"
-        "const s={console,module:{exports:{}},exports:{},JSON,Object,Array,RegExp,String,Number,Boolean,Math,Date,Error};"
-        "vm.createContext(s);"
-        "vm.runInContext(fs.readFileSync('backend/engine/generator.js','utf8'), s);"
-        "console.log(JSON.stringify({c13:s.resolveSingBoxCompat('1.13.1').dns_evaluate, c14:s.resolveSingBoxCompat('1.14.0').dns_evaluate}));"
-    )
-    proc = subprocess.run(["node", "-e", script], cwd=str(BACKEND_ROOT.parent), capture_output=True, text=True, check=True)
-    res = json.loads(proc.stdout.strip())
-    assert res["c13"] is False
-    assert res["c14"] is True
+    # Exercise the same version boundary through the public rendering API.
+    config = {"dns": {"servers": {"local": {"type": "local"}}, "evaluate_cn_fallback": {"enabled": True}}}
+    for version, enabled in (("1.13.1", False), ("1.14.0", True)):
+        rendered = json.loads(Renderer().render("singbox", config, [], compat=version))
+        assert any(rule.get("action") == "evaluate" for rule in rendered["dns"]["rules"]) is enabled
 
 
 def test_tags_and_runtime_preconditions_matrix():
@@ -598,7 +589,7 @@ def test_sub_fallback_propagates_manifest_singbox_compat_and_clash_surge_isolate
     live_rules = app.state.store.read_live_rules()
     proxies = app.state.store.get_enabled_outbounds()
     client_ov = app.state.store.load_client_overlay()
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     res_112, meta_112 = renderer.render_all_with_meta(
         live_rules, proxies, legacy_overlay, client_ov, None, {}, singbox_compat="1.12.25"
@@ -635,7 +626,7 @@ def test_sub_fallback_propagates_manifest_singbox_compat_and_clash_surge_isolate
 
 
 def test_degradation_metadata_hook_strips_unsupported_fields_safely():
-    renderer = Renderer(engine_dir=BACKEND_ROOT / "engine")
+    renderer = Renderer()
     rules_json = {
         "settings": {},
         "dns": {

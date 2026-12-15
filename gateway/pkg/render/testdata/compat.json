@@ -1,0 +1,316 @@
+{
+  "batch": [
+    {
+      "id": "1.10.0",
+      "compat": "1.10.0",
+      "config": {
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "outbound": "any",
+              "server": "local"
+            },
+            {
+              "domain": [
+                "example.test"
+              ],
+              "server": "public",
+              "timeout": "2s",
+              "disable_optimistic_cache": true
+            }
+          ],
+          "strategy": "prefer_ipv6",
+          "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+          },
+          "timeout": "3s",
+          "evaluate_cn_fallback": {
+            "enabled": true
+          }
+        },
+        "route": {
+          "dhcp_lease_files": [
+            "/tmp/leases"
+          ],
+          "rule_set": [
+            {
+              "tag": "demo",
+              "type": "remote",
+              "initial_path": "/tmp/demo.srs"
+            }
+          ]
+        }
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "sample",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "domain_strategy": "ipv4_only",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            },
+            "kernel_tx": true
+          }
+        }
+      ],
+      "overlay": {
+        "inbounds": [
+          {
+            "type": "tproxy",
+            "tag": "tp",
+            "listen": "::",
+            "listen_port": 7893,
+            "sniff": true,
+            "sniff_timeout": "2s"
+          }
+        ],
+        "proxy_engine": "tun",
+        "network_mode": "pbr_return",
+        "native_gateway": true,
+        "tun_address": [
+          "192.0.2.1/30",
+          "2001:db8::1/126"
+        ],
+        "experimental": {
+          "cache_file": {
+            "store_rdrc": true
+          }
+        }
+      }
+    },
+    {
+      "id": "1.12.25",
+      "compat": "1.12.25",
+      "config": {
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "outbound": "any",
+              "server": "local"
+            },
+            {
+              "domain": [
+                "example.test"
+              ],
+              "server": "public",
+              "timeout": "2s",
+              "disable_optimistic_cache": true
+            }
+          ],
+          "strategy": "ipv4_only",
+          "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+          },
+          "timeout": "3s",
+          "evaluate_cn_fallback": {
+            "enabled": true
+          }
+        },
+        "route": {
+          "dhcp_lease_files": [
+            "/tmp/leases"
+          ],
+          "rule_set": [
+            {
+              "tag": "demo",
+              "type": "remote",
+              "initial_path": "/tmp/demo.srs"
+            }
+          ]
+        }
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "sample",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "domain_strategy": "ipv4_only",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            },
+            "kernel_tx": true
+          }
+        }
+      ],
+      "overlay": {
+        "inbounds": [
+          {
+            "type": "tproxy",
+            "tag": "tp",
+            "listen": "::",
+            "listen_port": 7893,
+            "sniff": true,
+            "sniff_timeout": "2s"
+          }
+        ],
+        "proxy_engine": "tproxy",
+        "network_mode": "pbr_return",
+        "native_gateway": true,
+        "tun_address": [
+          "192.0.2.1/30",
+          "2001:db8::1/126"
+        ],
+        "experimental": {
+          "cache_file": {
+            "store_rdrc": true
+          }
+        }
+      }
+    },
+    {
+      "id": "1.14.9",
+      "compat": "1.14.9",
+      "config": {
+        "dns": {
+          "servers": {
+            "local": {
+              "type": "udp",
+              "server": "192.0.2.53"
+            },
+            "public": {
+              "type": "https",
+              "server": "1.1.1.1"
+            },
+            "foreign": {
+              "type": "tls",
+              "server": "8.8.8.8",
+              "detour": "🚀 默认代理"
+            }
+          },
+          "final": "public",
+          "rules": [
+            {
+              "outbound": "any",
+              "server": "local"
+            },
+            {
+              "domain": [
+                "example.test"
+              ],
+              "server": "public",
+              "timeout": "2s",
+              "disable_optimistic_cache": true
+            }
+          ],
+          "strategy": "prefer_ipv6",
+          "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+          },
+          "timeout": "3s",
+          "evaluate_cn_fallback": {
+            "enabled": true
+          }
+        },
+        "route": {
+          "dhcp_lease_files": [
+            "/tmp/leases"
+          ],
+          "rule_set": [
+            {
+              "tag": "demo",
+              "type": "remote",
+              "initial_path": "/tmp/demo.srs"
+            }
+          ]
+        }
+      },
+      "proxies": [
+        {
+          "type": "trojan",
+          "tag": "sample",
+          "server": "192.0.2.12",
+          "server_port": 443,
+          "domain_strategy": "ipv4_only",
+          "tls": {
+            "enabled": true,
+            "server_name": "edge.example.test",
+            "alpn": [
+              "h2"
+            ],
+            "utls": {
+              "enabled": true,
+              "fingerprint": "chrome"
+            },
+            "kernel_tx": true
+          }
+        }
+      ],
+      "overlay": {
+        "inbounds": [
+          {
+            "type": "tproxy",
+            "tag": "tp",
+            "listen": "::",
+            "listen_port": 7893,
+            "sniff": true,
+            "sniff_timeout": "2s"
+          }
+        ],
+        "proxy_engine": "tun",
+        "network_mode": "pbr_return",
+        "native_gateway": true,
+        "tun_address": [
+          "192.0.2.1/30",
+          "2001:db8::1/126"
+        ],
+        "experimental": {
+          "cache_file": {
+            "store_rdrc": true
+          }
+        }
+      }
+    }
+  ]
+}

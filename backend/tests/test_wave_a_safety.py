@@ -73,7 +73,7 @@ def test_reject_device_ids(bad, tmp_path):
     with pytest.raises(ValueError):
         validate_device_id(bad)
     assert not compile_policy(dict(_base_policy(), devices={bad: {}})).ok
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     with pytest.raises(ValueError):
         renderer.render_all({}, [], {}, {}, {}, {bad: {}})
     store = PolicyStore(tmp_path / "data", tmp_path / "secrets")
@@ -140,7 +140,7 @@ def test_hysteria_leaf_pin_preserved_and_never_implicitly_insecure():
         assert imported["_tls_pin_sha256"] == pin and not imported["tls"].get("insecure")
         assert client_compat(imported) == {"singbox": False, "clash": True, "surge": False}
         assert parse_uri(serialize_uri(imported))["_tls_pin_sha256"] == pin
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     rules = compile_policy(_base_policy()).rules_json
     rendered, meta = renderer.render_all_with_meta(rules, _sample_proxies() + [node], {}, {}, {})
     assert "HK-Pin" not in rendered["singbox"] and "HK-Pin" not in rendered["surge"]

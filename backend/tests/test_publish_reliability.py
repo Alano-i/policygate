@@ -49,7 +49,7 @@ def cycle_config(version):
          "server_port": 1080, "detour": "🐸 手动选择"},
         {"tag": "HK-02", "type": "socks", "server": "second.example.test", "server_port": 1080},
     ]
-    return Renderer(BACKEND_ROOT / "engine").render("singbox", config, nodes, compat=version)
+    return Renderer().render("singbox", config, nodes, compat=version)
 
 
 @pytest.mark.parametrize("version", ["1.14.9", "1.12.25"])
@@ -63,7 +63,7 @@ def test_group_cycle_with_grounded_sibling_and_local_resolver(version):
 
 
 def test_bootstrap_and_explicit_resolvers(synthetic_policy):
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     synthetic_policy["route"] = {"default_domain_resolver": {"server": "local", "strategy": "prefer_ipv4"}}
     compiled = compile_policy(synthetic_policy)
     doc = json.loads(renderer.render("singbox", compiled.rules_json, []))
@@ -83,7 +83,7 @@ def test_rule_set_identity_and_dns_references(synthetic_policy):
     policy["dns"]["rules"].append({"rule_set": "dns-only", "server": "local"})
     compiled = compile_policy(policy)
     assert compiled.ok
-    doc = json.loads(Renderer(BACKEND_ROOT / "engine").render("singbox", compiled.rules_json, []))
+    doc = json.loads(Renderer().render("singbox", compiled.rules_json, []))
     tags = [item["tag"] for item in doc["route"]["rule_set"]]
     assert tags.count("geosite-cn") == tags.count("dns-only") == 1
     policy["route"] = {"rule_set": [{**extra, "rules": []}]}
@@ -350,7 +350,7 @@ def test_publish_reads_each_input_once_and_binds_native_credentials(test_env):
 
 
 def test_cycle_pruned_on_all_clients_and_overlay_keeps_other_members():
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     config = {"dns": {"servers": {"local": {"type": "local"}}}}
     node = {"type": "trojan", "server": "node.example.test", "server_port": 443,
             "password": secrets.token_urlsafe(), "tls": {"enabled": True}}

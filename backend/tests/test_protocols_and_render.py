@@ -7,7 +7,6 @@ import yaml
 import pytest
 
 from app.compiler import compile_policy, match_nodes_for_region
-from app.config import BACKEND_ROOT
 from app.node_parser import (
     UnsupportedProxyError,
     build_outbound_from_structured,
@@ -328,7 +327,7 @@ def test_three_target_rendering_multi_protocol_and_surge_allowlist(synthetic_pol
         {"tag": "🇺🇲US-Unknown-Proto", "type": "custom_unknown", "server": "x.example.test", "server_port": 443},
     ]
 
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     singbox_json = renderer.render("singbox", compiled.rules_json, proxies[:-1])
     clash_yaml = renderer.render("clash", compiled.rules_json, proxies)
     surge_conf = renderer.render("surge", compiled.rules_json, proxies)
@@ -404,7 +403,7 @@ def test_three_target_rendering_multi_protocol_and_surge_allowlist(synthetic_pol
 
 def test_apply_home_wg_parameterized_no_hardcoded_ips(synthetic_policy):
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     home_wg_minimal = {
         "endpoint": "wg.example.test",
         "port": 51820,
@@ -449,7 +448,7 @@ def test_apply_home_wg_parameterized_no_hardcoded_ips(synthetic_policy):
 
 def test_detour_sanitization_and_builtin_stripping_across_all_three_targets(synthetic_policy):
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     proxies = [
         {**parse_uri("trojan://p1@hk1.example.test:443#🇭🇰HK-Direct"), "detour": "DIRECT"},
         {**parse_uri("trojan://p2@hk2.example.test:443#🇭🇰HK-CNDirect"), "detour": "🎯 全球直连"},
@@ -484,7 +483,7 @@ def test_detour_sanitization_and_builtin_stripping_across_all_three_targets(synt
 
 def test_detour_fail_closed_surge_filtered_upstream_and_empty_region(synthetic_policy):
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     psk_16 = base64.b64encode(b"0123456789abcdef").decode("ascii")
 
     proxies = [
@@ -521,7 +520,7 @@ def test_detour_fail_closed_surge_filtered_upstream_and_empty_region(synthetic_p
 
 def test_detour_fail_closed_cycles_and_single_node_region_cycle(synthetic_policy):
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     proxies = [
         # Healthy anchor node in JP
@@ -564,7 +563,7 @@ def test_detour_fail_closed_cycles_and_single_node_region_cycle(synthetic_policy
 
 def test_detour_device_home_wg_overlay_visibility(synthetic_policy):
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     home_wg = {
         "endpoint": "wg.example.test",
         "port": 51820,
@@ -717,10 +716,10 @@ FINAL,🚀 默认代理
     assert "内置策略" in msg
 
 
-def test_is_surge_compatible_port_validation_matches_js(synthetic_policy):
-    """Python is_surge_compatible and JS isSurgeCompatible must agree on float/bool/string ports."""
+def test_is_surge_compatible_port_validation_matches_go(synthetic_policy):
+    """Python is_surge_compatible and Go surgeCompatible must agree on float/bool/string ports."""
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     cases = [
         ("🇯🇵JP-Port-Int", 443, True),
@@ -759,7 +758,7 @@ def test_is_surge_compatible_port_validation_matches_js(synthetic_policy):
             "password": "pw",
         }) is False
 
-    # Region matching in Python and Surge rendering in JS must agree 1:1
+    # Region matching in Python and Surge rendering in Go must agree 1:1
     jp_region = {"name": "🇯🇵 日本", "filter": "日|JP"}
     expected_tags = [tag for tag, _, expected in cases if expected]
     matched_tags = [m["tag"] for m in match_nodes_for_region(jp_region, proxies, client="surge")]
@@ -779,7 +778,7 @@ def test_is_surge_compatible_port_validation_matches_js(synthetic_policy):
 def test_service_groups_prune_detour_dropped_nodes_and_empty_groups_across_all_targets(synthetic_policy):
     """Service groups referencing detour-dropped nodes or empty groups must be pruned on sing-box, Clash, and Surge."""
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     rules_json = json.loads(json.dumps(compiled.rules_json))
     # Append custom service groups referencing:
@@ -952,7 +951,7 @@ def test_is_surge_compatible_rejects_oversized_port_string_without_raising():
 def test_surge_extra_groups_render_pruned_members_preserve_options_and_keep_subnet(synthetic_policy):
     """Non-subnet Surge extra_groups must emit pruned children while preserving options; subnet stays raw."""
     compiled = compile_policy(synthetic_policy)
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     proxies = [
         parse_uri("trojan://ok@jp-ok.example.test:443#🇯🇵JP-OK"),

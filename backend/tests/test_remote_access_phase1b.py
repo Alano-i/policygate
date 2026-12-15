@@ -15,6 +15,7 @@ Covers:
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -31,7 +32,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from app.compiler import compile_policy
-from app.config import BACKEND_ROOT, DEFAULT_DELAY_TEST_URL, Settings
+from app.config import BACKEND_ROOT, Settings
 from app.gateway_driver import NativeAgentDriver
 from app.main import create_app
 from app.remote_access import (
@@ -106,9 +107,7 @@ def _build_env(
     settings = Settings(
         data_dir=data_dir,
         secrets_dir=secrets_dir,
-        engine_dir=BACKEND_ROOT / "engine",
         frontend_dist_dir=root / "frontend_dist",
-        node_bin="node",
         singbox_bin="",
         mihomo_bin="",
         router_ssh="",
@@ -190,7 +189,6 @@ class _MockGateway1B:
         return "ok", "原生网关 sing-box 1.14.9 校验通过"
 
     def apply_config_detailed(self, singbox_json: str, **kwargs: Any) -> dict[str, Any]:
-        import hashlib
 
         self.apply_calls.append({"config_json": singbox_json, **kwargs})
         self.last_singbox_json = singbox_json
@@ -289,7 +287,7 @@ def _bind_gw(gw: _MockGateway1B) -> list[Any]:
 def test_three_protocols_and_dual_layer_acl_across_112_and_114(tmp_path: Path, compat_ver: str):
     env = _build_env(tmp_path / f"sb_{compat_ver}")
     store = env["app"].state.store
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
     rules_json, proxies, devices = _compiled_rules_and_proxies()
 
     # Overlay with legacy sniff=true on tproxy-in so 1.14 adapter auto-generates a sniff route rule
@@ -628,7 +626,7 @@ def test_dataplane_tun_ipv6_fix_and_optional_ra_acl_nftables(tmp_path: Path):
 
 def test_clash_surge_bidirectional_home_merge_conflict_ipv6_isolation_and_disabled_baseline(tmp_path: Path):
     rules_json, proxies, devices = _compiled_rules_and_proxies()
-    renderer = Renderer(BACKEND_ROOT / "engine")
+    renderer = Renderer()
 
     # 0. Disabled state MUST be 100% byte-identical to baseline (no remote_access passed)
     base_rendered = renderer.render_all(
@@ -1260,9 +1258,9 @@ def test_p1_6_legacy_takeover_verifies_type_and_fingerprint_refuses_blind_delete
         res_prev = next(d for ev, d in _parse_sse(r_prev.text) if ev == "result")
         assert res_prev["passed"] is False and res_prev["error_code"] == "RA_LEGACY_TAKEOVER_MISMATCH"
 
-        # 3. Direct JS Renderer ALSO refuses to silently delete the reused mixed inbound OR modified vmess inbound
+        # 3. Direct Go renderer ALSO refuses to silently delete the reused mixed inbound OR modified vmess inbound
         rules_json, proxies, devices = _compiled_rules_and_proxies()
-        renderer = Renderer(BACKEND_ROOT / "engine")
+        renderer = Renderer()
         mats = store.remote_access.build_render_materials(store.remote_access.load_draft())
         with pytest.raises(RuntimeError, match="类型不匹配"):
             renderer.render_all_with_meta(
@@ -1292,7 +1290,7 @@ def test_p1_6_legacy_takeover_verifies_type_and_fingerprint_refuses_blind_delete
 def test_p1_7_protocol_switch_trojan_to_vmess_reprovisions_valid_uuid_preserving_old_cred(tmp_path: Path):
     """P1 #7: Switching endpoint protocol (Trojan <-> VMess) forces credential compatibility check,
     provisions a fresh credential_ref with valid UUIDv4 / random password, preserves old credential_ref
-    for rollback, and fails closed in both Python and JS on any non-UUID VMess credential."""
+    for rollback, and fails closed in both Python and Go on any non-UUID VMess credential."""
     from app.remote_access import RemoteAccessError, is_valid_uuid_str
 
     env = _build_env(tmp_path / "p1_7")
@@ -1370,7 +1368,7 @@ def test_p1_7_protocol_switch_trojan_to_vmess_reprovisions_valid_uuid_preserving
         assert third_secret and not is_valid_uuid_str(third_secret)
         assert store.remote_access.get_credential_secret(new_cred_ref) == new_secret
 
-        # 4. Fail-closed check: tampered non-UUID secret on VMess rejected by BOTH build_render_materials AND generator.js
+        # 4. Fail-closed check: tampered non-UUID secret on VMess rejected by BOTH build_render_materials AND policygate-render
         tampered_cfg = d2.model_copy(deep=True)
         tampered_cfg.grants[0].credential_ref = old_cred_ref  # Trojan password bound to VMess endpoint!
         with pytest.raises(RemoteAccessError) as exc_info:
@@ -1378,8 +1376,8 @@ def test_p1_7_protocol_switch_trojan_to_vmess_reprovisions_valid_uuid_preserving
         assert exc_info.value.code == "RA_CREDENTIAL_PROTOCOL_MISMATCH"
 
         rules_json, proxies, devices = _compiled_rules_and_proxies()
-        renderer = Renderer(BACKEND_ROOT / "engine")
-        bad_js_mats = {
+        renderer = Renderer()
+        bad_render_mats = {
             "server": {
                 "enabled": True,
                 "fqdn": "home.example.test",
@@ -1405,7 +1403,7 @@ def test_p1_7_protocol_switch_trojan_to_vmess_reprovisions_valid_uuid_preserving
         }
         with pytest.raises(RuntimeError, match="UUID"):
             renderer.render_all_with_meta(
-                rules_json, proxies, SYNTHETIC_SINGBOX_OVERLAY, {}, SYNTHETIC_HOME_WG, devices, remote_access_materials=bad_js_mats
+                rules_json, proxies, SYNTHETIC_SINGBOX_OVERLAY, {}, SYNTHETIC_HOME_WG, devices, remote_access_materials=bad_render_mats
             )
     finally:
         for p in patches:
@@ -1509,18 +1507,17 @@ def test_p1_8_clash_and_surge_same_name_overlay_proxy_auto_renames_and_publishes
 
 def test_p1_9_disabled_state_preserves_ef7b20e_output_except_probe_urls(tmp_path: Path):
     """Preserve every unrelated byte, including IPv6 CIDRs and duplicate rules, with remote access off."""
-    head_gen_src = subprocess.check_output(
-        ["git", "-C", str(BACKEND_ROOT.parent), "show", "ef7b20e:backend/engine/generator.js"],
-        text=True,
-    )
-    head_bridge_src = subprocess.check_output(
-        ["git", "-C", str(BACKEND_ROOT.parent), "show", "ef7b20e:backend/engine/render_bridge.js"],
-        text=True,
-    )
-    head_engine_dir = tmp_path / "head_engine"
-    head_engine_dir.mkdir(parents=True, exist_ok=True)
-    (head_engine_dir / "generator.js").write_text(head_gen_src, encoding="utf-8")
-    (head_engine_dir / "render_bridge.js").write_text(head_bridge_src, encoding="utf-8")
+    # SHA-256 of the ef7b20e outputs after applying the probe URL changes.
+    expected = {
+        "clash": "2d4808435f5a4d3dbd7e8882344f242641ad2d54f396db9001000058d7fae3d9",
+        "device:iphone:surge": "55a93d622ea067bca4f60d7a7835a3f8d4c8a4a9388d5b3fc9653164060cc00a",
+        "device:laptop:clash": "97309ecba9836ab8c5624b9dc145b5f1c6d0df7c20685f2bc74fc31fcc903201",
+        "device:mbp:clash": "ad97fe71b21fdef1b071f5f4f15cf9e92f0ff7c16bf164c972aeaea95da9ccb9",
+        "device:mbp:surge": "a0f41e029a34ecd1b37883e87cd81864f885f67c545cfdfa3d6f66f7419543ac",
+        "device:phone:clash": "8f3cc72ab3ddf88c19bffb7876b1f0946e86944a390949fffe66a9cbc05dfde9",
+        "singbox": "a78fbabbea62e5c5ee0a74f4a45563c69aceca4f422d76fa476fff36bcccf309",
+        "surge": "e9a1a90ead34a0a342862ea8683a5aedc367ddc9d598e672bdee40ac4832a85c",
+    }
 
     tricky_client_overlay = {
         "groups": [
@@ -1542,26 +1539,11 @@ def test_p1_9_disabled_state_preserves_ef7b20e_output_except_probe_urls(tmp_path
     }
 
     rules_json, proxies, devices = _compiled_rules_and_proxies()
-    head_renderer = Renderer(head_engine_dir)
-    cur_renderer = Renderer(BACKEND_ROOT / "engine")
-
-    head_out = head_renderer.render_all(
-        rules_json, proxies, SYNTHETIC_SINGBOX_OVERLAY, tricky_client_overlay, SYNTHETIC_HOME_WG, devices,
-    )
-    cur_out = cur_renderer.render_all(
+    cur_out = Renderer().render_all(
         rules_json, proxies, SYNTHETIC_SINGBOX_OVERLAY, tricky_client_overlay, SYNTHETIC_HOME_WG, devices,
         remote_access_materials=None,
     )
-    assert set(cur_out.keys()) == set(head_out.keys())
-    for k in sorted(head_out.keys()):
-        expected = head_out[k].replace("http://www.gstatic.com/generate_204", DEFAULT_DELAY_TEST_URL)
-        if k == "singbox":
-            # The two built-in urltests used to rely on the core's implicit default.
-            for interval in ("10m", "5m"):
-                line = f'      "interval": "{interval}",'
-                assert expected.count(line) == 1
-                expected = expected.replace(line, f'      "url": "{DEFAULT_DELAY_TEST_URL}",\n{line}')
-        assert cur_out[k] == expected, f"Disabled-state output diverged from ef7b20e on target {k!r}"
+    assert {k: hashlib.sha256(v.encode()).hexdigest() for k, v in cur_out.items()} == expected
 
 
 # ---------------- 7. R2-Review Final 4 P1 Regression Tests ----------------

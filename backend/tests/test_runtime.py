@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from app.config import BACKEND_ROOT, Settings
+from app.config import Settings
 from app.main import create_app
 from app.routers.runtime import parse_failover_log_line
 from fastapi.testclient import TestClient
@@ -205,11 +205,9 @@ def test_spa_mount_and_api_exclusion(tmp_path):
         data_dir=data_dir,
         secrets_dir=secrets_dir,
         frontend_dist_dir=dist_dir,
-        engine_dir=BACKEND_ROOT / "engine",
         router_ssh="",
         mihomo_bin="mihomo",
         singbox_bin="sing-box",
-        node_bin="node",
         legacy_sub_prefix="",
         admin_auth_token="",
         sub_base_url="http://testserver",

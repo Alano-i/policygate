@@ -29,7 +29,7 @@ def detect_target(
     *,
     allow_default_singbox: bool = True,
 ) -> str | None:
-    """Match generator.js detectTarget(), optionally refusing implicit singbox fallback."""
+    """Match subscription target detection, optionally refusing implicit singbox fallback."""
     if target_param:
         t = target_param.strip().lower()
         if t in {"singbox", "sing-box"}:
