@@ -12,6 +12,7 @@ import { compileError, draftWarning, needsEvaluationRepair, readDnsForm, saveDns
 import { api } from "../api/client";
 import { useToast } from "./ToastProvider";
 import type {
+  EffectiveDnsProvider,
   GatewayCapabilitiesResponse,
   PolicyDocument,
   PolicyResponse,
@@ -22,6 +23,7 @@ export interface DnsSingboxEnhancementsCardProps {
   onPolicyUpdated?: (next: PolicyResponse) => void;
   aghConfigured?: boolean;
   aghTimeoutSeconds?: number | null;
+  effectiveProvider?: EffectiveDnsProvider;
 }
 
 const POSITIVE_DURATION_RE = /^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d))+$/;
@@ -38,6 +40,7 @@ export function DnsSingboxEnhancementsCard({
   onPolicyUpdated,
   aghConfigured,
   aghTimeoutSeconds = null,
+  effectiveProvider,
 }: DnsSingboxEnhancementsCardProps) {
   const { flash } = useToast();
   const [caps, setCaps] = useState<GatewayCapabilitiesResponse | null>(null);
@@ -131,8 +134,9 @@ export function DnsSingboxEnhancementsCard({
   const optConflictActive = optEnabled && hasCacheConflict;
   const hasAdvancedWarning = optDowngraded || timeoutDowngraded || optConflictActive;
   const hasAdvancedAlert = Boolean(errors) || hasAdvancedWarning;
+  const isBuiltinMode = effectiveProvider === "builtin";
   const defaultAdvancedOpen =
-    aghConfigured === false || optActiveOrConfigured || timeoutActiveOrConfigured || hasAdvancedAlert;
+    (!isBuiltinMode && aghConfigured === false) || optActiveOrConfigured || timeoutActiveOrConfigured || hasAdvancedAlert;
   const advancedOpen = advancedOpenOverride ?? defaultAdvancedOpen;
 
   const collapsedSummaryPill = useMemo(() => {
@@ -148,10 +152,11 @@ export function DnsSingboxEnhancementsCard({
       activeParts.push(`超时 ${dnsTimeout.trim()}`);
     }
     if (activeParts.length > 0) return activeParts.join(" · ");
+    if (isBuiltinMode) return "已启用内置轻量 DNS · 保持默认即可";
     if (aghConfigured === true) return "已接入 AdGuard Home · 保持默认即可";
-    if (aghConfigured === undefined) return "正在检测 AdGuard Home 状态...";
+    if (aghConfigured === undefined) return "正在检测 DNS 状态...";
     return "默认配置（按需展开）";
-  }, [aghConfigured, dnsTimeout, mode, optInheritedEnabled, optTimeout]);
+  }, [aghConfigured, dnsTimeout, isBuiltinMode, mode, optInheritedEnabled, optTimeout]);
 
   const hasKnownAghTimeout =
     typeof aghTimeoutSeconds === "number" && Number.isFinite(aghTimeoutSeconds) && aghTimeoutSeconds > 0;
@@ -245,7 +250,7 @@ export function DnsSingboxEnhancementsCard({
       </div>
 
       <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-        后端分流解析层（<span className="mono">sing-box 1.14+</span>）· 负责国内外上游路由，承接 AdGuard Home 转发与强制劫持流量；仅作用于网关渲染，不影响 Clash / Surge，低于 1.14.0 时自动安全跳过或回退。
+        后端分流解析层（<span className="mono">sing-box 1.14+</span>）· 负责国内外上游路由，承接{isBuiltinMode ? "内置轻量 DNS" : "前级 DNS"}转发与强制劫持流量；仅作用于网关渲染，不影响 Clash / Surge，低于 1.14.0 时自动安全跳过或回退。
       </p>
 
       <div className="space-y-2.5">

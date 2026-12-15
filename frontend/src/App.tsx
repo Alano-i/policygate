@@ -347,6 +347,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onTabChange={(nextDnsTab) =>
                       navigate({ tab: "dns", dnsTab: nextDnsTab === "querylog" ? undefined : nextDnsTab })
                     }
+                    onGoSettings={() => navigateTab("settings")}
                   />
                 )}
                 {tab === "rules" && policyData && (

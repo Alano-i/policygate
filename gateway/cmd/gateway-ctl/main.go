@@ -65,6 +65,12 @@ func main() {
 
 	srv := NewServer(cfg, sup, logs, dataplane, version)
 
+	if err := srv.dns.Start(); err != nil {
+		sup.Shutdown(context.Background())
+		fmt.Fprintf(os.Stderr, "gateway-ctl DNS startup failed: %v\n", err)
+		os.Exit(1)
+	}
+
 	var httpServers []*http.Server
 	errCh := make(chan error, 2)
 
@@ -128,6 +134,7 @@ func main() {
 	for _, hs := range httpServers {
 		_ = hs.Shutdown(shutdownCtx)
 	}
+	_ = srv.dns.Shutdown(shutdownCtx)
 	sup.Shutdown(shutdownCtx)
 	if cfg.SocketPath != "" {
 		_ = os.Remove(cfg.SocketPath)

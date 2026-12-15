@@ -24,6 +24,7 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from ..config import DNSProvider
 from ..device_registry import (
     _sanitize_unifi_error,
     delete_unifi_env,
@@ -128,6 +129,7 @@ class ConnAgentItem(BaseModel):
 
 
 class RuntimeSettingsUpdateRequest(BaseModel):
+    dns_provider: DNSProvider | None = None
     setup_completed: bool | None = None
     deployment_mode: Literal["pbr_router", "side_router", "client_only"] | None = None
     gateway_driver: Literal["", "native_agent", "legacy_ssh"] | None = None

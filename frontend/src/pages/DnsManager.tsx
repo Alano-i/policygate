@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Database,
@@ -9,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Settings2,
   Shield,
   ShieldAlert,
@@ -25,12 +27,29 @@ import { useToast } from "../components/ToastProvider";
 import type {
   DnsConfigResponse,
   DnsConfigTestResponse,
+  DnsProvider,
   DnsQuerylogItem,
   DnsRewriteItem,
   DnsStatusResponse,
   DomainTestResponse,
   PolicyResponse,
 } from "../types";
+import {
+  BUILTIN_DNS_ENABLE_ENV,
+  DNS_PROVIDER_OPTIONS,
+  buildDnsConfigSavePayload,
+  canSaveDnsConfig,
+  canSubmitDnsProtection,
+  effectiveProviderLabel,
+  formatLatencyMs,
+  getBuiltinStatusSummary,
+  getQuerylogBadge,
+  getQuerylogStatusOptions,
+  normalizeDnsProvider,
+  resolveDnsViewMode,
+  sanitizeQuerylogFiltersForProvider,
+  shouldShowAghFields,
+} from "../utils/dnsMode";
 
 interface DnsManagerProps {
   onAddRule: (domain: string) => void;
@@ -38,6 +57,7 @@ interface DnsManagerProps {
   onPolicyUpdated?: (next: PolicyResponse) => void;
   activeTab?: DnsTab;
   onTabChange?: (tab: DnsTab) => void;
+  onGoSettings?: () => void;
 }
 
 type DnsTab = "querylog" | "rewrites";
@@ -59,38 +79,13 @@ function sourceLabel(src: string): string {
   return "";
 }
 
-function reasonBadge(reason: string, cached: boolean): { label: string; bg: string; fg: string } {
-  const r = (reason || "").toLowerCase();
-  if (r.startsWith("notfiltered")) {
-    if (r.includes("whitelist")) {
-      return { label: "白名单", bg: "var(--good-soft)", fg: "var(--good-ink)" };
-    }
-    if (r.includes("error")) {
-      return { label: "解析异常", bg: "var(--warning-soft)", fg: "var(--warning-ink)" };
-    }
-    if (cached) {
-      return { label: "缓存命中", bg: "var(--good-soft)", fg: "var(--good-ink)" };
-    }
-    return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
-  }
-  if (r.startsWith("rewrite")) {
-    return { label: "已重写", bg: "var(--accent-soft)", fg: "var(--accent)" };
-  }
-  if (r.startsWith("filtered") || r.includes("blocked")) {
-    return { label: "已拦截", bg: "var(--critical-soft)", fg: "var(--critical-ink)" };
-  }
-  if (cached) {
-    return { label: "缓存命中", bg: "var(--good-soft)", fg: "var(--good-ink)" };
-  }
-  return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
-}
-
 export function DnsManager({
   onAddRule,
   policyData = null,
   onPolicyUpdated,
   activeTab: activeTabProp,
   onTabChange,
+  onGoSettings,
 }: DnsManagerProps) {
   const [localTab, setLocalTab] = useState<DnsTab>("querylog");
   const activeTab = onTabChange ? (activeTabProp ?? "querylog") : localTab;
@@ -109,7 +104,7 @@ export function DnsManager({
   const [logs, setLogs] = useState<DnsQuerylogItem[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [searchInput, setSearchInput] = useState("");
-  const [responseStatus, setResponseStatus] = useState("");
+  const [responseStatus, setResponseStatus] = useState("all");
   const [clientFilter, setClientFilter] = useState("");
   const [queryMode, setQueryMode] = useState<"fast" | "deep">("fast");
   const [scannedCount, setScannedCount] = useState(0);
@@ -127,14 +122,16 @@ export function DnsManager({
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DnsRewriteItem | null>(null);
 
-  // Connection config state (inline setup card + modal when configured)
+  // Connection & engine config state (inline setup card + modal)
   const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [configModalOpen, setConfigModalOpen] = useState(false);
+  const [cfgProvider, setCfgProvider] = useState<DnsProvider>("auto");
   const [cfgUrl, setCfgUrl] = useState("");
   const [cfgUsername, setCfgUsername] = useState("");
   const [cfgPassword, setCfgPassword] = useState("");
   const [cfgClearPassword, setCfgClearPassword] = useState(false);
   const [cfgTimeout, setCfgTimeout] = useState(5);
+  const [cfgAghDirty, setCfgAghDirty] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<DnsConfigTestResponse | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -228,41 +225,87 @@ export function DnsManager({
       }
       return cfg;
     } catch {
+      if (mountedRef.current) {
+        setDnsConfig(null);
+        setConfirmProtectionNext(null);
+      }
       return null;
     }
   }, []);
 
   const populateConfigForm = (cfg: DnsConfigResponse | null) => {
+    setCfgProvider(normalizeDnsProvider(cfg?.dns_provider));
     setCfgUrl(cfg?.url || "");
     setCfgUsername(cfg?.username || "");
     setCfgPassword("");
     setCfgClearPassword(false);
     setCfgTimeout(cfg?.timeout_seconds || 5);
+    setCfgAghDirty(false);
     setTestResult(null);
     setConfirmDisconnect(false);
   };
 
   useEffect(() => {
     void Promise.all([fetchStatus(), fetchConfig()]).then(([st, cfg]) => {
-      if (cfg && mountedRef.current) {
+      if (mountedRef.current) {
         populateConfigForm(cfg);
       }
+      const nextMode = resolveDnsViewMode(cfg, st);
+      const nextFilters = sanitizeQuerylogFiltersForProvider(
+        { responseStatus, queryMode },
+        nextMode.effectiveProvider
+      );
+      if (mountedRef.current) {
+        setResponseStatus(nextFilters.responseStatus);
+        setQueryMode(nextFilters.queryMode);
+        if (!nextMode.showProtectionControls) {
+          setConfirmProtectionNext(null);
+        }
+      }
       if (st?.configured && st.reachable) {
-        void Promise.all([fetchQuerylog(), fetchRewrites()]);
+        void Promise.all([
+          fetchQuerylog({
+            response_status: nextFilters.responseStatus,
+            mode: nextFilters.queryMode,
+          }),
+          fetchRewrites(),
+        ]);
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleRefreshAll = async () => {
-    const [st] = await Promise.all([fetchStatus(), fetchConfig()]);
+    const [st, cfg] = await Promise.all([fetchStatus(), fetchConfig()]);
+    const nextMode = resolveDnsViewMode(cfg, st);
+    const nextFilters = sanitizeQuerylogFiltersForProvider(
+      { responseStatus, queryMode },
+      nextMode.effectiveProvider
+    );
+    if (mountedRef.current) {
+      if (nextFilters.responseStatus !== responseStatus) {
+        setResponseStatus(nextFilters.responseStatus);
+      }
+      if (nextFilters.queryMode !== queryMode) {
+        setQueryMode(nextFilters.queryMode);
+      }
+      if (!nextMode.showProtectionControls) {
+        setConfirmProtectionNext(null);
+      }
+    }
     if (st?.configured && st.reachable) {
-      await Promise.all([fetchQuerylog(), fetchRewrites()]);
+      await Promise.all([
+        fetchQuerylog({
+          response_status: nextFilters.responseStatus,
+          mode: nextFilters.queryMode,
+        }),
+        fetchRewrites(),
+      ]);
     }
   };
 
   const openConfigModal = async () => {
-    const latest = (await fetchConfig()) || dnsConfig;
+    const latest = await fetchConfig();
     populateConfigForm(latest);
     setConfigModalOpen(true);
   };
@@ -309,32 +352,75 @@ export function DnsManager({
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedUrl = cfgUrl.trim();
-    if (!trimmedUrl) {
-      flash("error", "AdGuard Home 地址不能为空");
+    const providerForSave: DnsProvider = configModalOpen ? cfgProvider : "adguard";
+    let payload;
+    try {
+      payload = buildDnsConfigSavePayload({
+        dns_provider: providerForSave,
+        url: cfgUrl,
+        username: cfgUsername,
+        password: cfgPassword,
+        clear_password: cfgClearPassword,
+        timeout_seconds: Number(cfgTimeout) || 5,
+        aghConfigured: Boolean(dnsConfig?.configured),
+        aghDirty: configModalOpen ? cfgAghDirty : true,
+      });
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
       return;
     }
     setSavingConfig(true);
     try {
-      const saved = await api.saveDnsConfig({
-        url: trimmedUrl,
-        username: cfgUsername.trim(),
-        password: cfgPassword || undefined,
-        clear_password: cfgClearPassword,
-        timeout_seconds: Number(cfgTimeout) || 5,
-      });
+      const saved = await api.saveDnsConfig(payload);
+      const nextEffective = saved.effective_provider || (saved.configured ? "adguard" : "disabled");
+      const nextFilters = sanitizeQuerylogFiltersForProvider(
+        { responseStatus, queryMode },
+        nextEffective
+      );
       if (mountedRef.current) {
         setDnsConfig(saved);
+        populateConfigForm(saved);
         setStatus(null);
-        setCfgPassword("");
-        setCfgClearPassword(false);
+        setConfirmProtectionNext(null);
+        setResponseStatus(nextFilters.responseStatus);
+        setQueryMode(nextFilters.queryMode);
         setConfigModalOpen(false);
-        setTestResult(null);
       }
-      flash("ok", "AdGuard Home 连接配置已保存至 /secrets/agh.env（0600）");
+      if (providerForSave === "builtin") {
+        flash(
+          "ok",
+          saved.builtin_available
+            ? "已切换为内置轻量 DNS 并热生效"
+            : `已切换为内置轻量 DNS（请释放 53 端口并在网关配置 ${BUILTIN_DNS_ENABLE_ENV} 后生效）`
+        );
+      } else if (providerForSave === "disabled") {
+        flash("ok", "已停用面板 DNS 入口管理");
+      } else if (providerForSave === "adguard") {
+        flash("ok", "AdGuard Home 连接配置已保存至 /secrets/agh.env（0600）");
+      } else {
+        flash("ok", `DNS 引擎已设为自动选择（当前生效：${effectiveProviderLabel(nextEffective)}）`);
+      }
       const st = await fetchStatus();
+      const settledMode = resolveDnsViewMode(saved, st);
+      const settledFilters = sanitizeQuerylogFiltersForProvider(
+        nextFilters,
+        settledMode.effectiveProvider
+      );
+      if (mountedRef.current) {
+        setResponseStatus(settledFilters.responseStatus);
+        setQueryMode(settledFilters.queryMode);
+      }
       if (st?.configured && st.reachable) {
-        await Promise.all([fetchQuerylog(), fetchRewrites()]);
+        await Promise.all([
+          fetchQuerylog({
+            response_status: settledFilters.responseStatus,
+            mode: settledFilters.queryMode,
+          }),
+          fetchRewrites(),
+        ]);
+      } else if (mountedRef.current) {
+        setLogs([]);
+        setRewrites([]);
       }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -346,17 +432,13 @@ export function DnsManager({
   const handleDeleteConfig = async () => {
     setDeletingConfig(true);
     try {
-      const deleted = await api.deleteDnsConfig();
+      await api.deleteDnsConfig();
       if (mountedRef.current) {
         setStatus(null);
-        setDnsConfig({
-          configured: deleted.configured,
-          source: deleted.source,
-          url: "",
-          username: "",
-          password_set: false,
-          timeout_seconds: 5,
-        });
+        setDnsConfig(null);
+        setConfirmProtectionNext(null);
+        setResponseStatus("all");
+        setQueryMode("fast");
       }
       const latestCfg = await fetchConfig();
       if (mountedRef.current) {
@@ -366,7 +448,10 @@ export function DnsManager({
         setLogs([]);
         setRewrites([]);
       }
-      await fetchStatus();
+      const st = await fetchStatus();
+      if (st?.configured && st.reachable) {
+        await Promise.all([fetchQuerylog({ response_status: "all", mode: "fast" }), fetchRewrites()]);
+      }
       flash("ok", "已断开 AdGuard Home 连接并清除 /secrets/agh.env");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -384,7 +469,7 @@ export function DnsManager({
     setClearingCache(true);
     try {
       const res = await api.clearDnsCache();
-      flash("ok", res.message || "已清空 AdGuard Home DNS 缓存");
+      flash("ok", res.message || (dnsViewMode.isBuiltin ? "已清空内置 DNS 缓存" : "已清空 AdGuard Home DNS 缓存"));
       setConfirmClearCache(false);
       await fetchStatus();
     } catch (ex) {
@@ -395,7 +480,10 @@ export function DnsManager({
   };
 
   const handleConfirmToggleProtection = async () => {
-    if (confirmProtectionNext === null) return;
+    if (confirmProtectionNext === null || !canSubmitDnsProtection(dnsConfig, status)) {
+      setConfirmProtectionNext(null);
+      return;
+    }
     setUpdatingProtection(true);
     try {
       const res = await api.setDnsProtection(confirmProtectionNext);
@@ -451,17 +539,18 @@ export function DnsManager({
       flash("error", "域名与目标地址均不能为空");
       return;
     }
+    const effectiveEnabled = dnsViewMode.supportsRewriteDisable ? formEnabled : true;
     setSavingRewrite(true);
     try {
       if (editingTarget) {
-        await api.updateDnsRewrite(editingTarget, { domain: d, answer: a, enabled: formEnabled });
-        flash("ok", `已更新重写规则：${d} → ${a}`);
+        await api.updateDnsRewrite(editingTarget, { domain: d, answer: a, enabled: effectiveEnabled });
+        flash("ok", `已更新重写规则：${d} → ${a}${dnsViewMode.isBuiltin ? "（已热生效）" : ""}`);
       } else {
-        await api.addDnsRewrite({ domain: d, answer: a, enabled: formEnabled });
-        flash("ok", `已新增重写规则：${d} → ${a}`);
+        await api.addDnsRewrite({ domain: d, answer: a, enabled: effectiveEnabled });
+        flash("ok", `已新增重写规则：${d} → ${a}${dnsViewMode.isBuiltin ? "（已热生效）" : ""}`);
       }
       setRewriteModalOpen(false);
-      await fetchRewrites();
+      await Promise.all([fetchRewrites(), fetchStatus()]);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -470,6 +559,7 @@ export function DnsManager({
   };
 
   const handleToggleRewrite = async (item: DnsRewriteItem) => {
+    if (!dnsViewMode.supportsRewriteDisable) return;
     const key = `${item.domain}|${item.answer}`;
     setTogglingKey(key);
     try {
@@ -488,9 +578,9 @@ export function DnsManager({
     setSavingRewrite(true);
     try {
       await api.deleteDnsRewrite(deleteTarget.domain, deleteTarget.answer);
-      flash("ok", `已删除重写规则：${deleteTarget.domain}`);
+      flash("ok", `已删除重写规则：${deleteTarget.domain}${dnsViewMode.isBuiltin ? "（已热生效）" : ""}`);
       setDeleteTarget(null);
-      await fetchRewrites();
+      await Promise.all([fetchRewrites(), fetchStatus()]);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -506,13 +596,44 @@ export function DnsManager({
     );
   }, [rewrites, rewriteSearch]);
 
+  const dnsViewMode = useMemo(() => resolveDnsViewMode(dnsConfig, status), [dnsConfig, status]);
+  const builtinSummary = useMemo(
+    () => getBuiltinStatusSummary(dnsConfig, status, rewrites.length),
+    [dnsConfig, status, rewrites.length]
+  );
+  const querylogStatusOptions = useMemo(
+    () => getQuerylogStatusOptions(dnsViewMode.effectiveProvider),
+    [dnsViewMode.effectiveProvider]
+  );
+
+  useEffect(() => {
+    const nextFilters = sanitizeQuerylogFiltersForProvider(
+      { responseStatus, queryMode },
+      dnsViewMode.effectiveProvider
+    );
+    if (nextFilters.responseStatus !== responseStatus) {
+      setResponseStatus(nextFilters.responseStatus);
+    }
+    if (nextFilters.queryMode !== queryMode) {
+      setQueryMode(nextFilters.queryMode);
+    }
+    if (!dnsViewMode.showProtectionControls && confirmProtectionNext !== null) {
+      setConfirmProtectionNext(null);
+    }
+  }, [
+    confirmProtectionNext,
+    dnsViewMode.effectiveProvider,
+    dnsViewMode.showProtectionControls,
+    queryMode,
+    responseStatus,
+  ]);
   const aghConfigured: boolean | undefined =
-    typeof dnsConfig?.configured === "boolean"
-      ? dnsConfig.configured
+    dnsConfig !== null
+      ? dnsViewMode.isAdguard && Boolean(dnsConfig.configured)
       : typeof status?.configured === "boolean"
-      ? status.configured
+      ? dnsViewMode.isAdguard && status.configured
       : undefined;
-  const isConfigured = Boolean(aghConfigured);
+  const isConfigured = dnsViewMode.isAdguard ? Boolean(dnsConfig?.configured ?? status?.configured) : Boolean(status?.configured);
   const isReachable = Boolean(status?.reachable);
 
   return (
@@ -522,7 +643,22 @@ export function DnsManager({
         <div className="space-y-0.5">
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
-            {status?.configured && (
+            {!loadingStatus && dnsViewMode.isBuiltin && (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                style={{
+                  background: isReachable && status?.running ? "var(--good-soft)" : "var(--warning-soft)",
+                  color: isReachable && status?.running ? "var(--good-ink)" : "var(--warning-ink)",
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: isReachable && status?.running ? "var(--good)" : "var(--warning)" }}
+                />
+                {isReachable && status?.running ? "内置轻量 DNS · 运行中" : "内置轻量 DNS · 未开启"}
+              </span>
+            )}
+            {!loadingStatus && dnsViewMode.isAdguard && status?.configured && (
               <span
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
                 style={{
@@ -539,8 +675,18 @@ export function DnsManager({
                   : "AdGuard Home 不可达"}
               </span>
             )}
+            {!loadingStatus && dnsViewMode.isDisabled && (
+              <span className="pp-chip text-[11px]">
+                {dnsViewMode.dnsProvider === "disabled" ? "DNS 管理已停用" : "未启用 DNS 引擎"}
+              </span>
+            )}
           </div>
-          {isConfigured && (
+          {dnsViewMode.isBuiltin && (
+            <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              内置轻量 DNS 入口层 · 零额外容器，提供设备关联查询日志、自定义域名重写与内存缓存，上游转发至网关 sing-box
+            </p>
+          )}
+          {dnsViewMode.isAdguard && isConfigured && (
             <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
               DNS 入口层 · 面向局域网设备提供去广告、查询日志与一级缓存，上游转发至网关解析
             </p>
@@ -548,37 +694,37 @@ export function DnsManager({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isConfigured && isReachable && status && (
-            <>
-              <button
-                type="button"
-                className="pp-btn text-xs"
-                onClick={() => setConfirmProtectionNext(!status.protection_enabled)}
-                title="切换 AdGuard Home 全局保护状态"
-              >
-                {status.protection_enabled ? (
-                  <ShieldCheck size={14} style={{ color: "var(--good)" }} />
-                ) : (
-                  <ShieldAlert size={14} style={{ color: "var(--warning)" }} />
-                )}
-                <span>过滤保护：{status.protection_enabled ? "已开启" : "已关闭"}</span>
-              </button>
-              <button
-                type="button"
-                className="pp-btn text-xs"
-                onClick={() => setConfirmClearCache(true)}
-              >
-                <Eraser size={13} /> 清空缓存
-              </button>
-            </>
+          {dnsViewMode.showProtectionControls && status && (
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              onClick={() => setConfirmProtectionNext(!status.protection_enabled)}
+              title="切换 AdGuard Home 全局保护状态"
+            >
+              {status.protection_enabled ? (
+                <ShieldCheck size={14} style={{ color: "var(--good)" }} />
+              ) : (
+                <ShieldAlert size={14} style={{ color: "var(--warning)" }} />
+              )}
+              <span>过滤保护：{status.protection_enabled ? "已开启" : "已关闭"}</span>
+            </button>
           )}
-          {isConfigured && (
+          {dnsViewMode.activeReady && status && (
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              onClick={() => setConfirmClearCache(true)}
+            >
+              <Eraser size={13} /> 清空缓存
+            </button>
+          )}
+          {!loadingStatus && (
             <button
               type="button"
               className="pp-btn text-xs"
               onClick={() => void openConfigModal()}
             >
-              <Settings2 size={13} /> 连接设置
+              <Settings2 size={13} /> {dnsViewMode.isAdguard ? "连接设置" : "引擎设置"}
             </button>
           )}
           <button
@@ -597,19 +743,151 @@ export function DnsManager({
         policyData={policyData}
         onPolicyUpdated={onPolicyUpdated}
         aghConfigured={aghConfigured}
+        aghTimeoutSeconds={dnsViewMode.isAdguard ? dnsConfig?.timeout_seconds ?? null : null}
+        effectiveProvider={dnsViewMode.effectiveProvider}
       />
 
-      {/* Inline Setup Card when AdGuard Home is not configured */}
-      {!loadingStatus && status && !status.configured && (
+      {/* Friendly Guidance Card when Builtin DNS is selected but not yet enabled on gateway */}
+      {!loadingStatus && dnsViewMode.isBuiltin && !dnsViewMode.activeReady && (
+        <div className="pp-card p-5 sm:p-6 space-y-4">
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-base font-semibold">
+                <Server size={18} style={{ color: "var(--accent)" }} />
+                内置轻量 DNS 尚未在网关开启
+              </div>
+              <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                当前已选择使用原生网关内置 Go DNS（零额外容器，专注设备查询日志、域名重写与内存缓存，不含去广告），但网关侧尚未启动该服务。
+              </p>
+            </div>
+            <span
+              className="pp-chip text-[11px]"
+              style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+            >
+              等待网关开启
+            </span>
+          </div>
+
+          <div
+            className="rounded-xl p-3.5 text-xs space-y-2"
+            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          >
+            <div className="font-semibold flex items-center gap-1.5">
+              <AlertTriangle size={14} style={{ color: "var(--warning)" }} />
+              开启步骤
+            </div>
+            <ol className="m-0 pl-4 space-y-1.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              <li>
+                确认网关宿主机 <code className="mono">53</code> 端口未被 AdGuard Home、dnsmasq 或 systemd-resolved 占用；
+              </li>
+              <li>
+                在网关容器或宿主机环境配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code>（默认监听 <code className="mono">:53</code>，上游自动指向 <code className="mono">127.0.0.1:1053</code>）；
+              </li>
+              <li>重启原生网关后点击下方「重新检测」即可立即使用查询日志与自定义域名重写。</li>
+            </ol>
+            {status?.error && (
+              <div className="mono text-[11px] pt-1" style={{ color: "var(--text-muted)" }}>
+                当前状态：{status.error}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onGoSettings && (
+              <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
+                前往系统设置 <ArrowRight size={13} />
+              </button>
+            )}
+            <button type="button" className="pp-btn text-xs" onClick={() => void openConfigModal()}>
+              <Settings2 size={13} /> 切换 DNS 引擎
+            </button>
+            <button type="button" className="pp-btn text-xs" onClick={() => void handleRefreshAll()}>
+              <RefreshCw size={13} /> 重新检测
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Friendly Guidance Card when DNS provider is disabled or auto with neither backend active */}
+      {!loadingStatus && dnsViewMode.isDisabled && (
         <div className="pp-card p-5 sm:p-6 space-y-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-base font-semibold">
               <Shield size={18} style={{ color: "var(--accent)" }} />
-              连接 AdGuard Home
+              {dnsViewMode.dnsProvider === "disabled" ? "DNS 入口管理已停用" : "尚未启用 DNS 入口引擎"}
             </div>
             <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              连接已有 AdGuard Home（v0.107.x）实例，统一查看查询日志（自动关联设备名称）、模拟路由策略命中、快捷添加分流规则与管理内网域名重写。
+              {dnsViewMode.dnsProvider === "disabled"
+                ? "当前面板 DNS 引擎已设为「停用」。底层 sing-box 网关路由与分流解析不受影响；如需查看设备查询日志或管理内网域名重写，可随时前往系统设置重新开启。"
+                : "当前为「自动选择」模式，但未检测到已开启的网关内置轻量 DNS，也未配置外接 AdGuard Home。你可以选择以下任一方式启用："}
             </p>
+          </div>
+
+          {dnsViewMode.dnsProvider !== "disabled" && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div
+                className="rounded-xl p-3.5 space-y-1.5"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">内置轻量 DNS</span>
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded font-semibold"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    推荐 · 零额外容器
+                  </span>
+                </div>
+                <p className="m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  释放网关 <code className="mono">53</code> 端口并配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code>，即可在零额外容器下获得设备查询日志、泛域名重写与内存缓存。
+                </p>
+              </div>
+              <div
+                className="rounded-xl p-3.5 space-y-1.5"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">外接 AdGuard Home</span>
+                  <span className="pp-chip text-[10px]">可选兼容</span>
+                </div>
+                <p className="m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  如果你已部署 AdGuard Home 实例，可在系统设置或「配置 / 切换引擎」中填入地址以保留全部去广告与过滤保护管理。
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onGoSettings && (
+              <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
+                前往系统设置 <ArrowRight size={13} />
+              </button>
+            )}
+            <button type="button" className="pp-btn text-xs" onClick={() => void openConfigModal()}>
+              <Settings2 size={13} /> 切换 / 配置 DNS 引擎
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Setup Card when AdGuard Home mode is selected but not configured */}
+      {!loadingStatus && dnsViewMode.isAdguard && status && !status.configured && (
+        <div className="pp-card p-5 sm:p-6 space-y-4">
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-base font-semibold">
+                <Shield size={18} style={{ color: "var(--accent)" }} />
+                连接 AdGuard Home
+              </div>
+              <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                连接已有 AdGuard Home（v0.107.x）实例，统一查看查询日志（自动关联设备名称）、模拟路由策略命中、快捷添加分流规则与管理内网域名重写。
+              </p>
+            </div>
+            {onGoSettings && (
+              <button type="button" className="pp-btn text-xs shrink-0" onClick={onGoSettings}>
+                前往系统设置切换引擎 <ArrowRight size={12} />
+              </button>
+            )}
           </div>
 
           <form onSubmit={handleSaveConfig} className="space-y-3.5 text-xs">
@@ -712,8 +990,8 @@ export function DnsManager({
         </div>
       )}
 
-      {/* Unreachable banner */}
-      {!loadingStatus && status?.configured && !status.reachable && (
+      {/* Unreachable banner (AdGuard Home mode) */}
+      {!loadingStatus && dnsViewMode.isAdguard && status?.configured && !status.reachable && (
         <div
           className="pp-card p-4 text-xs flex flex-wrap items-center justify-between gap-3"
           style={{ borderColor: "var(--critical)", background: "var(--critical-soft)", color: "var(--critical-ink)" }}
@@ -729,76 +1007,127 @@ export function DnsManager({
       )}
 
       {/* Configured & Reachable Status Summary */}
-      {status?.configured && status.reachable && (
+      {dnsViewMode.activeReady && status && (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="pp-card p-3.5 space-y-1">
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                DNS 查询总量
+          {dnsViewMode.isBuiltin ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  DNS 查询总量
+                </div>
+                <div className="text-xl font-bold mono">{builtinSummary.numQueries.toLocaleString()}</div>
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  日志缓冲 {builtinSummary.logSize} / {builtinSummary.logCapacity || "-"} 条
+                  {builtinSummary.numErrors > 0 ? ` · 异常 ${builtinSummary.numErrors.toLocaleString()} 次` : ""}
+                </div>
               </div>
-              <div className="text-xl font-bold mono">{status.num_dns_queries.toLocaleString()}</div>
-              <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                规则拦截 {status.num_blocked_filtering.toLocaleString()} 次
-              </div>
-            </div>
 
-            <div className="pp-card p-3.5 space-y-1">
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                平均解析耗时
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  命中重写次数
+                </div>
+                <div className="text-xl font-bold mono">{builtinSummary.numRewritten.toLocaleString()}</div>
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  已生效重写规则 {builtinSummary.rewritesCount} 条
+                </div>
               </div>
-              <div className="text-xl font-bold mono">{status.avg_processing_time_ms} ms</div>
-              <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                {status.cache_hit_ratio !== null
-                  ? `近 ${status.cache_hit_sample_size} 条缓存命中率 ${status.cache_hit_ratio}%`
-                  : "暂无近期缓存样本"}
-              </div>
-            </div>
 
-            <div className="pp-card p-3.5 space-y-1.5">
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                缓存与过滤状态
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  平均解析耗时
+                </div>
+                <div className="text-xl font-bold mono">{builtinSummary.avgMs} ms</div>
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  当前缓存 {builtinSummary.cacheEntries.toLocaleString()} 条
+                </div>
               </div>
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                <span
-                  className="px-2 py-0.5 rounded text-[11px] font-medium"
-                  style={{
-                    background: status.cache_optimistic ? "var(--good-soft)" : "var(--chip)",
-                    color: status.cache_optimistic ? "var(--good-ink)" : "var(--text-secondary)",
-                  }}
+
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  监听与上游地址
+                </div>
+                <div className="text-xs mono truncate" title={builtinSummary.listen}>
+                  监听：{builtinSummary.listen}
+                </div>
+                <div
+                  className="text-[11px] mono truncate"
+                  style={{ color: "var(--text-muted)" }}
+                  title={builtinSummary.upstream}
                 >
-                  乐观缓存：{status.cache_optimistic ? "已启用" : "未启用"}
-                </span>
-                <span
-                  className="px-2 py-0.5 rounded text-[11px] font-medium"
-                  style={{
-                    background: status.filtering_enabled ? "var(--accent-soft)" : "var(--chip)",
-                    color: status.filtering_enabled ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  过滤规则：{status.filtering_enabled ? "开启" : "关闭"}
-                </span>
-                {status.aaaa_disabled && (
-                  <span className="pp-chip text-[11px]">已禁用 AAAA</span>
-                )}
+                  上游：{builtinSummary.upstream}
+                </div>
               </div>
             </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  DNS 查询总量
+                </div>
+                <div className="text-xl font-bold mono">{status.num_dns_queries.toLocaleString()}</div>
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  规则拦截 {status.num_blocked_filtering.toLocaleString()} 次
+                </div>
+              </div>
 
-            <div className="pp-card p-3.5 space-y-1">
-              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                上游与备用 DNS
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  平均解析耗时
+                </div>
+                <div className="text-xl font-bold mono">{status.avg_processing_time_ms} ms</div>
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  {status.cache_hit_ratio !== null
+                    ? `近 ${status.cache_hit_sample_size} 条缓存命中率 ${status.cache_hit_ratio}%`
+                    : "暂无近期缓存样本"}
+                </div>
               </div>
-              <div className="text-xs mono truncate" title={status.upstream_dns.join(", ")}>
-                主：{status.upstream_dns.length > 0 ? status.upstream_dns.join(", ") : "未配置"}
+
+              <div className="pp-card p-3.5 space-y-1.5">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  缓存与过滤状态
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  <span
+                    className="px-2 py-0.5 rounded text-[11px] font-medium"
+                    style={{
+                      background: status.cache_optimistic ? "var(--good-soft)" : "var(--chip)",
+                      color: status.cache_optimistic ? "var(--good-ink)" : "var(--text-secondary)",
+                    }}
+                  >
+                    乐观缓存：{status.cache_optimistic ? "已启用" : "未启用"}
+                  </span>
+                  <span
+                    className="px-2 py-0.5 rounded text-[11px] font-medium"
+                    style={{
+                      background: status.filtering_enabled ? "var(--accent-soft)" : "var(--chip)",
+                      color: status.filtering_enabled ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    过滤规则：{status.filtering_enabled ? "开启" : "关闭"}
+                  </span>
+                  {status.aaaa_disabled && (
+                    <span className="pp-chip text-[11px]">已禁用 AAAA</span>
+                  )}
+                </div>
               </div>
-              <div
-                className="text-[11px] mono truncate"
-                style={{ color: "var(--text-muted)" }}
-                title={status.fallback_dns.join(", ")}
-              >
-                备：{status.fallback_dns.length > 0 ? status.fallback_dns.join(", ") : "无"}
+
+              <div className="pp-card p-3.5 space-y-1">
+                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  上游与备用 DNS
+                </div>
+                <div className="text-xs mono truncate" title={status.upstream_dns.join(", ")}>
+                  主：{status.upstream_dns.length > 0 ? status.upstream_dns.join(", ") : "未配置"}
+                </div>
+                <div
+                  className="text-[11px] mono truncate"
+                  style={{ color: "var(--text-muted)" }}
+                  title={status.fallback_dns.join(", ")}
+                >
+                  备：{status.fallback_dns.length > 0 ? status.fallback_dns.join(", ") : "无"}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           {/* Sub-tabs */}
           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -875,28 +1204,29 @@ export function DnsManager({
                   }}
                   aria-label="按响应状态筛选"
                 >
-                  <option value="">全部状态</option>
-                  <option value="processed">已放行</option>
-                  <option value="blocked">已拦截</option>
-                  <option value="rewritten">已重写</option>
-                  <option value="whitelisted">白名单</option>
-                  <option value="cached">缓存命中</option>
+                  {querylogStatusOptions.map((opt) => (
+                    <option key={opt.value || "all"} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
 
-                <select
-                  className="pp-input text-xs"
-                  value={queryMode}
-                  onChange={(e) => {
-                    const nextMode = e.target.value === "deep" ? "deep" : "fast";
-                    setQueryMode(nextMode);
-                    void fetchQuerylog({ mode: nextMode });
-                  }}
-                  aria-label="日志检索模式"
-                  title="快速筛选仅检索 AdGuard Home 内存中的最近日志，毫秒级响应；深度检索将由 AdGuard Home 扫描历史磁盘日志，日志较大时耗时可能较长"
-                >
-                  <option value="fast">快速筛选（最近日志）</option>
-                  <option value="deep">深度检索（历史全量）</option>
-                </select>
+                {dnsViewMode.supportsDeepQuerylog && (
+                  <select
+                    className="pp-input text-xs"
+                    value={queryMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value === "deep" ? "deep" : "fast";
+                      setQueryMode(nextMode);
+                      void fetchQuerylog({ mode: nextMode });
+                    }}
+                    aria-label="日志检索模式"
+                    title="快速筛选仅检索 AdGuard Home 内存中的最近日志，毫秒级响应；深度检索将由 AdGuard Home 扫描历史磁盘日志，日志较大时耗时可能较长"
+                  >
+                    <option value="fast">快速筛选（最近日志）</option>
+                    <option value="deep">深度检索（历史全量）</option>
+                  </select>
+                )}
 
                 <input
                   type="text"
@@ -968,7 +1298,7 @@ export function DnsManager({
                         <td colSpan={6} className="py-8 px-3 text-center" style={{ color: "var(--text-muted)" }}>
                           {loadingLogs ? (
                             "正在加载查询日志..."
-                          ) : queryMode === "fast" && scannedCount > 0 ? (
+                          ) : dnsViewMode.supportsDeepQuerylog && queryMode === "fast" && scannedCount > 0 ? (
                             <div className="inline-flex flex-wrap items-center justify-center gap-2">
                               <span>
                                 最近 {scannedCount} 条日志中无匹配记录；如需查找更早记录，可切换「深度检索（历史全量）」
@@ -991,13 +1321,16 @@ export function DnsManager({
                       </tr>
                     ) : (
                       logs.map((row, idx) => {
-                        const badge = reasonBadge(row.reason, row.cached);
+                        const badge = getQuerylogBadge(row, dnsViewMode.effectiveProvider);
                         const srcTag = sourceLabel(row.device_source);
                         const answersSummary =
                           row.answers.length > 0
                             ? `${row.answers.slice(0, 3).join(", ")}${row.answers.length > 3 ? ` +${row.answers.length - 3}` : ""}`
                             : "";
-                        const upstreamSummary = !row.cached && row.upstream ? `via ${row.upstream}` : "";
+                        const upstreamSummary =
+                          !row.cached && row.upstream && !(dnsViewMode.isBuiltin && row.upstream === "rewrite")
+                            ? `via ${row.upstream}`
+                            : "";
                         const resultTooltip = [badge.label, row.answers.join(", "), upstreamSummary]
                           .filter(Boolean)
                           .join(" · ");
@@ -1087,7 +1420,7 @@ export function DnsManager({
                               className="py-2 px-3 align-middle text-right mono whitespace-nowrap tabular-nums"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              {row.elapsed_ms} ms
+                              {formatLatencyMs(row.elapsed_ms)} ms
                             </td>
                             <td className="py-2 px-3 align-middle text-right whitespace-nowrap">
                               <div className="flex items-center justify-end gap-1.5">
@@ -1123,7 +1456,7 @@ export function DnsManager({
                   <div className="py-6 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
                     {loadingLogs ? (
                       "正在加载查询日志..."
-                    ) : queryMode === "fast" && scannedCount > 0 ? (
+                    ) : dnsViewMode.supportsDeepQuerylog && queryMode === "fast" && scannedCount > 0 ? (
                       <>
                         <div>
                           最近 {scannedCount} 条日志中无匹配记录；如需查找更早记录，可切换「深度检索（历史全量）」
@@ -1145,7 +1478,7 @@ export function DnsManager({
                   </div>
                 ) : (
                   logs.map((row, idx) => {
-                    const badge = reasonBadge(row.reason, row.cached);
+                    const badge = getQuerylogBadge(row, dnsViewMode.effectiveProvider);
                     return (
                       <div
                         key={`m-${row.time}-${row.domain}-${idx}`}
@@ -1164,7 +1497,7 @@ export function DnsManager({
                                 {badge.label}
                               </span>
                               <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                                {row.elapsed_ms} ms
+                                {formatLatencyMs(row.elapsed_ms)} ms
                               </span>
                             </div>
                           </div>
@@ -1272,20 +1605,33 @@ export function DnsManager({
                               </span>
                             </td>
                             <td className="py-2.5 px-3 align-middle whitespace-nowrap">
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void handleToggleRewrite(item)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition whitespace-nowrap"
-                                style={{
-                                  background: item.enabled ? "var(--good-soft)" : "var(--chip)",
-                                  color: item.enabled ? "var(--good-ink)" : "var(--text-muted)",
-                                }}
-                                title={item.enabled ? "点击停用该重写规则" : "点击启用该重写规则"}
-                              >
-                                <CheckCircle2 size={11} />
-                                {busy ? "处理中..." : item.enabled ? "已启用" : "已停用"}
-                              </button>
+                              {dnsViewMode.supportsRewriteDisable ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleToggleRewrite(item)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition whitespace-nowrap"
+                                  style={{
+                                    background: item.enabled ? "var(--good-soft)" : "var(--chip)",
+                                    color: item.enabled ? "var(--good-ink)" : "var(--text-muted)",
+                                  }}
+                                  title={item.enabled ? "点击停用该重写规则" : "点击启用该重写规则"}
+                                >
+                                  <CheckCircle2 size={11} />
+                                  {busy ? "处理中..." : item.enabled ? "已启用" : "已停用"}
+                                </button>
+                              ) : (
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap"
+                                  style={{
+                                    background: "var(--good-soft)",
+                                    color: "var(--good-ink)",
+                                  }}
+                                >
+                                  <CheckCircle2 size={11} />
+                                  已启用
+                                </span>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 align-middle text-right whitespace-nowrap">
                               <div className="flex items-center justify-end gap-1.5">
@@ -1326,7 +1672,9 @@ export function DnsManager({
       >
         <div className="space-y-4 text-xs">
           <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            清空 AdGuard Home 缓存后，后续 DNS 查询将重新向上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？
+            {dnsViewMode.isBuiltin
+              ? "清空内置轻量 DNS 缓存后，后续 DNS 查询将重新向网关 sing-box 上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？"
+              : "清空 AdGuard Home 缓存后，后续 DNS 查询将重新向上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？"}
           </p>
           <div className="flex justify-end gap-2">
             <button type="button" className="pp-btn" onClick={() => setConfirmClearCache(false)}>
@@ -1344,34 +1692,36 @@ export function DnsManager({
         </div>
       </Modal>
 
-      {/* Modal: Toggle Protection Confirmation */}
-      <Modal
-        open={confirmProtectionNext !== null}
-        title={confirmProtectionNext ? "确认开启过滤保护" : "确认关闭过滤保护"}
-        onClose={() => setConfirmProtectionNext(null)}
-        maxWidth="max-w-md"
-      >
-        <div className="space-y-4 text-xs">
-          <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            {confirmProtectionNext
-              ? "开启 AdGuard Home 过滤保护后，已配置的拦截列表与保护策略将立即生效。确定继续吗？"
-              : "关闭 AdGuard Home 过滤保护后，DNS 查询仍正常解析，但广告拦截与过滤规则将暂停生效。确定继续吗？"}
-          </p>
-          <div className="flex justify-end gap-2">
-            <button type="button" className="pp-btn" onClick={() => setConfirmProtectionNext(null)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="pp-btn pp-btn-primary"
-              disabled={updatingProtection}
-              onClick={() => void handleConfirmToggleProtection()}
-            >
-              {updatingProtection ? "提交中..." : "确认切换"}
-            </button>
+      {/* Modal: Toggle Protection Confirmation (AdGuard Home only) */}
+      {dnsViewMode.supportsProtection && (
+        <Modal
+          open={confirmProtectionNext !== null}
+          title={confirmProtectionNext ? "确认开启过滤保护" : "确认关闭过滤保护"}
+          onClose={() => setConfirmProtectionNext(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-4 text-xs">
+            <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              {confirmProtectionNext
+                ? "开启 AdGuard Home 过滤保护后，已配置的拦截列表与保护策略将立即生效。确定继续吗？"
+                : "关闭 AdGuard Home 过滤保护后，DNS 查询仍正常解析，但广告拦截与过滤规则将暂停生效。确定继续吗？"}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="pp-btn" onClick={() => setConfirmProtectionNext(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="pp-btn pp-btn-primary"
+                disabled={updatingProtection}
+                onClick={() => void handleConfirmToggleProtection()}
+              >
+                {updatingProtection ? "提交中..." : "确认切换"}
+              </button>
+            </div>
           </div>
-        </div>
-      </Modal>
+        </Modal>
+      )}
 
       {/* Modal: Add / Edit Rewrite */}
       <Modal
@@ -1382,11 +1732,11 @@ export function DnsManager({
       >
         <form onSubmit={handleSaveRewrite} className="space-y-3 text-xs">
           <div className="space-y-1">
-            <label className="block font-medium">域名（支持通配符，如 *.lan.example）</label>
+            <label className="block font-medium">域名（支持精确域名与泛域名，如 *.home.lan）</label>
             <input
               type="text"
               className="pp-input w-full mono"
-              placeholder="service.home.arpa"
+              placeholder="nas.home.lan 或 *.home.lan"
               value={formDomain}
               onChange={(e) => setFormDomain(e.target.value)}
               required
@@ -1403,14 +1753,20 @@ export function DnsManager({
               required
             />
           </div>
-          <label className="flex items-center gap-2 cursor-pointer pt-1">
-            <input
-              type="checkbox"
-              checked={formEnabled}
-              onChange={(e) => setFormEnabled(e.target.checked)}
-            />
-            <span>保存后立即启用此重写规则</span>
-          </label>
+          {dnsViewMode.supportsRewriteDisable ? (
+            <label className="flex items-center gap-2 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={formEnabled}
+                onChange={(e) => setFormEnabled(e.target.checked)}
+              />
+              <span>保存后立即启用此重写规则</span>
+            </label>
+          ) : (
+            <div className="text-[11px] pt-0.5" style={{ color: "var(--text-muted)" }}>
+              内置轻量 DNS 重写规则保存后立即启用并热生效（自动刷新缓存）。
+            </div>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" className="pp-btn" onClick={() => setRewriteModalOpen(false)}>
               取消
@@ -1533,125 +1889,233 @@ export function DnsManager({
         </div>
       </Modal>
 
-      {/* AdGuard Home Connection Settings Modal */}
+      {/* DNS Engine & Connection Settings Modal */}
       <Modal
         open={configModalOpen}
-        title="AdGuard Home 连接设置"
+        title="DNS 引擎与连接设置"
         onClose={() => {
           setConfigModalOpen(false);
           setConfirmDisconnect(false);
         }}
-        maxWidth="max-w-lg"
+        maxWidth="max-w-xl"
       >
         <form onSubmit={handleSaveConfig} className="space-y-3.5 text-xs">
-          {dnsConfig && dnsConfig.source !== "none" && (
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="pp-chip text-[11px]">
-                配置来源：{dnsConfig.source === "file" ? "/secrets/agh.env（0600）" : "环境变量"}
-              </span>
-              {dnsConfig.password_set && (
-                <span className="pp-chip text-[11px]">已配置认证密码</span>
-              )}
+          <div className="space-y-1.5">
+            <label className="block font-semibold">DNS 引擎模式</label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {DNS_PROVIDER_OPTIONS.map((opt) => {
+                const active = cfgProvider === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setCfgProvider(opt.id);
+                      setTestResult(null);
+                      setConfirmDisconnect(false);
+                    }}
+                    className="rounded-xl p-2.5 text-left cursor-pointer transition space-y-1"
+                    style={{
+                      background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                      border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span
+                        className="font-semibold"
+                        style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
+                      >
+                        {opt.title}
+                      </span>
+                      <span
+                        className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                        style={{
+                          background: active ? "var(--accent)" : "var(--chip)",
+                          color: active ? "#ffffff" : "var(--text-secondary)",
+                        }}
+                      >
+                        {opt.badge}
+                      </span>
+                    </div>
+                    <p className="text-[11px] m-0 leading-snug" style={{ color: "var(--text-secondary)" }}>
+                      {opt.summary}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {(cfgProvider === "builtin" || (cfgProvider === "auto" && Boolean(dnsConfig?.builtin_available))) && (
+            dnsConfig?.builtin_available ? (
+              <div
+                className="rounded-lg p-3 text-xs space-y-1"
+                style={{
+                  background: "var(--good-soft)",
+                  border: "1px solid var(--good)",
+                  color: "var(--good-ink)",
+                }}
+              >
+                <div className="font-semibold">内置轻量 DNS 已就绪</div>
+                <div className="mono text-[11px] opacity-90">
+                  监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
+                </div>
+              </div>
+            ) : (
+              <div
+                className="rounded-lg p-3 text-xs space-y-1"
+                style={{
+                  background: "var(--warning-soft)",
+                  border: "1px solid var(--warning)",
+                  color: "var(--warning-ink)",
+                }}
+              >
+                <div className="font-semibold">原生网关尚未开启内置轻量 DNS</div>
+                <div className="text-[11px] leading-relaxed">
+                  请先释放网关宿主机 <code className="mono">53</code> 端口并在网关配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
+                </div>
+              </div>
+            )
+          )}
+
+          {cfgProvider === "disabled" && (
+            <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+              停用后将关闭面板 DNS 查询日志与域名重写入口，不影响网关 sing-box 正常分流解析。
             </div>
           )}
 
-          <div className="space-y-3">
-            <div>
-              <label className="block mb-1 font-medium">AdGuard Home 地址</label>
-              <input
-                className="pp-input w-full mono"
-                placeholder="http://192.168.1.3 或 http://192.168.1.3:3000"
-                value={cfgUrl}
-                onChange={(e) => setCfgUrl(e.target.value)}
-                required
-              />
-            </div>
+          {shouldShowAghFields(cfgProvider) && (
+            <>
+              {dnsConfig && dnsConfig.source !== "none" && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="pp-chip text-[11px]">
+                    配置来源：{dnsConfig.source === "file" ? "/secrets/agh.env（0600）" : "环境变量"}
+                  </span>
+                  {dnsConfig.password_set && (
+                    <span className="pp-chip text-[11px]">已配置认证密码</span>
+                  )}
+                </div>
+              )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block mb-1 font-medium">用户名（可选）</label>
-                <input
-                  className="pp-input w-full"
-                  placeholder="例如：admin"
-                  value={cfgUsername}
-                  onChange={(e) => setCfgUsername(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">请求超时（秒）</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  step={1}
-                  className="pp-input w-full mono"
-                  value={cfgTimeout}
-                  onChange={(e) => setCfgTimeout(Number(e.target.value))}
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block mb-1 font-medium">密码</label>
-              <input
-                type="password"
-                className="pp-input w-full mono"
-                placeholder={
-                  dnsConfig?.password_set && !cfgClearPassword
-                    ? "已设置密码，留空则保持不变"
-                    : "如实例未开启认证可留空"
-                }
-                value={cfgPassword}
-                disabled={cfgClearPassword}
-                onChange={(e) => setCfgPassword(e.target.value)}
-              />
-              {dnsConfig?.password_set && (
-                <label className="inline-flex items-center gap-1.5 mt-1.5 cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+              <div className="space-y-3">
+                <div>
+                  <label className="block mb-1 font-medium">
+                    AdGuard Home 地址{cfgProvider === "auto" ? "（自动模式下可选）" : ""}
+                  </label>
                   <input
-                    type="checkbox"
-                    checked={cfgClearPassword}
+                    className="pp-input w-full mono"
+                    placeholder="http://192.168.1.3 或 http://192.168.1.3:3000"
+                    value={cfgUrl}
                     onChange={(e) => {
-                      setCfgClearPassword(e.target.checked);
-                      if (e.target.checked) setCfgPassword("");
+                      setCfgUrl(e.target.value);
+                      setCfgAghDirty(true);
+                    }}
+                    required={cfgProvider === "adguard" && !dnsConfig?.configured}
+                  />
+                  {cfgProvider === "auto" && (
+                    <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                      自动模式下若已保存外接 AGH 配置仍会优先沿用；如需切回内置，请直接选择「内置轻量 DNS」或点击下方「断开连接并清除配置」。
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block mb-1 font-medium">用户名（可选）</label>
+                    <input
+                      className="pp-input w-full"
+                      placeholder="例如：admin"
+                      value={cfgUsername}
+                      onChange={(e) => {
+                        setCfgUsername(e.target.value);
+                        setCfgAghDirty(true);
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 font-medium">请求超时（秒）</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      step={1}
+                      className="pp-input w-full mono"
+                      value={cfgTimeout}
+                      onChange={(e) => {
+                        setCfgTimeout(Number(e.target.value));
+                        setCfgAghDirty(true);
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block mb-1 font-medium">密码</label>
+                  <input
+                    type="password"
+                    className="pp-input w-full mono"
+                    placeholder={
+                      dnsConfig?.password_set && !cfgClearPassword
+                        ? "已设置密码，留空则保持不变"
+                        : "如实例未开启认证可留空"
+                    }
+                    value={cfgPassword}
+                    disabled={cfgClearPassword}
+                    onChange={(e) => {
+                      setCfgPassword(e.target.value);
+                      setCfgAghDirty(true);
                     }}
                   />
-                  <span>清除已保存密码（改用无密码连接）</span>
-                </label>
-              )}
-            </div>
-          </div>
+                  {dnsConfig?.password_set && (
+                    <label className="inline-flex items-center gap-1.5 mt-1.5 cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+                      <input
+                        type="checkbox"
+                        checked={cfgClearPassword}
+                        onChange={(e) => {
+                          setCfgClearPassword(e.target.checked);
+                          if (e.target.checked) setCfgPassword("");
+                          setCfgAghDirty(true);
+                        }}
+                      />
+                      <span>清除已保存密码（改用无密码连接）</span>
+                    </label>
+                  )}
+                </div>
+              </div>
 
-          {testResult && (
-            <div
-              className="rounded-lg p-3 text-xs space-y-1"
-              style={{
-                background: testResult.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                border: `1px solid ${testResult.ok ? "var(--good)" : "var(--critical)"}`,
-                color: testResult.ok ? "var(--good-ink)" : "var(--critical-ink)",
-              }}
-            >
-              {testResult.ok ? (
-                <>
-                  <div className="font-semibold">
-                    ✅ 连接成功 · AdGuard Home {testResult.version || "已响应"}（{testResult.latency_ms} ms）
-                  </div>
-                  <div className="opacity-90">
-                    运行状态：{testResult.running ? "运行中" : "已停止"} · 过滤保护：
-                    {testResult.protection_enabled ? "已开启" : "已关闭"}
-                  </div>
-                </>
-              ) : (
-                <div>❌ 连接测试失败：{testResult.error || "未知错误"}</div>
+              {testResult && (
+                <div
+                  className="rounded-lg p-3 text-xs space-y-1"
+                  style={{
+                    background: testResult.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                    border: `1px solid ${testResult.ok ? "var(--good)" : "var(--critical)"}`,
+                    color: testResult.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                  }}
+                >
+                  {testResult.ok ? (
+                    <>
+                      <div className="font-semibold">
+                        ✅ 连接成功 · AdGuard Home {testResult.version || "已响应"}（{testResult.latency_ms} ms）
+                      </div>
+                      <div className="opacity-90">
+                        运行状态：{testResult.running ? "运行中" : "已停止"} · 过滤保护：
+                        {testResult.protection_enabled ? "已开启" : "已关闭"}
+                      </div>
+                    </>
+                  ) : (
+                    <div>❌ 连接测试失败：{testResult.error || "未知错误"}</div>
+                  )}
+                </div>
               )}
-            </div>
+
+              <div
+                className="text-[11px] leading-relaxed"
+                style={{ color: "var(--text-muted)" }}
+              >
+                🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+              </div>
+            </>
           )}
-
-          <div
-            className="text-[11px] leading-relaxed"
-            style={{ color: "var(--text-muted)" }}
-          >
-            🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
-          </div>
 
           {confirmDisconnect ? (
             <div
@@ -1685,22 +2149,26 @@ export function DnsManager({
               style={{ borderTop: "1px solid var(--grid)" }}
             >
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  className="pp-btn"
-                  disabled={testingConn || !cfgUrl.trim()}
-                  onClick={() => void handleTestConnection()}
-                >
-                  <Zap size={13} className={testingConn ? "animate-pulse" : ""} />
-                  {testingConn ? "测试中..." : "测试连接"}
-                </button>
-                <button
-                  type="button"
-                  className="pp-btn pp-btn-danger"
-                  onClick={() => setConfirmDisconnect(true)}
-                >
-                  <Trash2 size={13} /> 断开连接并清除配置
-                </button>
+                {shouldShowAghFields(cfgProvider) && (
+                  <button
+                    type="button"
+                    className="pp-btn"
+                    disabled={testingConn || !cfgUrl.trim()}
+                    onClick={() => void handleTestConnection()}
+                  >
+                    <Zap size={13} className={testingConn ? "animate-pulse" : ""} />
+                    {testingConn ? "测试中..." : "测试连接"}
+                  </button>
+                )}
+                {shouldShowAghFields(cfgProvider) && dnsConfig?.source === "file" && (
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-danger"
+                    onClick={() => setConfirmDisconnect(true)}
+                  >
+                    <Trash2 size={13} /> 断开连接并清除配置
+                  </button>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button type="button" className="pp-btn" onClick={() => setConfigModalOpen(false)}>
@@ -1709,7 +2177,7 @@ export function DnsManager({
                 <button
                   type="submit"
                   className="pp-btn pp-btn-primary"
-                  disabled={savingConfig || !cfgUrl.trim()}
+                  disabled={savingConfig || !canSaveDnsConfig(cfgProvider, cfgUrl, Boolean(dnsConfig?.configured))}
                 >
                   {savingConfig ? "保存中..." : "保存修改"}
                 </button>

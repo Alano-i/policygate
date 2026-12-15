@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
+from .config import DNSProvider
+
 
 class PolicyUpdateRequest(BaseModel):
     policy: dict[str, Any] | None = None
@@ -198,7 +200,8 @@ class AGHConfigTestRequest(BaseModel):
 
 
 class AGHConfigSaveRequest(BaseModel):
-    url: str = Field(..., min_length=1)
+    dns_provider: DNSProvider | None = None
+    url: str | None = None
     username: str = ""
     password: str | None = None
     clear_password: bool = False

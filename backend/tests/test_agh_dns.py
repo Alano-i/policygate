@@ -386,6 +386,11 @@ def test_agh_config_crud_permissions_password_preservation_and_validation(test_e
     r0 = client.get("/api/dns/config")
     assert r0.status_code == 200
     assert r0.json() == {
+        "dns_provider": "auto",
+        "effective_provider": "disabled",
+        "builtin_available": False,
+        "builtin_status": None,
+        "supports_protection": False,
         "configured": False,
         "source": "none",
         "url": "",

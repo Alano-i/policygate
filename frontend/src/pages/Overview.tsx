@@ -30,12 +30,14 @@ import type {
   ClashMemoryFrame,
   ClashTrafficFrame,
   DiagnosticsRunResponse,
+  DnsConfigResponse,
   DnsStatusResponse,
   FeatureFlags,
   RuntimeGroup,
   RuntimeOverview,
   VPSMonitor,
 } from "../types";
+import { formatLatencyMs, resolveDnsViewMode } from "../utils/dnsMode";
 import {
   buildClashWsUrl,
   delayColor,
@@ -134,6 +136,7 @@ export function Overview({
   const [subView, setSubView] = useState<"overview" | "logs">("overview");
   const [overview, setOverview] = useState<RuntimeOverview | null>(null);
   const [dnsStatus, setDnsStatus] = useState<DnsStatusResponse | null>(null);
+  const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagRunning, setDiagRunning] = useState(false);
@@ -210,8 +213,11 @@ export function Overview({
 
   const fetchDns = useCallback(async () => {
     try {
-      const res = await api.getDnsStatus();
-      if (mountedRef.current) setDnsStatus(res);
+      const [res, cfg] = await Promise.all([api.getDnsStatus(), api.getDnsConfig()]);
+      if (mountedRef.current) {
+        setDnsStatus(res);
+        setDnsConfig(cfg);
+      }
     } catch {
       // ignore initial DNS load error
     }
@@ -1035,52 +1041,81 @@ export function Overview({
           >
             <Shield size={16} />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-semibold">AdGuard Home DNS</span>
-              {!dnsStatus ? (
-                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  检测中...
-                </span>
-              ) : !dnsStatus.configured ? (
-                <span className="pp-chip text-[10px]">未配置</span>
-              ) : dnsStatus.reachable ? (
-                <>
-                  <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                    style={{
-                      background: dnsStatus.protection_enabled ? "var(--good-soft)" : "var(--warning-soft)",
-                      color: dnsStatus.protection_enabled ? "var(--good-ink)" : "var(--warning-ink)",
-                    }}
-                  >
-                    {dnsStatus.protection_enabled ? "保护已开启" : "保护已关闭"}
+          {(() => {
+            const dnsMode = resolveDnsViewMode(dnsConfig, dnsStatus);
+            return (
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-semibold">
+                    {dnsMode.isBuiltin
+                      ? "内置轻量 DNS"
+                      : dnsMode.isAdguard
+                      ? "AdGuard Home DNS"
+                      : "DNS 管理"}
                   </span>
-                  {dnsStatus.cache_optimistic && (
+                  {!dnsStatus ? (
+                    <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      检测中...
+                    </span>
+                  ) : dnsMode.isDisabled || !dnsStatus.configured ? (
+                    <span className="pp-chip text-[10px]">
+                      {dnsConfig?.dns_provider === "disabled" ? "已停用" : "未配置"}
+                    </span>
+                  ) : dnsStatus.reachable ? (
+                    dnsMode.isBuiltin ? (
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                        style={{
+                          background: dnsStatus.running ? "var(--good-soft)" : "var(--warning-soft)",
+                          color: dnsStatus.running ? "var(--good-ink)" : "var(--warning-ink)",
+                        }}
+                      >
+                        {dnsStatus.running ? "运行中" : "已停止"}
+                      </span>
+                    ) : (
+                      <>
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                          style={{
+                            background: dnsStatus.protection_enabled ? "var(--good-soft)" : "var(--warning-soft)",
+                            color: dnsStatus.protection_enabled ? "var(--good-ink)" : "var(--warning-ink)",
+                          }}
+                        >
+                          {dnsStatus.protection_enabled ? "保护已开启" : "保护已关闭"}
+                        </span>
+                        {dnsStatus.cache_optimistic && (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            乐观缓存
+                          </span>
+                        )}
+                      </>
+                    )
+                  ) : (
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      style={{ background: "var(--critical-soft)", color: "var(--critical-ink)" }}
                     >
-                      乐观缓存
+                      {dnsMode.isBuiltin ? "未开启" : "不可达"}
                     </span>
                   )}
-                </>
-              ) : (
-                <span
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                  style={{ background: "var(--critical-soft)", color: "var(--critical-ink)" }}
-                >
-                  不可达
-                </span>
-              )}
-            </div>
-            <div className="text-xs mt-0.5 truncate" style={{ color: "var(--text-secondary)" }}>
-              {!dnsStatus || !dnsStatus.configured
-                ? "尚未连接已有 AdGuard Home，点击前往网页端配置"
-                : dnsStatus.reachable
-                ? `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 平均耗时 ${dnsStatus.avg_processing_time_ms} ms · 上游 ${dnsStatus.upstream_dns.length} 组 / 备用 ${dnsStatus.fallback_dns.length} 组`
-                : `连接异常：${dnsStatus.error || "请检查 AdGuard Home 服务状态"}`}
-            </div>
-          </div>
+                </div>
+                <div className="text-xs mt-0.5 truncate" style={{ color: "var(--text-secondary)" }}>
+                  {!dnsStatus || dnsMode.isDisabled || !dnsStatus.configured
+                    ? "尚未启用内置轻量 DNS 或外接 AdGuard Home，点击前往配置"
+                    : dnsStatus.reachable
+                    ? dnsMode.isBuiltin
+                      ? `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 重写命中 ${(dnsStatus.num_rewritten ?? 0).toLocaleString()} 次 · 平均耗时 ${formatLatencyMs(dnsStatus.avg_processing_time_ms)} ms · 监听 ${dnsStatus.listen || ":53"}`
+                      : `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 平均耗时 ${dnsStatus.avg_processing_time_ms} ms · 上游 ${dnsStatus.upstream_dns.length} 组 / 备用 ${dnsStatus.fallback_dns.length} 组`
+                    : dnsMode.isBuiltin
+                    ? dnsStatus.error || "内置 DNS 尚未在网关开启，点击查看开启指引"
+                    : `连接异常：${dnsStatus.error || "请检查 AdGuard Home 服务状态"}`}
+                </div>
+              </div>
+            );
+          })()}
         </div>
         <span className="inline-flex items-center gap-1 text-xs font-medium shrink-0" style={{ color: "var(--accent)" }}>
           {!dnsStatus || !dnsStatus.configured ? "前往配置" : "DNS 管理"} <ArrowRight size={13} />

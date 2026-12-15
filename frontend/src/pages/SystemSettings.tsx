@@ -29,6 +29,8 @@ import type {
   ConnAgentEntry,
   DeploymentMode,
   DeviceConfig,
+  DnsConfigResponse,
+  DnsProvider,
   GatewayAccessType,
   GatewayCapabilitiesResponse,
   GatewayDriverKind,
@@ -42,6 +44,16 @@ import type {
   TargetSingBoxVersion,
   UniFiTestResponse,
 } from "../types";
+import {
+  BUILTIN_DNS_ENABLE_ENV,
+  DNS_PROVIDER_OPTIONS,
+  buildDnsConfigSavePayload,
+  canSaveDnsConfig,
+  effectiveProviderLabel,
+  getBuiltinStatusSummary,
+  normalizeDnsProvider,
+  shouldShowAghFields,
+} from "../utils/dnsMode";
 import {
   controlTransport,
   DEFAULT_GATEWAY_CTL_SOCKET,
@@ -145,13 +157,17 @@ export function SystemSettings({
   const [sshTestRes, setSshTestRes] = useState<SSHTestResponse | null>(null);
   const [sshAuthTab, setSshAuthTab] = useState<"dropbear" | "openssh">("dropbear");
 
-  // Section 4: AdGuard Home
+  // Section 4: DNS Service (Builtin Lightweight DNS & AdGuard Home)
+  const [dnsProvider, setDnsProvider] = useState<DnsProvider>("auto");
+  const [dnsConfigSnap, setDnsConfigSnap] = useState<DnsConfigResponse | null>(null);
   const [aghUrl, setAghUrl] = useState("");
   const [aghUsername, setAghUsername] = useState("");
   const [aghPassword, setAghPassword] = useState("");
+  const [aghClearPassword, setAghClearPassword] = useState(false);
   const [aghPasswordSet, setAghPasswordSet] = useState(false);
   const [aghConfigured, setAghConfigured] = useState(false);
   const [aghSource, setAghSource] = useState<"file" | "env" | "none">("none");
+  const [aghDirty, setAghDirty] = useState(false);
   const [testingAgh, setTestingAgh] = useState(false);
   const [savingAgh, setSavingAgh] = useState(false);
   const [deletingAgh, setDeletingAgh] = useState(false);
@@ -255,6 +271,19 @@ export function SystemSettings({
     }
   }, [flash]);
 
+  const applyDnsConfig = (dnsCfg: DnsConfigResponse) => {
+    setDnsConfigSnap(dnsCfg);
+    setDnsProvider(normalizeDnsProvider(dnsCfg.dns_provider));
+    setAghUrl(dnsCfg.url || "");
+    setAghUsername(dnsCfg.username || "");
+    setAghPassword("");
+    setAghClearPassword(false);
+    setAghPasswordSet(dnsCfg.password_set);
+    setAghConfigured(dnsCfg.configured);
+    setAghSource(dnsCfg.source);
+    setAghDirty(false);
+  };
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -280,11 +309,7 @@ export function SystemSettings({
 
       setSshInfo(ssh);
 
-      setAghUrl(dnsCfg.url || "");
-      setAghUsername(dnsCfg.username || "");
-      setAghPasswordSet(dnsCfg.password_set);
-      setAghConfigured(dnsCfg.configured);
-      setAghSource(dnsCfg.source);
+      applyDnsConfig(dnsCfg);
 
       setUnifiUrl(unifiCfg.url || "");
       setUnifiHasKey(unifiCfg.has_api_key);
@@ -670,7 +695,7 @@ export function SystemSettings({
         url: aghUrl.trim(),
         username: aghUsername.trim(),
         password: aghPassword || undefined,
-        use_saved_password: !aghPassword && aghPasswordSet,
+        use_saved_password: !aghPassword && aghPasswordSet && !aghClearPassword,
       });
       if (res.ok) {
         setAghTestMsg({ ok: true, text: `连接正常：AdGuard Home ${res.version || ""}（${res.latency_ms} ms）` });
@@ -689,23 +714,46 @@ export function SystemSettings({
   };
 
   const handleSaveAgh = async () => {
-    if (!aghUrl.trim()) {
-      flash("warn", "请先填写 AdGuard Home 地址");
+    let payload;
+    try {
+      payload = buildDnsConfigSavePayload({
+        dns_provider: dnsProvider,
+        url: aghUrl,
+        username: aghUsername,
+        password: aghPassword,
+        clear_password: aghClearPassword,
+        aghConfigured,
+        aghDirty,
+      });
+    } catch (ex) {
+      flash("warn", ex instanceof Error ? ex.message : String(ex));
       return;
     }
     setSavingAgh(true);
     try {
-      const res = await api.saveDnsConfig({
-        url: aghUrl.trim(),
-        username: aghUsername.trim(),
-        password: aghPassword || undefined,
-      });
-      setAghConfigured(res.configured);
-      setAghPasswordSet(res.password_set);
-      setAghSource(res.source);
-      setAghPassword("");
+      const res = await api.saveDnsConfig(payload);
+      applyDnsConfig(res);
+      setAghTestMsg(null);
+      const refreshedSettings = await api.getRuntimeSettings();
+      applyRuntimeSettings(refreshedSettings, overlayPreset);
       await onSettingsChanged();
-      flash("ok", "AdGuard Home 连接配置已保存并热生效");
+      if (dnsProvider === "builtin") {
+        flash(
+          "ok",
+          res.builtin_available
+            ? "已切换为内置轻量 DNS 并热生效"
+            : `已保存为内置轻量 DNS 模式（请释放 53 端口并在网关配置 ${BUILTIN_DNS_ENABLE_ENV} 后生效）`
+        );
+      } else if (dnsProvider === "disabled") {
+        flash("ok", "已停用面板 DNS 入口管理");
+      } else if (dnsProvider === "adguard") {
+        flash("ok", "外接 AdGuard Home 配置已保存并热生效");
+      } else {
+        const eff = res.effective_provider
+          ? effectiveProviderLabel(res.effective_provider)
+          : "自动选择";
+        flash("ok", `DNS 引擎配置已保存并热生效（当前生效：${eff}）`);
+      }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -718,12 +766,7 @@ export function SystemSettings({
     try {
       await api.deleteDnsConfig();
       const fresh = await api.getDnsConfig();
-      setAghConfigured(fresh.configured);
-      setAghUrl(fresh.url || "");
-      setAghUsername(fresh.username || "");
-      setAghPassword("");
-      setAghPasswordSet(fresh.password_set);
-      setAghSource(fresh.source);
+      applyDnsConfig(fresh);
       setAghTestMsg(null);
       await onSettingsChanged();
       flash("ok", "已移除 AdGuard Home 面板连接配置");
@@ -1547,102 +1590,273 @@ export function SystemSettings({
       </section>
       )}
 
-      {/* ==================== Card 4: DNS Service (AdGuard Home) ==================== */}
-      <section className="pp-card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Shield size={16} style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-semibold m-0">
-              {gatewayDriver === "legacy_ssh" ? "4." : "3."} DNS 服务（AdGuard Home）
-            </h3>
-            <span
-              className="pp-chip text-[11px]"
-              style={{
-                background: aghConfigured ? "var(--good-soft)" : "var(--chip)",
-                color: aghConfigured ? "var(--good-ink)" : "var(--text-muted)",
-              }}
-            >
-              {aghConfigured ? `已连接 (${aghSource === "file" ? "面板配置" : "环境变量"})` : "未配置"}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            {aghSource === "file" && (
-              <button
-                type="button"
-                className="pp-btn pp-btn-danger text-xs"
-                disabled={deletingAgh}
-                onClick={() => void handleDeleteAgh()}
-              >
-                <Trash2 size={13} /> 移除配置
-              </button>
+      {/* ==================== Card 4: DNS Service (Builtin Lightweight DNS & AdGuard Home) ==================== */}
+      {(() => {
+        const showAghInputs = shouldShowAghFields(dnsProvider);
+        const builtinAvailable = Boolean(dnsConfigSnap?.builtin_available);
+        const builtinSummary = getBuiltinStatusSummary(dnsConfigSnap, null);
+        const effectiveProv = dnsConfigSnap?.effective_provider || (aghConfigured ? "adguard" : builtinAvailable ? "builtin" : "disabled");
+        const canSaveDns = canSaveDnsConfig(dnsProvider, aghUrl, aghConfigured);
+        const statusChipBg =
+          effectiveProv === "builtin"
+            ? builtinAvailable
+              ? "var(--good-soft)"
+              : "var(--warning-soft)"
+            : effectiveProv === "adguard" && aghConfigured
+            ? "var(--good-soft)"
+            : "var(--chip)";
+        const statusChipFg =
+          effectiveProv === "builtin"
+            ? builtinAvailable
+              ? "var(--good-ink)"
+              : "var(--warning-ink)"
+            : effectiveProv === "adguard" && aghConfigured
+            ? "var(--good-ink)"
+            : "var(--text-muted)";
+        const statusChipText =
+          effectiveProv === "builtin"
+            ? builtinAvailable
+              ? "当前生效：内置轻量 DNS"
+              : "内置 DNS 待开启"
+            : effectiveProv === "adguard"
+            ? aghConfigured
+              ? `当前生效：AdGuard Home (${aghSource === "file" ? "面板配置" : "环境变量"})`
+              : "外接 AGH 未配置"
+            : "未启用 / 已停用";
+
+        return (
+          <section className="pp-card p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Shield size={16} style={{ color: "var(--accent)" }} />
+                <h3 className="text-sm font-semibold m-0">
+                  {gatewayDriver === "legacy_ssh" ? "4." : "3."} DNS 服务
+                </h3>
+                <SourceBadge source={sources.dns_provider} />
+                <span
+                  className="pp-chip text-[11px]"
+                  style={{ background: statusChipBg, color: statusChipFg }}
+                >
+                  {statusChipText}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {showAghInputs && aghSource === "file" && (
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-danger text-xs"
+                    disabled={deletingAgh}
+                    onClick={() => void handleDeleteAgh()}
+                  >
+                    <Trash2 size={13} /> 移除 AGH 配置
+                  </button>
+                )}
+                {showAghInputs && (
+                  <button
+                    type="button"
+                    className="pp-btn text-xs"
+                    disabled={testingAgh || !aghUrl.trim()}
+                    onClick={() => void handleTestAgh()}
+                  >
+                    {testingAgh ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                    测试连接
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-primary text-xs"
+                  disabled={savingAgh || !canSaveDns}
+                  onClick={() => void handleSaveAgh()}
+                >
+                  {savingAgh ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                  保存 DNS 配置
+                </button>
+              </div>
+            </div>
+
+            {/* DNS Engine Mode Selector */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold">DNS 引擎模式</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {DNS_PROVIDER_OPTIONS.map((opt) => {
+                  const active = dnsProvider === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setDnsProvider(opt.id);
+                        setAghTestMsg(null);
+                      }}
+                      className="rounded-xl p-3 text-left cursor-pointer transition space-y-1"
+                      style={{
+                        background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                        border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span
+                          className="text-xs font-semibold"
+                          style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
+                        >
+                          {opt.title}
+                        </span>
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                          style={{
+                            background: active ? "var(--accent)" : "var(--chip)",
+                            color: active ? "#ffffff" : "var(--text-secondary)",
+                          }}
+                        >
+                          {opt.badge}
+                        </span>
+                      </div>
+                      <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                        {opt.summary}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Builtin DNS Status Bar / Enablement Guide */}
+            {(dnsProvider === "builtin" || (dnsProvider === "auto" && (builtinAvailable || !aghConfigured))) && (
+              builtinAvailable ? (
+                <div
+                  className="rounded-xl px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
+                  style={{
+                    background: "var(--good-soft)",
+                    border: "1px solid var(--good)",
+                    color: "var(--good-ink)",
+                  }}
+                >
+                  <div className="flex items-center gap-2 flex-wrap font-medium">
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--good)" }} />
+                    <span>内置轻量 DNS 运行中</span>
+                    <span className="mono text-[11px] opacity-90">
+                      监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
+                    </span>
+                  </div>
+                  <span className="text-[11px] opacity-85">无需填写 AdGuard Home 地址</span>
+                </div>
+              ) : (
+                <div
+                  className="rounded-xl px-3.5 py-3 text-xs space-y-1.5"
+                  style={{
+                    background: dnsProvider === "builtin" ? "var(--warning-soft)" : "var(--surface-2)",
+                    border: `1px solid ${dnsProvider === "builtin" ? "var(--warning)" : "var(--border)"}`,
+                    color: dnsProvider === "builtin" ? "var(--warning-ink)" : "var(--text-secondary)",
+                  }}
+                >
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span>原生网关尚未开启内置轻量 DNS</span>
+                  </div>
+                  <p className="m-0 leading-relaxed text-[11px]">
+                    如需零容器启用内置 DNS，请先释放网关宿主机 <code className="mono">53</code> 端口（停止占用 53 端口的 AdGuard Home / dnsmasq / systemd-resolved），并在原生网关环境配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
+                  </p>
+                </div>
+              )
             )}
-            <button
-              type="button"
-              className="pp-btn text-xs"
-              disabled={testingAgh || !aghUrl.trim()}
-              onClick={() => void handleTestAgh()}
-            >
-              {testingAgh ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-              测试连接
-            </button>
-            <button
-              type="button"
-              className="pp-btn pp-btn-primary text-xs"
-              disabled={savingAgh || !aghUrl.trim()}
-              onClick={() => void handleSaveAgh()}
-            >
-              {savingAgh ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-              保存 DNS 配置
-            </button>
-          </div>
-        </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="space-y-1">
-            <label className="block text-xs font-medium">AdGuard Home 地址</label>
-            <input
-              type="text"
-              className="pp-input w-full mono"
-              placeholder="http://192.168.1.3:3000"
-              value={aghUrl}
-              onChange={(e) => setAghUrl(e.target.value)}
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="block text-xs font-medium">用户名</label>
-            <input
-              type="text"
-              className="pp-input w-full"
-              placeholder="admin"
-              value={aghUsername}
-              onChange={(e) => setAghUsername(e.target.value)}
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="block text-xs font-medium">密码</label>
-            <input
-              type="password"
-              className="pp-input w-full"
-              placeholder={aghPasswordSet ? "已保存（留空保留原密码）" : "选填"}
-              value={aghPassword}
-              onChange={(e) => setAghPassword(e.target.value)}
-            />
-          </div>
-        </div>
+            {/* External AdGuard Home Config (shown for adguard & auto) */}
+            {showAghInputs && (
+              <div className="space-y-3">
+                {dnsProvider === "auto" && (
+                  <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+                    自动模式下若已保存外接 AGH 配置仍会优先沿用；如需切回内置，请直接选择「内置轻量 DNS」或点击「移除 AGH 配置」。
+                  </p>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium">AdGuard Home 地址</label>
+                    <input
+                      type="text"
+                      className="pp-input w-full mono"
+                      placeholder="http://192.168.1.3:3000"
+                      value={aghUrl}
+                      onChange={(e) => {
+                        setAghUrl(e.target.value);
+                        setAghDirty(true);
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium">用户名</label>
+                    <input
+                      type="text"
+                      className="pp-input w-full"
+                      placeholder="admin"
+                      value={aghUsername}
+                      onChange={(e) => {
+                        setAghUsername(e.target.value);
+                        setAghDirty(true);
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium">密码（只写）</label>
+                    <input
+                      type="password"
+                      className="pp-input w-full"
+                      placeholder={
+                        aghPasswordSet && !aghClearPassword
+                          ? "已保存（留空保留原密码）"
+                          : "选填"
+                      }
+                      value={aghPassword}
+                      disabled={aghClearPassword}
+                      onChange={(e) => {
+                        setAghPassword(e.target.value);
+                        setAghClearPassword(false);
+                        setAghDirty(true);
+                      }}
+                    />
+                  </div>
+                </div>
 
-        {aghTestMsg && (
-          <div
-            className="rounded-lg px-3 py-2 text-xs"
-            style={{
-              background: aghTestMsg.ok ? "var(--good-soft)" : "var(--critical-soft)",
-              color: aghTestMsg.ok ? "var(--good-ink)" : "var(--critical-ink)",
-              border: `1px solid ${aghTestMsg.ok ? "var(--good)" : "var(--critical)"}`,
-            }}
-          >
-            {aghTestMsg.text}
-          </div>
-        )}
-      </section>
+                {aghPasswordSet && (
+                  <label
+                    className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={aghClearPassword}
+                      onChange={(e) => {
+                        setAghClearPassword(e.target.checked);
+                        if (e.target.checked) setAghPassword("");
+                        setAghDirty(true);
+                      }}
+                    />
+                    显式清空已保存密码（改用无密码连接）
+                  </label>
+                )}
+
+                {aghTestMsg && (
+                  <div
+                    className="rounded-lg px-3 py-2 text-xs"
+                    style={{
+                      background: aghTestMsg.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                      color: aghTestMsg.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                      border: `1px solid ${aghTestMsg.ok ? "var(--good)" : "var(--critical)"}`,
+                    }}
+                  >
+                    {aghTestMsg.text}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {dnsProvider === "disabled" && (
+              <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+                保存后将隐藏面板 DNS 查询日志与域名重写入口，不影响网关 sing-box 正常分流解析；随时可重新切换启用。
+              </p>
+            )}
+          </section>
+        );
+      })()}
 
       {/* ==================== Card 5: Fetch Proxy & Optional Integrations ==================== */}
       <section className="pp-card p-4 sm:p-5 space-y-5">
@@ -1940,7 +2154,7 @@ export function SystemSettings({
             <input
               type="text"
               className="pp-input w-full mono"
-              placeholder="留空自动使用 AdGuard Home / 系统 DNS"
+              placeholder="留空自动使用当前 DNS 服务 / 系统 DNS"
               value={diagDnsServer}
               onChange={(e) => setDiagDnsServer(e.target.value)}
             />

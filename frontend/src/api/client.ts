@@ -9,7 +9,9 @@ import type {
   DnsActionResponse,
   DnsConfigDeleteResponse,
   DnsConfigResponse,
+  DnsConfigSaveRequest,
   DnsConfigTestResponse,
+  DnsProvider,
   DnsQuerylogResponse,
   DnsRewriteItem,
   DnsRewritesResponse,
@@ -485,7 +487,7 @@ export const api = {
       }
     ),
 
-  // AdGuard Home DNS Management
+  // DNS Management (Builtin Lightweight DNS & AdGuard Home)
   getDnsConfig: () => req<DnsConfigResponse>("/api/dns/config"),
   testDnsConfig: (payload: {
     url: string;
@@ -496,20 +498,20 @@ export const api = {
   }) =>
     req<DnsConfigTestResponse>("/api/dns/config/test", {
       method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(payload),
     }),
-  saveDnsConfig: (payload: {
-    url: string;
-    username?: string;
-    password?: string;
-    clear_password?: boolean;
-    timeout_seconds?: number;
-  }) =>
+  saveDnsConfig: (payload: DnsConfigSaveRequest) =>
     req<DnsConfigResponse>("/api/dns/config", {
       method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(payload),
     }),
-  deleteDnsConfig: () => req<DnsConfigDeleteResponse>("/api/dns/config", { method: "DELETE" }),
+  deleteDnsConfig: () =>
+    req<DnsConfigDeleteResponse>("/api/dns/config", {
+      method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+    }),
   getDnsStatus: () => req<DnsStatusResponse>("/api/dns/status"),
   getDnsQuerylog: (params?: {
     search?: string;
@@ -521,7 +523,9 @@ export const api = {
   }) => {
     const qs = new URLSearchParams();
     if (params?.search) qs.set("search", params.search);
-    if (params?.response_status) qs.set("response_status", params.response_status);
+    if (params?.response_status && params.response_status !== "all") {
+      qs.set("response_status", params.response_status);
+    }
     if (params?.limit) qs.set("limit", String(params.limit));
     if (params?.older_than) qs.set("older_than", params.older_than);
     if (params?.client) qs.set("client", params.client);
@@ -533,22 +537,30 @@ export const api = {
   addDnsRewrite: (payload: DnsRewriteItem) =>
     req<DnsActionResponse>("/api/dns/rewrites", {
       method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(payload),
     }),
   updateDnsRewrite: (target: DnsRewriteItem, update: DnsRewriteItem) =>
     req<DnsActionResponse>("/api/dns/rewrites", {
       method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({ target, update }),
     }),
   deleteDnsRewrite: (domain: string, answer: string) =>
     req<DnsActionResponse>("/api/dns/rewrites", {
       method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({ domain, answer }),
     }),
-  clearDnsCache: () => req<DnsActionResponse>("/api/dns/cache/clear", { method: "POST" }),
+  clearDnsCache: () =>
+    req<DnsActionResponse>("/api/dns/cache/clear", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+    }),
   setDnsProtection: (enabled: boolean) =>
     req<DnsActionResponse>("/api/dns/protection", {
       method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({ enabled }),
     }),
 
@@ -568,6 +580,7 @@ export const api = {
     }),
   getRuntimeSettings: () => req<RuntimeSettingsResponse>("/api/settings/runtime"),
   updateRuntimeSettings: (payload: {
+    dns_provider?: DnsProvider;
     setup_completed?: boolean;
     deployment_mode?: DeploymentMode;
     gateway_driver?: "" | GatewayDriverKind;
@@ -595,6 +608,7 @@ export const api = {
   }) =>
     req<RuntimeSettingsResponse>("/api/settings/runtime", {
       method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(payload),
     }),
   testGatewayConnection: (payload: {

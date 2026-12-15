@@ -6,6 +6,17 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, get_args
+
+DNSProvider = Literal["auto", "builtin", "adguard", "disabled"]
+
+
+def parse_dns_provider(value: str) -> DNSProvider:
+    provider = value.strip().lower()
+    if provider not in get_args(DNSProvider):
+        raise ValueError("DNS_PROVIDER 必须为 auto、builtin、adguard 或 disabled")
+    return provider
+
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_ROOT.parent
@@ -57,6 +68,7 @@ class Settings:
     diag_pbr_probe_enabled: bool = True
     delay_test_url: str = DEFAULT_DELAY_TEST_URL
     env_overrides: frozenset[str] = frozenset()
+    dns_provider: DNSProvider = "auto"
 
     @property
     def iptv_enabled(self) -> bool:
@@ -127,6 +139,7 @@ def load_settings() -> Settings:
         for k in (
             "SUB_BASE_URL",
             "GATEWAY_DRIVER",
+            "DNS_PROVIDER",
             "GATEWAY_API_URL",
             "MOMO_API_URL",
             "GATEWAY_CTL_SOCKET",
@@ -196,4 +209,5 @@ def load_settings() -> Settings:
         diag_pbr_probe_enabled=os.environ.get("DIAG_PBR_PROBE_ENABLED", "1").strip().lower() not in {"0", "false", "no"},
         delay_test_url=os.environ.get("DELAY_TEST_URL") or DEFAULT_DELAY_TEST_URL,
         env_overrides=env_overrides,
+        dns_provider=parse_dns_provider(os.environ.get("DNS_PROVIDER", "").strip() or "auto"),
     )

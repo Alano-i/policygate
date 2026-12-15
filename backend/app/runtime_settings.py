@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit
 
-from .config import DEFAULT_DELAY_TEST_URL, Settings
+from .config import DEFAULT_DELAY_TEST_URL, DNSProvider, Settings, parse_dns_provider
 
 VALID_DEPLOYMENT_MODES = ("pbr_router", "side_router", "client_only")
 DEFAULT_DEPLOYMENT_MODE = "pbr_router"
@@ -464,6 +464,9 @@ class RuntimeSettingsStore:
             return tok
         return self.gateway_ctl_token_from_file()
 
+    def dns_provider(self) -> DNSProvider:
+        return parse_dns_provider(self.load_panel_data().get("dns_provider", self.base_settings.dns_provider))
+
     def gateway_driver_setting(self) -> str:
         """Raw configured driver setting (`native_agent`, `legacy_ssh`, or `''` for auto-infer)."""
         panel = self.load_panel_data()
@@ -737,6 +740,7 @@ class RuntimeSettingsStore:
         sources = {
             "deployment_mode": "panel" if "deployment_mode" in panel else "default",
             "gateway_driver": driver_source,
+            "dns_provider": _src("dns_provider", self._has_env_override("DNS_PROVIDER") or self.base_settings.dns_provider != "auto"),
             "gateway_ctl_socket": _src("gateway_ctl_socket", bool(self.base_settings.gateway_ctl_socket)),
             "gateway_ctl_url": _src("gateway_ctl_url", bool(self.base_settings.gateway_ctl_url)),
             "gateway_ctl_token": ctl_token_source,
@@ -785,6 +789,7 @@ class RuntimeSettingsStore:
             "deployment_mode": self.deployment_mode(),
             "gateway_driver": self.effective_gateway_driver(),
             "gateway_driver_setting": driver_raw,
+            "dns_provider": self.dns_provider(),
             "gateway_ctl_socket": self.gateway_ctl_socket(),
             "gateway_ctl_url": self.gateway_ctl_url(),
             "gateway_ctl_token_set": bool(ctl_token_val),
@@ -822,6 +827,9 @@ class RuntimeSettingsStore:
 
         if "deployment_mode" in patch and patch["deployment_mode"] is not None:
             panel["deployment_mode"] = validate_deployment_mode(patch["deployment_mode"])
+
+        if patch.get("dns_provider") is not None:
+            panel["dns_provider"] = parse_dns_provider(patch["dns_provider"])
 
         if "gateway_driver" in patch and patch["gateway_driver"] is not None:
             panel["gateway_driver"] = validate_gateway_driver(patch["gateway_driver"])

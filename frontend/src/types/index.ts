@@ -1083,7 +1083,25 @@ export interface EnrichConnectionsResponse {
   results: Record<string, ConnectionEnrichmentItem>;
 }
 
-// ---------------- AdGuard Home DNS Management ----------------
+// ---------------- DNS Management (Builtin Lightweight DNS & AdGuard Home) ----------------
+
+export type DnsProvider = "auto" | "builtin" | "adguard" | "disabled";
+export type EffectiveDnsProvider = "builtin" | "adguard" | "disabled";
+
+export interface BuiltinDnsStatus {
+  enabled: boolean;
+  running: boolean;
+  listen?: string;
+  upstream?: string;
+  rewrites_count?: number;
+  log_size?: number;
+  log_capacity?: number;
+  cache_entries?: number;
+  num_dns_queries?: number;
+  num_rewritten?: number;
+  num_errors?: number;
+  avg_processing_time_ms?: number;
+}
 
 export interface DnsConfigResponse {
   configured: boolean;
@@ -1092,6 +1110,20 @@ export interface DnsConfigResponse {
   username: string;
   password_set: boolean;
   timeout_seconds: number;
+  dns_provider?: DnsProvider;
+  effective_provider?: EffectiveDnsProvider;
+  builtin_available?: boolean;
+  builtin_status?: BuiltinDnsStatus | null;
+  supports_protection?: boolean;
+}
+
+export interface DnsConfigSaveRequest {
+  dns_provider?: DnsProvider;
+  url?: string;
+  username?: string;
+  password?: string;
+  clear_password?: boolean;
+  timeout_seconds?: number;
 }
 
 export interface DnsConfigTestResponse {
@@ -1142,6 +1174,19 @@ export interface DnsStatusResponse {
   top_queried_domains: DnsTopDomain[];
   top_clients: DnsTopClient[];
   error: string | null;
+  // Builtin lightweight DNS metrics (present when effective_provider === "builtin")
+  provider?: EffectiveDnsProvider;
+  effective_provider?: EffectiveDnsProvider;
+  supports_protection?: boolean;
+  enabled?: boolean;
+  listen?: string;
+  upstream?: string;
+  rewrites_count?: number;
+  log_size?: number;
+  log_capacity?: number;
+  cache_entries?: number;
+  num_rewritten?: number;
+  num_errors?: number;
 }
 
 export interface DnsQuerylogItem {
@@ -1156,6 +1201,7 @@ export interface DnsQuerylogItem {
   upstream: string;
   cached: boolean;
   status: string;
+  rcode?: string;
   reason: string;
   blocked?: boolean;
   rule: string;
@@ -1167,6 +1213,7 @@ export interface DnsQuerylogResponse {
   configured: boolean;
   mode?: DnsQuerylogMode;
   scanned_count?: number;
+  total?: number;
   items: DnsQuerylogItem[];
   oldest: string;
 }
@@ -1283,6 +1330,7 @@ export interface RuntimeSettingsResponse {
   deployment_mode: DeploymentMode;
   gateway_driver: GatewayDriverKind;
   gateway_driver_setting?: "" | GatewayDriverKind;
+  dns_provider?: DnsProvider;
   gateway_ctl_socket: string;
   gateway_ctl_url: string;
   gateway_ctl_token_set: boolean;

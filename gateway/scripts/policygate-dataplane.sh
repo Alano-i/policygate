@@ -23,6 +23,19 @@ PBR_GW="$(printf '%s' "${GATEWAY_PBR_GW:-}" | sed 's/^[[:space:]]*//;s/[[:space:
 LAN_SUBNET="${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
 LAN_IP="${GATEWAY_LAN_IP:-}"
 DNS_PORT="${GATEWAY_DNS_PORT:-1053}"
+DNS_PROTO=udp
+case "$(printf '%s' "${GATEWAY_BUILTIN_DNS_ENABLED:-0}" | tr '[:upper:]' '[:lower:]')" in
+  1|true)
+    if [ -z "${GATEWAY_DNS_PORT:-}" ] || [ "$DNS_PORT" = 53 ]; then
+      dns_listen="${GATEWAY_BUILTIN_DNS_LISTEN:-:53}"
+      DNS_PORT="${dns_listen##*:}"
+      case "$DNS_PORT" in
+        ''|*[!0-9]*) echo "Invalid built-in DNS port" >&2; exit 1 ;;
+      esac
+      DNS_PROTO="{ udp, tcp }"
+    fi
+    ;;
+esac
 TPROXY_PORT="${GATEWAY_TPROXY_PORT:-7895}"
 DNS_BYPASS_IPS="${GATEWAY_DNS_BYPASS_IPS:-}"
 INTERCEPT_EXT_DNS="${GATEWAY_INTERCEPT_EXT_DNS:-1}"
@@ -336,7 +349,7 @@ apply_pbr_return_table() {
         meta mark & $BYPASS_MARK == $BYPASS_MARK return
 ${dns_bypass_rules}
         iifname "$TRANSIT_IFACE" fib daddr type { local, broadcast, anycast, multicast } return
-        iifname "$TRANSIT_IFACE" ip saddr $LAN_SUBNET meta l4proto udp th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
+        iifname "$TRANSIT_IFACE" ip saddr $LAN_SUBNET meta l4proto $DNS_PROTO th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
     }
 EOF
 )"
@@ -386,7 +399,7 @@ EOF
   bypass_cidrs_nft="$(format_bypass_cidrs "$BYPASS_CIDRS")"
   dns_bypass_tproxy="$(build_dns_bypass_rules "")"
 
-  # In side_router mode, optionally hijack hardcoded external UDP/53 to LAN_IP:DNS_PORT
+  # In side_router mode, optionally hijack hardcoded external DNS to LAN_IP:DNS_PORT
   # while strictly bypassing 0x0200 anti-loop mark and GATEWAY_DNS_BYPASS_IPS (e.g. AdGuard Home).
   side_dstnat_block=""
   if [ "$MODE" = "side_router" ] && is_truthy "$INTERCEPT_EXT_DNS" && [ -n "$LAN_IP" ]; then
@@ -398,13 +411,13 @@ EOF
         meta mark & $BYPASS_MARK == $BYPASS_MARK return
 ${dns_bypass_side}
         fib daddr type { local, broadcast, anycast, multicast } return
-        ip saddr $LAN_SUBNET meta l4proto udp th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
+        ip saddr $LAN_SUBNET meta l4proto $DNS_PROTO th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
     }
 EOF
 )"
   fi
 
-  # Priority -90 executes strictly after dstnat (-100), so DNATed UDP/53 enters local delivery cleanly.
+  # Priority -90 executes strictly after dstnat (-100), so DNATed DNS enters local delivery cleanly.
   nft -f - <<EOF
 table inet policygate_tproxy
 delete table inet policygate_tproxy

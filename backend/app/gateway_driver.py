@@ -973,6 +973,10 @@ class LegacySSHDriver(GatewayDriver):
         }
 
 
+class BuiltinDNSError(RuntimeError):
+    """Control transport unavailable or gateway-ctl rejected the operation."""
+
+
 class NativeAgentDriver(GatewayDriver):
     """GatewayDriver talking to the containerized `gateway-ctl` daemon via UDS or HTTP + Bearer token.
 
@@ -1174,6 +1178,39 @@ class NativeAgentDriver(GatewayDriver):
         base["control_token_configured"] = bool(self._resolve_control_token())
         base["is_uds_transport"] = self.is_uds_transport
         return base
+
+    def _dns_request(self, method: str, endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        code, data, error = self._request_control(method, f"/v1/dns/{endpoint}", **kwargs)
+        if code in (400, 409, 422):
+            raise ValueError(error or "内置 DNS 参数无效")
+        if not 200 <= code < 300 or data is None or data.get("ok") is False:
+            raise BuiltinDNSError(error or "内置 DNS 接口不可用")
+        return data
+
+    def get_builtin_dns_status(self) -> dict[str, Any]:
+        return self._dns_request("GET", "status", timeout=min(2.0, self.request_timeout))
+
+    def get_builtin_dns_querylog(
+        self, *, limit: int = 100, search: str = "", status: str = "", older_than: str = "",
+    ) -> dict[str, Any]:
+        return self._dns_request("GET", "querylog", params={
+            "limit": limit, "search": search, "status": status, "older_than": older_than,
+        })
+
+    def list_builtin_dns_rewrites(self) -> dict[str, Any]:
+        return self._dns_request("GET", "rewrites")
+
+    def add_builtin_dns_rewrite(self, domain: str, answer: str) -> dict[str, Any]:
+        return self._dns_request("POST", "rewrites", json_body={"domain": domain, "answer": answer})
+
+    def update_builtin_dns_rewrite(self, target: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+        return self._dns_request("PUT", "rewrites", json_body={"target": target, "update": update})
+
+    def delete_builtin_dns_rewrite(self, domain: str, answer: str) -> dict[str, Any]:
+        return self._dns_request("DELETE", "rewrites", json_body={"domain": domain, "answer": answer})
+
+    def clear_builtin_dns_cache(self) -> dict[str, Any]:
+        return self._dns_request("POST", "cache/clear")
 
     def get_remote_access_status(self) -> dict[str, Any]:
         """Read-only UDS+Bearer capability & active generation query against gateway-ctl."""

@@ -408,6 +408,31 @@ def _extract_answers(raw_answers: Any) -> list[str]:
     return values
 
 
+def empty_dns_status() -> dict[str, Any]:
+    return {
+        "configured": False,
+        "reachable": False,
+        "version": None,
+        "running": False,
+        "protection_enabled": False,
+        "filtering_enabled": False,
+        "upstream_dns": [],
+        "fallback_dns": [],
+        "cache_enabled": False,
+        "cache_optimistic": False,
+        "aaaa_disabled": False,
+        "num_dns_queries": 0,
+        "num_blocked_filtering": 0,
+        "avg_processing_time_ms": 0.0,
+        "cache_hit_ratio": None,
+        "cache_hit_sample_size": 0,
+        "cache_hit_source": None,
+        "top_queried_domains": [],
+        "top_clients": [],
+        "error": None,
+    }
+
+
 class AGHClient:
     """Async client for AdGuard Home REST API (v0.107.75 compatible)."""
 
@@ -533,28 +558,7 @@ class AGHClient:
     async def get_status(self, device_registry: Any = None, *, timeout: float | None = None) -> dict[str, Any]:
         cfg = self.get_config()
         if not cfg.configured:
-            return {
-                "configured": False,
-                "reachable": False,
-                "version": None,
-                "running": False,
-                "protection_enabled": False,
-                "filtering_enabled": False,
-                "upstream_dns": [],
-                "fallback_dns": [],
-                "cache_enabled": False,
-                "cache_optimistic": False,
-                "aaaa_disabled": False,
-                "num_dns_queries": 0,
-                "num_blocked_filtering": 0,
-                "avg_processing_time_ms": 0.0,
-                "cache_hit_ratio": None,
-                "cache_hit_sample_size": 0,
-                "cache_hit_source": None,
-                "top_queried_domains": [],
-                "top_clients": [],
-                "error": None,
-            }
+            return empty_dns_status()
 
         try:
             async with self._build_client(cfg, timeout=timeout) as client:

@@ -15,6 +15,7 @@ import (
 
 // Server wires all /v1/* HTTP/UDS endpoints for gateway-ctl.
 type Server struct {
+	dns          *builtinDNS
 	cfg          Config
 	supervisor   *Supervisor
 	logs         *LogBuffer
@@ -27,6 +28,7 @@ type Server struct {
 
 func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *DataplaneHook, agentVersion string) *Server {
 	s := &Server{
+		dns:          newBuiltinDNS(cfg.DNS),
 		cfg:          cfg,
 		supervisor:   sup,
 		logs:         logs,
@@ -60,6 +62,7 @@ func (s *Server) Handler(kind transportKind) http.Handler {
 }
 
 func (s *Server) registerRoutes() {
+	s.registerDNSRoutes()
 	s.mux.HandleFunc("/v1/readyz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)

@@ -32,30 +32,31 @@ const (
 
 // Config holds runtime configuration for gateway-ctl.
 type Config struct {
-	SocketPath       string
-	HTTPListen       string
-	Token            string
-	TokenFile        string
-	PrevToken        string
-	PrevTokenFile    string
-	ConfigPath          string
-	BootstrapConfig     string
-	SecretsDir          string
-	CertSourceDir       string
-	SingBoxBin          string
-	DataplaneScript     string
-	NetworkMode         string
-	ProxyEngine         string
-	LANIface            string
-	TransitIface        string
-	TunIface            string
-	ClashProbeURL       string
-	MaxRequestBytes     int64
-	ValidateTimeout     time.Duration
-	StopGraceTimeout    time.Duration
-	VerifyTimeout       time.Duration
-	StabilityWindow     time.Duration
-	ProbeInterval       time.Duration
+	DNS                    builtinDNSConfig
+	SocketPath             string
+	HTTPListen             string
+	Token                  string
+	TokenFile              string
+	PrevToken              string
+	PrevTokenFile          string
+	ConfigPath             string
+	BootstrapConfig        string
+	SecretsDir             string
+	CertSourceDir          string
+	SingBoxBin             string
+	DataplaneScript        string
+	NetworkMode            string
+	ProxyEngine            string
+	LANIface               string
+	TransitIface           string
+	TunIface               string
+	ClashProbeURL          string
+	MaxRequestBytes        int64
+	ValidateTimeout        time.Duration
+	StopGraceTimeout       time.Duration
+	VerifyTimeout          time.Duration
+	StabilityWindow        time.Duration
+	ProbeInterval          time.Duration
 	CertPollInterval       time.Duration
 	CertHotReloadWindow    time.Duration
 	WANProbeMark           int
@@ -117,30 +118,31 @@ func LoadConfig() Config {
 	wanDirectVerified := wanDirectRaw == "1" || wanDirectRaw == "true" || wanDirectRaw == "yes"
 
 	return Config{
-		SocketPath:       socketPath,
-		HTTPListen:       strings.TrimSpace(os.Getenv("GATEWAY_CTL_LISTEN")),
-		Token:            token,
-		TokenFile:        tokenFile,
-		PrevToken:        prevToken,
-		PrevTokenFile:    prevFile,
-		ConfigPath:          envOrDefault("GATEWAY_CONFIG_PATH", defaultConfigPath),
-		BootstrapConfig:     envOrDefault("GATEWAY_BOOTSTRAP_CONFIG", defaultBootstrapConfig),
-		SecretsDir:          strings.TrimSpace(os.Getenv("SECRETS_DIR")),
-		CertSourceDir:       envOrDefault("GATEWAY_CERT_SOURCE_DIR", defaultCertSourceDir),
-		SingBoxBin:          envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
-		DataplaneScript:     envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
-		NetworkMode:         strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
-		ProxyEngine:         strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
-		LANIface:            strings.TrimSpace(os.Getenv("GATEWAY_LAN_IFACE")),
-		TransitIface:        strings.TrimSpace(os.Getenv("GATEWAY_TRANSIT_IFACE")),
-		TunIface:            envOrDefault("GATEWAY_TUN_IFACE", defaultTunIface),
-		ClashProbeURL:       strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
-		MaxRequestBytes:     defaultMaxRequestBytes,
-		ValidateTimeout:     defaultValidateTimeout,
-		StopGraceTimeout:    defaultStopGraceTimeout,
-		VerifyTimeout:       verifyTimeout,
-		StabilityWindow:     stabilityWindow,
-		ProbeInterval:       probeInterval,
+		DNS:                    loadBuiltinDNSConfig(),
+		SocketPath:             socketPath,
+		HTTPListen:             strings.TrimSpace(os.Getenv("GATEWAY_CTL_LISTEN")),
+		Token:                  token,
+		TokenFile:              tokenFile,
+		PrevToken:              prevToken,
+		PrevTokenFile:          prevFile,
+		ConfigPath:             envOrDefault("GATEWAY_CONFIG_PATH", defaultConfigPath),
+		BootstrapConfig:        envOrDefault("GATEWAY_BOOTSTRAP_CONFIG", defaultBootstrapConfig),
+		SecretsDir:             strings.TrimSpace(os.Getenv("SECRETS_DIR")),
+		CertSourceDir:          envOrDefault("GATEWAY_CERT_SOURCE_DIR", defaultCertSourceDir),
+		SingBoxBin:             envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
+		DataplaneScript:        envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
+		NetworkMode:            strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
+		ProxyEngine:            strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
+		LANIface:               strings.TrimSpace(os.Getenv("GATEWAY_LAN_IFACE")),
+		TransitIface:           strings.TrimSpace(os.Getenv("GATEWAY_TRANSIT_IFACE")),
+		TunIface:               envOrDefault("GATEWAY_TUN_IFACE", defaultTunIface),
+		ClashProbeURL:          strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
+		MaxRequestBytes:        defaultMaxRequestBytes,
+		ValidateTimeout:        defaultValidateTimeout,
+		StopGraceTimeout:       defaultStopGraceTimeout,
+		VerifyTimeout:          verifyTimeout,
+		StabilityWindow:        stabilityWindow,
+		ProbeInterval:          probeInterval,
 		CertPollInterval:       60 * time.Second,
 		CertHotReloadWindow:    1500 * time.Millisecond,
 		WANProbeMark:           wanProbeMark,
@@ -339,4 +341,31 @@ func isLoopbackListenAddr(listenAddr string) bool {
 		return false
 	}
 	return ip.IsLoopback()
+}
+
+type builtinDNSConfig struct {
+	Enabled                        bool
+	Listen, Upstream, RewritesPath string
+	LogCapacity                    int
+	Timeout                        time.Duration
+}
+
+func loadBuiltinDNSConfig() builtinDNSConfig {
+	enabled := strings.TrimSpace(os.Getenv("GATEWAY_BUILTIN_DNS_ENABLED"))
+	capacity, err := strconv.Atoi(envOrDefault("GATEWAY_BUILTIN_DNS_LOG_CAPACITY", "10000"))
+	if err != nil || capacity < 200 || capacity > 50000 {
+		capacity = 10000
+	}
+	ms, err := strconv.ParseInt(envOrDefault("GATEWAY_BUILTIN_DNS_UPSTREAM_TIMEOUT_MS", "4000"), 10, 32)
+	if err != nil || ms <= 0 {
+		ms = 4000
+	}
+	return builtinDNSConfig{
+		Enabled:      enabled == "1" || strings.EqualFold(enabled, "true"),
+		Listen:       envOrDefault("GATEWAY_BUILTIN_DNS_LISTEN", ":53"),
+		Upstream:     envOrDefault("GATEWAY_BUILTIN_DNS_UPSTREAM", "127.0.0.1:1053"),
+		RewritesPath: envOrDefault("GATEWAY_BUILTIN_DNS_REWRITES_PATH", "/var/lib/policygate-gateway/dns-rewrites.json"),
+		LogCapacity:  capacity,
+		Timeout:      time.Duration(ms) * time.Millisecond,
+	}
 }
