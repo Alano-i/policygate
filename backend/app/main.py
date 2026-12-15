@@ -5,6 +5,7 @@ import asyncio
 import logging
 import random
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -304,10 +305,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
-    app.state.settings = cfg
+    delay_test_url = runtime_settings.delay_test_url()
+    app.state.settings = cfg if delay_test_url == cfg.delay_test_url else replace(cfg, delay_test_url=delay_test_url)
     app.state.runtime_settings = runtime_settings
     app.state.store = store
-    app.state.renderer = Renderer(engine_dir=cfg.engine_dir, node_bin=cfg.node_bin)
+    app.state.renderer = Renderer(
+        engine_dir=cfg.engine_dir, node_bin=cfg.node_bin, delay_test_url=runtime_settings.delay_test_url
+    )
     app.state.iptv = IPTVService(
         data_dir=cfg.data_dir,
         msd=cfg.iptv_msd,

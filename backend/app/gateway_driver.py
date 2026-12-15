@@ -24,7 +24,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import httpx
 import websockets
 
-from .config import Settings
+from .config import DEFAULT_DELAY_TEST_URL, Settings
 from .remote_access import sanitize_sensitive_text
 from .runtime_settings import (
     DEFAULT_GATEWAY_CTL_SOCKET,
@@ -435,7 +435,7 @@ class GatewayDriver(ABC):
         self,
         name: str,
         *,
-        url: str = "http://www.gstatic.com/generate_204",
+        url: str = DEFAULT_DELAY_TEST_URL,
         timeout_ms: int = 5000,
         client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:

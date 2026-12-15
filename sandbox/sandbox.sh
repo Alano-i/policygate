@@ -511,6 +511,7 @@ start_with_native_docker() {
       -e SUBSCRIPTION_ALLOW_PRIVATE_CIDRS="172.28.10.60/32" \
       -e SUB_FETCH_PROXY="http://172.28.10.2:7890" \
       -e CONN_AGENTS="172.28.10.50=http://172.28.10.60:9105" \
+      -e DELAY_TEST_URL="http://echo.sandbox.test/generate_204" \
       -e DIAG_DOMESTIC_DOMAIN="domestic.sandbox.test" \
       -e DIAG_OVERSEAS_DOMAIN="overseas.sandbox.test" \
       -e DIAG_DNS_SERVER="172.28.10.3:53" \
@@ -543,6 +544,7 @@ start_with_native_docker() {
       -e SUBSCRIPTION_ALLOW_PRIVATE_CIDRS="172.28.10.60/32" \
       -e SUB_FETCH_PROXY="http://172.28.10.2:7890" \
       -e CONN_AGENTS="172.28.10.50=http://172.28.10.60:9105" \
+      -e DELAY_TEST_URL="http://echo.sandbox.test/generate_204" \
       -e DIAG_DOMESTIC_DOMAIN="domestic.sandbox.test" \
       -e DIAG_OVERSEAS_DOMAIN="overseas.sandbox.test" \
       -e DIAG_DNS_SERVER="172.28.10.3:53" \

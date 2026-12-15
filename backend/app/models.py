@@ -109,7 +109,7 @@ class RollbackRequest(BaseModel):
 
 class DelayTestRequest(BaseModel):
     names: list[str] = Field(..., min_length=1)
-    url: str = "http://www.gstatic.com/generate_204"
+    url: str | None = None
     timeout_ms: int = Field(default=5000, ge=500, le=30000)
 
 

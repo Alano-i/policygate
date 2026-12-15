@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from .device_id import validate_device_id
 from .node_parser import client_compat
+from .runtime_settings import DelayTestUrlError, validate_delay_test_url
 
 SPECIAL = {"🐸 手动选择", "♻️ 自动选择"}
 DIRECT = "🎯 全球直连"
@@ -483,10 +484,24 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
     for dup in sorted({n for n in all_names if all_names.count(n) > 1}):
         errors.append(f"重名：{dup}")
 
+    def probe_fields(group: dict[str, Any], default_type: str) -> dict[str, str]:
+        kind = group.get("type", default_type)
+        if kind == "url-test":
+            kind = "urltest"
+        if kind not in ("urltest", "fallback"):
+            kind = default_type
+        fields = {"type": kind}
+        if group.get("url") not in (None, ""):
+            try:
+                fields["url"] = validate_delay_test_url(group["url"])
+            except DelayTestUrlError as exc:
+                errors.append(f"策略组 {group['name']} 的 {exc}")
+        return fields
+
     out_regions = [
         {
             "id": r["name"],
-            "type": "fallback",
+            **probe_fields(r, "fallback"),
             "filter": r["filter"],
             **({"prefer": r["prefer"]} if r.get("prefer") else {}),
             "interval": regions.get("probe_interval", "60s"),
@@ -518,7 +533,7 @@ def compile_policy(policy: dict[str, Any]) -> CompileResult:
                 errors.append(f"场景 {s['name']} 的选项 {o} 不存在")
             if o == s["name"]:
                 errors.append(f"场景 {s['name']} 引用了自己")
-        groups.append({"id": s["name"], "type": "selector", "children": opts})
+        groups.append({"id": s["name"], **probe_fields(s, "selector"), "children": opts})
 
     rules: list[dict[str, Any]] = []
     used_scenes: set[str] = set()

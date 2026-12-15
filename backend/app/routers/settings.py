@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +50,7 @@ from ..remote_access import (
 )
 from ..runtime_settings import (
     DEFAULT_GATEWAY_CTL_SOCKET,
+    DelayTestUrlError,
     RuntimeSettingsStore,
     extract_ssh_host_and_port,
     reject_control_chars,
@@ -147,6 +149,7 @@ class RuntimeSettingsUpdateRequest(BaseModel):
     diag_overseas_domain: str | None = None
     diag_dns_server: str | None = None
     diag_pbr_probe_enabled: bool | None = None
+    delay_test_url: str | None = None
     target_singbox_version: Literal["auto", "1.12", "1.13", "1.14"] | None = None
     kernel_feature_toggles: dict[str, bool] | None = None
 
@@ -616,12 +619,14 @@ def post_setup_complete(payload: SetupCompleteRequest, request: Request) -> dict
 
 
 @router.get("/api/settings")
+@router.get("/api/settings/runtime")
 def get_runtime_settings(request: Request) -> dict[str, Any]:
     rt = _get_rt(request)
     return rt.get_sanitized_settings()
 
 
 @router.put("/api/settings")
+@router.put("/api/settings/runtime")
 def put_runtime_settings(payload: RuntimeSettingsUpdateRequest, request: Request) -> dict[str, Any]:
     rt = _get_rt(request)
     raw_patch = payload.model_dump(exclude_unset=True)
@@ -631,7 +636,14 @@ def put_runtime_settings(payload: RuntimeSettingsUpdateRequest, request: Request
             {"name": item["name"], "url": item["url"]} for item in raw_patch["conn_agents"]
         ]
     try:
-        updated = rt.update(raw_patch)
+        with rt.lock:
+            updated = rt.update(raw_patch)
+            if payload.delay_test_url is not None:
+                request.app.state.settings = replace(
+                    request.app.state.settings, delay_test_url=updated["delay_test_url"]
+                )
+    except DelayTestUrlError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

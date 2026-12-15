@@ -566,7 +566,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload || {}),
     }),
-  getRuntimeSettings: () => req<RuntimeSettingsResponse>("/api/settings"),
+  getRuntimeSettings: () => req<RuntimeSettingsResponse>("/api/settings/runtime"),
   updateRuntimeSettings: (payload: {
     setup_completed?: boolean;
     deployment_mode?: DeploymentMode;
@@ -585,6 +585,7 @@ export const api = {
     gateway_local_check_url?: string;
     sub_fetch_proxy?: string;
     conn_agents?: ConnAgentEntry[];
+    delay_test_url?: string;
     diag_domestic_domain?: string;
     diag_overseas_domain?: string;
     diag_dns_server?: string;
@@ -592,7 +593,7 @@ export const api = {
     target_singbox_version?: TargetSingBoxVersion;
     kernel_feature_toggles?: Record<string, boolean>;
   }) =>
-    req<RuntimeSettingsResponse>("/api/settings", {
+    req<RuntimeSettingsResponse>("/api/settings/runtime", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),

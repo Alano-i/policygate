@@ -159,8 +159,32 @@ function orderByPrefer(names, region) {
   return head.concat(tail);
 }
 
-function regionProbeSeconds(region) {
-  return parseDurationSeconds(region.interval || "60s", 60);
+var DEFAULT_DELAY_TEST_URL = "http://cp.cloudflare.com/generate_204";
+
+function delayTestUrl(config, group) {
+  var url = (group && group.url) || config.delayTestUrl || DEFAULT_DELAY_TEST_URL;
+  // Raw overlays and standalone generator calls bypass the panel's Python validator.
+  if (typeof url !== "string" || Array.from(url).length > 256 ||
+      !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(url) ||
+      /[\s\x00-\x1f\x7f-\x9f"'`,\\<>{}|^]|%(?![0-9a-f]{2})/i.test(url)) {
+    throw new Error("节点测速 URL 格式无效");
+  }
+  if (typeof URL !== "undefined") {
+    try {
+      var parsed = new URL(url);
+      if (!parsed.hostname || parsed.username || parsed.password || parsed.port === "0") throw new Error();
+    } catch (_) {
+      throw new Error("节点测速 URL 主机名或端口无效");
+    }
+  }
+  return url;
+}
+
+function autoTestUrl(config) {
+  var regions = Array.isArray(config.regions) ? config.regions : [];
+  return delayTestUrl(config, regions.find(function (r) {
+    return r.id === "♻️ 自动选择";
+  }));
 }
 
 function shouldPrefixGHProxy(url) {
@@ -1091,6 +1115,7 @@ function buildOutbounds(config, proxies) {
     };
 
     if (region.type === "urltest") {
+      outbound.url = delayTestUrl(config, region);
       outbound.interval = region.interval || "10m";
       if (typeof region.tolerance === "number") {
         outbound.tolerance = region.tolerance;
@@ -1141,11 +1166,13 @@ function buildOutbounds(config, proxies) {
   resolvedServiceGroups.forEach(function (entry) {
     var group = entry.raw;
     activeServiceIds[group.id] = true;
-    serviceOutbounds.push({
+    var outbound = {
       type: group.type === "urltest" ? "urltest" : "selector",
       tag: group.id,
       outbounds: entry.children,
-    });
+    };
+    if (outbound.type === "urltest") outbound.url = delayTestUrl(config, group);
+    serviceOutbounds.push(outbound);
   });
 
   var autoRegion = regions.find(function (r) {
@@ -1173,6 +1200,7 @@ function buildOutbounds(config, proxies) {
     type: "urltest",
     tag: "♻️ 自动选择",
     outbounds: allProxyTags.slice(),
+    url: delayTestUrl(config, autoRegion),
     interval: (autoRegion && autoRegion.interval) || "10m",
     tolerance: (autoRegion && autoRegion.tolerance) || 100,
   });
@@ -1183,6 +1211,7 @@ function buildOutbounds(config, proxies) {
     outbounds: activeServiceIds["🚀 默认代理"]
       ? ["🚀 默认代理", "🎯 全球直连"]
       : ["🎯 全球直连"],
+    url: delayTestUrl(config),
     interval: "5m",
     tolerance: 50,
   });
@@ -3369,8 +3398,30 @@ function singNodeToClashProxy(node) {
   return proxy;
 }
 
-function normalizeClashGroupType(type) {
-  return type === "urltest" ? "url-test" : "select";
+// Regions, service groups and overlay groups use the same probe settings in both clients.
+function clientGroup(config, group, members) {
+  var item = { name: group.id, type: "select", proxies: members };
+  if (group.type === "fallback") {
+    item.type = "fallback";
+    item.url = delayTestUrl(config, group);
+    item.interval = parseDurationSeconds(group.interval || "60s", 60);
+  } else if (group.type === "urltest" || group.type === "url-test") {
+    item.type = "url-test";
+    item.url = delayTestUrl(config, group);
+    item.interval = parseDurationSeconds(group.interval || "10m", 600);
+    item.tolerance = typeof group.tolerance === "number" ? group.tolerance : 100;
+  }
+  return item;
+}
+
+function surgeGroupLine(config, group, members) {
+  var item = clientGroup(config, group, members);
+  var line = item.name + " = " + item.type + ", " + item.proxies.join(", ");
+  if (item.url) {
+    line += ", url = " + item.url + ", interval = " + item.interval;
+    line += item.type === "fallback" ? ", timeout = 5" : ", tolerance = " + item.tolerance;
+  }
+  return line;
 }
 
 function overlayRuleToPolicyLine(rule) {
@@ -3551,23 +3602,7 @@ function generateClash(config, proxies, clientOverlay) {
 
     activeRegionIds[region.id] = true;
 
-    var group = {
-      name: region.id,
-      type: normalizeClashGroupType(region.type),
-      proxies: matched,
-    };
-    if (region.type === "fallback") {
-      group.type = "fallback";
-      group.url = "http://www.gstatic.com/generate_204";
-      group.interval = regionProbeSeconds(region);
-    }
-    if (group.type === "url-test") {
-      group.url = "http://www.gstatic.com/generate_204";
-      group.interval = parseDurationSeconds(region.interval || "10m", 600);
-      group.tolerance =
-        typeof region.tolerance === "number" ? region.tolerance : 100;
-    }
-    proxyGroups.push(group);
+    proxyGroups.push(clientGroup(config, region, matched));
   });
 
   var regionProxyGroups = proxyGroups.slice();
@@ -3623,29 +3658,9 @@ function generateClash(config, proxies, clientOverlay) {
     var group = entry.raw;
     if (entry.kind === "service") {
       activeServiceIds[group.id] = true;
-      serviceProxyGroups.push({
-        name: group.id,
-        type: normalizeClashGroupType(group.type),
-        proxies: entry.children,
-      });
+      serviceProxyGroups.push(clientGroup(config, group, entry.children));
     } else if (entry.kind === "overlay") {
-      var item = {
-        name: group.id,
-        type: normalizeClashGroupType(group.type),
-        proxies: entry.children,
-      };
-      if (group.type === "fallback") {
-        item.type = "fallback";
-        item.url = group.url || "http://www.gstatic.com/generate_204";
-        item.interval = parseDurationSeconds(group.interval || "60s", 60);
-      }
-      if (item.type === "url-test") {
-        item.url = "http://www.gstatic.com/generate_204";
-        item.interval = parseDurationSeconds(group.interval || "10m", 600);
-        item.tolerance =
-          typeof group.tolerance === "number" ? group.tolerance : 100;
-      }
-      resolvedOverlayGroups.push(item);
+      resolvedOverlayGroups.push(clientGroup(config, group, entry.children));
     }
   });
 
@@ -3661,7 +3676,7 @@ function generateClash(config, proxies, clientOverlay) {
     name: "♻️ 自动选择",
     type: "url-test",
     proxies: proxyNames.length ? proxyNames.slice() : ["DIRECT"],
-    url: "http://www.gstatic.com/generate_204",
+    url: autoTestUrl(config),
     interval: 600,
     tolerance: 100,
   });
@@ -3672,7 +3687,7 @@ function generateClash(config, proxies, clientOverlay) {
     proxies: activeServiceIds["🚀 默认代理"]
       ? ["🚀 默认代理", "DIRECT"]
       : ["DIRECT"],
-    url: "http://www.gstatic.com/generate_204",
+    url: delayTestUrl(config),
     interval: 300,
     tolerance: 50,
   });
@@ -4121,28 +4136,7 @@ function generateSurge(config, proxies, clientOverlay) {
       return;
     }
     activeRegionIds[region.id] = true;
-    if (region.type === "fallback") {
-      regionLines.push(
-        region.id +
-          " = fallback, " +
-          matched.join(", ") +
-          ", url = http://www.gstatic.com/generate_204, interval = " +
-          regionProbeSeconds(region) +
-          ", timeout = 5",
-      );
-    } else if (region.type === "urltest") {
-      regionLines.push(
-        region.id +
-          " = url-test, " +
-          matched.join(", ") +
-          ", url = http://www.gstatic.com/generate_204, interval = " +
-          parseDurationSeconds(region.interval || "10m", 600) +
-          ", tolerance = " +
-          (typeof region.tolerance === "number" ? region.tolerance : 100),
-      );
-    } else {
-      regionLines.push(region.id + " = select, " + matched.join(", "));
-    }
+    regionLines.push(surgeGroupLine(config, region, matched));
   });
 
   var surgeBaseKnown = {
@@ -4239,7 +4233,7 @@ function generateSurge(config, proxies, clientOverlay) {
   lines.push("[Proxy Group]");
   resolvedSurgeGroups.forEach(function (entry) {
     if (entry.kind !== "service") return;
-    lines.push(entry.id + " = select, " + entry.children.join(", "));
+    lines.push(surgeGroupLine(config, entry.raw, entry.children));
   });
 
   regionLines.forEach(function (line) {
@@ -4253,12 +4247,12 @@ function generateSurge(config, proxies, clientOverlay) {
   lines.push(
     "♻️ 自动选择 = url-test, " +
       (proxyNames.length ? proxyNames.join(", ") : "COMPATIBLE") +
-      ", url = http://www.gstatic.com/generate_204, interval = 600, tolerance = 100",
+      ", url = " + autoTestUrl(config) + ", interval = 600, tolerance = 100",
   );
   lines.push(
     "🍃 延迟辅助 = url-test, " +
       (activeServiceIds["🚀 默认代理"] ? "🚀 默认代理, DIRECT" : "DIRECT") +
-      ", url = http://www.gstatic.com/generate_204, interval = 300, tolerance = 50",
+      ", url = " + delayTestUrl(config) + ", interval = 300, tolerance = 50",
   );
 
   lines.push(
@@ -4268,29 +4262,7 @@ function generateSurge(config, proxies, clientOverlay) {
   lines.push("🎯 全球直连 = select, DIRECT");
   resolvedSurgeGroups.forEach(function (entry) {
     if (entry.kind !== "overlay") return;
-    var group = entry.raw;
-    var children = entry.children;
-    if (group.type === "fallback") {
-      lines.push(
-        group.id + " = fallback, " + children.join(", ") +
-          ", url = " + (group.url || "http://www.gstatic.com/generate_204") +
-          ", interval = " + parseDurationSeconds(group.interval || "60s", 60) + ", timeout = 5",
-      );
-      return;
-    }
-    if (group.type === "urltest") {
-      lines.push(
-        group.id +
-          " = url-test, " +
-          children.join(", ") +
-          ", url = http://www.gstatic.com/generate_204, interval = " +
-          parseDurationSeconds(group.interval || "10m", 600) +
-          ", tolerance = " +
-          (typeof group.tolerance === "number" ? group.tolerance : 100),
-      );
-      return;
-    }
-    lines.push(group.id + " = select, " + children.join(", "));
+    lines.push(surgeGroupLine(config, entry.raw, entry.children));
   });
   resolvedSurgeGroups.forEach(function (entry) {
     if (entry.kind !== "extra") return;
@@ -4302,6 +4274,10 @@ function generateSurge(config, proxies, clientOverlay) {
     var options = Array.isArray(entry.options) ? entry.options : [];
     if (children.length === 0 && !entry.hasDynamicSelector) {
       return;
+    }
+    if (/^(url-test|fallback)$/i.test(entry.groupType) &&
+        !options.some(function (opt) { return /^url\s*=/i.test(opt); })) {
+      options = options.concat("url = " + delayTestUrl(config));
     }
     var parts = [entry.groupType || "select"].concat(children, options);
     lines.push(entry.id + " = " + parts.join(", "));

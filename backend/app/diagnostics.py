@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .agh_client import AGHClient
-from .config import Settings
+from .config import DEFAULT_DELAY_TEST_URL, Settings
 from .gateway_driver import GatewayDriver, sanitize_secret
 
 FAKEIP_NETWORKS = (
@@ -434,6 +434,7 @@ async def _check_gateway_proxy(
     driver: GatewayDriver,
     store: Any,
     runtime_settings: Any = None,
+    delay_test_url: str = DEFAULT_DELAY_TEST_URL,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     deployment_mode = runtime_settings.deployment_mode() if runtime_settings is not None else driver.deployment_mode
@@ -494,7 +495,7 @@ async def _check_gateway_proxy(
     if targets:
         async with httpx.AsyncClient(timeout=4.5, trust_env=False) as client:
             async def _probe_target(group_name: str, leaf: str) -> dict[str, Any]:
-                res = await driver.test_proxy_delay(leaf, timeout_ms=3500, client=client)
+                res = await driver.test_proxy_delay(leaf, url=delay_test_url, timeout_ms=3500, client=client)
                 return {
                     "group": group_name,
                     "target": leaf,
@@ -828,7 +829,9 @@ async def run_chain_diagnostics(
         await asyncio.gather(
             _check_agh(agh_client, device_registry),
             _check_dns_realip(settings, agh_client, runtime_settings=runtime_settings),
-            _check_gateway_proxy(gateway_driver, store, runtime_settings=runtime_settings),
+            _check_gateway_proxy(
+                gateway_driver, store, runtime_settings=runtime_settings, delay_test_url=settings.delay_test_url
+            ),
             _check_pbr_return(gateway_driver),
             _check_conn_agents(settings, runtime_settings=runtime_settings),
         )

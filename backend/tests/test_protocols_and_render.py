@@ -990,7 +990,8 @@ def test_surge_extra_groups_render_pruned_members_preserve_options_and_keep_subn
         in group_lines
     )
     assert (
-        '🌐 DynamicRegex = url-test, policy-regex-filter="HK,JP", include-all-proxies=1, interval=300'
+        '🌐 DynamicRegex = url-test, policy-regex-filter="HK,JP", include-all-proxies=1, interval=300, '
+        'url = http://cp.cloudflare.com/generate_204'
         in group_lines
     )
     assert subnet_line in group_lines

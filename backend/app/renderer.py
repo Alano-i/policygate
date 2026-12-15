@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,10 @@ def _check_blocking(meta: dict[str, Any]) -> None:
 
 
 class Renderer:
-    def __init__(self, engine_dir: Path, node_bin: str = "node") -> None:
+    def __init__(
+        self, engine_dir: Path, node_bin: str = "node", *, delay_test_url: Callable[[], str] | None = None
+    ) -> None:
+        self.delay_test_url = delay_test_url
         self.engine_dir = Path(engine_dir)
         self.bridge_path = self.engine_dir / "render_bridge.js"
         self.node_bin = node_bin
@@ -28,6 +32,9 @@ class Renderer:
     def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.bridge_path.is_file():
             raise RenderError(f"Missing render_bridge.js at {self.bridge_path}")
+        if self.delay_test_url:
+            # Take one snapshot for all clients and devices in the batch.
+            payload["options"] = {"delayTestUrl": self.delay_test_url()}
         proc = subprocess.run(
             [self.node_bin, str(self.bridge_path)],
             input=json.dumps(payload, ensure_ascii=False),

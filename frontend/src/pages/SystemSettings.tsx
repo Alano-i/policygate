@@ -45,6 +45,7 @@ import type {
 import {
   controlTransport,
   DEFAULT_GATEWAY_CTL_SOCKET,
+  DELAY_TEST_URL_PRESETS,
   DEPLOYMENT_MODE_OPTIONS,
   GATEWAY_ACCESS_OPTIONS,
   OVERLAY_PRESET_DEFAULTS,
@@ -174,6 +175,8 @@ export function SystemSettings({
   const [unifiTestRes, setUnifiTestRes] = useState<UniFiTestResponse | null>(null);
 
   // Section 6: Diagnostics Parameters
+  const [delayTestUrl, setDelayTestUrl] = useState("");
+  const [savedDelayTestUrl, setSavedDelayTestUrl] = useState("");
   const [diagDomestic, setDiagDomestic] = useState("www.baidu.com");
   const [diagOverseas, setDiagOverseas] = useState("www.google.com");
   const [diagDnsServer, setDiagDnsServer] = useState("");
@@ -215,6 +218,8 @@ export function SystemSettings({
     setLocalCheckUrl(data.gateway_local_check_url || "http://127.0.0.1:9095/version");
     setSubFetchProxy(data.sub_fetch_proxy || "");
     setConnAgents(data.conn_agents || []);
+    setDelayTestUrl(data.delay_test_url);
+    setSavedDelayTestUrl(data.delay_test_url);
     setDiagDomestic(data.diag_domestic_domain || "www.baidu.com");
     setDiagOverseas(data.diag_overseas_domain || "www.google.com");
     setDiagDnsServer(data.diag_dns_server || "");
@@ -823,6 +828,7 @@ export function SystemSettings({
     setSavingDiag(true);
     try {
       const updated = await api.updateRuntimeSettings({
+        ...(delayTestUrl !== savedDelayTestUrl ? { delay_test_url: delayTestUrl } : {}),
         diag_domestic_domain: diagDomestic.trim(),
         diag_overseas_domain: diagOverseas.trim(),
         diag_dns_server: diagDnsServer.trim(),
@@ -830,7 +836,7 @@ export function SystemSettings({
       });
       applyRuntimeSettings(updated);
       await onSettingsChanged();
-      flash("ok", "链路体检参数已保存并即时生效");
+      flash("ok", "测速与体检参数已保存并即时生效");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -1853,7 +1859,7 @@ export function SystemSettings({
           <div className="flex items-center gap-2">
             <Stethoscope size={16} style={{ color: "var(--accent)" }} />
             <h3 className="text-sm font-semibold m-0">
-              {gatewayDriver === "legacy_ssh" ? "6." : "5."} 链路体检参数
+              {gatewayDriver === "legacy_ssh" ? "6." : "5."} 节点测速与链路体检
             </h3>
           </div>
           <button
@@ -1863,8 +1869,42 @@ export function SystemSettings({
             onClick={() => void handleSaveDiag()}
           >
             {savingDiag ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-            保存体检参数
+            保存测速与体检参数
           </button>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="delay-test-url" className="text-xs font-medium">节点测速 URL</label>
+            <SourceBadge source={sources.delay_test_url} />
+          </div>
+          <input
+            id="delay-test-url"
+            type="text"
+            inputMode="url"
+            spellCheck={false}
+            className="pp-input w-full mono"
+            placeholder={DELAY_TEST_URL_PRESETS[0].value}
+            value={delayTestUrl}
+            onChange={(e) => setDelayTestUrl(e.target.value)}
+            aria-describedby="delay-test-hint"
+          />
+          <div className="flex flex-wrap gap-2">
+            {DELAY_TEST_URL_PRESETS.map(({ label, value }) => (
+              <button
+                key={value}
+                type="button"
+                className={delayTestUrl === value ? "pp-btn pp-btn-primary text-xs" : "pp-btn text-xs"}
+                aria-pressed={delayTestUrl === value}
+                onClick={() => setDelayTestUrl(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p id="delay-test-hint" className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            保存后，面板测速、链路诊断和新生成的策略组立即使用此默认地址。留空恢复 Cloudflare，已发布配置需重新发布。
+          </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

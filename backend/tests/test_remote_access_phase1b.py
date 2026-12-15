@@ -31,7 +31,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from app.compiler import compile_policy
-from app.config import BACKEND_ROOT, Settings
+from app.config import BACKEND_ROOT, DEFAULT_DELAY_TEST_URL, Settings
 from app.gateway_driver import NativeAgentDriver
 from app.main import create_app
 from app.remote_access import (
@@ -1507,9 +1507,8 @@ def test_p1_8_clash_and_surge_same_name_overlay_proxy_auto_renames_and_publishes
             p.stop()
 
 
-def test_p1_9_disabled_state_100pct_byte_identical_to_head_ef7b20e_with_ipv6_and_dup_rules(tmp_path: Path):
-    """P1 #9: With remote access disabled, Clash, Surge, sing-box, and device variants MUST be 100% byte-identical
-    to HEAD (ef7b20e) even when client-overlay has IPv6 ip-cidr rules and duplicate rules_prepend / extra_rules_prepend."""
+def test_p1_9_disabled_state_preserves_ef7b20e_output_except_probe_urls(tmp_path: Path):
+    """Preserve every unrelated byte, including IPv6 CIDRs and duplicate rules, with remote access off."""
     head_gen_src = subprocess.check_output(
         ["git", "-C", str(BACKEND_ROOT.parent), "show", "ef7b20e:backend/engine/generator.js"],
         text=True,
@@ -1555,7 +1554,14 @@ def test_p1_9_disabled_state_100pct_byte_identical_to_head_ef7b20e_with_ipv6_and
     )
     assert set(cur_out.keys()) == set(head_out.keys())
     for k in sorted(head_out.keys()):
-        assert cur_out[k] == head_out[k], f"Disabled-state output diverged from HEAD ef7b20e on target {k!r}"
+        expected = head_out[k].replace("http://www.gstatic.com/generate_204", DEFAULT_DELAY_TEST_URL)
+        if k == "singbox":
+            # The two built-in urltests used to rely on the core's implicit default.
+            for interval in ("10m", "5m"):
+                line = f'      "interval": "{interval}",'
+                assert expected.count(line) == 1
+                expected = expected.replace(line, f'      "url": "{DEFAULT_DELAY_TEST_URL}",\n{line}')
+        assert cur_out[k] == expected, f"Disabled-state output diverged from ef7b20e on target {k!r}"
 
 
 # ---------------- 7. R2-Review Final 4 P1 Regression Tests ----------------

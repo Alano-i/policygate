@@ -209,6 +209,9 @@ def test_diagnostics_unconfigured_components_gracefully_skip(test_env, monkeypat
     monkeypatch.delenv("AGH_URL", raising=False)
     client = test_env["client"]
 
+    probe_url = "https://probe.example.test/check?first=1&second=2"
+    assert client.put("/api/settings/runtime", json={"delay_test_url": probe_url}).status_code == 200
+
     async def fake_resolve_real(domain: str, *, dns_server: str = "", timeout: float = 3.0):
         return ["93.184.216.34"]
 
@@ -236,6 +239,7 @@ def test_diagnostics_unconfigured_components_gracefully_skip(test_env, monkeypat
                     },
                 )
             if "/delay?" in url:
+                assert httpx.URL(url).params["url"] == probe_url
                 return httpx.Response(200, json={"delay": 120})
             return httpx.Response(404)
 

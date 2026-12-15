@@ -8,7 +8,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 import websockets
-from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from ..auth import authenticated, is_fail_closed_locked
@@ -24,6 +24,7 @@ from ..gateway_driver import (
 )
 from ..kernel_capabilities import parse_clash_api_singbox_version
 from ..models import DelayTestRequest
+from ..runtime_settings import DelayTestUrlError, validate_delay_test_url
 
 logger = logging.getLogger("policy-panel.runtime")
 
@@ -332,6 +333,11 @@ async def get_runtime_overview(request: Request) -> dict[str, Any]:
 async def run_delay_test(payload: DelayTestRequest, request: Request) -> dict[str, Any]:
     driver = _get_driver(request.app.state)
 
+    try:
+        url = validate_delay_test_url(payload.url) if payload.url else request.app.state.settings.delay_test_url
+    except DelayTestUrlError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     names = [n.strip() for n in payload.names if n and n.strip()]
     sem = asyncio.Semaphore(6)
     http_timeout = max(3.0, (payload.timeout_ms / 1000.0) + 2.5)
@@ -341,7 +347,7 @@ async def run_delay_test(payload: DelayTestRequest, request: Request) -> dict[st
             async with sem:
                 res = await driver.test_proxy_delay(
                     name,
-                    url=payload.url,
+                    url=url,
                     timeout_ms=payload.timeout_ms,
                     client=client,
                 )

@@ -9,6 +9,7 @@ from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_ROOT.parent
+DEFAULT_DELAY_TEST_URL = "http://cp.cloudflare.com/generate_204"
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class Settings:
     diag_overseas_domain: str = "www.google.com"
     diag_dns_server: str = ""
     diag_pbr_probe_enabled: bool = True
+    delay_test_url: str = DEFAULT_DELAY_TEST_URL
     env_overrides: frozenset[str] = frozenset()
 
     @property
@@ -141,6 +143,7 @@ def load_settings() -> Settings:
             "DIAG_OVERSEAS_DOMAIN",
             "DIAG_DNS_SERVER",
             "DIAG_PBR_PROBE_ENABLED",
+            "DELAY_TEST_URL",
         )
         if os.environ.get(k, "").strip() != ""
     )
@@ -191,5 +194,6 @@ def load_settings() -> Settings:
         diag_overseas_domain=os.environ.get("DIAG_OVERSEAS_DOMAIN", "www.google.com").strip() or "www.google.com",
         diag_dns_server=os.environ.get("DIAG_DNS_SERVER", "").strip(),
         diag_pbr_probe_enabled=os.environ.get("DIAG_PBR_PROBE_ENABLED", "1").strip().lower() not in {"0", "false", "no"},
+        delay_test_url=os.environ.get("DELAY_TEST_URL") or DEFAULT_DELAY_TEST_URL,
         env_overrides=env_overrides,
     )

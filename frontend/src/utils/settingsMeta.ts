@@ -117,6 +117,12 @@ export const OVERLAY_PRESET_DEFAULTS: Record<
   },
 };
 
+export const DELAY_TEST_URL_PRESETS = [
+  { label: "Cloudflare (推荐)", value: "http://cp.cloudflare.com/generate_204" },
+  { label: "Google gstatic", value: "http://www.gstatic.com/generate_204" },
+  { label: "Apple Captive", value: "http://captive.apple.com/hotspot-detect.html" },
+] as const;
+
 export const RELOAD_CMD_PRESETS: { label: string; value: string }[] = [
   { label: "OpenWrt momo (/etc/init.d/momo restart)", value: "/etc/init.d/momo restart" },
   { label: "OpenWrt 原生 sing-box (/etc/init.d/sing-box restart)", value: "/etc/init.d/sing-box restart" },

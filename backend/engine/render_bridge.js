@@ -5,6 +5,7 @@
  * sing-box, Mihomo (Clash), and Surge configurations, including applyHomeWG and toYAML.
  *
  * Protocol: reads JSON from stdin, writes JSON to stdout.
+ * Optional top-level options.delayTestUrl applies to the entire invocation.
  * Single mode:
  *   { target, config, proxies, overlay, home_wg?, device? }
  *   -> { ok: true, content: "..." }
@@ -26,6 +27,7 @@ function loadGenerator() {
     module: { exports: {} },
     exports: {},
     JSON: JSON,
+    URL: URL,
     Object: Object,
     Array: Array,
     RegExp: RegExp,
@@ -46,9 +48,10 @@ function loadGenerator() {
   return sandbox;
 }
 
-function renderOne(gen, job, metaCollector) {
+function renderOne(gen, job, metaCollector, options) {
   const target = String(job.target || "singbox").toLowerCase();
-  const config = job.config || {};
+  const config = { ...job.config };
+  if (options && options.delayTestUrl) config.delayTestUrl = options.delayTestUrl;
   const proxies = Array.isArray(job.proxies) ? job.proxies : [];
   let overlay = job.overlay && typeof job.overlay === "object" ? job.overlay : {};
   const device = job.device ? String(job.device).toLowerCase() : "";
@@ -102,14 +105,14 @@ function main() {
     const results = {};
     const meta = { degradations: [], remote_access_conflicts: [] };
     for (const job of input.batch) {
-      results[job.id] = renderOne(gen, job, meta);
+      results[job.id] = renderOne(gen, job, meta, input.options);
     }
     process.stdout.write(JSON.stringify({ ok: true, results, meta }));
     return;
   }
 
   const meta = { degradations: [], remote_access_conflicts: [] };
-  const content = renderOne(gen, input, meta);
+  const content = renderOne(gen, input, meta, input.options);
   process.stdout.write(JSON.stringify({ ok: true, content, meta }));
 }
 

@@ -1296,6 +1296,7 @@ export interface RuntimeSettingsResponse {
   gateway_local_check_url: string;
   sub_fetch_proxy: string;
   conn_agents: ConnAgentEntry[];
+  delay_test_url: string;
   diag_domestic_domain: string;
   diag_overseas_domain: string;
   diag_dns_server: string;

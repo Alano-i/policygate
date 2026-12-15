@@ -85,6 +85,7 @@ services:
       SUBSCRIPTION_ALLOW_PRIVATE_CIDRS: "172.28.10.60/32"
       SUB_FETCH_PROXY: "http://172.28.10.2:7890"
       CONN_AGENTS: "172.28.10.50=http://172.28.10.60:9105"
+      DELAY_TEST_URL: "http://echo.sandbox.test/generate_204"
       DIAG_DOMESTIC_DOMAIN: "domestic.sandbox.test"
       DIAG_OVERSEAS_DOMAIN: "overseas.sandbox.test"
       DIAG_DNS_SERVER: "172.28.10.3:53"

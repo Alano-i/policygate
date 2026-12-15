@@ -18,9 +18,9 @@ import uuid
 from copy import copy
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
-from .config import Settings
+from .config import DEFAULT_DELAY_TEST_URL, Settings
 
 VALID_DEPLOYMENT_MODES = ("pbr_router", "side_router", "client_only")
 DEFAULT_DEPLOYMENT_MODE = "pbr_router"
@@ -37,6 +37,8 @@ DEFAULT_GATEWAY_RELOAD_CMD = "/etc/init.d/momo restart"
 DEFAULT_GATEWAY_LOCAL_CHECK_URL = "http://127.0.0.1:9095/version"
 DEFAULT_DIAG_DOMESTIC_DOMAIN = "www.baidu.com"
 DEFAULT_DIAG_OVERSEAS_DOMAIN = "www.google.com"
+MAX_DELAY_TEST_URL_LENGTH = 256
+_DELAY_URL_FORBIDDEN_CHARS = frozenset({'"', "'", "`", ",", "\\"})
 
 _SSH_TARGET_RE = re.compile(
     r"^(?:(?P<user>[A-Za-z0-9_][A-Za-z0-9._-]{0,63})@)?"
@@ -145,6 +147,50 @@ def validate_url_field(
     except ValueError as exc:
         raise ValueError(f"{field_label}端口号无效") from exc
     return cleaned.rstrip("/") if strip_trailing_slash else cleaned
+
+
+class DelayTestUrlError(ValueError):
+    """Invalid URL in a delay probe or generated policy group."""
+
+
+def validate_delay_test_url(value: str) -> str:
+    """Preserve the exact URL, including query and trailing slash, across all clients."""
+    if value == "":
+        return DEFAULT_DELAY_TEST_URL
+    if not isinstance(value, str) or len(value) > MAX_DELAY_TEST_URL_LENGTH:
+        raise DelayTestUrlError(f"节点测速 URL 必须是最多 {MAX_DELAY_TEST_URL_LENGTH} 个字符的字符串")
+    if not value.isprintable() or any(ch.isspace() or ch in _DELAY_URL_FORBIDDEN_CHARS for ch in value):
+        raise DelayTestUrlError("节点测速 URL 不能包含空白、引号、逗号、反斜杠或控制字符")
+    if re.search(r"%(?![0-9a-fA-F]{2})|[<>{}|^]", value):
+        raise DelayTestUrlError("节点测速 URL 包含无效字符或错误的百分号编码")
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise DelayTestUrlError("节点测速 URL 格式或端口号无效") from exc
+    if parsed.scheme not in {"http", "https"}:
+        raise DelayTestUrlError("节点测速 URL 仅支持 http:// 或 https:// 协议")
+    if not host or "@" in parsed.netloc or parsed.netloc.endswith(":") or port == 0:
+        raise DelayTestUrlError("节点测速 URL 需包含有效主机和端口，不能携带登录信息")
+    try:
+        if ":" in host:
+            if not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parsed.netloc):
+                raise ValueError
+            ipaddress.IPv6Address(host)
+        elif "[" in parsed.netloc or "]" in parsed.netloc:
+            raise ValueError
+        elif re.fullmatch(r"[0-9.]+", host):
+            ipaddress.IPv4Address(host)
+        else:
+            labels = host.removesuffix(".").encode("idna").decode("ascii").split(".")
+            if labels[-1].isdigit() or not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in labels
+            ):
+                raise ValueError
+    except ValueError as exc:
+        raise DelayTestUrlError("节点测速 URL 主机名或 IP 无效") from exc
+    return value
 
 
 def validate_router_ssh(value: str) -> str:
@@ -535,6 +581,23 @@ class RuntimeSettingsStore:
             return str(panel["diag_dns_server"] or "").strip()
         return (self.base_settings.diag_dns_server or "").strip()
 
+    def _resolve_delay_test_url(self, panel: dict[str, Any]) -> tuple[str, str]:
+        if "delay_test_url" in panel:
+            try:
+                return validate_delay_test_url(panel["delay_test_url"]), "panel"
+            except DelayTestUrlError:
+                pass  # Ignore an invalid manual edit and try the environment.
+        base = self.base_settings.delay_test_url
+        if self._has_env_override("DELAY_TEST_URL") or base != DEFAULT_DELAY_TEST_URL:
+            try:
+                return validate_delay_test_url(base), "env"
+            except DelayTestUrlError:
+                pass
+        return DEFAULT_DELAY_TEST_URL, "default"
+
+    def delay_test_url(self) -> str:
+        return self._resolve_delay_test_url(self.load_panel_data())[0]
+
     def diag_pbr_probe_setting(self) -> bool | None:
         """Tri-state value: True (force on), False (force off), None (auto based on deployment_mode & env)."""
         panel = self.load_panel_data()
@@ -629,6 +692,8 @@ class RuntimeSettingsStore:
     def get_sanitized_settings(self) -> dict[str, Any]:
         panel = self.load_panel_data()
 
+        delay_test_url, delay_source = self._resolve_delay_test_url(panel)
+
         def _src(key: str, has_env_val: bool) -> str:
             if key in panel:
                 return "panel"
@@ -709,6 +774,7 @@ class RuntimeSettingsStore:
             ),
             "diag_dns_server": _src("diag_dns_server", bool(self.base_settings.diag_dns_server)),
             "diag_pbr_probe_enabled": pbr_source,
+            "delay_test_url": delay_source,
             "target_singbox_version": "panel" if "target_singbox_version" in panel else "default",
             "kernel_feature_toggles": "panel" if "kernel_feature_toggles" in panel else "default",
         }
@@ -737,6 +803,7 @@ class RuntimeSettingsStore:
             "diag_dns_server": self.diag_dns_server(),
             "diag_pbr_probe_enabled": tri_pbr,
             "effective_diag_pbr_probe_enabled": self.effective_diag_pbr_probe_enabled(),
+            "delay_test_url": delay_test_url,
             "target_singbox_version": self.target_singbox_version(),
             "kernel_feature_toggles": self.kernel_feature_toggles(),
             "sources": sources,
@@ -843,6 +910,13 @@ class RuntimeSettingsStore:
                 panel["diag_pbr_probe_enabled"] = None
             else:
                 panel["diag_pbr_probe_enabled"] = bool(val)
+
+        if "delay_test_url" in patch and patch["delay_test_url"] is not None:
+            # Clearing explicitly restores Cloudflare even when the environment sets a URL.
+            if patch["delay_test_url"] == "" and self.base_settings.delay_test_url == DEFAULT_DELAY_TEST_URL:
+                panel.pop("delay_test_url", None)
+            else:
+                panel["delay_test_url"] = validate_delay_test_url(patch["delay_test_url"])
 
         if "target_singbox_version" in patch and patch["target_singbox_version"] is not None:
             panel["target_singbox_version"] = validate_target_singbox_version(patch["target_singbox_version"])
