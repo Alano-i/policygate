@@ -1,0 +1,165 @@
+package config
+
+import (
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"policygate/gateway/internal/panel/store"
+)
+
+var (
+	sensitive = regexp.MustCompile(`(?i)token|secret|password|key|uuid|auth|legacy_prefix|api_hash|credential`)
+	pem       = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
+	bearer    = regexp.MustCompile(`(?i)(\bbearer\s+)[^\s&"',}\];]+`)
+	inline    = regexp.MustCompile(`(?i)(\b(?:token|secret|password|pass|key|uuid|auth|authorization|private[_-]key|key_pem|api_key|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature)["']?\s*[:=]\s*["']?)[^\s&"',}\];]+`)
+	userInfo  = regexp.MustCompile(`(://)[^/@\s]+@`)
+)
+
+// CollectSecrets returns an in-memory redactor for a single snapshot. Never
+// serialize this list into the settings view or cache it on a data volume.
+func (s Settings) CollectSecrets(extra ...any) func(string) string {
+	seen := make(map[string]bool)
+	var values []string
+	add := func(v string) {
+		if !seen[v] && utf8.RuneCountInString(v) >= 4 {
+			seen[v] = true
+			values = append(values, v)
+		}
+	}
+	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY")} {
+		add(v)
+	}
+	var visit func(string, any)
+	visit = func(key string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				visit(k, val)
+			}
+		case []any:
+			for _, val := range x {
+				visit(key, val)
+			}
+		case string:
+			if sensitive.MatchString(key) || key == "sub_fetch_proxy" {
+				add(x)
+			}
+			if strings.Contains(x, "://") {
+				if u, err := url.Parse(x); err == nil {
+					if pw, ok := u.User.Password(); ok {
+						add(pw)
+					}
+					for k, vs := range u.Query() {
+						if sensitive.MatchString(k) {
+							for _, val := range vs {
+								add(val)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	visit("sub_fetch_proxy", s.SubFetchProxy)
+	for _, v := range extra {
+		visit("", v)
+	}
+	for _, name := range []string{"tokens.json", "nodes.json", "subscriptions.json", "runtime_settings.json", "home-wg.json", "vps_monitors.json", "singbox-overlay.json", "singbox-momo-overlay.json", "client-overlay.json", "remote-access/draft.json", "remote-access/active.json", "remote-access/dns_credentials.json", "remote-access/credentials.json"} {
+		var obj any
+		if store.ReadJSON(s.SecretsDir, name, &obj) == nil {
+			if name == "subscriptions.json" {
+				items, _ := object(obj)["subscriptions"].([]any)
+				for _, item := range items {
+					add(str(object(item)["url"]))
+				}
+			}
+			visit("", obj)
+		}
+	}
+	var visitDir func(string)
+	visitDir = func(dir string) {
+		files, _ := store.ReadDir(s.SecretsDir, dir)
+		for _, file := range files {
+			name := filepath.Join(dir, file.Name())
+			if file.IsDir() {
+				visitDir(name)
+				continue
+			}
+			var value any
+			if file.Type().IsRegular() && filepath.Ext(file.Name()) == ".json" &&
+				store.ReadJSON(s.SecretsDir, name, &value) == nil {
+				visit("", value)
+			}
+		}
+	}
+	visitDir("subscriptions_cache")
+	visitDir("remote-access/credentials")
+	collectPrivateKeys(s.SecretsDir, add)
+	emergency, _ := store.ReadFile(s.SecretsDir, "remote-access/emergency_disable.token")
+	add(strings.TrimSpace(string(emergency)))
+	for _, path := range []string{s.UnifiEnvPath, s.AGHEnvPath} {
+		data, _ := store.ReadFile(filepath.Dir(path), filepath.Base(path))
+		for _, line := range strings.Split(string(data), "\n") {
+			k, v, _ := strings.Cut(line, "=")
+			visit(k, strings.Trim(strings.TrimSpace(v), "'\""))
+		}
+	}
+	for _, path := range []string{s.GatewayCtlTokenFile, env("GATEWAY_CTL_TOKEN_PREV_FILE"), filepath.Join(s.SecretsDir, "gateway-ctl.token")} {
+		data, _ := store.ReadFile(filepath.Dir(path), filepath.Base(path))
+		add(strings.TrimSpace(string(data)))
+	}
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	return func(text string) string {
+		text = pem.ReplaceAllString(text, "***")
+		for _, secret := range values {
+			text = strings.ReplaceAll(text, secret, "***")
+		}
+		text = userInfo.ReplaceAllString(text, "${1}***@")
+		text = bearer.ReplaceAllString(text, "${1}***")
+		return inline.ReplaceAllString(text, "${1}***")
+	}
+}
+
+// A log entry can contain only the body of a PEM key or a single line.
+func collectPrivateKeys(root string, add func(string)) {
+	collect := func(name string) {
+		raw, err := store.ReadFile(root, name)
+		if err != nil {
+			return
+		}
+		key := strings.TrimSpace(string(raw))
+		add(key)
+		var body strings.Builder
+		for _, line := range strings.Split(key, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "-----") {
+				continue
+			}
+			body.WriteString(line)
+			if len(line) >= 16 {
+				add(line)
+			}
+		}
+		if body.Len() >= 16 {
+			add(body.String())
+		}
+	}
+	collect("ssh/id_ed25519")
+	for _, env := range []string{"staging", "production"} {
+		base := filepath.Join("remote-access/acme", env)
+		collect(filepath.Join(base, "account_key.pem"))
+		for dir, name := range map[string]string{"certs": "key.pem", "orders": "pending_key.pem"} {
+			parent := filepath.Join(base, dir)
+			entries, _ := store.ReadDir(root, parent)
+			for _, entry := range entries {
+				if entry.IsDir() {
+					collect(filepath.Join(parent, entry.Name(), name))
+				}
+			}
+		}
+	}
+}

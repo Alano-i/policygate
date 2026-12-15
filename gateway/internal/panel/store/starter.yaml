@@ -1,0 +1,65 @@
+version: 1
+
+settings:
+  gh_proxy: ""
+
+regions:
+  probe_interval: 60s
+  list:
+    - { name: 🇭🇰 香港, filter: '(?i)港|HK|Hong\s*Kong|HGC|HKT' }
+    - { name: 🇯🇵 日本, filter: '(?i)日|JP|Japan|Tokyo|Osaka|东京|大阪' }
+    - { name: 🇺🇲 美国, filter: '(?i)美|US|USA|States|America|洛杉矶|圣何塞|西雅图|纽约' }
+    - { name: 🇸🇬 新加坡, filter: '(?i)新|狮城|SG|Singapore' }
+    - { name: 🇹🇼 台湾, filter: '(?i)台|TW|Taiwan|台北|彰化' }
+  auto_interval: 10m
+  auto_tolerance: 100
+
+scenes:
+  - name: 🚀 默认代理
+    note: 日常与交互类流量，同时作为其他场景的回退分组
+    options: [🇭🇰 香港, 🇯🇵 日本, 🇺🇲 美国, 🇸🇬 新加坡, 🇹🇼 台湾, 🐸 手动选择, ♻️ 自动选择]
+  - name: 📺 流媒体
+    note: 视频类大流量服务
+    options: [🇭🇰 香港, 🇹🇼 台湾, 🇯🇵 日本, 🇸🇬 新加坡, 🇺🇲 美国, 🚀 默认代理, 🐸 手动选择]
+  - name: 🧠 AI
+    note: 出口地区需保持稳定，不放入自动测速组
+    options: [🇺🇲 美国, 🇯🇵 日本, 🇸🇬 新加坡, 🇹🇼 台湾, 🐸 手动选择]
+  - name: ⬇️ 下载
+    note: 游戏平台下载、系统更新与网盘同步
+    options: [DIRECT, 🚀 默认代理, 🐸 手动选择]
+  - name: 🍏 Apple
+    options: [DIRECT, 🚀 默认代理]
+  - name: 🐠 漏网之鱼
+    note: 未命中任何规则的兜底流量
+    options: [🚀 默认代理, DIRECT]
+
+routes:
+  - { tag: user-direct, domain_suffix: [speedtest.im], to: DIRECT }
+  - { geosite: category-ai-!cn, to: 🧠 AI }
+  - { geosite: google-gemini, to: 🧠 AI, surge: { list: Gemini } }
+  - { geosite: youtube, to: 📺 流媒体 }
+  - { geosite: netflix, to: 📺 流媒体 }
+  - { geosite: google, to: 🚀 默认代理 }
+  - { geosite: github, to: 🚀 默认代理 }
+  - { geosite: telegram, to: 🚀 默认代理 }
+  - { geosite: apple, to: 🍏 Apple }
+  - { geosite: geolocation-!cn, to: 🚀 默认代理 }
+  - { geosite: cn, to: DIRECT }
+
+final: 🐠 漏网之鱼
+
+dns:
+  servers:
+    local: { type: udp, server: 223.5.5.5 }
+    public: { type: https, server: dns.alidns.com, domain_resolver: local }
+    foreign: { type: https, server: 8.8.8.8, detour: 🚀 默认代理 }
+  rules:
+    - { clash_mode: direct, server: local }
+    - { clash_mode: global, server: foreign }
+    - { rule_set: [geosite-cn, geosite-apple], server: local }
+  final: foreign
+  strategy: ipv4_only
+  independent_cache: false
+  cache_capacity: 10240
+
+devices: {}

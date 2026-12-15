@@ -1,0 +1,103 @@
+package contract
+
+import (
+	"bytes"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestCLI(t *testing.T) {
+	if binary == "" {
+		t.Skip("Go entrypoint only")
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"policygate-render", "gateway-ctl"} {
+		must(t, os.Symlink(binary, filepath.Join(dir, name)))
+	}
+	for _, item := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{binary, []string{"--role=gateway", "version"}, "role=gateway"},
+		{binary, []string{"-version"}, "role=panel"},
+		{filepath.Join(dir, "gateway-ctl"), []string{"-version"}, "gateway-ctl "},
+		{binary, []string{"render"}, `"results":{}`},
+		{filepath.Join(dir, "policygate-render"), nil, `"results":{}`},
+	} {
+		cmd := exec.Command(item.name, item.args...)
+		cmd.Env = []string{"POLICYGATE_ROLE=panel"}
+		cmd.Stdin = strings.NewReader(`{"batch":[]}`)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !bytes.Contains(out, []byte(item.want)) {
+			t.Fatalf("CLI: %v %s", err, out)
+		}
+	}
+}
+
+func TestAIOLifecycle(t *testing.T) {
+	if binary == "" {
+		t.Skip("Go entrypoint only")
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			v := seed(t)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			must(t, err)
+			addr := ln.Addr().String()
+			ln.Close()
+			// Keep the socket below the Unix path length limit on macOS.
+			socketDir, err := os.MkdirTemp("", "pg-")
+			must(t, err)
+			defer os.RemoveAll(socketDir)
+			socket := filepath.Join(socketDir, "s")
+			fake := filepath.Join(v.data, "fake")
+			write(t, fake, `#!/bin/sh
+case "$1" in
+version) echo "sing-box version 1.12.25" ;;
+run) trap 'exit 0' TERM INT; while :; do sleep 0.1; done ;;
+esac
+`)
+			must(t, os.Chmod(fake, 0700))
+			write(t, filepath.Join(v.data, "config.json"), `{"outbounds":[]}`)
+			cmd := exec.Command(binary)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "SINGBOX_BIN=" + fake, "DATA_DIR=" + v.data, "SECRETS_DIR=" + v.secrets, "PANEL_LISTEN=" + addr,
+				"GATEWAY_NETWORK_MODE=none", "GATEWAY_CTL_STABILITY_MS=0", "GATEWAY_CTL_SOCKET=" + socket, "GATEWAY_CONFIG_PATH=" + filepath.Join(v.data, "config.json")}
+			cmd.Stderr = os.Stderr
+			must(t, cmd.Start())
+			defer cmd.Process.Kill()
+			for _, args := range [][]string{{"healthcheck"}, {"--role=panel", "-healthcheck"}, {"-healthcheck", "--role=gateway"}} {
+				deadline := time.Now().Add(10 * time.Second)
+				for {
+					probe := exec.Command(binary, args...)
+					probe.Env = cmd.Env
+					if probe.Run() == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("not ready", args)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			must(t, cmd.Process.Signal(sig))
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case e := <-done:
+				must(t, e)
+			case <-time.After(16 * time.Second):
+				t.Fatal("shutdown timeout")
+			}
+			if _, e := os.Lstat(socket); !os.IsNotExist(e) {
+				t.Fatal("socket was not cleaned up")
+			}
+		})
+	}
+}
