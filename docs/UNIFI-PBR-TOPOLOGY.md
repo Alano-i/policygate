@@ -87,9 +87,10 @@ flowchart LR
    chmod 600 secrets/*.json
    ```
 2. **编辑 `.env`**：
+   - 先设置 `ADMIN_AUTH_TOKEN` 并限制管理端口来源。跨主机访问使用 HTTPS。
    - 设置 `SUB_BASE_URL=http://192.168.1.50:8080`
    - 设置 `GATEWAY_API_URL=http://192.168.1.2:9095`
-   - 如需远程 `sing-box check`、发布后自动重载网关与 `pbr-return` 体检，配置 `ROUTER_SSH=root@192.168.1.2`、`GATEWAY_RELOAD_CMD=/etc/init.d/sing-box restart`，并在 `docker-compose.yml` 中取消注释 `./secrets/ssh:/root/.ssh:ro` 挂载专用只读 SSH 密钥。
+   - 如需远程 `sing-box check`、发布后自动重载网关与 `pbr-return` 体检，配置 `ROUTER_SSH=root@192.168.1.2`、`GATEWAY_RELOAD_CMD=/etc/init.d/sing-box restart`。v2.0 面板使用纯 Go SSH。在网页端生成密钥并核对网关主机指纹，密钥和 `known_hosts` 保存在 `./secrets/ssh/`，无需修改 Compose。
    - 若远端订阅地址直连受限，可配置 `SUB_FETCH_PROXY=http://192.168.1.2:7890`。
 3. **启动 PolicyGate**：
    ```bash
@@ -108,7 +109,7 @@ flowchart LR
 1. 打开 **「节点与订阅 → 外部订阅」**，点击 **「添加订阅」**，填入外部订阅链接并勾选 **「保存后立即拉取并解析节点」**。
 2. 点击订阅卡片上的 **「预览节点」**，确认节点已自动过滤无效提示条目，并正确匹配到「香港 / 日本 / 美国 / 新加坡 / 台湾」等地区分组及三端兼容状态（`sing-box` / `Mihomo` / `Surge`）。
 3. 如需混合使用自建节点，切换到 **「自建节点」** 标签粘贴 URI 或手动录入。
-4. 前往 **「路由规则工作台」** 测试常见域名（如 `claude.ai`、`youtube.com`、`github.com`、`baidu.com`），确认分流路径符合预期。
+4. 前往 **「路由规则工作台」** 测试常见域名（如 `youtube.com`、`github.com`、`baidu.com`），确认分流路径符合预期。
 5. 前往 **「预演与发布」**：
    - 点击 **「1. 运行预演校验」**（自动执行策略编译、三端配置生成、`sing-box check`、`mihomo -t` 与 Surge 规则完整性检查）。
    - 预演全部通过后，点击 **「2. 发布到线上」**。
@@ -128,6 +129,6 @@ flowchart LR
 2. **实时日志定位**：
    - 打开 **「实时总览 → 实时日志」**，实时订阅网关 `sing-box` / `Mihomo` 日志流，可按级别与关键词过滤，快速定位规则命中或 DNS 异常。
 3. **配置一键回滚**：
-   - 每次发布均在 `./data` 内部 Git 仓库记录完整提交并保留历史快照；如新策略不符合预期，前往 **「预演与发布 → 历史版本」** 一键恢复到草稿区或直接回滚发布。
+   - 每次发布均在 `./data/history/` 保留策略快照；如新策略不符合预期，前往 **「预演与发布 → 历史版本」** 一键恢复到草稿区或直接回滚发布。
 4. **紧急旁路回退**：
    - 若 OpenWrt 网关需停机维护，在 UniFi 控制台临时关闭 PBR 规则即可立即切回主路由直连；如需临时清除 OpenWrt 侧回程规则，执行 `/etc/init.d/pbr-return stop`。

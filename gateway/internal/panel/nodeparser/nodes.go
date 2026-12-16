@@ -1,0 +1,558 @@
+package nodeparser
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
+)
+
+var unsafeID = regexp.MustCompile("[^a-zA-Z0-9_-]")
+var slugSeparator = regexp.MustCompile("[^a-zA-Z0-9一-鿿_-]+")
+
+// SubscriptionSlug is shared by the subscription view and traffic tags.
+func SubscriptionSlug(name, id string) string {
+	slug := []rune(strings.Trim(slugSeparator.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-"), "-"))
+	if len(slug) == 0 {
+		fallback := []rune(api.Or(id, "sub"))
+		return string(fallback[:min(16, len(fallback))])
+	}
+	return string(slug[:min(32, len(slug))])
+}
+
+func Cache(id string) string {
+	return "subscriptions_cache/" + unsafeID.ReplaceAllString(id, "") + ".json"
+}
+
+func ReadList(root, file, key string) ([]api.M, error) {
+	var doc any
+	if e := store.ReadJSON(root, file, &doc); e != nil {
+		return nil, e
+	}
+	if m := api.Obj(doc); m != nil {
+		doc = m[key]
+	}
+	if api.Arr(doc) == nil {
+		return nil, fmt.Errorf("invalid %s list", key)
+	}
+	out := []api.M{}
+	for _, v := range api.Arr(doc) {
+		if m := api.Obj(v); m != nil {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func manual(s *api.State) ([]api.M, error) {
+	a, e := ReadList(s.SecretsDir, "nodes.json", "nodes")
+	if e != nil {
+		return nil, e
+	}
+	upgrade := false
+	for i, n := range a {
+		if n["outbound"] == nil && n["type"] != nil {
+			a[i] = record(n, api.M{})
+			upgrade = true
+		}
+	}
+	if upgrade {
+		e = save(s, a)
+	}
+	return a, e
+}
+
+func save(s *api.State, a []api.M) error {
+	return store.WriteJSON(filepath.Join(s.SecretsDir, "nodes.json"), api.M{"nodes": a})
+}
+
+func record(o, m api.M) api.M {
+	return api.M{
+		"id":       api.ID(),
+		"outbound": o,
+		"enabled":  m["enabled"] != false,
+		"tier":     api.Or(api.S(m, "tier"), "standard"),
+		"tags":     api.Unique(api.Strings(m["tags"])),
+		"note":     api.S(m, "note"),
+	}
+}
+
+func All(s *api.State) []api.M { a, _ := Snapshot(s); return a }
+
+// Records keeps metadata for historical traffic, including disabled manual
+// nodes. A damaged subscription cache doesn't invalidate unrelated labels.
+func Records(s *api.State) []api.M {
+	s.Nodes.Lock()
+	defer s.Nodes.Unlock()
+	a, _ := manual(s)
+	records, _ := mergeRecords(s, a)
+	return records
+}
+
+// Snapshot fails closed on damaged secret files. Never publish an incomplete
+// set of nodes just because a JSON document could not be decoded.
+func Snapshot(s *api.State) ([]api.M, error) {
+	s.Nodes.Lock()
+	defer s.Nodes.Unlock()
+	a, e := manual(s)
+	if e != nil {
+		return nil, e
+	}
+	return merge(s, a)
+}
+
+func merge(s *api.State, a []api.M) ([]api.M, error) {
+	records, err := mergeRecords(s, a)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.M, 0, len(records))
+	for _, n := range records {
+		if n["enabled"] != false {
+			out = append(out, api.Obj(n["outbound"]))
+		}
+	}
+	return out, nil
+}
+
+// Assign tags once for both publishing and reporting. Only enabled nodes
+// reserve names, and each source resolves its own detours.
+func mergeRecords(s *api.State, a []api.M) ([]api.M, error) {
+	out := []api.M{}
+	seen := map[string]bool{}
+	add := func(nodes []api.M) {
+		mapping := map[string]string{}
+		start := len(out)
+		for _, n := range nodes {
+			o := maps.Clone(api.Obj(n["outbound"]))
+			if o == nil {
+				continue
+			}
+			rec := maps.Clone(n)
+			rec["outbound"] = o
+			rec["tier"] = api.Or(api.S(n, "tier"), "standard")
+			rec["tags"] = api.Strings(n["tags"])
+			out = append(out, rec)
+			if n["enabled"] == false {
+				continue
+			}
+			base := api.Or(api.S(o, "tag"), "node")
+			tag := base
+			for i := 2; seen[tag]; i++ {
+				tag = fmt.Sprintf("%s #%d", base, i)
+			}
+			seen[tag] = true
+			if mapping[base] == "" {
+				mapping[base] = tag
+			}
+			o["tag"] = tag
+		}
+		for _, rec := range out[start:] {
+			o := api.Obj(rec["outbound"])
+			if d := mapping[api.S(o, "detour")]; d != "" {
+				o["detour"] = d
+			}
+		}
+	}
+	add(a)
+	s.Subs.RLock()
+	defer s.Subs.RUnlock()
+	subs, err := ReadList(s.SecretsDir, "subscriptions.json", "subscriptions")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return out, err
+	}
+	var cacheErr error
+	for _, sub := range subs {
+		id := api.S(sub, "id")
+		if id == "" || sub["enabled"] == false {
+			continue
+		}
+		obs, err := ReadList(s.SecretsDir, Cache(id), "outbounds")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			cacheErr = err
+			continue
+		}
+		name := api.Or(api.S(sub, "name"), id)
+		tier := strings.ToLower(api.S(sub, "tier"))
+		if tier != "standard" && tier != "premium" {
+			tier = "bulk"
+		}
+		tags := api.Unique(append([]string{"sub:" + SubscriptionSlug(name, id)}, api.Strings(sub["tags"])...))
+		for i, o := range obs {
+			obs[i] = api.M{"outbound": o, "enabled": true, "tier": tier, "tags": slices.Clone(tags)}
+		}
+		add(obs)
+	}
+	return out, cacheErr
+}
+
+func Compat(o api.M) api.M {
+	t := api.S(o, "type")
+	tr := api.S(api.Obj(o["transport"]), "type")
+	surge := false
+	switch t {
+	case "vmess", "trojan":
+		surge = tr == "" || tr == "ws"
+	case "anytls":
+		surge = true
+	case "hysteria2":
+		surge = api.Obj(o["obfs"]) == nil
+	case "shadowsocks":
+		method := api.S(o, "method")
+		surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, api.S(o, "plugin")) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+	}
+	clash := slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks"}, t)
+	pin := api.S(o, "_tls_pin_sha256") != ""
+	return api.M{"singbox": (clash || t == "http" || t == "socks") && (!pin || api.Obj(o["tls"])["insecure"] == true), "clash": clash, "surge": surge && !pin}
+}
+
+func Match(region api.M, obs []api.M, client string) []string {
+	filter, _ := render.Filter(api.S(region, "filter"))
+	prefer, valid := render.Filter(api.S(region, "prefer"))
+	head, tail := []string{}, []string{}
+	for _, o := range obs {
+		tag := api.S(o, "tag")
+		if filter(tag) && Compat(o)[client] == true {
+			if valid && prefer(tag) {
+				head = append(head, tag)
+			} else {
+				tail = append(tail, tag)
+			}
+		}
+	}
+	return append(head, tail...)
+}
+
+func Regions(p api.M, obs []api.M) ([]api.M, map[string][]string) {
+	preview := []api.M{}
+	by := map[string][]string{}
+	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
+		r := api.Obj(x)
+		name := api.S(r, "name")
+		all := Match(r, obs, "singbox")
+		for _, t := range all {
+			by[t] = append(by[t], name)
+		}
+		preview = append(preview, api.M{"name": name, "filter": api.S(r, "filter"), "prefer": api.S(r, "prefer"), "matched_all": all, "matched_surge": Match(r, obs, "surge")})
+	}
+	return preview, by
+}
+
+func Mask(o api.M, regions []string) api.M {
+	tls, tr := api.Obj(o["tls"]), api.Obj(o["transport"])
+	real := api.Obj(tls["reality"])["enabled"] == true
+	label, mode := api.S(o, "type"), "none"
+	if real {
+		mode = "reality"
+		label += "-reality"
+	} else if tls["enabled"] == true {
+		mode = "tls"
+	}
+	mask := ""
+	if api.S(o, "password") != "" || api.S(o, "uuid") != "" {
+		mask = "••••••••"
+	}
+	return api.M{
+		"tag":                        api.S(o, "tag"),
+		"type":                       api.S(o, "type"),
+		"server":                     api.S(o, "server"),
+		"server_port":                api.Int(o["server_port"]),
+		"proto_label":                label,
+		"security_mode":              mode,
+		"tls_enabled":                tls["enabled"] == true,
+		"sni":                        api.S(tls, "server_name"),
+		"insecure":                   tls["insecure"] == true,
+		"alpn":                       api.Strings(tls["alpn"]),
+		"fingerprint":                api.S(api.Obj(tls["utls"]), "fingerprint"),
+		"reality_enabled":            real,
+		"reality_public_key_preview": "",
+		"flow":                       api.S(o, "flow"),
+		"method":                     api.S(o, "method"),
+		"alter_id":                   api.Int(o["alter_id"]),
+		"security":                   api.S(o, "security"),
+		"transport_type":             api.S(tr, "type"),
+		"ws_host":                    api.S(api.Obj(tr["headers"]), "Host"),
+		"ws_path":                    api.S(tr, "path"),
+		"grpc_service_name":          api.S(tr, "service_name"),
+		"has_secret":                 mask != "",
+		"secret_masked":              mask,
+		"client_compat":              Compat(o),
+		"matched_regions":            append([]string{}, regions...),
+		"has_obfs":                   o["obfs"] != nil || o["plugin"] != nil,
+	}
+}
+
+func Register(m *http.ServeMux, s *api.State) {
+	for _, path := range []string{
+		"GET /api/nodes",
+		"POST /api/nodes",
+		"POST /api/nodes/import-uri",
+		"PUT /api/nodes/{id}",
+		"PATCH /api/nodes/{id}/toggle",
+		"DELETE /api/nodes/{id}",
+		"POST /api/nodes/reorder",
+		"GET /api/nodes/subscription-links",
+	} {
+		api.Bind(m, path, func(r *http.Request, b api.M) (api.M, *api.Failure) {
+			p, _, _ := s.Policy()
+			meta, tok, legacy := tokens(s)
+			if strings.HasSuffix(path, "/subscription-links") {
+				return links(s, r, p, meta, tok, legacy), nil
+			}
+			s.Nodes.Lock()
+			defer s.Nodes.Unlock()
+			a, e := manual(s)
+			if e != nil {
+				return api.Fail(500, "节点读取失败")
+			}
+			res := api.M{"devices": api.Default(p["devices"], api.M{}), "subscription": meta}
+			id := r.PathValue("id")
+			idx := slices.IndexFunc(a, func(n api.M) bool { return api.S(n, "id") == id })
+			if id != "" && idx < 0 {
+				return api.Fail(404, "节点不存在")
+			}
+			switch {
+			case strings.HasSuffix(path, "/import-uri"):
+				raw := api.S(b, "uris")
+				if !strings.Contains(raw, "://") {
+					raw = Decode(raw)
+				}
+				ids := []string{}
+				for _, line := range strings.Split(raw, "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" || strings.HasPrefix(line, "#") {
+						continue
+					}
+					o := Parse(line)
+					if o == nil {
+						return api.Bad("无效节点 URI")
+					}
+					n := record(o, api.M{})
+					a = append(a, n)
+					ids = append(ids, api.S(n, "id"))
+				}
+				if len(ids) == 0 {
+					return api.Bad("未解析到有效节点 URI")
+				}
+				res["imported_ids"] = ids
+			case strings.HasSuffix(path, "/reorder"):
+				ids := api.Strings(b["ids"])
+				slices.SortStableFunc(a, func(x, y api.M) int {
+					rank := func(n api.M) int {
+						i := slices.Index(ids, api.S(n, "id"))
+						if i < 0 {
+							return len(ids)
+						}
+						return i
+					}
+					return rank(x) - rank(y)
+				})
+			case r.Method == "DELETE":
+				a = slices.Delete(a, idx, idx+1)
+			case r.Method == "PATCH":
+				if _, ok := b["enabled"].(bool); !ok {
+					return api.Fail(422, "enabled 必须为布尔值")
+				}
+				a[idx]["enabled"] = b["enabled"]
+			case r.Method != "GET":
+				var old api.M
+				if id != "" {
+					old = api.Obj(a[idx]["outbound"])
+				}
+				o := Build(b, old)
+				if o == nil {
+					return api.Bad("节点字段或密钥无效")
+				}
+				n := record(o, b)
+				if id == "" {
+					a = append(a, n)
+					res["created_id"] = n["id"]
+				} else {
+					n["id"] = id
+					a[idx] = n
+				}
+			}
+			if r.Method != "GET" && save(s, a) != nil {
+				return api.Fail(500, "节点保存失败")
+			}
+			merged, err := merge(s, a)
+			if err != nil {
+				return api.Fail(500, "订阅缓存读取失败")
+			}
+			preview, by := Regions(p, merged)
+			masked := []api.M{}
+			for _, n := range a {
+				o := api.Obj(n["outbound"])
+				v := Mask(o, by[api.S(o, "tag")])
+				maps.Copy(v, api.Copy(n, "id", "note", "tier", "tags", "enabled"))
+				masked = append(masked, v)
+			}
+			res["nodes"] = masked
+			res["regions_preview"] = preview
+			return res, nil
+		})
+	}
+}
+
+func tokens(s *api.State) (api.M, string, string) {
+	data, _ := s.LoadTokens()
+	legacy := api.Or(s.Config.LegacySubPrefix, api.S(data, "legacy_prefix"))
+	tok := ""
+	count := 0
+	for _, x := range api.Arr(data["tokens"]) {
+		t := api.Obj(x)
+		if t["enabled"] != false {
+			count++
+			tok = api.Or(tok, api.S(t, "token"))
+		}
+	}
+	mask := func(v string, n, size int) string {
+		if v == "" {
+			return ""
+		}
+		dots := strings.Repeat("•", size)
+		if len(v) < n*2+2 {
+			return dots
+		}
+		return v[:n] + dots + v[len(v)-n:]
+	}
+	return api.M{
+		"has_token":            tok != "",
+		"token_masked":         mask(tok, 4, 8),
+		"token_count":          count,
+		"legacy_enabled":       legacy != "",
+		"legacy_prefix_masked": mask(legacy, 3, 4),
+	}, tok, legacy
+}
+
+func links(s *api.State, r *http.Request, p, meta api.M, tok, legacy string) api.M {
+	reveal := yes(r.URL.Query().Get("reveal"))
+	if !reveal || tok == "" {
+		tok = "<TOKEN>"
+	}
+	if !reveal && legacy != "" {
+		legacy = "<LEGACY_PREFIX>"
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	forwarded, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if proto := strings.ToLower(strings.TrimSpace(forwarded)); proto == "http" || proto == "https" {
+		scheme = proto
+	}
+	base := api.Or(s.Runtime().SubBaseURL, scheme+"://"+r.Host)
+	res := api.M{"revealed": reveal, "meta": meta, "legacy_url": ""}
+	a := []api.M{}
+	counts := map[string]int{}
+	seen := map[string]bool{}
+	add := func(t, d, label, grant string) {
+		key := strings.ToLower(d + ":" + t)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		token := tok
+		v := api.M{"device": d, "label": label, "target": t}
+		if grant != "" {
+			token = "<DEVICE_TOKEN>"
+			v["grant_id"] = grant
+			v["requires_device_token"] = true
+			v["has_active_token"] = counts[key] > 0
+			v["active_token_count"] = counts[key]
+		}
+		u := base + "/sub?token=" + token + "&target=" + t
+		if d != "" {
+			u += "&device=" + d
+		}
+		v["url"] = u
+		a = append(a, v)
+	}
+	s.Live.RLock()
+	defer s.Live.RUnlock()
+	s.Remote.RLock()
+	defer s.Remote.RUnlock()
+	isolated := s.RemoteAccessEnabled()
+	if !isolated {
+		add("singbox", "", "sing-box (代理网关)", "")
+	}
+	add("clash", "", "Mihomo (Clash 通用)", "")
+	add("surge", "", "Surge (通用)", "")
+	if isolated {
+		res["remote_access_enabled"] = true
+		var active, rev api.M
+		store.ReadJSON(s.SecretsDir, "remote-access/active.json", &active)
+		store.ReadJSON(s.SecretsDir, "remote-access/revocations.json", &rev)
+		var tokens api.M
+		store.ReadJSON(s.SecretsDir, "remote-access/tokens.json", &tokens)
+		revoked := func(field, id string) bool {
+			_, ok := api.Obj(rev[field])[id]
+			return ok || slices.Contains(api.Strings(rev[field]), id)
+		}
+		for _, x := range api.Arr(tokens["tokens"]) {
+			t := api.Obj(x)
+			exp, err := time.Parse(time.RFC3339, api.S(t, "expires_at"))
+			if t["revoked"] == true || revoked("token_ids", api.S(t, "token_id")) || api.S(t, "expires_at") != "" && (err != nil || !exp.After(time.Now())) {
+				continue
+			}
+			counts[strings.ToLower(api.S(t, "device_id")+":"+api.S(t, "target"))]++
+		}
+		for _, x := range api.Arr(api.Default(api.Obj(active["config"])["grants"], active["grants"])) {
+			g := api.Obj(x)
+			id := api.S(g, "id")
+			d := api.S(g, "device_id")
+			exp, err := time.Parse(time.RFC3339, api.S(g, "expires_at"))
+			if g["enabled"] == false || id == "" || !api.Device(d) || revoked("grant_ids", id) || revoked("opaque_user_ids", api.S(g, "opaque_user_id")) || revoked("credential_refs", api.S(g, "credential_ref")) || api.S(g, "expires_at") != "" && (err != nil || !exp.After(time.Now())) {
+				continue
+			}
+			for _, t := range api.Strings(g["targets"]) {
+				if t == "clash" || t == "surge" {
+					add(t, d, api.Or(api.S(api.Obj(api.Obj(p["devices"])[d]), "name"), d)+" · "+t+"（专属设备令牌）", id)
+				}
+			}
+		}
+	} else {
+		if legacy != "" {
+			res["legacy_url"] = base + "/" + legacy + "/share/file/proxy-config"
+		}
+		for d, v := range api.Obj(p["devices"]) {
+			if !api.Device(d) {
+				continue
+			}
+			for _, client := range api.Strings(api.Obj(v)["clients"]) {
+				t := "clash"
+				if strings.EqualFold(client, "surge") {
+					t = "surge"
+				}
+				add(t, d, api.Or(api.S(api.Obj(v), "name"), d)+" · "+client+"（含回家 WG）", "")
+			}
+		}
+	}
+	res["links"] = a
+	return res
+}
+
+func Fingerprint(a []api.M) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.Encode(a)
+	return fmt.Sprintf("%x", sha256.Sum256(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))))
+}
+
+func Dirty(s *api.State, m api.M) bool {
+	return api.S(m, "nodes_fingerprint") != "" && Fingerprint(All(s)) != api.S(m, "nodes_fingerprint")
+}

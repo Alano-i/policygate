@@ -5,3 +5,6 @@ a1ec76e2b6b139eb747a1b1ebee7d14b8d4be5a833596cad8070a31ef960301f  sing-box-1.12.
 # Verified against https://github.com/SagerNet/sing-box/releases/tag/v1.14.9
 24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33  sing-box-1.14.9-linux-amd64.tar.gz
 4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505  sing-box-1.14.9-linux-arm64.tar.gz
+# Static Alpine builds from the same release
+c2fb424dcdea87e0e17df60dfc87d42bed3e729c8b5ef01d3343c26ac3509f71  sing-box-1.14.9-linux-amd64-musl.tar.gz
+798cc2578d0dc756e7f0326dad9c9ec50dcfe9257cbfcda3c2cb09899e66ed06  sing-box-1.14.9-linux-arm64-musl.tar.gz

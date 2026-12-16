@@ -1,0 +1,274 @@
+package publish
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"policygate/gateway/internal/gateway"
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/compiler"
+	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
+)
+
+func validRefs(graph map[string][]string, known map[string]bool) bool {
+	for _, a := range graph {
+		for _, k := range a {
+			if !known[k] {
+				return false
+			}
+		}
+	}
+	return !compiler.Cycle(graph)
+}
+
+func builtins() map[string]bool {
+	return map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "REJECT-TINYGIF": true, "REJECT-NO-DROP": true, "PASS": true}
+}
+
+func clash(raw, ip string) bool {
+	d := yaml.NewDecoder(strings.NewReader(raw))
+	var m api.M
+	if d.Decode(&m) != nil || d.Decode(new(any)) != io.EOF || api.Arr(m["proxies"]) == nil || api.Arr(m["proxy-groups"]) == nil || len(api.Arr(m["rules"])) == 0 {
+		return false
+	}
+	graph := map[string][]string{}
+	known := builtins()
+	wg := ip == ""
+	for _, k := range []string{"proxies", "proxy-groups"} {
+		for _, x := range api.Arr(m[k]) {
+			p := api.Obj(x)
+			n := api.S(p, "name")
+			if n == "" || known[n] || api.S(p, "type") == "" {
+				return false
+			}
+			known[n] = true
+			if k == "proxy-groups" {
+				a := api.Strings(p["proxies"])
+				dynamic := len(api.Strings(p["use"])) > 0 || p["include-all"] == true
+				if len(a) == 0 && !dynamic || len(a) != len(api.Arr(p["proxies"])) || p["proxies"] != nil && api.Arr(p["proxies"]) == nil {
+					return false
+				}
+				graph[n] = a
+			} else {
+				if d := api.S(p, "dialer-proxy"); d != "" {
+					graph[n] = []string{d}
+				}
+				if n == "🏠 WG" && api.S(p, "ip") == ip && p["type"] == "wireguard" {
+					wg = true
+				}
+			}
+		}
+	}
+	for _, v := range api.Arr(m["rules"]) {
+		p := strings.Split(api.Str(v), ",")
+		for len(p) > 1 {
+			flag := strings.TrimSpace(p[len(p)-1])
+			if flag != "no-resolve" && flag != "src" {
+				break
+			}
+			p = p[:len(p)-1]
+		}
+		if len(p) < 2 || !known[strings.TrimSpace(p[len(p)-1])] {
+			return false
+		}
+	}
+	return wg && validRefs(graph, known)
+}
+
+func surgeValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) > 1 && (v[0] == '"' || v[0] == '\'') && v[0] == v[len(v)-1] {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+func surge(raw, ip string) bool {
+	sec := ""
+	sections := map[string]bool{}
+	known := builtins()
+	graph := map[string][]string{}
+	known["COMPATIBLE"] = true
+	final := false
+	wg, selfIP := false, false
+	for _, line := range strings.Split(raw, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "# [no surge source]") {
+			return false
+		}
+		if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, ";") {
+			continue
+		}
+		if strings.HasPrefix(l, "[") && strings.HasSuffix(l, "]") {
+			sec = strings.TrimSpace(l[1 : len(l)-1])
+			sections[sec] = true
+			continue
+		}
+		if sec == "Rule" {
+			key, v, ok := strings.Cut(l, ",")
+			if !ok || key == "" || v == "" {
+				return false
+			}
+			if key == "FINAL" {
+				final = true
+			}
+			continue
+		}
+		name, v, ok := render.CutSurgeField(l, '=')
+		name = surgeValue(name)
+		if !ok || name == "" || strings.TrimSpace(v) == "" {
+			if sec == "Proxy" || sec == "Proxy Group" || sec == "General" {
+				return false
+			}
+			continue
+		}
+		if sec == "WireGuard HomeWG" && strings.EqualFold(name, "self-ip") && ip != "" {
+			if strings.TrimSpace(v) != ip {
+				return false
+			}
+			selfIP = true
+		}
+		if sec != "Proxy" && sec != "Proxy Group" {
+			continue
+		}
+		if sec == "Proxy" && name == "🏠 WG" {
+			wg = true
+		}
+		known[name] = true
+		kind, rest, _ := render.CutSurgeField(v, ',')
+		if sec == "Proxy Group" && strings.EqualFold(strings.TrimSpace(kind), "subnet") {
+			continue
+		}
+		for rest != "" {
+			field, tail, _ := render.CutSurgeField(rest, ',')
+			rest = tail
+			k, y, option := render.CutSurgeField(field, '=')
+			if sec == "Proxy" && option && strings.EqualFold(strings.TrimSpace(k), "underlying-proxy") {
+				target := surgeValue(y)
+				switch strings.ToLower(target) {
+				case "", "direct", "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block", "compatible", "🎯 全球直连":
+					return false
+				}
+				graph[name] = append(graph[name], target)
+			} else if sec == "Proxy Group" && !option && strings.TrimSpace(field) != "" {
+				graph[name] = append(graph[name], surgeValue(field))
+			}
+		}
+	}
+	return sections["General"] && sections["Proxy"] && sections["Proxy Group"] && sections["Rule"] && final && validRefs(graph, known) && (ip == "" || wg && selfIP)
+}
+
+func singbox(raw string, compat api.M) api.M {
+	var m api.M
+	if json.Unmarshal([]byte(raw), &m) != nil || api.Obj(m["route"]) == nil || len(api.Arr(m["outbounds"])) == 0 {
+		return nil
+	}
+	graph := map[string][]string{}
+	known := map[string]bool{}
+	for _, v := range api.Arr(m["outbounds"]) {
+		o := api.Obj(v)
+		t, tag := api.S(o, "type"), api.S(o, "tag")
+		if t == "" || tag == "" || known[tag] {
+			return nil
+		}
+		known[tag] = true
+		if api.Int(compat["minor"]) >= 14 && (t == "dns" || o["domain_strategy"] != nil) {
+			return nil
+		}
+		if t == "selector" || t == "urltest" {
+			graph[tag] = api.Strings(o["outbounds"])
+			if len(graph[tag]) == 0 {
+				return nil
+			}
+		}
+		if d := api.S(o, "detour"); d != "" {
+			graph[tag] = append(graph[tag], d)
+		}
+		if compat["tags_known"] == true {
+			tags := api.Strings(compat["tags"])
+			tls := api.Obj(o["tls"])
+			if (t == "tuic" || t == "hysteria2") && !slices.Contains(tags, "with_quic") || api.Obj(tls["utls"])["enabled"] == true && !slices.Contains(tags, "with_utls") {
+				return nil
+			}
+		}
+	}
+	if !validRefs(graph, known) {
+		return nil
+	}
+	return m
+}
+
+func (s *Service) validate(ctx context.Context, target, raw, ip string, compat api.M, router bool) string {
+	var doc api.M
+	var bin string
+	switch target {
+	case "singbox":
+		doc = singbox(raw, compat)
+		if doc == nil {
+			return "error"
+		}
+		if router && s.Validator != nil {
+			if s.Validator.Validate(ctx, []byte(raw)) != nil {
+				return "error"
+			}
+			return "ok"
+		}
+		bin = s.Config.SingBoxBin
+	case "clash":
+		if !clash(raw, ip) {
+			return "error"
+		}
+		bin = s.Config.MihomoBin
+	case "surge":
+		if !surge(raw, ip) {
+			return "error"
+		}
+		return "ok"
+	default:
+		return "error"
+	}
+	path, e := exec.LookPath(bin)
+	if e != nil {
+		return "skipped"
+	}
+	dir, e := os.MkdirTemp(filepath.Join(s.SecretsDir, "tmp"), "check-")
+	if e != nil {
+		return "error"
+	}
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "config.yaml")
+	args := []string{"-t", "-d", dir, "-f", file}
+	if doc != nil {
+		file = filepath.Join(dir, "config.json")
+		args = []string{"check", "-c", file}
+		b, e := gateway.PrepareCheckCertificates(doc, dir)
+		if e != nil {
+			return "error"
+		}
+		if b != nil {
+			raw = string(b)
+		}
+	}
+	if store.AtomicWrite(file, []byte(raw)) != nil {
+		return "error"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir}
+	if cmd.Run() != nil {
+		return "error"
+	}
+	return "ok"
+}

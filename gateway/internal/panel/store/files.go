@@ -73,6 +73,9 @@ func WriteJSON(path string, v any) error {
 // AtomicWrite creates its temporary file exclusively in the same private
 // directory. Sync the directory too so a successful rename survives a crash.
 func AtomicWrite(path string, data []byte) error {
+	return AtomicWriteMode(path, data, 0600)
+}
+func AtomicWriteMode(path string, data []byte, mode fs.FileMode) error {
 	dir := filepath.Dir(path)
 	parent, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
@@ -84,7 +87,7 @@ func AtomicWrite(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err = f.Chmod(0600); err == nil {
+	if err = f.Chmod(mode); err == nil {
 		_, err = f.Write(data)
 	}
 	if err == nil {
@@ -115,6 +118,9 @@ func privateTree(root string) error {
 			return nil
 		}
 		mode := fs.FileMode(0600)
+		if path == filepath.Join(root, "ssh", "id_ed25519.pub") || path == filepath.Join(root, "ssh", "known_hosts") {
+			mode = 0644
+		}
 		if entry.IsDir() {
 			mode = 0700
 		}

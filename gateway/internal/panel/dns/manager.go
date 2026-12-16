@@ -1,0 +1,435 @@
+// Package dns adapts gateway DNS and AdGuard Home to one panel API.
+package dns
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
+)
+
+type Manager struct {
+	*gwdriver.Manager
+	ResolveDevice  func(string) (string, string)
+	DeviceSnapshot func() func(string) (string, string)
+}
+
+func (m *Manager) devices() func(string) (string, string) {
+	if m.DeviceSnapshot != nil {
+		return m.DeviceSnapshot()
+	}
+	if m.ResolveDevice != nil {
+		return m.ResolveDevice
+	}
+	return func(ip string) (string, string) { return ip, "ip" }
+}
+
+func (m *Manager) Register(mux *http.ServeMux) {
+	for _, p := range []string{"GET /api/dns/config", "PUT /api/dns/config", "DELETE /api/dns/config", "POST /api/dns/config/test"} {
+		api.Bind(mux, p, m.configuration)
+	}
+	for _, p := range []string{"GET /api/dns/status", "GET /api/dns/querylog", "GET /api/dns/rewrites", "POST /api/dns/rewrites", "PUT /api/dns/rewrites", "DELETE /api/dns/rewrites", "POST /api/dns/cache/clear", "POST /api/dns/protection"} {
+		api.Bind(mux, p, m.handle)
+	}
+}
+
+type agh struct {
+	base, user, password, source string
+	timeout                      float64
+}
+
+func (m *Manager) load() agh {
+	env := config.ReadEnv(m.Config.AGHEnvPath)
+	source := "file"
+	if env["AGH_URL"] == "" {
+		source = "env"
+		for _, k := range []string{"AGH_URL", "AGH_USERNAME", "AGH_PASSWORD", "AGH_TIMEOUT_SECONDS"} {
+			if env[k] == "" {
+				env[k] = os.Getenv(k)
+			}
+		}
+		if env["AGH_URL"] == "" {
+			source = "none"
+		}
+	}
+	// Do not pair credentials inherited from the environment with another server.
+	if source == "file" && strings.TrimRight(env["AGH_URL"], "/") == strings.TrimRight(os.Getenv("AGH_URL"), "/") {
+		for _, key := range []string{"AGH_USERNAME", "AGH_PASSWORD", "AGH_TIMEOUT_SECONDS"} {
+			if _, set := env[key]; !set {
+				env[key] = os.Getenv(key)
+			}
+		}
+	}
+	base := strings.TrimRight(env["AGH_URL"], "/")
+	if base != "" && !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	if !gwdriver.ValidURL(base) {
+		base = ""
+	}
+	timeout, e := strconv.ParseFloat(env["AGH_TIMEOUT_SECONDS"], 64)
+	if e != nil || !(timeout > 0 && timeout <= 60) {
+		timeout = 5
+	}
+	return agh{base, env["AGH_USERNAME"], env["AGH_PASSWORD"], source, timeout}
+}
+
+func (m *Manager) URL() string { return m.load().base }
+func (a agh) view() api.M {
+	return api.M{
+		"configured":      a.base != "",
+		"url":             a.base,
+		"username":        a.user,
+		"source":          a.source,
+		"password_set":    a.password != "",
+		"timeout_seconds": a.timeout,
+	}
+}
+
+func (a agh) call(ctx context.Context, method, path string, b api.M) (any, int, error) {
+	if a.base == "" {
+		return nil, 0, gwdriver.ErrUnavailable
+	}
+	req, e := gwdriver.Request(ctx, method, a.base+"/control/"+path, b)
+	if e != nil {
+		return nil, 0, e
+	}
+	if a.user != "" || a.password != "" {
+		req.SetBasicAuth(a.user, a.password)
+	}
+	resp, e := gwdriver.Client(time.Duration(a.timeout * float64(time.Second))).Do(req)
+	if e != nil {
+		return nil, 0, gwdriver.ErrUnavailable
+	}
+	var result any
+	var dst any
+	if method == "GET" {
+		dst = &result
+	}
+	e = gwdriver.Read(resp, nil, dst)
+	return api.Redact(result, a.password), resp.StatusCode, e
+}
+
+type provider struct {
+	driver                gwdriver.GatewayController
+	configured, effective string
+	status                api.M
+	agh                   agh
+}
+
+func (m *Manager) choose(ctx context.Context, all bool) provider {
+	p := provider{driver: m.Current(), configured: m.Runtime().DNSProvider, agh: m.load()}
+	if (all || p.configured == "builtin" || p.configured == "auto" && p.agh.base == "") && p.driver.Metadata()["driver_name"] == "native_agent" {
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if data, e := p.driver.Call(probe, "GET", "/v1/dns/status", nil); e == nil {
+			p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
+		}
+	}
+	p.effective = p.configured
+	if p.configured == "auto" {
+		switch {
+		case p.agh.base != "":
+			p.effective = "adguard"
+		case p.status["enabled"] == true:
+			p.effective = "builtin"
+		default:
+			p.effective = "disabled"
+		}
+	}
+	return p
+}
+
+func (m *Manager) configuration(r *http.Request, b api.M) (api.M, *api.Failure) {
+	path := m.Config.AGHEnvPath
+	if r.Method == "DELETE" {
+		m.ConfigWrite.Lock()
+		defer m.ConfigWrite.Unlock()
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return api.Fail(500, "删除失败")
+		}
+		a := m.load()
+		return api.M{"ok": true, "configured": a.base != "", "source": a.source}, nil
+	}
+	if r.Method == "PUT" || r.Method == "POST" {
+		test := r.Method == "POST"
+		if !test {
+			m.ConfigWrite.Lock()
+		}
+		result, fail := m.save(r.Context(), b, test)
+		if !test {
+			m.ConfigWrite.Unlock()
+		}
+		if result != nil || fail != nil {
+			return result, fail
+		}
+	}
+	p := m.choose(r.Context(), true)
+	out := p.agh.view()
+	out["dns_provider"] = p.configured
+	out["effective_provider"] = p.effective
+	out["builtin_status"] = p.status
+	out["builtin_available"] = p.status["enabled"] == true
+	out["supports_protection"] = p.effective == "adguard"
+	return out, nil
+}
+
+func (m *Manager) save(ctx context.Context, b api.M, test bool) (api.M, *api.Failure) {
+	if config.Unsafe(b) {
+		return api.Bad("配置包含非法控制字符")
+	}
+	provider := api.S(b, "dns_provider")
+	if b["dns_provider"] != nil && !slices.Contains([]string{"builtin", "adguard", "disabled", "auto"}, provider) {
+		return api.Fail(422, "DNS 服务无效")
+	}
+	base := strings.TrimRight(api.S(b, "url"), "/")
+	if test && base == "" {
+		return api.Fail(422, "请填写 AdGuard Home URL")
+	}
+	if base != "" || provider == "" {
+		if !gwdriver.ValidURL(base) {
+			return api.Bad("请填写 AdGuard Home URL 或指定 DNS 服务")
+		}
+		timeout, ok := api.Default(b["timeout_seconds"], 5.0).(float64)
+		if !ok {
+			return api.Fail(422, "超时时间无效")
+		}
+		if timeout < 1 || timeout > 60 {
+			return api.Bad("超时时间必须在 1 到 60 秒之间")
+		}
+		user := api.S(b, "username")
+		pass, _ := b["password"].(string)
+		old := m.load()
+		if b["clear_password"] == true {
+			pass = ""
+		} else if pass == "" && (!test || b["use_saved_password"] == true) && old.password != "" {
+			if base != old.base {
+				return api.Bad("探测新 AdGuard Home 地址需显式输入密码")
+			}
+			pass = old.password
+		}
+		if test {
+			start := time.Now()
+			a := agh{base, user, pass, "", timeout}
+			data, status, e := a.call(ctx, "GET", "status", nil)
+			d := api.Obj(data)
+			out := api.M{
+				"ok":                 false,
+				"latency_ms":         time.Since(start).Milliseconds(),
+				"running":            false,
+				"protection_enabled": false,
+				"version":            nil,
+				"error":              "无法连接到 AdGuard Home",
+			}
+			if status == 401 || status == 403 {
+				out["error"] = "认证失败，请检查用户名与密码"
+			}
+			if e == nil && (d["version"] != nil || d["running"] != nil) {
+				out["ok"] = true
+				out["running"] = d["running"] == true
+				out["protection_enabled"] = d["protection_enabled"] == true
+				out["version"] = api.S(d, "version")
+				out["error"] = nil
+			}
+			return out, nil
+		}
+		if config.WriteEnv(m.Config.AGHEnvPath, "AGH_URL="+base, "AGH_USERNAME="+user, "AGH_PASSWORD="+pass, "AGH_TIMEOUT_SECONDS="+strconv.FormatFloat(timeout, 'f', -1, 64)) != nil {
+			return api.Fail(500, "保存失败")
+		}
+		if provider == "" {
+			return m.load().view(), nil
+		}
+	}
+	p := m.Settings.LoadPanelData()
+	p["dns_provider"] = provider
+	if m.Settings.SavePanelData(p) != nil {
+		return api.Fail(500, "保存失败")
+	}
+	return nil, nil
+}
+
+func empty() api.M {
+	return api.M{
+		"configured":             false,
+		"reachable":              false,
+		"version":                nil,
+		"running":                false,
+		"protection_enabled":     false,
+		"filtering_enabled":      false,
+		"upstream_dns":           []string{},
+		"fallback_dns":           []string{},
+		"cache_enabled":          false,
+		"cache_optimistic":       false,
+		"aaaa_disabled":          false,
+		"num_dns_queries":        0,
+		"num_blocked_filtering":  0,
+		"avg_processing_time_ms": 0,
+		"cache_hit_ratio":        nil,
+		"cache_hit_sample_size":  0,
+		"cache_hit_source":       nil,
+		"top_queried_domains":    []any{},
+		"top_clients":            []any{},
+		"error":                  nil,
+	}
+}
+
+func (m *Manager) Status(ctx context.Context) api.M {
+	p := m.choose(ctx, false)
+	out := empty()
+	switch p.effective {
+	case "builtin":
+		maps.Copy(out, p.status)
+		out["configured"] = true
+		if p.status["enabled"] == true {
+			out["reachable"] = true
+			out["cache_enabled"] = true
+		} else {
+			out["error"] = "内置 DNS 未启用或无法连接"
+		}
+		if upstream := api.S(p.status, "upstream"); upstream != "" {
+			out["upstream_dns"] = []string{upstream}
+		}
+	case "adguard":
+		if p.agh.base != "" {
+			m.stats(ctx, p.agh, out)
+		}
+	}
+	return out
+}
+
+func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/dns/")
+	ctx := r.Context()
+	if path == "status" {
+		return m.Status(ctx), nil
+	}
+	p := m.choose(ctx, false)
+	disabled := p.effective == "disabled" || p.effective == "adguard" && p.agh.base == ""
+	builtin := p.effective == "builtin"
+	if path == "querylog" {
+		return m.query(r, p, disabled)
+	}
+	if disabled {
+		if r.Method == "GET" {
+			return api.M{"configured": false, "items": []any{}}, nil
+		}
+		return api.Fail(503, "DNS 管理已关闭或未配置 AdGuard Home 与内置 DNS")
+	}
+	if path == "protection" && builtin {
+		return api.Bad("内置 DNS 不含广告拦截保护开关")
+	}
+	if builtin && p.status["enabled"] != true {
+		return api.Fail(503, "内置 DNS 未启用或无法连接，请检查原生网关设置")
+	}
+	result := api.M{"ok": true}
+	method := r.Method
+	var body, item api.M
+	aghPath := ""
+	switch path {
+	case "protection":
+		flag, ok := b["enabled"].(bool)
+		if !ok {
+			return api.Fail(422, "参数无效")
+		}
+		body = api.M{"enabled": flag}
+		aghPath = path
+		result["enabled"] = flag
+		result["message"] = "已关闭 AdGuard Home 过滤保护"
+		if flag {
+			result["message"] = "已开启 AdGuard Home 过滤保护"
+		}
+	case "cache/clear":
+		aghPath = "cache_clear"
+		result["message"] = "已清空 AdGuard Home DNS 缓存"
+		if builtin {
+			result["message"] = "已清空内置 DNS 缓存"
+		}
+	case "rewrites":
+		aghPath = "rewrite/" + map[string]string{"GET": "list", "POST": "add", "PUT": "update", "DELETE": "delete"}[method]
+		if method != "GET" {
+			item = api.Copy(b, "domain", "answer", "enabled")
+			if method == "PUT" {
+				item = api.Copy(api.Obj(b["update"]), "domain", "answer", "enabled")
+			}
+			if item["domain"] == nil || item["answer"] == nil {
+				return api.Fail(422, "重写参数无效")
+			}
+			if api.S(item, "domain") == "" || api.S(item, "answer") == "" {
+				return api.Bad("域名与目标地址均不能为空")
+			}
+			if builtin && item["enabled"] == false && method != "DELETE" {
+				return api.Bad("内置 DNS 仅支持启用的重写规则")
+			}
+			item["enabled"] = item["enabled"] != false
+			body = maps.Clone(item)
+			if builtin || method == "DELETE" {
+				delete(body, "enabled")
+			}
+			if method == "PUT" {
+				target := api.Copy(api.Obj(b["target"]), "domain", "answer", "enabled")
+				if api.S(target, "domain") == "" || api.S(target, "answer") == "" {
+					return api.Fail(422, "原记录无效")
+				}
+				if builtin {
+					delete(target, "enabled")
+				}
+				body = api.M{"target": target, "update": body}
+				result["fallback_used"] = false
+			}
+			if method != "DELETE" {
+				result["item"] = item
+			}
+		}
+	}
+	var rows []any
+	if builtin {
+		data, e := p.driver.Call(ctx, method, "/v1/dns/"+path, body)
+		if errors.Is(e, gwdriver.ErrInvalid) {
+			return api.Bad("内置 DNS 参数无效")
+		}
+		if e != nil {
+			return api.Fail(502, "内置 DNS 接口不可用")
+		}
+		rows = api.Arr(data["items"])
+		if it := api.Obj(data["item"]); it != nil {
+			it["enabled"] = true
+			result["item"] = it
+		}
+	} else {
+		if method == "DELETE" {
+			method = "POST"
+		}
+		data, code, e := p.agh.call(ctx, method, aghPath, body)
+		if method == "PUT" && (code == 404 || code == 405) {
+			_, _, e = p.agh.call(ctx, "POST", "rewrite/delete", api.Copy(api.Obj(body["target"]), "domain", "answer"))
+			if e == nil {
+				_, _, e = p.agh.call(ctx, "POST", "rewrite/add", item)
+				result["fallback_used"] = true
+			}
+		}
+		if e != nil {
+			return api.Fail(502, "AdGuard Home 接口调用失败")
+		}
+		rows = api.Arr(data)
+	}
+	if method == "GET" {
+		items := []api.M{}
+		for _, row := range rows {
+			d := api.Obj(row)
+			if api.S(d, "domain") != "" {
+				items = append(items, api.M{"domain": api.S(d, "domain"), "answer": api.S(d, "answer"), "enabled": builtin || d["enabled"] != false})
+			}
+		}
+		return api.M{"configured": true, "items": items}, nil
+	}
+	return result, nil
+}

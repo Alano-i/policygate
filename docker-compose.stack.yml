@@ -24,11 +24,11 @@ services:
   gateway:
     build:
       context: .
-      dockerfile: gateway/Dockerfile
+      target: gateway
       args:
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
         SINGBOX_SHA256: "${SINGBOX_SHA256:-}"
-        AGENT_VERSION: "${POLICYGATE_VERSION:-0.2.0}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
     image: "${GATEWAY_IMAGE:-policygate-gateway}:${GATEWAY_IMAGE_TAG:-singbox-${SINGBOX_VERSION:-1.14.9}}"
     container_name: policygate-gateway
     restart: unless-stopped
@@ -109,8 +109,13 @@ services:
       - dns-work:/opt/adguardhome/work
 
   panel:
-    build: .
-    image: "policygate-panel:${POLICYGATE_VERSION:-0.2.0}"
+    build:
+      context: .
+      target: panel
+      args:
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
+        INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
+    image: "policygate-panel:${POLICYGATE_VERSION:-2.0.0}"
     container_name: policygate-panel
     restart: unless-stopped
     networks:
@@ -165,7 +170,7 @@ services:
     profiles:
       - conn-agent
     build: ./extras/conn-agent
-    image: "policygate-conn-agent:${POLICYGATE_VERSION:-0.2.0}"
+    image: "policygate-conn-agent:${POLICYGATE_VERSION:-2.0.0}"
     container_name: policygate-conn-agent
     restart: unless-stopped
     network_mode: host

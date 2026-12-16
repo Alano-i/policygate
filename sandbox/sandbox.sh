@@ -289,15 +289,8 @@ PYEOF
     chmod 600 "$RUNTIME_DIR/ssh/id_ed25519"
     cp "$RUNTIME_DIR/ssh/id_ed25519.pub" "$RUNTIME_DIR/ssh/authorized_keys"
     chmod 644 "$RUNTIME_DIR/ssh/authorized_keys"
-    cat > "$RUNTIME_DIR/ssh/config" <<'EOF'
-Host 172.28.10.2
-  User root
-  IdentityFile /root/.ssh/id_ed25519
-  StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
-  LogLevel ERROR
-EOF
-    chmod 600 "$RUNTIME_DIR/ssh/config"
+    mkdir -m 700 "$RUNTIME_DIR/policygate/secrets/ssh"
+    cp "$RUNTIME_DIR/ssh/id_ed25519" "$RUNTIME_DIR/ssh/id_ed25519.pub" "$RUNTIME_DIR/policygate/secrets/ssh/"
     cp "$SANDBOX_DIR/seed/singbox-overlay.json" "$RUNTIME_DIR/policygate/secrets/singbox-overlay.json"
   fi
 
@@ -366,7 +359,7 @@ start_with_native_docker() {
   else
     docker build -t policygate-sandbox-gateway:local "$SANDBOX_DIR/gateway"
   fi
-  docker build -t policygate-sandbox-panel:local -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
+  docker build --target panel -t policygate-sandbox-panel:local -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
   if [[ "$mode" == "full" ]]; then
     docker build -t policygate-sandbox-router:local "$SANDBOX_DIR/router"
     docker build -t policygate-sandbox-client:local "$SANDBOX_DIR/client"
@@ -525,8 +518,7 @@ start_with_native_docker() {
       -v "$RUNTIME_DIR/policygate/secrets:/secrets" \
       -v "${NATIVE_CTL_VOL}:/run/policygate" \
       -v "$RUNTIME_DIR/policygate/secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro" \
-      policygate-sandbox-panel:local \
-      uvicorn app.main:app --host 0.0.0.0 --port 8080 >/dev/null
+      policygate-sandbox-panel:local >/dev/null
   else
     docker run -d \
       --name sandbox-policygate \
@@ -556,9 +548,7 @@ start_with_native_docker() {
       -e TRAFFIC_COLLECTOR_ENABLED=1 \
       -v "$RUNTIME_DIR/policygate/data:/data" \
       -v "$RUNTIME_DIR/policygate/secrets:/secrets" \
-      -v "$RUNTIME_DIR/ssh:/sandbox-ssh:ro" \
-      policygate-sandbox-panel:local \
-      sh -c "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cp /sandbox-ssh/id_ed25519 /root/.ssh/id_ed25519 && cp /sandbox-ssh/config /root/.ssh/config && chmod 600 /root/.ssh/id_ed25519 /root/.ssh/config && exec uvicorn app.main:app --host 0.0.0.0 --port 8080" >/dev/null
+      policygate-sandbox-panel:local >/dev/null
   fi
 
   if [[ "$mode" == "full" ]]; then
@@ -625,6 +615,12 @@ do_up() {
     start_with_native_docker "$mode" "$driver"
   fi
   wait_ready
+  if [[ "$driver" == "legacy_ssh" ]]; then
+    # Pin the fixture key from the gateway itself before the first remote check.
+    local host_key
+    host_key="$(docker exec sandbox-gateway cat /etc/ssh/ssh_host_ed25519_key.pub)"
+    printf '172.28.10.2 %s\n' "$host_key" > "$RUNTIME_DIR/policygate/secrets/ssh/known_hosts"
+  fi
 }
 
 is_matching_sandbox_running() {

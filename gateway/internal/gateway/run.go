@@ -17,7 +17,7 @@ import (
 )
 
 // Version can be overridden at build time via -ldflags "-X main.version=...".
-var Version = "0.2.0"
+var Version = "2.0.0"
 
 func Run(args []string) int {
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)

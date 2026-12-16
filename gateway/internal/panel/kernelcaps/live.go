@@ -1,0 +1,125 @@
+package kernelcaps
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
+)
+
+const file = "cache/gateway_kernel.json"
+
+var clashVersion = regexp.MustCompile(`(?i)^sing-box\s+(?:version\s+)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$`)
+
+func (k *Resolver) key(rt config.Runtime) string {
+	endpoint := rt.RouterSSH + "|" + rt.GatewayAPIURL
+	if rt.GatewayDriver == "native_agent" {
+		endpoint = api.Or(rt.GatewayCtlSocket, rt.GatewayCtlURL)
+		if k.Drivers != nil {
+			endpoint = api.S(k.Drivers.For(rt).Metadata(), "control_endpoint")
+		}
+	}
+	if rt.DeploymentMode == "client_only" {
+		endpoint = "client_only"
+	}
+	return rt.GatewayDriver + "::" + endpoint
+}
+
+func (k *Resolver) RecordClash(gen uint64, raw string) {
+	match := clashVersion.FindStringSubmatch(raw)
+	if match == nil {
+		return
+	}
+	k.record(gen, api.M{"source": "clash_api_version", "detected_version": match[1], "tags_known": false, "tags": []string{}})
+}
+
+func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
+	v := api.Obj(info["singbox"])
+	p := api.Copy(info, "network_mode", "proxy_engine")
+	p["source"] = driver + "_live"
+	p["detected_version"] = v["version"]
+	p["tags"] = api.Strings(v["tags"])
+	p["tags_known"] = driver == "native_agent" || v["tags"] != nil && v["tags_known"] != false
+	p["runtime_hints"] = api.Copy(api.Obj(api.Default(v["runtime"], info["runtime"])), "dhcp_lease_files_ready", "has_libcronet", "kernel_tls_module", "os_kernel")
+	k.record(gen, p)
+}
+
+func (k *Resolver) record(gen uint64, p api.M) {
+	ver, _ := version(api.S(p, "detected_version"))
+	if ver == "" {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rt := k.Runtime()
+	if gen != k.Settings.Generation() || rt.DeploymentMode == "client_only" {
+		return
+	}
+	key := k.key(rt)
+	var old api.M
+	if p["source"] == "clash_api_version" && store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == key && old["detected_version"] == ver && old["tags_known"] == true && old["source"] != "local_panel" {
+		return
+	}
+	p["driver"], p["endpoint"], _ = strings.Cut(key, "::")
+	p["cache_key"] = key
+	p["detected_version"] = ver
+	p["probed_at"] = api.Now()
+	p["probed_epoch"] = time.Now().Unix()
+	_ = store.WriteJSON(filepath.Join(k.DataDir, file), p)
+}
+
+func fastLocal(d gwdriver.GatewayController) bool {
+	switch v := d.(type) {
+	case *gwdriver.InProcessDriver:
+		return true
+	case *gwdriver.NativeAgentDriver:
+		if v.Runtime.GatewayCtlSocket != "" {
+			info, err := os.Stat(v.Runtime.GatewayCtlSocket)
+			return err == nil && info.Mode()&os.ModeSocket != 0
+		}
+	}
+	return false
+}
+
+func (k *Resolver) live(refresh, allowProbe bool) {
+	if k.Drivers == nil {
+		return
+	}
+	gen := k.Settings.Generation()
+	rt := k.Runtime()
+	d := k.Drivers.ForCurrent(rt)
+	if rt.DeploymentMode == "client_only" || !allowProbe && !fastLocal(d) {
+		return
+	}
+	var old api.M
+	if !refresh && store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == k.key(rt) && (old["source"] == rt.GatewayDriver+"_live" || rt.RouterSSH == "" && rt.GatewayDriver == "legacy_ssh" && old["source"] == "clash_api_version") && time.Now().Unix()-int64(api.Int(old["probed_epoch"])) < 60 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if d.Metadata()["control_available"] == true {
+		if info, e := d.Call(ctx, "GET", "/v1/info", nil); e == nil && api.S(api.Obj(info["singbox"]), "version") != "" {
+			k.RecordInfo(gen, info, rt.GatewayDriver)
+			return
+		}
+	}
+	if allowProbe && rt.GatewayDriver == "legacy_ssh" && gwdriver.ValidURL(rt.GatewayAPIURL) {
+		r, e := http.NewRequestWithContext(ctx, "GET", rt.GatewayAPIURL+"/version", nil)
+		if e != nil {
+			return
+		}
+		r.Header = gwdriver.Bearer(rt.GatewayAPISecret)
+		var data api.M
+		if gwdriver.JSON(gwdriver.Client(2500*time.Millisecond), r, &data) == nil {
+			k.RecordClash(gen, api.S(data, "version"))
+		}
+	}
+}

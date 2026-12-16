@@ -114,6 +114,12 @@ func (s *PolicyStore) putBlob(raw []byte) (string, error) {
 }
 
 func (s *PolicyStore) CommitPolicy(message, policyYAML string) (string, error) {
+	return s.CommitAndInstall(message, policyYAML, nil)
+}
+
+// CommitAndInstall holds the history lock until the matching live snapshot
+// is visible. A failed directory switch must not leave a phantom revision.
+func (s *PolicyStore) CommitAndInstall(message, policyYAML string, install func(string) error) (string, error) {
 	s.historyMu.Lock()
 	defer s.historyMu.Unlock()
 	blob, err := s.putBlob([]byte(policyYAML))
@@ -134,6 +140,11 @@ func (s *PolicyStore) CommitPolicy(message, policyYAML string) (string, error) {
 	next := append([]Commit{c}, s.commits...)
 	if err = WriteJSON(s.path("history/index.json"), next); err != nil {
 		return "", err
+	}
+	if install != nil {
+		if err = install(sha); err != nil {
+			return "", errors.Join(err, WriteJSON(s.path("history/index.json"), s.commits))
+		}
 	}
 	s.commits = next
 	return sha, nil

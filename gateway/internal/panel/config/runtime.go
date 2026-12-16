@@ -61,7 +61,9 @@ func object(value any) map[string]any { v, _ := value.(map[string]any); return v
 func (r *RuntimeSettingsStore) Snapshot() (Runtime, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	p := r.LoadPanelData()
+	return r.Preview(r.LoadPanelData())
+}
+func (r *RuntimeSettingsStore) Preview(p map[string]any) (Runtime, error) {
 	v := r.base.Runtime
 	v.GatewayAPIURL = fallback(v.GatewayAPIURL, r.base.MomoAPIURL)
 	for key, dst := range map[string]*string{
@@ -104,7 +106,7 @@ func (r *RuntimeSettingsStore) Snapshot() (Runtime, error) {
 	}
 	if v.GatewayDriver == "" {
 		_, err := os.Stat(defaultSocket)
-		if v.GatewayCtlURL != "" || v.GatewayCtlSocket != "" || err == nil {
+		if r.base.Embedded || v.GatewayCtlURL != "" || v.GatewayCtlSocket != "" || err == nil {
 			v.GatewayDriver = "native_agent"
 		} else {
 			v.GatewayDriver = "legacy_ssh"
@@ -131,17 +133,17 @@ func (r *RuntimeSettingsStore) Snapshot() (Runtime, error) {
 			name := strings.TrimSpace(fallback(str(a["name"]), str(a["ip"])))
 			u := baseURL(str(a["url"]))
 			if name != "" && u != "" {
-				v.ConnAgents = append(v.ConnAgents, Agent{name, u})
+				v.ConnAgents = append(v.ConnAgents, Agent{name, u, str(a["token"])})
 			}
 		}
 	} else {
 		v.ConnAgents = append([]Agent{}, v.ConnAgents...)
 	}
 	if !validDelay(v.DelayTestURL) {
-		v.DelayTestURL = defaultDelay
+		v.DelayTestURL = DefaultDelayURL
 	}
 	if value, ok := p["delay_test_url"].(string); ok && (value == "" || validDelay(value)) {
-		v.DelayTestURL = fallback(value, defaultDelay)
+		v.DelayTestURL = fallback(value, DefaultDelayURL)
 	}
 	switch ver := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(str(p["target_singbox_version"]))), "v"); ver {
 	case "auto", "1.12", "1.13", "1.14":
@@ -157,6 +159,10 @@ func (r *RuntimeSettingsStore) Snapshot() (Runtime, error) {
 func (r *RuntimeSettingsStore) EffectiveGatewayCtlToken(v Runtime) string {
 	if v.GatewayCtlToken != "" {
 		return v.GatewayCtlToken
+	}
+	// A mounted local credential belongs to the configured socket only.
+	if v.GatewayCtlSocket != "" && v.GatewayCtlSocket != fallback(r.base.GatewayCtlSocket, defaultSocket) {
+		return ""
 	}
 	for _, path := range []string{r.base.GatewayCtlTokenFile, filepath.Join(r.base.SecretsDir, "gateway-ctl.token")} {
 		if data, err := store.ReadFile(filepath.Dir(path), filepath.Base(path)); err == nil && strings.TrimSpace(string(data)) != "" {
@@ -208,3 +214,6 @@ func validDelay(raw string) bool {
 	}
 	return strings.Trim(labels[len(labels)-1], "0123456789") != ""
 }
+
+// ValidDelayURL applies runtime settings constraints to per-group probes.
+func ValidDelayURL(raw string) bool { return validDelay(raw) }

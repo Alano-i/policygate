@@ -27,8 +27,8 @@ func Locked(root string) bool {
 		Credentials map[string]string
 	}
 	for name, out := range map[string]any{"active": &active, "draft": &draft, "intent": &intent, "dns_credentials": &dns} {
-		err := store.ReadJSON(root, "remote-access/"+name+".json", out)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		err := store.ReadJSON(root, "remote-access/"+name+".json", &out)
+		if out == nil || err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return true
 		}
 	}

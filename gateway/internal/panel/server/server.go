@@ -1,20 +1,81 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
+	"time"
 
+	"policygate/gateway/internal/gateway"
+	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
+	"policygate/gateway/internal/panel/compiler"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/devices"
+	"policygate/gateway/internal/panel/diagnostics"
+	"policygate/gateway/internal/panel/dns"
+	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/iptv"
+	"policygate/gateway/internal/panel/kernelcaps"
+	"policygate/gateway/internal/panel/nodeparser"
+	"policygate/gateway/internal/panel/publish"
+	"policygate/gateway/internal/panel/remoteaccess"
+	"policygate/gateway/internal/panel/rulesets"
+	"policygate/gateway/internal/panel/runtime"
+	"policygate/gateway/internal/panel/settings"
+	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/internal/panel/subdelivery"
+	"policygate/gateway/internal/panel/subscriptions"
+	"policygate/gateway/internal/panel/traffic"
+	"policygate/gateway/internal/panel/vps"
 )
 
-func Handler(cfg config.Settings) http.Handler {
+type Panel struct {
+	http.Handler
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	collector *traffic.TrafficCollector
+}
+
+func (p *Panel) Close() error {
+	p.cancel()
+	p.wg.Wait()
+	return p.collector.Close()
+}
+
+func (p *Panel) launch(f func()) {
+	p.wg.Add(1)
+	go func() { defer p.wg.Done(); f() }()
+}
+
+func loop(ctx context.Context, delay, interval time.Duration, f func()) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			f()
+			timer.Reset(interval)
+		}
+	}
+}
+
+// Open starts the panel-owned background tasks. Close it after draining HTTP
+// and before stopping the embedded gateway.
+func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettingsStore, core ...*gateway.Server) (*Panel, error) {
 	m := http.NewServeMux()
 	a := auth.Auth{Config: cfg}
 	a.Register(m)
 	m.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ready") == "1" && len(core) > 0 && core[0] != nil && !core[0].Ready(r.Context()) {
+			auth.WriteJSON(w, 503, map[string]string{"status": "degraded"})
+			return
+		}
 		auth.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	})
 	// Keep the v1 discovery URLs live during the staged route migration.
@@ -27,20 +88,79 @@ func Handler(cfg config.Settings) http.Handler {
 			fmt.Fprint(w, `<!doctype html><title>PolicyGate API</title><a href="/openapi.json">OpenAPI</a>`)
 		})
 	}
-	// Subscription delivery belongs to Wave 2. Never fall through to HTML.
-	m.HandleFunc("GET /sub", func(w http.ResponseWriter, r *http.Request) {
-		auth.WriteJSON(w, 401, map[string]string{"detail": "Missing subscription token"})
-	})
-	m.Handle("GET /", spa(cfg.FrontendDistDir))
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: rt}
+	idx := rulesets.Register(m, state)
+	nodeparser.Register(m, state)
+	drivers := &gwdriver.Manager{State: state}
+	if len(core) > 0 {
+		drivers.Local = core[0]
+	}
+	kernel := kernelcaps.Register(m, state)
+	kernel.Drivers = drivers
+	live := &runtime.Service{Manager: drivers, Kernel: kernel}
+	live.Register(m)
+	registry := devices.New(state)
+	monitors := &vps.Service{State: state}
+	monitors.Register(m)
+	collector, err := traffic.New(state, registry, monitors, idx)
+	if err != nil {
+		return nil, err
+	}
+	collector.Register(m)
+	resolver := &dns.Manager{Manager: drivers, DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve }}
+	resolver.Register(m)
+	prefs := &settings.Service{Devices: registry, Reconnect: collector.Reconnect, Manager: drivers, Kernel: kernel, AGHConfigured: func() bool { return resolver.URL() != "" }}
+	prefs.Register(m)
+	pub := &publish.Service{State: state, Kernel: kernel, Drivers: drivers, Features: func() api.M {
+		f := prefs.Features()
+		f["vps_monitors_count"] = len(monitors.List())
+		return f
+	}}
+	ra, err := remoteaccess.New(state, drivers)
+	if err != nil {
+		collector.Close()
+		return nil, err
+	}
+	ra.Nodes = nodeparser.Snapshot
+	ra.Install = pub.InstallPrivate
+	ra.SaveSync = pub.SaveSync
+	pub.Remote = ra
+	compiler.Register(m, state, idx, ra.DraftChanged)
+	diagnostics.Register(m, resolver, ra.CachedDiagnostics)
+	ra.Register(m)
+	pub.Register(m)
+	subscriptions.Register(m, state, pub.Auto)
+	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
 	handler := a.Middleware(cors(m))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &Panel{cancel: cancel, collector: collector}
+	ra.Reconcile(ctx)
+	p.launch(func() { loop(ctx, 30*time.Second, time.Minute, func() { ra.BackgroundDNS(ctx) }) })
+	p.launch(func() { loop(ctx, time.Minute, time.Hour, func() { ra.BackgroundACME(ctx) }) })
+	if cfg.TrafficCollectorEnabled {
+		p.launch(func() { collector.Run(ctx) })
+		p.launch(func() { loop(ctx, 3*time.Second, 10*time.Minute, func() { registry.Sync(ctx, false) }) })
+	}
+	if cfg.VPSAutoRefresh {
+		p.launch(func() { loop(ctx, 5*time.Second, 30*time.Minute, func() { monitors.Refresh(ctx, "", false) }) })
+	}
+	p.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reject dot segments before ServeMux can redirect them onto another route.
-		if strings.Contains(r.URL.Path, "//") || (r.URL.Path != "/" && path.Clean(r.URL.Path) != strings.TrimSuffix(r.URL.Path, "/")) {
+		checked := r.URL.Path
+		// Escaped slashes are data inside Clash group names.
+		if strings.HasPrefix(r.URL.EscapedPath(), "/api/clash/") {
+			checked = r.URL.EscapedPath()
+		}
+		if strings.Contains(checked, "//") || (checked != "/" && path.Clean(checked) != strings.TrimSuffix(checked, "/")) {
 			notFound(w)
+			return
+		}
+		if live.Upgrade(w, r) {
 			return
 		}
 		handler.ServeHTTP(w, r)
 	})
+	return p, nil
 }
 
 func cors(next http.Handler) http.Handler {

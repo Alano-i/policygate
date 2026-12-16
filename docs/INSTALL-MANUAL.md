@@ -1,25 +1,56 @@
-# PolicyGate 手动安装指南
+# PolicyGate v2.0 手动安装指南
 
-本指南提供两种手动部署方式，可按现有网络基础选择（后续随时可在「系统设置」免重启热切换驱动与模式）：
+## 部署方式
 
-- **方式一：3+1 原生 `sing-box` 网关全栈（推荐，免 SSH，`docker-compose.stack.yml`）**：在独立 Linux 宿主机或非特权 LXC 上一键运行 `gateway`（`sing-box` + `gateway-ctl` + `nftables`）+ `dns`（AdGuard Home）+ `panel`（零网络特权控制面）+ 可选 `conn-agent`。支持 `pbr_return` 与 `side_router` 双模式，重启控制面不断网、不断 DNS。
-- **方式二：对接已有 OpenWrt `momo` / 通用 Linux 网关或纯客户端模式（兼容模式，`docker-compose.yml`）**：仅启动 PolicyGate 控制面容器，通过网页 4 步初始化引导接入已有网关（或从零搭建 UniFi PBR + OpenWrt `sing-box` 同拓扑）。
+PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在宿主机执行。默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。需要本地 Mihomo 校验时设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。
 
-> 如希望由任意具备终端与文件读写能力的通用 AI Agent / AI 编程助手协助完成预检与部署，请使用 [AI Agent 辅助安装操作手册](INSTALL-BY-AGENT.md)。
+| 选择 | Compose 文件 | 权限和运行方式 |
+| --- | --- | --- |
+| 单容器 AIO | `docker-compose.aio.yml` | `--role=aio` 约 120 MB，宿主网络，进程内网关控制，内置 Go DNS。 |
+| 方式一，分离栈 | `docker-compose.stack.yml` | `--role=panel` 约 24 MB，无网络特权。`--role=gateway` 和 AdGuard Home 独立运行，重启面板不中断转发和 DNS。 |
+| 方式二，独立面板 | `docker-compose.yml` | `--role=panel` 通过纯 Go SSH 连接已有 OpenWrt 或 Linux 网关，无需安装 `openssh-client`。也可选 `client_only`。 |
 
----
-
-## 适用边界与支持矩阵
-
-| 支持级别 | 适用架构与拓扑 | 说明与差异 |
-| :--- | :--- | :--- |
-| **推荐（开箱全功能）** | **方式一 · 3+1 原生 `sing-box` 网关全栈**（`pbr_return` 或 `side_router`，TProxy + RealIP + AdGuard Home） | 免 SSH UDS 控制面、控制面零网络特权、重启 `panel` 零断网/零断 DNS、LKG 自动回滚、支持 `scripts/upgrade-gateway.sh` 自主升级 `sing-box` 内核。 |
-| **兼容可用** | 1. **方式二 · UniFi / 其他 PBR 主路由 + OpenWrt `momo` / 通用 Linux `sing-box 1.12.x`**（`legacy_ssh`）<br>2. **传统旁路由 + 外部 `sing-box`**<br>3. **纯客户端多端订阅模式（`client_only`）** | 完整保留 Dropbear/OpenSSH 密钥管理、远端 `sing-box check` 重载与 `extras/pbr-return` 支持；纯客户端模式零网关依赖。 |
-| **暂不支持** | 1. **FakeIP 架构**（如 MosDNS FakeIP 静态路由）<br>2. **纯 Mihomo 透明代理主网关** | 链路体检会主动告警 `198.18.0.0/15`、`28.0.0.0/8`；当前网关数据面与模板面向 `sing-box 1.12.x`。 |
+原生网关使用 RealIP，不支持 FakeIP 静态路由或以 Mihomo 为透明网关。辅助安装见[分阶段操作手册](INSTALL-BY-AGENT.md)。
 
 > 下文示例统一使用 RFC1918 地址：`192.168.1.1`（主路由）、`192.168.1.2`（代理网关宿主机/LXC）、`192.168.1.3`（AdGuard Home 若独立部署）、`192.168.1.50`（独立运行 `panel` 的 Docker 宿主机）、`10.20.0.1` / `10.20.0.2`（Transit VLAN）。操作时请替换为你的实际网段。
 
 ---
+
+## 原地升级
+
+从 v1.x 升级时沿用原部署方式，先不要切换拓扑。
+
+1. 停止旧面板（独立面板执行 `docker compose stop policygate`，分离栈执行 `docker compose -f docker-compose.stack.yml --env-file .env.stack stop panel`）。备份原镜像、编排、环境文件及所有卷。完整保留 `./data` 和 `./secrets`，包括隐藏目录 `.git`、SQLite 的 WAL 文件、SSH 密钥和远程接入私有目录。禁止两个版本同时写入。
+2. 更新到 v2.0 源码，保留项目名、管理员令牌和挂载点 `/data`、`/secrets`。旧环境中若固定了 `POLICYGATE_VERSION`，改为 `2.0.0`。自定义面板服务将 `build: .` 改为以下形式，移除旧启动命令和入口覆盖。根 Dockerfile 默认目标为 AIO。
+
+   ```yaml
+   build:
+     context: .
+     target: panel
+   ```
+
+3. 独立面板执行 `docker compose up -d --build policygate`。分离栈执行 `docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build --no-deps panel`。保留部署时的覆盖文件及顺序。
+4. 首次启动在缺少历史索引时自动读取 `/data/.git`，将快照写入 `/data/history/`。保留原 SHA，后续发布写入新历史。已有 `singbox-momo-overlay.json` 继续优先读写，无需复制或改名。核对健康状态、原草稿、历史、流量和设备订阅，原有私有版本无需重新发布。若需降级，先停下新面板，再一起恢复旧镜像和对应备份。
+
+## 单容器 AIO
+
+在 Linux 宿主机上预留 TCP/UDP 53、1053 和面板端口，按需检查 7890、7895、9095。只允许可信客户端访问 DNS，限制管理和控制端口。容器使用宿主网络及 `NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE`。首次启动保持 `GATEWAY_NETWORK_MODE=none`。
+
+```bash
+git clone https://github.com/jsl9208/policygate.git policygate
+cd policygate
+umask 077
+mkdir -p data secrets
+cp -n .env.aio.example .env.aio
+# 在本地设置 ADMIN_TOKEN 和 SUB_BASE_URL
+docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
+docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
+curl -fsS 'http://127.0.0.1:8080/health?ready=1'
+```
+
+常驻两个进程，`policygate` 和官方 sing-box 1.14.9（静态 musl，构建时校验 SHA256）。内置 DNS 从 `:53` 转发至 `127.0.0.1:1053`。面板通过进程内接口控制网关，无需网关令牌。远程管理需配置管理员令牌、HTTPS 和防火墙。
+
+在宿主机打开 `http://127.0.0.1:8080`，保存原生网关 Overlay，添加节点并预演发布。要启用透明转发，先按下文方式一核对内核和网络参数，将所选模式及接口写入 `.env.aio`，重新运行上面的 `up` 命令。先用一台终端验证转发和 DNS。重建 AIO 会中断两项服务，维护前先将客户端切至备用网关和 DNS。
 
 ## 方式一：3+1 原生 `sing-box` 网关全栈（推荐，免 SSH）
 
@@ -60,12 +91,13 @@
 docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 docker compose -f docker-compose.stack.yml --env-file .env.stack ps
-curl -fsS http://127.0.0.1:${POLICYGATE_PORT:-8080}/health
+PORT="${POLICYGATE_PORT:-8080}"
+curl -fsS "http://127.0.0.1:${PORT##*:}/health"
 ```
 
 ### 第 3 步：网页初始化向导与首次原子发布
 
-1. 打开浏览器访问 `http://192.168.1.2:8080`，进入 4 步初始化引导：
+1. 在宿主机打开 `http://127.0.0.1:8080`（远程访问使用 HTTPS，修改 `PANEL_BIND_IP` 前设置 `ADMIN_TOKEN` 并限制来源），进入 4 步初始化引导：
    - **第 1 步**：选择对应运行模式（`pbr_router` 或 `side_router`）并核对 `SUB_BASE_URL`。
    - **第 2 步**：选择 **「内置原生 `sing-box` 网关（推荐，免 SSH）」**，点击 **「从网关自动探测」** 自动通过 UDS `/v1/info` 获取真实内核版本、端口与 `/var/lib/policygate-gateway/cache.db`，全程免 SSH，保存并进入下一步。
    - **第 3 步**：配置同机 AdGuard Home（`http://host.docker.internal:3000` 或 `http://192.168.1.2:3000`，确保其上游 DNS 指向 `127.0.0.1:1053`、后备 DNS 设为 `223.5.5.5` 并开启 `cache_optimistic`）。
@@ -81,11 +113,15 @@ curl -fsS http://127.0.0.1:${POLICYGATE_PORT:-8080}/health
 
 #### 第 1 步：拉取仓库并直接启动控制面容器
 
-在运行 Docker 的宿主机上执行（无需先创建 `.env` 或手动复制模板）：
+独立面板默认发布到全部宿主地址。启动前请限制防火墙来源，并在本地 `.env` 设置 `ADMIN_AUTH_TOKEN`。仅供本机访问时可用 `POLICYGATE_PORT=127.0.0.1:8080`。
 
 ```bash
 git clone https://github.com/jsl9208/policygate.git policygate
 cd policygate
+umask 077
+mkdir -p data secrets
+cp -n .env.example .env
+# 编辑 .env 后启动
 docker compose up -d --build
 ```
 
@@ -98,7 +134,8 @@ docker compose up -d --build
 
 ```bash
 docker compose ps
-curl -fsS http://127.0.0.1:${POLICYGATE_PORT:-8080}/health
+PORT="${POLICYGATE_PORT:-8080}"
+curl -fsS "http://127.0.0.1:${PORT##*:}/health"
 ```
 
 #### 第 2 步：在浏览器完成 4 步初始化引导
@@ -163,7 +200,7 @@ chmod 600 secrets/*.json
 
 | 检查项 | 预期状态 | 排查要点 |
 | :--- | :--- | :--- |
-| **`agh`** | `ok` | 检查 AdGuard Home 连通性、上游 `:1053` 与国内后备 `223.5.5.5`。 |
+| **`agh`** | `ok` | AIO 检查内置 DNS 和上游 `:1053`。分离栈检查 AdGuard Home 连通性、上游 `:1053` 与国内后备 `223.5.5.5`。 |
 | **`dns_realip`** | `ok` | 若告警 `198.18.0.0/15` 或 `28.0.0.0/8`，说明链路混入 FakeIP，需停用 FakeIP。 |
 | **`gateway_proxy`** | `ok`（`client_only` 为 `skipped`） | 在「系统设置」点击「测试网关连接」，核对 Clash API 地址与密钥。 |
 | **`pbr_return`** | `pbr_return` 为 `ok`；`side_router` / `client_only` 为 `skipped` | 原生栈检查 `/v1/diagnostics` 中 `policygate_pbr`/`policygate_tproxy` 与 `send_redirects=0`；OpenWrt 兼容模式执行 `/usr/sbin/pbr-return.sh status`。 |
@@ -174,7 +211,7 @@ chmod 600 secrets/*.json
 | 故障场景 | 回滚方法 |
 | :--- | :--- |
 | **新发布的路由/节点策略异常** | 在 **「预演与发布 → 历史版本」** 一键回滚发布；原生网关运行期启动失败会自动恢复至 `config.json.lkg`。 |
-| **原生网关 `sing-box` 内核升级异常** | 执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --rollback`（约 3 秒回退旧镜像）。 |
+| **分离栈 `sing-box` 内核升级异常** | 执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --rollback`。 |
 | **OpenWrt `pbr-return` 规则异常（兼容模式）** | SSH 登录 OpenWrt 执行 `/etc/init.d/pbr-return stop`。 |
 | **网关维护或宕机，需全网秒级恢复直连** | 在主路由临时禁用 PBR 规则（或切回原网关），配合 AdGuard Home `fallback_dns` 保持解析不断网。 |
 
@@ -182,7 +219,7 @@ chmod 600 secrets/*.json
 
 ## 相关文档
 
-- [README.md](../README.md) — 项目概览、双路径快速开始与兼容矩阵
+- [README.md](../README.md) — 项目概览、部署方式与兼容矩阵
 - [3+1 原生 `sing-box` 网关栈指南](NATIVE-GATEWAY-STACK.md) — 原生栈架构、双模式、升级回滚、迁移与 LXC 旁挂验收
 - [AI Agent 辅助安装操作手册](INSTALL-BY-AGENT.md) — 通用 AI Agent 分阶段引导安装 Runbook
 - [UniFi PBR 同拓扑部署指南](UNIFI-PBR-TOPOLOGY.md) — 主路由 Exclude NAT 与对称回程底层解析

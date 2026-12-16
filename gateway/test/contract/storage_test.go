@@ -2,7 +2,6 @@ package contract
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,8 +17,7 @@ import (
 	"policygate/gateway/internal/testgit"
 )
 
-// A test-only subprocess exposes the file-backed capabilities that don't
-// have public HTTP routes until Waves 2/3. No debug routes in the server.
+// Exercise storage operations directly in an isolated subprocess.
 func TestVolumeProbe(t *testing.T) {
 	if os.Getenv("PG_STORAGE_PROBE") != "1" {
 		return
@@ -76,91 +74,80 @@ func mode(t *testing.T, path string, want os.FileMode) {
 }
 
 func TestCT02Volumes(t *testing.T) {
-	list := pair(t, func(v volume) {
-		write(t, filepath.Join(v.secrets, "singbox-momo-overlay.json"), `{"experimental":{"clash_api":{"secret":"mock-overlay-value"}}}`)
-		write(t, filepath.Join(v.secrets, "singbox-overlay.json"), "{}")
-		for _, p := range []string{"live", "backups/live-1"} {
-			file := filepath.Join(v.data, p, "policy.yaml")
-			write(t, file, "version: 1\n")
-			must(t, os.Chmod(file, 0644))
-			must(t, os.Chmod(filepath.Dir(file), 0755))
+	v := seed(t)
+	write(t, filepath.Join(v.secrets, "singbox-momo-overlay.json"), `{"experimental":{"clash_api":{"secret":"mock-overlay-value"}}}`)
+	write(t, filepath.Join(v.secrets, "singbox-overlay.json"), "{}")
+	for _, p := range []string{"live", "backups/live-1"} {
+		file := filepath.Join(v.data, p, "policy.yaml")
+		write(t, file, "version: 1\n")
+		must(t, os.Chmod(file, 0644))
+		must(t, os.Chmod(filepath.Dir(file), 0755))
+	}
+	must(t, os.Chmod(v.secrets, 0755))
+	s := start(t, v, "SUB_BASE_URL=https://example.org/", "MOMO_API_URL=http://127.0.0.1:9095/", "GATEWAY_CTL_TOKEN=mock-control-value", "CONN_AGENTS=one=http://localhost:7000/", "DIAG_PBR_PROBE_ENABLED=0", "DIAG_DNS_SERVER=127.0.0.1", "SUB_FETCH_PROXY=http://localhost:1234")
+	mode(t, s.secrets, 0700)
+	for _, p := range []string{"live", "backups/live-1"} {
+		mode(t, filepath.Join(s.data, p), 0700)
+		mode(t, filepath.Join(s.data, p, "policy.yaml"), 0600)
+	}
+	mode(t, filepath.Join(s.secrets, "tokens.json"), 0600)
+	var tokens struct {
+		Tokens []struct {
+			Token   string
+			Enabled bool
 		}
-		must(t, os.Chmod(v.secrets, 0755))
-	}, "SUB_BASE_URL=https://example.org/", "MOMO_API_URL=http://127.0.0.1:9095/", "GATEWAY_CTL_TOKEN=mock-control-value", "CONN_AGENTS=one=http://localhost:7000/", "DIAG_PBR_PROBE_ENABLED=0", "DIAG_DNS_SERVER=127.0.0.1", "SUB_FETCH_PROXY=http://localhost:1234")
-	for _, s := range list {
-		t.Run(s.target, func(t *testing.T) {
-			mode(t, s.secrets, 0700)
-			for _, p := range []string{"live", "backups/live-1"} {
-				mode(t, filepath.Join(s.data, p), 0700)
-				mode(t, filepath.Join(s.data, p, "policy.yaml"), 0600)
+	}
+	must(t, store.ReadJSON(s.secrets, "tokens.json", &tokens))
+	if len(tokens.Tokens) != 1 || !tokens.Tokens[0].Enabled {
+		t.Fatal("missing default token")
+	}
+	key, err := base64.RawURLEncoding.DecodeString(tokens.Tokens[0].Token)
+	if err != nil || len(key) != 24 {
+		t.Fatal("default token length")
+	}
+	path := filepath.Join(s.secrets, "runtime_settings.json")
+	for _, test := range []struct {
+		raw  string
+		want map[string]any
+	}{
+		{`{"diag_pbr_probe_enabled":null}`, map[string]any{
+			"sub_base_url": "https://example.org", "gateway_api_url": "http://127.0.0.1:9095", "gateway_api_secret_set": true, "gateway_ctl_token_set": true, "effective_diag_pbr_probe_enabled": false, "diag_dns_server": "127.0.0.1", "conn_agents": []any{map[string]any{"name": "one", "url": "http://localhost:7000"}}, "sub_fetch_proxy": "http://localhost:1234",
+		}},
+		{`{"sub_base_url":"","gateway_api_url":"","gateway_api_secret":"","gateway_ctl_token":"","conn_agents":[],"diag_pbr_probe_enabled":true,"diag_dns_server":"","sub_fetch_proxy":""}`, map[string]any{
+			"sub_base_url": "", "gateway_api_url": "", "gateway_api_secret_set": false, "gateway_ctl_token_set": false, "effective_diag_pbr_probe_enabled": true, "diag_dns_server": "", "conn_agents": []any{}, "sub_fetch_proxy": "",
+		}},
+	} {
+		write(t, path, test.raw)
+		got := s.probe(t, "settings")
+		for k, v := range test.want {
+			if !reflect.DeepEqual(got[k], v) {
+				t.Errorf("setting mismatch: %s", k)
 			}
-			mode(t, filepath.Join(s.secrets, "tokens.json"), 0600)
-			var tokens struct {
-				Tokens []struct {
-					Token   string
-					Enabled bool
+		}
+	}
+	s.probe(t, "overlay")
+	var overlay map[string]any
+	must(t, store.ReadJSON(s.secrets, "singbox-momo-overlay.json", &overlay))
+	if overlay["updated"] != true {
+		t.Fatal("legacy overlay write")
+	}
+	raw, e := os.ReadFile(filepath.Join(s.secrets, "singbox-overlay.json"))
+	if e != nil || string(raw) != "{}" {
+		t.Fatal("modern overlay changed")
+	}
+	for _, p := range []string{"history", "live", "backups"} {
+		must(t, filepath.Walk(filepath.Join(s.data, p), func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return err
+			}
+			raw, err := os.ReadFile(path)
+			for _, value := range []string{tokens.Tokens[0].Token, "mock-overlay-value", "mock-control-value"} {
+				if strings.Contains(string(raw), value) {
+					t.Fatal("secret in data volume")
 				}
 			}
-			must(t, store.ReadJSON(s.secrets, "tokens.json", &tokens))
-			if len(tokens.Tokens) != 1 || !tokens.Tokens[0].Enabled {
-				t.Fatal("missing default token")
-			}
-			key, err := base64.RawURLEncoding.DecodeString(tokens.Tokens[0].Token)
-			if err != nil || len(key) != 24 {
-				t.Fatal("default token length")
-			}
-			path := filepath.Join(s.secrets, "runtime_settings.json")
-			for _, test := range []struct {
-				raw  string
-				want map[string]any
-			}{
-				{`{"diag_pbr_probe_enabled":null}`, map[string]any{
-					"sub_base_url": "https://example.org", "gateway_api_url": "http://127.0.0.1:9095", "gateway_api_secret_set": true, "gateway_ctl_token_set": true, "effective_diag_pbr_probe_enabled": false, "diag_dns_server": "127.0.0.1", "conn_agents": []any{map[string]any{"name": "one", "url": "http://localhost:7000"}}, "sub_fetch_proxy": "http://localhost:1234",
-				}},
-				{`{"sub_base_url":"","gateway_api_url":"","gateway_api_secret":"","gateway_ctl_token":"","conn_agents":[],"diag_pbr_probe_enabled":true,"diag_dns_server":"","sub_fetch_proxy":""}`, map[string]any{
-					"sub_base_url": "", "gateway_api_url": "", "gateway_api_secret_set": false, "gateway_ctl_token_set": false, "effective_diag_pbr_probe_enabled": true, "diag_dns_server": "", "conn_agents": []any{}, "sub_fetch_proxy": "",
-				}},
-			} {
-				write(t, path, test.raw)
-				var got map[string]any
-				if s.target == "python" {
-					got = s.expect(t, 200, "GET", "/api/settings/runtime", "").json(t)
-				} else {
-					got = s.probe(t, "settings")
-				}
-				for k, v := range test.want {
-					if !reflect.DeepEqual(got[k], v) {
-						t.Errorf("setting mismatch: %s", k)
-					}
-				}
-			}
-			if s.target == "go" {
-				s.probe(t, "overlay")
-				var overlay map[string]any
-				must(t, store.ReadJSON(s.secrets, "singbox-momo-overlay.json", &overlay))
-				if overlay["updated"] != true {
-					t.Fatal("legacy overlay write")
-				}
-				raw, e := os.ReadFile(filepath.Join(s.secrets, "singbox-overlay.json"))
-				if e != nil || string(raw) != "{}" {
-					t.Fatal("modern overlay changed")
-				}
-				for _, p := range []string{"history", "live", "backups"} {
-					must(t, filepath.Walk(filepath.Join(s.data, p), func(path string, info os.FileInfo, err error) error {
-						if err != nil || info.IsDir() {
-							return err
-						}
-						raw, err := os.ReadFile(path)
-						for _, value := range []string{tokens.Tokens[0].Token, "mock-overlay-value", "mock-control-value"} {
-							if strings.Contains(string(raw), value) {
-								t.Fatal("secret in data volume")
-							}
-						}
-						return err
-					}))
-				}
-			}
-		})
+			return err
+		}))
 	}
 }
 
@@ -173,59 +160,30 @@ func TestCT02Migration(t *testing.T) {
 				testgit.Run(t, v.data, "", "gc", "--prune=now")
 			}
 			log := strings.Split(strings.TrimSpace(testgit.Run(t, v.data, "", "log", "--format=%H %h %aI %s")), "\n")
-			var baseline []store.Commit
-			var pythonYAML []string
-			for _, target := range targets {
-				if target == "go" && len(baseline) > 0 {
-					// Clone the Python-initialized volume including its exact refs/packs.
-					clone := seed(t)
-					must(t, os.CopyFS(clone.data, os.DirFS(v.data)))
-					must(t, os.CopyFS(clone.secrets, os.DirFS(v.secrets)))
-					v = clone
+			s := start(t, v)
+			var rows []store.Commit
+			must(t, store.ReadJSON(s.data, "history/index.json", &rows))
+			mode(t, filepath.Join(s.data, "history/index.json"), 0600)
+			if len(rows) != len(log) {
+				t.Fatal("missing revisions")
+			}
+			for i, row := range rows {
+				if strings.Join([]string{row.SHA, row.ShortSHA, row.Timestamp, row.Message}, " ") != log[i] {
+					t.Fatalf("revision %d mismatch", i)
 				}
-				s := start(t, target, v)
-				var rows []store.Commit
-				if target == "python" {
-					raw := s.expect(t, 200, "GET", "/api/history", "")
-					var obj struct{ Commits []store.Commit }
-					must(t, json.Unmarshal([]byte(raw.body), &obj))
-					rows = obj.Commits
-					baseline = rows
-				} else {
-					must(t, store.ReadJSON(s.data, "history/index.json", &rows))
-					mode(t, filepath.Join(s.data, "history/index.json"), 0600)
+				expected := testgit.Run(t, v.data, "", "show", row.SHA+":policy.yaml")
+				raw, e := os.ReadFile(filepath.Join(v.data, "history/blobs", row.Blob+".yaml"))
+				must(t, e)
+				if string(raw) != expected {
+					t.Fatal("Go snapshot mismatch")
 				}
-				if len(rows) != len(log) {
-					t.Fatal("missing revisions")
-				}
-				for i, row := range rows {
-					if strings.Join([]string{row.SHA, row.ShortSHA, row.Timestamp, row.Message}, " ") != log[i] {
-						t.Fatalf("%s revision %d mismatch", target, i)
-					}
-					expected := testgit.Run(t, v.data, "", "show", row.SHA+":policy.yaml")
-					if target == "python" {
-						raw := s.expect(t, 200, "GET", "/api/history/"+row.SHA, "").json(t)["policy_yaml"].(string)
-						if raw != expected {
-							t.Fatal("python snapshot mismatch")
-						}
-						pythonYAML = append(pythonYAML, raw)
-					} else {
-						raw, e := os.ReadFile(filepath.Join(v.data, "history/blobs", row.Blob+".yaml"))
-						must(t, e)
-						if string(raw) != expected || len(baseline) > 0 && (baseline[i].SHA != row.SHA || pythonYAML[i] != string(raw)) {
-							t.Fatal("Go snapshot mismatch")
-						}
-					}
-				}
-				if target == "go" {
-					result := s.probe(t, "commit")
-					if len(result["sha"].(string)) != 40 || result["raw"] != "version: 2\n" {
-						t.Fatal("Go commit mismatch")
-					}
-					if _, err := os.Stat(filepath.Join(v.data, ".git/index.lock")); !os.IsNotExist(err) {
-						t.Fatal("git lock left behind")
-					}
-				}
+			}
+			result := s.probe(t, "commit")
+			if len(result["sha"].(string)) != 40 || result["raw"] != "version: 2\n" {
+				t.Fatal("Go commit mismatch")
+			}
+			if _, err := os.Stat(filepath.Join(v.data, ".git/index.lock")); !os.IsNotExist(err) {
+				t.Fatal("git lock left behind")
 			}
 		})
 	}
@@ -233,31 +191,16 @@ func TestCT02Migration(t *testing.T) {
 
 func TestCT02CanonicalYAML(t *testing.T) {
 	const draft = "version: 1\nsettings: {gh_proxy: ''}\nroutes: [{geosite: example, to: 直连}]\nfinal: DIRECT\n"
-	for _, target := range targets {
-		t.Run(target, func(t *testing.T) {
-			v := seed(t)
-			var canonical []byte
-			var err error
-			if target == "go" {
-				path := filepath.Join(v.data, "policy.yaml")
-				write(t, path, draft)
-				start(t, target, v)
-				canonical, err = os.ReadFile(path)
-			} else {
-				// Use the baseline serializer directly without invoking first-boot Git staging.
-				cmd := exec.Command(python, "-c", "import sys; from app.store import canonicalize_policy_yaml; sys.stdout.write(canonicalize_policy_yaml(sys.stdin.read()))")
-				cmd.Dir = v.data
-				cmd.Env = []string{"PYTHONPATH=" + backend, "PYTHONDONTWRITEBYTECODE=1"}
-				cmd.Stdin = strings.NewReader(draft)
-				canonical, err = cmd.Output()
-			}
-			must(t, err)
-			var before, after any
-			must(t, yaml.Unmarshal([]byte(draft), &before))
-			must(t, yaml.Unmarshal(canonical, &after))
-			if !reflect.DeepEqual(before, after) || !strings.HasPrefix(string(canonical), "version: 1\nsettings:\n") || strings.ContainsAny(string(canonical), "[{") || !strings.HasSuffix(string(canonical), "final: DIRECT\n") {
-				t.Fatal("YAML changed meaning or key order")
-			}
-		})
+	v := seed(t)
+	path := filepath.Join(v.data, "policy.yaml")
+	write(t, path, draft)
+	start(t, v)
+	canonical, err := os.ReadFile(path)
+	must(t, err)
+	var before, after any
+	must(t, yaml.Unmarshal([]byte(draft), &before))
+	must(t, yaml.Unmarshal(canonical, &after))
+	if !reflect.DeepEqual(before, after) || !strings.HasPrefix(string(canonical), "version: 1\nsettings:\n") || strings.ContainsAny(string(canonical), "[{") || !strings.HasSuffix(string(canonical), "final: DIRECT\n") {
+		t.Fatal("YAML changed meaning or key order")
 	}
 }

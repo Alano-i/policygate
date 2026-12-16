@@ -239,7 +239,6 @@ class SmokeRunner:
         json_body: Any | None = None,
         timeout: float = 20.0,
         sse_max_events: int = 0,
-        container: str = "sandbox-policygate",
     ) -> tuple[int, dict[str, str], str]:
         headers: dict[str, str] = {}
         if token is not None:
@@ -253,8 +252,13 @@ class SmokeRunner:
             "timeout": timeout,
             "sse_max_events": sse_max_events,
         }
+        # Use the existing fixture image with only the panel's socket volume.
+        mounts = self.docker_inspect("sandbox-policygate")["Mounts"]
+        volume = next(m["Name"] for m in mounts if m["Destination"] == "/run/policygate")
         proc = subprocess.run(
-            ["docker", "exec", "-i", container, "python3", "-c", _UDS_HELPER_SCRIPT],
+            ["docker", "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL",
+             "-v", f"{volume}:/run/policygate:ro", "policygate-sandbox-mock-services:local",
+             "python3", "-c", _UDS_HELPER_SCRIPT],
             input=json.dumps(req_payload),
             capture_output=True,
             text=True,

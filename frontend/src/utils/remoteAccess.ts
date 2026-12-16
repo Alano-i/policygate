@@ -269,7 +269,7 @@ export function formatBlockingReasonGuide(code: string, fallbackMessage?: string
       return {
         title: "管理员认证缺失（Fail-Closed 已锁定）",
         remediation:
-          "远程接入曾启用但当前缺少 ADMIN_TOKEN，面板 API 已自动锁定。请恢复非空 ADMIN_TOKEN 重启面板，或在宿主机执行 python -m app.remote_access emergency-disable 紧急停用。",
+          "远程接入曾启用但当前缺少 ADMIN_TOKEN，面板 API 已自动锁定。请恢复非空 ADMIN_TOKEN 重启面板，或在面板容器内执行 policygate remote-access emergency-disable 紧急停用。",
       };
     case "RA_NATIVE_DRIVER_REQUIRED":
       return {
@@ -299,7 +299,7 @@ export function formatBlockingReasonGuide(code: string, fallbackMessage?: string
   }
 }
 
-// ---------------- Validators (100% aligned with backend/app/remote_access.py) ----------------
+// ---------------- Remote access validators ----------------
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const FQDN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;

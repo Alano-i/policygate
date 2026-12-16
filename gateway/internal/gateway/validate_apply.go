@@ -1495,3 +1495,10 @@ func generateEphemeralTLSPair(dir string) (string, string, error) {
 	}
 	return certPath, keyPath, nil
 }
+
+// PrepareCheckCertificates substitutes missing inbound certs in a temporary
+// validation copy. The caller owns both doc and the private scratch directory.
+func PrepareCheckCertificates(doc map[string]any, dir string) ([]byte, error) {
+	_, data, err := substituteMissingInboundCerts(doc, dir)
+	return data, err
+}

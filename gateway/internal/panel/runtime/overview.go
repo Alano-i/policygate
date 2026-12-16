@@ -1,0 +1,249 @@
+package runtime
+
+import (
+	"context"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
+)
+
+func Clash(ctx context.Context, v config.Runtime, path string, timeout time.Duration) (api.M, error) {
+	if !gwdriver.ValidURL(v.GatewayAPIURL) || v.DeploymentMode == "client_only" {
+		return nil, gwdriver.ErrUnavailable
+	}
+	r, e := http.NewRequestWithContext(ctx, "GET", v.GatewayAPIURL+"/"+path, nil)
+	if e != nil {
+		return nil, e
+	}
+	r.Header = gwdriver.Bearer(v.GatewayAPISecret)
+	var out api.M
+	e = gwdriver.JSON(gwdriver.Client(timeout), r, &out)
+	api.Redact(out, v.GatewayAPISecret)
+	return out, e
+}
+
+func (s *Service) delay(r *http.Request, b api.M) (api.M, *api.Failure) {
+	rt := s.Runtime()
+	target, typed := b["url"].(string)
+	if !typed && b["url"] != nil {
+		return api.Fail(422, "测速 URL 无效")
+	}
+	target = api.Or(target, rt.DelayTestURL)
+	ms := api.Int(api.Default(b["timeout_ms"], 5000))
+	names := api.Arr(b["names"])
+	if len(names) == 0 || ms < 500 || ms > 30000 || !config.ValidDelayURL(target) {
+		return api.Fail(422, "测速参数无效")
+	}
+	for _, n := range names {
+		if _, ok := n.(string); !ok {
+			return api.Fail(422, "节点名称无效")
+		}
+	}
+	results := api.M{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	jobs := make(chan string)
+	for range min(6, len(names)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				p := "proxies/" + strings.ReplaceAll(url.QueryEscape(name), "+", "%20") + "/delay?url=" + url.QueryEscape(target) + "&timeout=" + strconv.Itoa(ms)
+				data, e := Clash(r.Context(), rt, p, time.Duration(ms+2500)*time.Millisecond)
+				out := api.M{"delay_ms": nil}
+				if e != nil {
+					out["error"] = "Gateway unavailable"
+				} else if delay := api.Int(data["delay"]); delay > 0 {
+					out["delay_ms"] = delay
+				} else {
+					out["error"] = "timeout"
+				}
+				mu.Lock()
+				results[name] = out
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, n := range names {
+		if name := api.Str(n); name != "" {
+			jobs <- name
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return api.M{"results": results}, nil
+}
+
+func latest(p api.M) (any, any) {
+	h := api.Arr(p["history"])
+	if len(h) == 0 {
+		return nil, nil
+	}
+	last := api.Obj(h[len(h)-1])
+	if d := api.Int(last["delay"]); d > 0 {
+		return d, last["time"]
+	}
+	return nil, last["time"]
+}
+
+func Topology(proxies, policy api.M) ([]api.M, api.M) {
+	groups := []api.M{}
+	leaf := api.M{}
+	categories := map[string]string{}
+	order := []string{}
+	add := func(name, kind string) {
+		if categories[name] == "" && len(api.Arr(api.Obj(proxies[name])["all"])) > 0 {
+			categories[name] = kind
+			order = append(order, name)
+		}
+	}
+	for _, v := range api.Arr(policy["scenes"]) {
+		add(api.S(api.Obj(v), "name"), "scene")
+	}
+	for _, v := range api.Arr(api.Obj(policy["regions"])["list"]) {
+		add(api.S(api.Obj(v), "name"), "region")
+	}
+	names := slices.Sorted(maps.Keys(proxies))
+	for _, name := range names {
+		p := api.Obj(proxies[name])
+		if p == nil {
+			continue
+		}
+		if len(api.Arr(p["all"])) > 0 {
+			if name != "GLOBAL" && !strings.HasPrefix(name, "🍃") {
+				add(name, "utility")
+			}
+			continue
+		}
+		delay, at := latest(p)
+		leaf[name] = api.M{"name": name, "type": api.S(p, "type"), "delay": delay, "alive": alive(p, delay), "last_tested_at": at}
+	}
+	for _, name := range names {
+		add(name, "system")
+	}
+	for _, name := range order {
+		p := api.Obj(proxies[name])
+		node := name
+		seen := map[string]bool{}
+		for !seen[node] && len(seen) < 10 {
+			seen[node] = true
+			next := api.S(api.Obj(proxies[node]), "now")
+			if next == "" || proxies[next] == nil {
+				break
+			}
+			node = next
+		}
+		end := api.Obj(proxies[node])
+		d, _ := latest(end)
+		own, _ := latest(p)
+		groups = append(groups, api.M{
+			"name":          name,
+			"type":          api.S(p, "type"),
+			"category":      categories[name],
+			"now":           api.S(p, "now"),
+			"all":           p["all"],
+			"resolved_node": node,
+			"delay":         api.Default(own, d),
+			"alive":         alive(end, api.Default(d, own)),
+			"selectable":    strings.EqualFold(api.S(p, "type"), "selector"),
+		})
+	}
+	return groups, leaf
+}
+
+func alive(p api.M, delay any) bool {
+	if v, ok := p["alive"].(bool); ok {
+		return v
+	}
+	switch strings.ToLower(api.S(p, "type")) {
+	case "direct", "block", "reject":
+		return true
+	}
+	return delay != nil
+}
+
+func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
+	gen := s.Settings.Generation()
+	rt := s.Runtime()
+	out := api.M{
+		"online":             false,
+		"version":            nil,
+		"momo_api_url":       rt.GatewayAPIURL,
+		"gateway_api_url":    rt.GatewayAPIURL,
+		"gateway_driver":     rt.GatewayDriver,
+		"deployment_mode":    rt.DeploymentMode,
+		"gateway_configured": rt.GatewayAPIURL != "",
+		"groups":             []any{},
+		"proxies":            api.M{},
+		"connections_count":  0,
+		"upload_total":       0,
+		"download_total":     0,
+		"memory_bytes":       0,
+		"failover_logs":      []any{},
+		"error":              nil,
+	}
+	if rt.GatewayAPIURL == "" || rt.DeploymentMode == "client_only" {
+		return out, nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	var data [4]api.M
+	var wg sync.WaitGroup
+	for i, path := range []string{"version", "proxies", "connections", "/v1/logs?source=all&tail=30"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i == 3 {
+				d := s.ForCurrent(rt)
+				if d.Metadata()["control_available"] == true {
+					data[i], _ = d.Call(ctx, "GET", path, nil)
+				}
+			} else {
+				data[i], _ = Clash(ctx, rt, path, 5*time.Second)
+			}
+		}()
+	}
+	wg.Wait()
+	proxies := api.Obj(data[1]["proxies"])
+	if data[0] != nil {
+		out["version"] = api.S(data[0], "version")
+		s.Kernel.RecordClash(gen, api.S(data[0], "version"))
+	}
+	out["online"] = data[0] != nil || proxies != nil
+	if out["online"] == false {
+		out["error"] = "无法连接到网关 Clash API"
+	}
+	policy, _, _ := s.Policy()
+	out["groups"], out["proxies"] = Topology(proxies, policy)
+	c := data[2]
+	out["connections_count"] = len(api.Arr(c["connections"]))
+	out["upload_total"] = api.Int(c["uploadTotal"])
+	out["download_total"] = api.Int(c["downloadTotal"])
+	out["memory_bytes"] = api.Int(c["memory"])
+	logs := []api.M{}
+	redact := s.Config.CollectSecrets()
+	for _, v := range api.Arr(data[3]["entries"]) {
+		entry := api.Obj(v)
+		src := api.Or(api.S(entry, "source"), "agent")
+		msg := redact(api.S(entry, "message"))
+		logs = append(logs, api.M{
+			"source":    src,
+			"level":     api.Or(api.S(entry, "level"), "info"),
+			"timestamp": api.S(entry, "timestamp"),
+			"message":   msg,
+			"raw":       "[" + src + "] " + msg,
+		})
+	}
+	slices.Reverse(logs)
+	out["failover_logs"] = logs[:min(len(logs), 30)]
+	return out, nil
+}

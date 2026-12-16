@@ -2,10 +2,10 @@ services:
   sandbox-gateway:
     build:
       context: ..
-      dockerfile: gateway/Dockerfile
+      target: gateway
       args:
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
-        AGENT_VERSION: "${POLICYGATE_VERSION:-0.2.0}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
     image: policygate-sandbox-gateway-native:local
     container_name: sandbox-gateway
     restart: unless-stopped
@@ -72,13 +72,6 @@ services:
       - ./.runtime/policygate/secrets:/secrets
       - sandbox-gateway-ctl-run:/run/policygate
       - ./.runtime/policygate/secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro
-    command: !override
-      - uvicorn
-      - app.main:app
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8080"
 
 volumes:
   sandbox-gateway-state:

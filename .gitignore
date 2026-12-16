@@ -1,6 +1,7 @@
 # Runtime & Secrets (NEVER commit)
 .env
 .env.stack
+.env.aio
 .env.local
 docker-compose.override.yml
 data/
@@ -17,10 +18,8 @@ node_modules/
 frontend/node_modules/
 frontend/dist/
 .venv/
-backend/.venv/
 __pycache__/
 *.py[cod]
-.pytest_cache/
 .vite/
 
 # OS / Editor

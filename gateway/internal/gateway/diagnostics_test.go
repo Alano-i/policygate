@@ -96,7 +96,7 @@ func TestEvaluateDiagnosticsPBRReturnHealthy(t *testing.T) {
 		iifname != "eth1" ct direction reply ct mark & 0x00001000 == 0x00001000 meta mark set meta mark | 0x00001000 counter packets 10 bytes 800
 	}
 	chain dstnat {
-		iifname "eth1" ip saddr 192.168.1.0/24 meta l4proto udp th dport 53 counter packets 7 bytes 490 dnat ip to 192.168.1.2:1053
+		iifname "eth1" ip saddr 192.0.2.0/24 meta l4proto udp th dport 53 counter packets 7 bytes 490 dnat ip to 192.0.2.2:1053
 	}
 	chain output {
 		ct direction reply ct mark & 0x00001000 == 0x00001000 meta mark set meta mark | 0x00001000 counter packets 110 bytes 8800

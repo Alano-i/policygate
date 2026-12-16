@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"policygate/gateway/internal/panel/remoteaccess"
 	"runtime"
 	"strings"
 	"syscall"
@@ -38,6 +40,23 @@ func run(name string, args []string) int {
 			args[0] = "-version"
 		}
 		return gateway.Run(args)
+	}
+	if len(args) >= 2 && args[0] == "remote-access" && args[1] == "emergency-disable" {
+		f := flag.NewFlagSet("emergency-disable", flag.ContinueOnError)
+		dir := f.String("secrets-dir", os.Getenv("SECRETS_DIR"), "private volume")
+		if f.Parse(args[2:]) != nil || f.NArg() != 0 {
+			return 2
+		}
+		if *dir == "" {
+			*dir = "/secrets"
+		}
+		out, e := remoteaccess.Emergency(*dir)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, "remote access emergency disable failed")
+			return 1
+		}
+		json.NewEncoder(os.Stdout).Encode(out)
+		return 0
 	}
 	role := strings.TrimSpace(os.Getenv("POLICYGATE_ROLE"))
 	if role == "" {
@@ -101,9 +120,6 @@ func run(name string, args []string) int {
 		if !panelHealthy(cfg.Listen) {
 			return 1
 		}
-		if role == "aio" {
-			return gateway.Healthcheck(gateway.LoadConfig())
-		}
 		return 0
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -133,23 +149,36 @@ func renderCLI() int {
 	return 0
 }
 
-func panelHealthy(addr string) bool {
+func probeURL(addr string) (string, bool) {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
+	if err != nil || port == "" {
+		return "", false
 	}
-	if host == "" || host == "0.0.0.0" {
-		host = "127.0.0.1"
-	} else if host == "::" {
-		host = "::1"
+	if ip := net.ParseIP(host); host == "" || ip.IsUnspecified() {
+		if host == "" || ip.To4() != nil {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/health?ready=1", true
+}
+
+func panelHealthy(addr string) bool {
+	url, ok := probeURL(addr)
+	if !ok {
+		return false
 	}
 	client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/health")
+	resp, err := client.Get(url)
 	if err != nil {
 		return false
 	}
-	resp.Body.Close()
-	return resp.StatusCode == 200
+	defer resp.Body.Close()
+	var health struct{ Status string }
+	return resp.StatusCode == http.StatusOK &&
+		json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&health) == nil &&
+		health.Status == "ok"
 }
 
 type safeLog struct{ settings config.Settings }
@@ -166,6 +195,7 @@ func serve(parent context.Context, cfg config.Settings, aio bool) error {
 	if err != nil {
 		return err
 	}
+	cfg.Embedded = aio
 	settings := config.NewRuntimeSettingsStore(cfg, s)
 	if _, err = settings.Snapshot(); err != nil {
 		return err
@@ -174,8 +204,21 @@ func serve(parent context.Context, cfg config.Settings, aio bool) error {
 	if err != nil {
 		return err
 	}
-	panel := &http.Server{Handler: server.Handler(cfg), ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(safeLog{cfg}, "", 0)}
-	done := make(chan error, 2)
+	defer ln.Close()
+	var core *gateway.Server
+	if aio {
+		core, err = gateway.StartEmbedded(ctx, gateway.LoadConfig())
+		if err != nil {
+			return err
+		}
+		defer core.StopEmbedded()
+	}
+	app, err := server.Open(cfg, s, settings, core)
+	if err != nil {
+		return err
+	}
+	panel := &http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Handler: app, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(safeLog{cfg}, "", 0)}
+	done := make(chan error, 1)
 	go func() {
 		e := panel.Serve(ln)
 		if errors.Is(e, http.ErrServerClosed) {
@@ -184,25 +227,11 @@ func serve(parent context.Context, cfg config.Settings, aio bool) error {
 		done <- e
 		cancel()
 	}()
-	if aio {
-		go func() {
-			var e error
-			if gateway.RunContext(ctx, nil) != 0 {
-				e = errors.New("gateway stopped with error")
-			}
-			done <- e
-			cancel()
-		}()
-	}
 	<-ctx.Done()
 	timeout, stop := context.WithTimeout(context.Background(), 12*time.Second)
 	defer stop()
 	if err = panel.Shutdown(timeout); err != nil {
 		panel.Close()
 	}
-	err = errors.Join(err, <-done)
-	if aio {
-		err = errors.Join(err, <-done)
-	}
-	return err
+	return errors.Join(err, <-done, app.Close())
 }

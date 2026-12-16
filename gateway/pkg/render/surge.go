@@ -1,8 +1,23 @@
 package render
 
 import (
+	"maps"
+	"path"
 	"strings"
 )
+
+// SurgeSources returns an independent copy of the default category mappings
+// for the panel. Include the multi-list rule using the same URLs we render.
+func SurgeSources() map[string]string {
+	out := maps.Clone(surgeSources)
+	const category = "category-ai-!cn"
+	_, urls := (job{target: "surge"}).source(newObj("type", "geosite", "category", category))
+	for i, u := range urls {
+		urls[i] = strings.TrimSuffix(path.Base(u), ".list")
+	}
+	out[category] = strings.Join(urls, ", ")
+	return out
+}
 
 func assignment(line string) (string, string) {
 	s := strings.TrimSpace(line)
@@ -53,17 +68,21 @@ func unquoted(s string, delimiter byte) int {
 	return -1
 }
 
+// CutSurgeField splits a Surge assignment or comma-separated field at the
+// first delimiter outside a quoted value.
+func CutSurgeField(s string, delimiter byte) (string, string, bool) {
+	if i := unquoted(s, delimiter); i >= 0 {
+		return s[:i], s[i+1:], true
+	}
+	return s, "", false
+}
+
 func parseGroup(line string) group {
 	id, rhs := assignment(line)
 	g := group{id: id, kind: "extra", line: line}
 	for rhs != "" {
-		i := unquoted(rhs, ',')
-		token := rhs
-		if i < 0 {
-			rhs = ""
-		} else {
-			token, rhs = rhs[:i], rhs[i+1:]
-		}
+		token, rest, _ := CutSurgeField(rhs, ',')
+		rhs = rest
 		token = strings.TrimSpace(token)
 		if token == "" {
 			continue
@@ -73,7 +92,7 @@ func parseGroup(line string) group {
 			g.subnet = strings.EqualFold(token, "subnet")
 			continue
 		}
-		i = unquoted(token, '=')
+		i := unquoted(token, '=')
 		if i <= 0 {
 			if !g.subnet {
 				g.children = append(g.children, token)

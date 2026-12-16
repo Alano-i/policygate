@@ -1,13 +1,13 @@
 # PolicyGate 四矩阵全栈隔离沙箱 (`sandbox/`)
 
-本目录提供一套 **100% 隔离、可复现、对生产网络零影响** 的全栈端到端测试沙箱，支持原生 `sing-box` 网关驱动（`native_agent`）与存量 SSH 兼容驱动（`legacy_ssh`）共计四组核心编排矩阵。
+沙箱使用 v2.0 的 Go 面板（`target: panel`）。冒烟脚本在宿主机运行，需要 Python 3。UDS 检查借用模拟服务镜像，面板镜像不含 Python。
 
 ## 四矩阵编排说明
 
 | 矩阵组合 | 运行命令 | Compose 叠加文件 | 核心验证目标 |
 | :--- | :--- | :--- | :--- |
 | **`lite` + `native_agent`**（默认） | `./sandbox.sh smoke --mode lite --driver native_agent` | `docker-compose.sandbox.yml` + `docker-compose.native.yml` | 免 `NET_ADMIN` 快速回归：`gateway-ctl` UDS + Bearer 鉴权、`/v1/info` 免 SSH 探测、`/v1/apply` 原子生效、`/v1/logs` 快照与 SSE、422 预检拦截、运行期异常自动回滚 LKG、免重启驱动热切换、升级只读预检 |
-| **`full` + `native_agent`** | `./sandbox.sh smoke --mode full --driver native_agent` | 上述 + `docker-compose.full.yml` | 完整 `pbr_return` 数据面回归：生产级 `gateway/Dockerfile`、`nftables` `policygate_pbr` + `policygate_tproxy`、Exclude NAT 真实客户端 IP 还原、5/5 全绿链路体检、**停止/重启 `panel` 6 秒期间 HTTP 与 DNS 100% 零中断压测** |
+| **`full` + `native_agent`** | `./sandbox.sh smoke --mode full --driver native_agent` | 上述 + `docker-compose.full.yml` | 完整 `pbr_return` 数据面回归：根 Dockerfile 的 `gateway` 目标、`nftables` `policygate_pbr` + `policygate_tproxy`、Exclude NAT 真实客户端 IP 还原、5/5 全绿链路体检、**停止/重启 `panel` 6 秒期间 HTTP 与 DNS 100% 零中断压测** |
 | **`side-router` + `native_agent`** | `./sandbox.sh smoke --mode side-router --driver native_agent` | `docker-compose.sandbox.yml` + `docker-compose.native.yml` + `docker-compose.side-router.yml` | 单网卡标准旁路由回归：无 `sandbox-router` 与 `sandbox_transit`，客户端默认路由直指 `sandbox-gateway (172.28.10.2)`，验证仅加载 `policygate_tproxy`（无 `policygate_pbr`）、`send_redirects=0`、`pbr_return` 自动跳过及停机 `panel` 零中断压测 |
 | **`full` + `legacy_ssh`** | `./sandbox.sh smoke --mode full --driver legacy_ssh` | `docker-compose.sandbox.yml` + `docker-compose.full.yml` | 存量 OpenWrt `momo` / `LegacySSHDriver` 向后兼容零回归验证 |
 
@@ -26,7 +26,7 @@
 
 | 容器名称 | `sandbox_lan` (`172.28.10.0/24`) | `sandbox_transit` (`172.28.90.0/24`) | 角色 |
 | :--- | :--- | :--- | :--- |
-| `sandbox-gateway` | `172.28.10.2` | `172.28.90.2` (`full`) | `native_agent` 使用生产 `../gateway/Dockerfile`（`sing-box 1.12.25` + `gateway-ctl` + `policygate-dataplane.sh`）；`legacy_ssh` 使用 `sandbox/gateway/`（含 OpenSSH） |
+| `sandbox-gateway` | `172.28.10.2` | `172.28.90.2` (`full`) | `native_agent` 使用根 Dockerfile 的 `gateway` 目标（`sing-box 1.14.9` + `gateway-ctl` + `policygate-dataplane.sh`）；`legacy_ssh` 使用 `sandbox/gateway/`（含 OpenSSH） |
 | `sandbox-agh` | `172.28.10.3` | — | `adguard/adguardhome:v0.107.75`（上游 `172.28.10.2:1053`，后备 `172.28.10.60:5353`，账密 `admin` / `sandbox-pass`） |
 | `sandbox-policygate` | `172.28.10.50` | — | 当前仓库构建的 PolicyGate 控制面（宿主机 `127.0.0.1:18080`，订阅令牌 `sandbox-local-sub-token`） |
 | `sandbox-mock-services` | `172.28.10.60` | — | 纯 Python 3.12 标准库模拟服务：外部订阅（`:8090`）、`generate_204`/`echo`（`:80`/`:443`/`:8090`）、UDP DNS（`:5353`）、模拟 `conn-agent`（`:9105`） |

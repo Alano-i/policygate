@@ -1,0 +1,53 @@
+package settings
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
+)
+
+func TestOverlayLegacyPortConflict(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{Manager: &gwdriver.Manager{State: &api.State{PolicyStore: st}}}
+	in := api.M{"tag": "vmess-in", "type": "vmess", "listen_port": 4443}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lt := api.M{"taken_over": true, "source_tag": in["tag"], "source_fingerprint": fmt.Sprintf("%x", sha256.Sum256(raw)), "suppress_legacy_inbound": true}
+	d := api.M{"endpoints": []api.M{{"listen_port": 4443}}, "legacy_takeover": lt}
+	dir := filepath.Join(st.SecretsDir, "remote-access")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "draft.json")
+	if err := store.WriteJSON(path, d); err != nil {
+		t.Fatal(err)
+	}
+	o := api.M{"inbounds": []any{in}}
+	if s.conflict(o, 8080) || !s.conflict(o, 4443) {
+		t.Fatal("unexpected conflict for exact takeover or panel port")
+	}
+	in["listen"] = "::"
+	if !s.conflict(o, 8080) {
+		t.Fatal("changed inbound escaped conflict detection")
+	}
+	delete(in, "listen")
+	lt["suppress_legacy_inbound"] = false
+	if err := store.WriteJSON(path, d); err != nil {
+		t.Fatal(err)
+	}
+	if !s.conflict(o, 8080) {
+		t.Fatal("unsuppressed inbound escaped conflict detection")
+	}
+}

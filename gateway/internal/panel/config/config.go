@@ -10,19 +10,21 @@ import (
 )
 
 const (
-	defaultDelay  = "http://cp.cloudflare.com/generate_204"
-	defaultSocket = "/run/policygate/gateway-ctl.sock"
+	DefaultDelayURL = "http://cp.cloudflare.com/generate_204"
+	defaultSocket   = "/run/policygate/gateway-ctl.sock"
 )
 
 type Agent struct {
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	Name  string `json:"name"`
+	URL   string `json:"url"`
+	Token string `json:"-"`
 }
 
 type Settings struct {
+	Embedded                                                               bool
 	DataDir, SecretsDir, FrontendDistDir, AGHEnvPath, UnifiEnvPath         string
 	AdminToken, LegacySubPrefix, Listen                                    string
-	MihomoBin, SingBoxBin, RenderBin                                       string
+	MihomoBin, SingBoxBin                                                  string
 	IPTVMSD, IPTVSourceURL, IPTVPlaylistName                               string
 	AutoWarmupRulesets, RulesetAutoRefresh, VPSAutoRefresh, SubAutoRefresh bool
 	DDNSAutoSync, ACMEAutoRenew, TrafficCollectorEnabled                   bool
@@ -96,7 +98,6 @@ func Load() (Settings, error) {
 	s.LegacySubPrefix = strings.Trim(env("LEGACY_SUB_PREFIX"), "/")
 	s.MihomoBin = fallback(env("MIHOMO_BIN"), "mihomo")
 	s.SingBoxBin = fallback(env("SINGBOX_BIN"), "sing-box")
-	s.RenderBin = fallback(env("RENDER_BIN"), "/usr/local/bin/policygate-render")
 	s.IPTVMSD = env("IPTV_MSD")
 	s.IPTVSourceURL = env("IPTV_SOURCE_URL")
 	s.IPTVPlaylistName = fallback(env("IPTV_PLAYLIST_NAME"), "playlist.m3u")
@@ -124,7 +125,10 @@ func Load() (Settings, error) {
 		DiagDomesticDomain: fallback(env("DIAG_DOMESTIC_DOMAIN"), "www.baidu.com"),
 		DiagOverseasDomain: fallback(env("DIAG_OVERSEAS_DOMAIN"), "www.google.com"),
 		DiagDNSServer:      env("DIAG_DNS_SERVER"), DiagPBRProbeEnabled: enabled("DIAG_PBR_PROBE_ENABLED"),
-		DelayTestURL: fallback(os.Getenv("DELAY_TEST_URL"), defaultDelay),
+		DelayTestURL: fallback(os.Getenv("DELAY_TEST_URL"), DefaultDelayURL),
+	}
+	if s.GatewayDriver != "" && s.GatewayDriver != "native_agent" && s.GatewayDriver != "legacy_ssh" {
+		return s, errors.New("invalid GATEWAY_DRIVER")
 	}
 	if !validDNS(s.DNSProvider) {
 		return s, errors.New("invalid DNS_PROVIDER")
@@ -133,7 +137,7 @@ func Load() (Settings, error) {
 		name, u, _ := strings.Cut(item, "=")
 		name, u = strings.TrimSpace(name), baseURL(u)
 		if name != "" && u != "" {
-			s.ConnAgents = append(s.ConnAgents, Agent{name, u})
+			s.ConnAgents = append(s.ConnAgents, Agent{name, u, env("CONN_AGENT_TOKEN")})
 		}
 	}
 	if raw := env("SUBSCRIPTION_ALLOW_PRIVATE_CIDRS"); raw != "" {

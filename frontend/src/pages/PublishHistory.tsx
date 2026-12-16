@@ -26,7 +26,7 @@ const INITIAL_STEPS: PipelineStep[] = [
   { step: 2, title: "生成三端与设备配置", status: "pending", detail: "等待预演" },
   { step: 3, title: "三端与设备校验", status: "pending", detail: "sing-box / mihomo / Surge" },
   { step: 4, title: "计算策略差异", status: "pending", detail: "草稿 vs 线上" },
-  { step: 5, title: "发布与生效", status: "pending", detail: "备份 → Git → 原子切换线上版本" },
+  { step: 5, title: "发布与生效", status: "pending", detail: "备份 → 记录快照 → 原子切换线上版本" },
 ];
 
 function summarizeDiffMessage(diff: StructuredDiff | null): string {
@@ -366,7 +366,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
 
         <div className="space-y-1.5">
           <label className="block text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-            发布备注（可选，记入 Git 历史）
+            发布备注（可选，记入版本历史）
           </label>
           <input
             className="pp-input w-full text-xs"
@@ -697,11 +697,11 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
         </div>
       )}
 
-      {/* Git History & Rollback */}
+      {/* History & Rollback */}
       <div className="pp-card overflow-hidden">
         <div className="px-4 py-3 flex items-center gap-2" style={{ borderBottom: "1px solid var(--border)" }}>
           <History size={15} style={{ color: "var(--accent)" }} />
-          <h3 className="text-sm font-semibold m-0">Git 历史版本与一键回滚</h3>
+          <h3 className="text-sm font-semibold m-0">历史版本与一键回滚</h3>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">

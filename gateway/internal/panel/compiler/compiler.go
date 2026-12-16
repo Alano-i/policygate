@@ -1,0 +1,460 @@
+// Package compiler translates editable policy into the renderer's rules schema.
+package compiler
+
+import (
+	"fmt"
+	"maps"
+	"net/netip"
+	"path"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/pkg/render"
+)
+
+const (
+	direct = "🎯 全球直连"
+	manual = "🐸 手动选择"
+	auto   = "♻️ 自动选择"
+)
+
+var fields = []string{"domain", "domain_suffix", "domain_keyword"}
+var geo = []string{"geosite", "geoip", "geoip-lite"}
+var duration = regexp.MustCompile(`^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d))+$`)
+var positive = regexp.MustCompile("[1-9]")
+var mac = regexp.MustCompile("^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$")
+var hostname = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,251}[a-zA-Z0-9])?$")
+var lease = regexp.MustCompile("^/[a-zA-Z0-9_./-]+$")
+
+func norm(t string) string {
+	if t == "DIRECT" {
+		return direct
+	}
+	return t
+}
+
+func kind(m api.M) string {
+	if _, ok := m["custom"]; ok {
+		return "custom"
+	}
+	for _, k := range fields {
+		if _, ok := m[k]; ok {
+			return "inline"
+		}
+	}
+	for _, k := range geo {
+		if _, ok := m[k]; ok {
+			return k
+		}
+	}
+	return "unknown"
+}
+
+func ident(m api.M, i int) string {
+	return api.Or(api.S(m, "tag"), api.S(m, "geosite"), api.S(m, "geoip"), api.S(m, "geoip-lite"), fmt.Sprintf("routes[%d]", i))
+}
+
+type Result struct {
+	OK       bool     `json:"ok"`
+	Errors   []string `json:"errors"`
+	Warnings []string `json:"warnings"`
+	Stats    api.M    `json:"stats"`
+	Rules    api.M    `json:"-"`
+}
+
+func (c *Result) bad(s string, a ...any) { c.Errors = append(c.Errors, fmt.Sprintf(s, a...)) }
+
+func (c *Result) list(m api.M, k string, required bool) []any {
+	a, ok := m[k].([]any)
+	if !ok && (required || m[k] != nil) {
+		c.bad("%s 必须是列表", k)
+	}
+	return a
+}
+
+func (c *Result) object(m api.M, k string) api.M {
+	v := api.Obj(m[k])
+	if v == nil {
+		if m[k] != nil {
+			c.bad("%s 必须是映射对象", k)
+		}
+		return api.M{}
+	}
+	return v
+}
+
+func (c *Result) bools(m api.M, ks ...string) {
+	for _, k := range ks {
+		if _, ok := m[k].(bool); !ok && m[k] != nil {
+			c.bad("%s 必须是布尔值", k)
+		}
+	}
+}
+
+func (c *Result) probe(m api.M, t string) api.M {
+	switch api.S(m, "type") {
+	case "urltest", "url-test":
+		t = "urltest"
+	case "fallback":
+		t = "fallback"
+	}
+	g := api.M{"id": api.S(m, "name"), "type": t}
+	if m["url"] != nil && m["url"] != "" {
+		v, _ := m["url"].(string)
+		if !config.ValidDelayURL(v) {
+			c.bad("策略组 %s URL 无效", api.S(m, "name"))
+		} else {
+			g["url"] = v
+		}
+	}
+	return g
+}
+
+func Compile(p api.M) Result {
+	c := Result{Errors: []string{}, Warnings: []string{}}
+	devices := map[string]bool{}
+	for k, v := range c.object(p, "devices") {
+		if api.Obj(v) == nil {
+			c.bad("设备 %s 配置必须为映射对象", k)
+		} else if clients := c.list(api.Obj(v), "clients", false); len(clients) != len(api.Strings(clients)) {
+			c.bad("设备 %s 客户端列表无效", k)
+		}
+		id := strings.ToLower(k)
+		if !api.Device(k) || devices[id] {
+			c.bad("设备 ID 非法或重复：%s", k)
+		}
+		devices[id] = true
+	}
+	reg := c.object(p, "regions")
+	rs := c.list(reg, "list", true)
+	ss := c.list(p, "scenes", true)
+	known := map[string]bool{direct: true, "REJECT": true, auto: true, manual: true}
+	region := map[string]bool{auto: true, manual: true}
+	used := map[string]bool{}
+	for _, v := range slices.Concat(rs, ss) {
+		n := api.S(api.Obj(v), "name")
+		if n == "" || known[n] {
+			c.bad("名称为空或重名：%s", n)
+		}
+		known[n] = true
+	}
+	regions, groups, rules := []api.M{}, []api.M{}, []api.M{}
+	for _, v := range rs {
+		m := api.Obj(v)
+		g := c.probe(m, "fallback")
+		region[api.S(m, "name")] = true
+		for _, k := range []string{"filter", "prefer"} {
+			x := api.S(m, k)
+			if k == "prefer" && x == "" {
+				continue
+			}
+			if _, ok := render.Filter(x); !ok {
+				c.bad("区域 %s %s 正则无效", api.S(m, "name"), k)
+			}
+			g[k] = x
+		}
+		g["interval"] = api.Default(reg["probe_interval"], "60s")
+		regions = append(regions, g)
+	}
+	regions = append(regions, api.M{"id": manual, "type": "selector", "filter": ".*"}, api.M{
+		"id":        auto,
+		"type":      "urltest",
+		"filter":    ".*",
+		"interval":  api.Default(reg["auto_interval"], "10m"),
+		"tolerance": api.Default(reg["auto_tolerance"], 100),
+	})
+	graph := map[string][]string{}
+	for _, v := range ss {
+		m := api.Obj(v)
+		n := api.S(m, "name")
+		g := c.probe(m, "selector")
+		opts := []string{}
+		for _, o := range c.list(m, "options", true) {
+			s := norm(api.Str(o))
+			if !known[s] {
+				c.bad("场景 %s 的选项 %s 不存在", n, s)
+			}
+			used[s] = true
+			opts = append(opts, s)
+		}
+		if len(opts) == 0 {
+			c.bad("场景 %s 的 options 不能为空", n)
+		}
+		graph[n] = opts
+		g["children"] = opts
+		groups = append(groups, g)
+	}
+	if Cycle(graph) {
+		c.bad("场景存在循环引用")
+	}
+	defs := api.M{}
+	register := func(tag string, d api.M) {
+		if tag == "" || d == nil {
+			c.bad("rule_set 缺少有效定义：%s", tag)
+		} else if defs[tag] != nil && !reflect.DeepEqual(defs[tag], d) {
+			c.bad("rule_set 定义冲突：%s", tag)
+		} else {
+			defs[tag] = d
+		}
+	}
+	constraints := 0
+	for i, v := range c.list(p, "routes", true) {
+		m := api.Obj(v)
+		k := kind(m)
+		t := norm(api.S(m, "to"))
+		if !known[t] {
+			c.bad("路由 %s 的目标 %s 不存在", ident(m, i), t)
+		}
+		used[t] = true
+		if region[t] {
+			constraints++
+		}
+		r := api.M{"type": k}
+		tag := api.S(m, "tag")
+		switch k {
+		case "custom":
+			maps.Copy(r, c.object(m, k))
+			r["tag"] = tag
+			r["type"] = k
+			if api.S(api.Obj(r["urls"]), "singbox") == "" {
+				c.bad("rule_set 缺少有效定义：%s", tag)
+			}
+		case "inline":
+			r["tag"] = tag
+			for _, f := range fields {
+				if m[f] != nil {
+					a := c.list(m, f, false)
+					if len(api.Strings(a)) != len(a) {
+						c.bad("routes[%d].%s 必须是字符串列表", i, f)
+					}
+					r[f] = a
+				}
+			}
+		case "unknown":
+			c.bad("routes[%d] 无法识别", i)
+			continue
+		default:
+			cat := api.S(m, k)
+			if cat == "" {
+				c.bad("routes[%d] 分类无效", i)
+			}
+			r["category"] = cat
+			tag = k + "-" + cat
+		}
+		def := maps.Clone(r)
+		if k == "inline" {
+			payload := api.M{}
+			for _, f := range fields {
+				if len(api.Arr(r[f])) > 0 {
+					payload[f] = r[f]
+				}
+			}
+			def = api.M{"type": k, "tag": tag, "rules": []any{payload}}
+		}
+		register(tag, def)
+		r["outbound"] = t
+		if m["surge"] != nil {
+			r["surge"] = c.object(m, "surge")
+		}
+		rules = append(rules, r)
+	}
+	final := norm(api.S(p, "final"))
+	if !known[final] {
+		c.bad("final %s 不存在", final)
+	}
+	used[final] = true
+	clients := c.clients(p, known, used)
+	dns, route := c.object(p, "dns"), c.object(p, "route")
+	c.dns(dns, route, defs, register)
+	for _, g := range groups {
+		if n := api.S(g, "id"); !used[n] {
+			c.Warnings = append(c.Warnings, "场景 "+n+" 没有被任何规则或场景引用")
+		}
+	}
+	c.Rules = api.M{
+		"settings":      c.object(p, "settings"),
+		"dns":           dns,
+		"regions":       regions,
+		"groups":        groups,
+		"rules":         rules,
+		"client_routes": clients,
+		"final":         final,
+	}
+	if len(route) > 0 {
+		c.Rules["route"] = api.Copy(route, "dhcp_lease_files", "default_domain_resolver", "rule_set", "rules")
+	}
+	c.Stats = api.M{"regions": len(rs), "scenes": len(groups), "rules": len(rules), "constraints": constraints, "client_routes": len(clients)}
+	c.OK = len(c.Errors) == 0
+	return c
+}
+
+func Cycle(graph map[string][]string) bool {
+	state := map[string]int{}
+	var dfs func(string) bool
+	dfs = func(n string) bool {
+		if state[n] != 0 {
+			return state[n] == 1
+		}
+		state[n] = 1
+		for _, child := range graph[n] {
+			if dfs(child) {
+				return true
+			}
+		}
+		state[n] = 2
+		return false
+	}
+	for n := range graph {
+		if dfs(n) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Result) clients(p api.M, known, used map[string]bool) []api.M {
+	out := []api.M{}
+	seen := map[string]bool{}
+	for _, v := range c.list(p, "client_routes", false) {
+		m := api.Obj(v)
+		tag := api.S(m, "tag")
+		t := api.S(m, "to")
+		if strings.EqualFold(t, "direct") || strings.EqualFold(t, "reject") {
+			t = norm(strings.ToUpper(t))
+		}
+		if tag == "" || seen[tag] || !known[t] {
+			c.bad("设备分流 %s 标签重复或目标无效", tag)
+		}
+		seen[tag] = true
+		used[t] = true
+		c.bools(m, "enabled", "strict")
+		match := api.M{}
+		for _, f := range []string{"source_ip_cidr", "source_mac_address", "source_hostname"} {
+			a := []string{}
+			for _, raw := range c.list(api.Obj(m["match"]), f, false) {
+				x := api.Str(raw)
+				valid := true
+				switch f {
+				case "source_ip_cidr":
+					if addr, e := netip.ParseAddr(x); e == nil {
+						x = netip.PrefixFrom(addr, addr.BitLen()).String()
+					} else if pr, e := netip.ParsePrefix(x); e == nil {
+						x = pr.Masked().String()
+					} else {
+						valid = false
+					}
+				case "source_mac_address":
+					valid = mac.MatchString(x)
+					x = strings.ToLower(x)
+				default:
+					valid = hostname.MatchString(x)
+				}
+				if !valid {
+					c.bad("设备分流 %s 的 %s 无效", tag, f)
+				} else {
+					a = append(a, x)
+				}
+			}
+			if len(a) > 0 {
+				match[f] = api.Unique(a)
+			}
+		}
+		if len(match) == 0 {
+			c.bad("设备分流 %s 缺少有效匹配条件", tag)
+			continue
+		}
+		entry := api.M{"tag": tag, "match": match, "enabled": api.Default(m["enabled"], true), "strict": api.Default(m["strict"], false), "outbound": t}
+		if why := api.S(m, "why"); why != "" {
+			entry["why"] = why
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func (c *Result) dns(d, r, defs api.M, register func(string, api.M)) {
+	timeout := func(m api.M) {
+		if x, ok := m["timeout"]; ok && (!duration.MatchString(api.Str(x)) || !positive.MatchString(api.Str(x))) {
+			c.bad("dns.timeout 必须是正时长")
+		}
+	}
+	timeout(d)
+	opt := d["optimistic"]
+	enabled := opt == true
+	if opt != nil {
+		if _, ok := opt.(bool); !ok {
+			m := api.Obj(opt)
+			if _, ok := m["enabled"].(bool); !ok {
+				c.bad("dns.optimistic.enabled 必须是布尔值")
+			}
+			enabled = m["enabled"] == true
+			timeout(m)
+		}
+	}
+	if enabled && (d["disable_cache"] == true || d["disable_expire"] == true) {
+		c.Warnings = append(c.Warnings, "dns.optimistic 与 dns.disable_cache / dns.disable_expire 冲突，渲染 sing-box 时将自动安全跳过 optimistic")
+	}
+	ev := c.object(d, "evaluate_cn_fallback")
+	c.bools(ev, "enabled", "speculative", "race")
+	servers := c.object(d, "servers")
+	if ev["enabled"] == true {
+		if len(servers) == 0 {
+			c.bad("evaluate_cn_fallback 缺少 DNS 服务器")
+		}
+		for _, f := range []string{"server", "fallback_server"} {
+			if s := api.S(ev, f); s != "" && servers[s] == nil {
+				c.bad("DNS 服务器不存在：%s", s)
+			}
+		}
+	}
+	if x := api.Default(r["default_domain_resolver"], d["default_domain_resolver"]); x != nil && servers[api.Or(api.Str(x), api.S(api.Obj(x), "server"))] == nil {
+		c.bad("default_domain_resolver 指向不存在的 DNS 服务器")
+	}
+	for _, a := range []api.M{d, r} {
+		for _, x := range c.list(a, "rule_set", false) {
+			register(api.S(api.Obj(x), "tag"), api.Obj(x))
+		}
+	}
+	var check func(api.M, bool)
+	check = func(m api.M, dns bool) {
+		for _, x := range c.list(m, "rules", false) {
+			a := api.Obj(x)
+			if a == nil {
+				c.bad("rules 条目必须是映射对象")
+				continue
+			}
+			if dns {
+				timeout(a)
+				c.bools(a, "disable_optimistic_cache")
+				if ev["enabled"] == true {
+					for _, f := range []string{"strategy", "ip_is_private", "ip_cidr", "geoip", "ip_accept_any"} {
+						if a[f] != nil && (f == "strategy" || a["match_response"] != true) {
+							c.bad("%s 与 evaluate_cn_fallback 冲突", f)
+						}
+					}
+				}
+			}
+			if val := a["rule_set"]; val != nil && api.Str(val) == "" && (api.Arr(val) == nil || len(api.Arr(val)) != len(api.Strings(val))) {
+				c.bad("rule_set 引用无效")
+			}
+			for _, ref := range api.Strings(a["rule_set"]) {
+				if defs[ref] == nil {
+					c.bad("未定义的 rule_set：%s", ref)
+				}
+			}
+			check(a, dns)
+		}
+	}
+	check(d, true)
+	check(r, false)
+	for _, x := range c.list(r, "dhcp_lease_files", false) {
+		s := api.Str(x)
+		if !lease.MatchString(s) || path.Clean(s) != s {
+			c.bad("route.dhcp_lease_files 路径无效")
+		}
+	}
+}

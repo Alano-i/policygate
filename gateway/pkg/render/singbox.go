@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"math"
+	"net/netip"
 	"path"
 	"regexp"
 	"strconv"
@@ -220,7 +221,9 @@ func (j job) applyOverlay(c compat, route obj, neighbor bool) []obj {
 	if tun && find(in, "type", "tun") == nil {
 		addr := o.list("tun_address")
 		if len(addr) == 0 {
-			addr = []string{"172.19.0.1/30"}
+			// Use the first host of the default tunnel subnet.
+			subnet := netip.MustParsePrefix("172.19.0.0/30")
+			addr = []string{netip.PrefixFrom(subnet.Addr().Next(), subnet.Bits()).String()}
 			if s := o.trim("tun_address"); s != "" {
 				addr = []string{s}
 			}

@@ -1,0 +1,75 @@
+# Copy .env.aio.example to .env.aio, then run
+# docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build
+# Reserve TCP and UDP 53 on the host and restrict DNS to trusted clients.
+services:
+  policygate:
+    build:
+      context: .
+      target: aio
+      args:
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
+        SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
+        INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
+    image: policygate:v2-aio
+    container_name: policygate
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]
+    stop_grace_period: 30s
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      POLICYGATE_ROLE: aio
+      PANEL_LISTEN: "${PANEL_BIND_IP:-127.0.0.1}:${POLICYGATE_PORT:-${PANEL_PORT:-8080}}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-${ADMIN_AUTH_TOKEN:-}}"
+      DATA_DIR: /data
+      SECRETS_DIR: /secrets
+      GATEWAY_API_URL: "${GATEWAY_API_URL:-http://127.0.0.1:9095}"
+      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-none}"
+      GATEWAY_PROXY_ENGINE: "${GATEWAY_PROXY_ENGINE:-tproxy}"
+      GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-auto}"
+      GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"
+      GATEWAY_PBR_GW: "${GATEWAY_PBR_GW:-}"
+      GATEWAY_LAN_SUBNET: "${GATEWAY_LAN_SUBNET:-}"
+      GATEWAY_LAN_IP: "${GATEWAY_LAN_IP:-}"
+      GATEWAY_DNS_PORT: "${GATEWAY_DNS_PORT:-}"
+      GATEWAY_BUILTIN_DNS_ENABLED: "${GATEWAY_BUILTIN_DNS_ENABLED:-1}"
+      GATEWAY_BUILTIN_DNS_LISTEN: "${GATEWAY_BUILTIN_DNS_LISTEN:-:53}"
+      GATEWAY_BUILTIN_DNS_UPSTREAM: "${GATEWAY_BUILTIN_DNS_UPSTREAM:-127.0.0.1:1053}"
+      GATEWAY_BUILTIN_DNS_REWRITES_PATH: "${GATEWAY_BUILTIN_DNS_REWRITES_PATH:-/var/lib/policygate-gateway/dns-rewrites.json}"
+      GATEWAY_BUILTIN_DNS_LOG_CAPACITY: "${GATEWAY_BUILTIN_DNS_LOG_CAPACITY:-10000}"
+      GATEWAY_BUILTIN_DNS_UPSTREAM_TIMEOUT_MS: "${GATEWAY_BUILTIN_DNS_UPSTREAM_TIMEOUT_MS:-4000}"
+      GATEWAY_TPROXY_PORT: "${GATEWAY_TPROXY_PORT:-7895}"
+      GATEWAY_DNS_BYPASS_IPS: "${GATEWAY_DNS_BYPASS_IPS:-}"
+      GATEWAY_INTERCEPT_EXT_DNS: "${GATEWAY_INTERCEPT_EXT_DNS:-1}"
+      GATEWAY_BYPASS_CIDRS: "${GATEWAY_BYPASS_CIDRS:-}"
+      GATEWAY_TUN_IFACE: "${GATEWAY_TUN_IFACE:-tun0}"
+      GATEWAY_ENABLE_IPV6: "${GATEWAY_ENABLE_IPV6:-0}"
+      DNS_PROVIDER: "${DNS_PROVIDER:-auto}"
+      AGH_URL: "${AGH_URL:-}"
+      AGH_TIMEOUT_SECONDS: "${AGH_TIMEOUT_SECONDS:-5}"
+      SUB_BASE_URL: "${SUB_BASE_URL:-}"
+      SUB_FETCH_PROXY: "${SUB_FETCH_PROXY:-}"
+      SUB_AUTO_REFRESH: "${SUB_AUTO_REFRESH:-1}"
+      GITHUB_PROXY_PREFIX: "${GITHUB_PROXY_PREFIX:-}"
+      AUTO_WARMUP_RULESETS: "${AUTO_WARMUP_RULESETS:-1}"
+      RULESET_AUTO_REFRESH: "${RULESET_AUTO_REFRESH:-1}"
+      RULESET_REFRESH_TIME: "${RULESET_REFRESH_TIME:-04:30}"
+      TRAFFIC_COLLECTOR_ENABLED: "${TRAFFIC_COLLECTOR_ENABLED:-1}"
+      CONN_AGENTS: "${CONN_AGENTS:-}"
+      LEGACY_SUB_PREFIX: "${LEGACY_SUB_PREFIX:-}"
+      DELAY_TEST_URL: "${DELAY_TEST_URL:-}"
+      DIAG_DOMESTIC_DOMAIN: "${DIAG_DOMESTIC_DOMAIN:-www.baidu.com}"
+      DIAG_OVERSEAS_DOMAIN: "${DIAG_OVERSEAS_DOMAIN:-www.google.com}"
+      DIAG_DNS_SERVER: "${DIAG_DNS_SERVER:-}"
+      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-1}"
+      IPTV_MSD: "${IPTV_MSD:-}"
+      IPTV_SOURCE_URL: "${IPTV_SOURCE_URL:-}"
+      IPTV_PLAYLIST_NAME: "${IPTV_PLAYLIST_NAME:-playlist.m3u}"
+    volumes:
+      - ./data:/data
+      - ./secrets:/secrets
+      - gateway-state:/var/lib/policygate-gateway
+
+volumes:
+  gateway-state:

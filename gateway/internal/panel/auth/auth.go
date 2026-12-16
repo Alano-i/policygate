@@ -29,6 +29,7 @@ func secure(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
+func SameOrigin(r *http.Request) bool { return sameOrigin(r) }
 func sameOrigin(r *http.Request) bool {
 	raw := r.Header.Get("Origin")
 	if raw == "" {
@@ -228,4 +229,17 @@ func (a Auth) login(w http.ResponseWriter, r *http.Request) {
 		session(w, r, signed(token, strconv.FormatInt(time.Now().Unix()+ttl, 10)), ttl)
 	}
 	WriteJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// WebSocketDenial runs before dialing an upstream or reading a client frame.
+func (a Auth) WebSocketDenial(r *http.Request) string {
+	if a.Config.AdminToken == "" && Locked(a.Config.SecretsDir) {
+		return "RA_ADMIN_AUTH_MISSING"
+	}
+	// authenticated checks the origin for cookies. With no configured
+	// token, also restrict anonymous browsers to the panel origin.
+	if !a.authenticated(r) || a.Config.AdminToken == "" && !sameOrigin(r) {
+		return "Admin authentication required"
+	}
+	return ""
 }

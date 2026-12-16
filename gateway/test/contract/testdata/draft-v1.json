@@ -1,0 +1,60 @@
+{
+  "cert_source": {
+    "account_ref": "",
+    "environment": "production",
+    "external_chain_relpath": "",
+    "external_key_relpath": "",
+    "provider": "cloudflare",
+    "record_id": "",
+    "zone": ""
+  },
+  "ddns_enabled": true,
+  "ddns_ip_source": "public_probe",
+  "ddns_ttl": 600,
+  "ddns_unifi_wan": "",
+  "enabled": true,
+  "endpoints": [
+    {
+      "allowed_ports": [],
+      "bind_address": "192.0.2.19",
+      "family": "ipv4",
+      "id": "main",
+      "lan_cidrs": [
+        "192.0.2.0/24"
+      ],
+      "listen_port": 4443,
+      "protocol": "trojan",
+      "public_port": 4443,
+      "scope": "lan_only"
+    }
+  ],
+  "families": [
+    "ipv4"
+  ],
+  "fqdn": "access.fixture.example",
+  "grants": [
+    {
+      "credential_ref": "cred-0000000000000001",
+      "device_id": "phone",
+      "enabled": true,
+      "endpoint_id": "main",
+      "expires_at": null,
+      "id": "grant-000000000001",
+      "opaque_user_id": "ra-u-000000000001",
+      "targets": [
+        "clash"
+      ]
+    }
+  ],
+  "legacy_takeover": {
+    "source_fingerprint": "",
+    "source_tag": "",
+    "strategy": "",
+    "suppress_legacy_inbound": true,
+    "taken_over": false,
+    "taken_over_at": null
+  },
+  "mode": "managed",
+  "revision": 5,
+  "schema_version": 1
+}

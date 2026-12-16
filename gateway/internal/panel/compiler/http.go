@@ -1,0 +1,605 @@
+package compiler
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/nodeparser"
+	"policygate/gateway/internal/panel/rulesets"
+	"policygate/gateway/internal/panel/store"
+)
+
+func coverage(r api.M) (bool, string) {
+	if r == nil {
+		return false, "invalid"
+	}
+	if r["scope"] == "gateway" || api.Obj(r["match"]) != nil {
+		return true, "gateway-only"
+	}
+	k := kind(r)
+	switch k {
+	case "inline":
+		return true, k
+	case "custom":
+		u := api.Obj(api.Obj(r["custom"])["urls"])
+		if api.S(u, "clash") != "" || api.S(u, "surge") != "" {
+			return true, k
+		}
+		return false, "custom 缺少 surge/clash URL"
+	case "unknown":
+		return false, "未知规则类型"
+	}
+	s := api.Obj(r["surge"])
+	if xs := api.Strings(s["list"]); len(xs) > 0 {
+		return true, "surge.list:" + strings.Join(xs, ", ")
+	}
+	if kind(s) == "inline" {
+		return true, "surge.inline"
+	}
+	cat := api.S(r, k)
+	if cat == "category-ai-!cn" {
+		return true, "surge-ai-multi"
+	}
+	if x := rulesets.Sources[cat]; x != "" {
+		return true, "blackmatrix7:" + x
+	}
+	return false, "Surge 无默认映射（需配置 surge.list 或 surge.domain_suffix）"
+}
+
+func catch(c string) bool { return c == "cn" || c == "geolocation-!cn" }
+
+func matches(f, v, h string) bool {
+	v = strings.Trim(strings.ToLower(strings.TrimSpace(v)), ".")
+	h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
+	if v == "" || h == "" {
+		return false
+	}
+	return f == "domain" && v == h || f == "domain_suffix" && strings.HasSuffix("."+h, "."+v) || f == "domain_keyword" && strings.Contains(h, v)
+}
+
+func analyze(p api.M) ([]api.M, []api.M) {
+	meta, findings := []api.M{}, []api.M{}
+	seen := map[string]int{}
+	ca := -1
+	type match struct {
+		i    int
+		f, v string
+	}
+	var earlier []match
+	for i, x := range api.Arr(p["routes"]) {
+		r := api.Obj(x)
+		ok, source := coverage(r)
+		meta = append(meta, api.M{"index": i, "surge_ok": ok, "surge_source": source})
+		add := func(code string, j any, msg string) {
+			level := "warning"
+			if code == "duplicate_tag" || code == "missing_surge_source" {
+				level = "error"
+			}
+			findings = append(findings, api.M{"rule_index": i, "related_index": j, "severity": level, "code": code, "message": ident(r, i) + ": " + msg})
+		}
+		dup := func(key, code string) {
+			if j, exists := seen[key]; exists {
+				add(code, j, fmt.Sprintf("与第 %d 条规则重复", j+1))
+			} else {
+				seen[key] = i
+			}
+		}
+		if t := api.S(r, "tag"); t != "" {
+			dup("tag:"+t, "duplicate_tag")
+		}
+		if !ok {
+			add("missing_surge_source", nil, source)
+		}
+		k := kind(r)
+		c := api.S(r, k)
+		switch k {
+		case "geosite":
+			dup(k+c, "duplicate_geosite")
+			if j, ok := seen[k+rulesets.Parent(c)]; ok {
+				add("shadowed_geosite", j, "被上方宽泛分类覆盖")
+			}
+			if catch(c) {
+				if ca < 0 {
+					ca = i
+				}
+			} else if ca >= 0 {
+				add("after_catch_all", ca, "排在兜底规则之后")
+			}
+		case "geoip", "geoip-lite":
+			dup(k+c, "duplicate_geoip")
+		case "inline":
+			if ca >= 0 {
+				add("inline_after_catch_all", ca, "排在兜底规则之后")
+			}
+			for _, f := range fields {
+				for _, v := range api.Strings(r[f]) {
+					for _, e := range earlier {
+						if (f == "domain" || e.f == f || e.f == "domain_keyword") && matches(e.f, e.v, v) {
+							add("shadowed_inline", e.i, v+" 已被 "+e.v+" 覆盖")
+						}
+					}
+					earlier = append(earlier, match{i, f, v})
+				}
+			}
+		}
+	}
+	return meta, findings
+}
+
+// Keep the policy sections in editor order. The YAML encoder still
+// provides deterministic ordering for unknown keys and nested mappings.
+func marshalPolicy(p api.M) ([]byte, error) {
+	var root yaml.Node
+	if err := root.Encode(p); err != nil {
+		return nil, err
+	}
+	ordered := make([]*yaml.Node, 0, len(root.Content))
+	for _, name := range strings.Fields("version settings regions scenes routes final dns devices client_routes") {
+		for i := 0; i < len(root.Content); i += 2 {
+			if root.Content[i].Value == name {
+				ordered = append(ordered, root.Content[i:i+2]...)
+				root.Content = slices.Delete(root.Content, i, i+2)
+				break
+			}
+		}
+	}
+	root.Content = append(ordered, root.Content...)
+	return yaml.Marshal(&root)
+}
+
+func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChanged func() bool) {
+	api.Bind(m, "POST /api/policy/probe-ruleset", probe)
+	api.Bind(m, "POST /api/policy/test-domain", func(r *http.Request, b api.M) (api.M, *api.Failure) {
+		p, _, _ := s.Policy()
+		return simulate(p, api.S(b, "query"), nodeparser.All(s), idx.Index())
+	})
+	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add"} {
+		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
+			if r.Method != "GET" {
+				s.Draft.Lock()
+				defer s.Draft.Unlock()
+			}
+			s.Live.RLock()
+			live, err := store.ReadFile(s.DataDir, "live/policy.yaml")
+			manifest := s.Manifest()
+			remoteChanged := draftChanged != nil && draftChanged()
+			s.Live.RUnlock()
+			res := api.M{}
+			if r.Method != "GET" {
+				var raw []byte
+				var e error
+				switch {
+				case r.Method == "PUT":
+					if v, ok := b["raw_yaml"].(string); ok {
+						raw = []byte(v)
+					} else if api.Obj(b["policy"]) != nil {
+						raw, e = marshalPolicy(api.Obj(b["policy"]))
+					} else {
+						return api.Bad("请提供 policy 或 raw_yaml")
+					}
+				case strings.HasSuffix(route, "reset-draft"):
+					if err != nil {
+						return api.Bad("尚无已发布版本，无法重置草稿")
+					}
+					raw = live
+				default:
+					p, _, err := s.Policy()
+					if err != nil || p == nil {
+						return api.Bad("草稿无效")
+					}
+					q, fail := quick(p, b)
+					if fail != nil {
+						return nil, fail
+					}
+					res["quick_add"] = q
+					raw, e = marshalPolicy(p)
+				}
+				var valid api.M
+				if e != nil || yaml.Unmarshal(raw, &valid) != nil || valid == nil || s.WritePolicy(raw) != nil {
+					return api.Bad("YAML 解析或写入失败")
+				}
+			}
+			p, raw, e := s.Policy()
+			if e != nil {
+				return api.Bad("读取草稿失败")
+			}
+			res["policy"] = p
+			res["raw_yaml"] = raw
+			res["compile"] = Compile(p)
+			res["has_live"] = err == nil
+			res["dirty"] = remoteChanged || raw != string(live) || nodeparser.Dirty(s, manifest)
+			res["route_meta"], res["conflicts"] = analyze(p)
+			return res, nil
+		})
+	}
+}
+
+func domains(a []string) []string {
+	out := []string{}
+	for _, v := range a {
+		if h := rulesets.Host(v); h != "" {
+			out = append(out, h)
+		}
+	}
+	return api.Unique(out)
+}
+
+func quick(p, b api.M) (api.M, *api.Failure) {
+	mode := api.S(b, "mode")
+	routes := api.Arr(p["routes"])
+	f := api.Or(api.S(b, "match_type"), "domain_suffix")
+	if !slices.Contains(fields, f) {
+		return api.Bad("无效匹配类型")
+	}
+	ds := domains(append(api.Strings(b["domains"]), strings.Fields(strings.ReplaceAll(api.S(b, "domain"), ",", " "))...))
+	if mode != "new_geosite" && len(ds) == 0 {
+		return api.Bad("请提供至少一个域名")
+	}
+	if mode == "merge_group" {
+		tag := api.S(b, "group_tag")
+		for i, x := range routes {
+			r := api.Obj(x)
+			if tag != "" && api.S(r, "tag") == tag {
+				old := api.Strings(r[f])
+				added, skip := []string{}, []string{}
+				for _, d := range ds {
+					if slices.Contains(old, d) {
+						skip = append(skip, d)
+					} else {
+						added = append(added, d)
+					}
+				}
+				r[f] = append(old, added...)
+				return api.M{"action": mode, "group_tag": tag, "rule_index": i, "added": added, "skipped": skip}, nil
+			}
+		}
+		return api.Bad("未找到自定义规则组")
+	}
+	to := api.S(b, "to")
+	if to == "" {
+		return api.Bad("必须指定目标出口 to")
+	}
+	r := api.M{"to": to}
+	if why := api.S(b, "why"); why != "" {
+		r["why"] = why
+	}
+	res := api.M{"action": mode, "rule": r}
+	idx := 0
+	switch mode {
+	case "new_inline":
+		tag := api.S(b, "tag")
+		if tag == "" {
+			slug := strings.Trim(regexp.MustCompile("[^a-z0-9-]+").ReplaceAllString(ds[0], "-"), "-")
+			tag = "user-" + slug[:min(32, len(slug))]
+		}
+		base := tag
+		for i := 2; slices.ContainsFunc(routes, func(x any) bool { return api.S(api.Obj(x), "tag") == tag }); i++ {
+			tag = fmt.Sprintf("%s-%d", base, i)
+		}
+		r["tag"] = tag
+		r[f] = ds
+		res["tag"] = tag
+		for idx < len(routes) && kind(api.Obj(routes[idx])) == "inline" {
+			idx++
+		}
+	case "new_geosite":
+		cat := api.S(b, "geosite")
+		if cat != "" {
+			r["geosite"] = cat
+		} else if api.S(b, "geoip") != "" {
+			r["geoip"] = b["geoip"]
+		} else {
+			return api.Bad("必须指定 geosite 或 geoip 名称")
+		}
+		if len(api.Strings(b["surge_list"])) > 0 {
+			r["surge"] = api.M{"list": b["surge_list"]}
+		} else if a := domains(api.Strings(b["surge_domain_suffix"])); len(a) > 0 {
+			r["surge"] = api.M{"domain_suffix": a}
+		}
+		idx = len(routes)
+		for i, x := range routes {
+			c := api.S(api.Obj(x), "geosite")
+			if c != "" && c == rulesets.Parent(cat) {
+				idx = i
+				break
+			}
+			if catch(c) && idx == len(routes) {
+				idx = i
+			}
+		}
+	default:
+		return api.Bad("无效模式")
+	}
+	if b["insert_index"] != nil {
+		idx = max(0, min(len(routes), api.Int(b["insert_index"])))
+	}
+	p["routes"] = slices.Insert(routes, idx, any(r))
+	res["rule_index"] = idx
+	return res, nil
+}
+
+func resolve(p api.M, t string, nodes []api.M, client string) api.M {
+	regions, scenes := map[string]api.M{}, map[string]api.M{}
+	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
+		regions[api.S(api.Obj(x), "name")] = api.Obj(x)
+	}
+	for _, x := range api.Arr(p["scenes"]) {
+		scenes[api.S(api.Obj(x), "name")] = api.Obj(x)
+	}
+	chain := []string{}
+	res := api.M{"status": "ok", "note": ""}
+	for {
+		t = norm(t)
+		chain = append(chain, t)
+		res["exit"] = t
+		if len(chain) > 7 {
+			res["status"] = "error"
+			res["exit"] = "循环引用"
+			break
+		}
+		if s := scenes[t]; s != nil {
+			t = ""
+			for _, o := range api.Strings(s["options"]) {
+				if regions[o] == nil || len(nodeparser.Match(regions[o], nodes, client)) > 0 {
+					t = o
+					break
+				}
+			}
+			if t != "" {
+				continue
+			}
+			res["status"] = "error"
+			res["exit"] = "无可用出口"
+			break
+		}
+		if regions[t] != nil || t == manual || t == auto {
+			a := nodeparser.Match(regions[t], nodes, client)
+			if len(a) == 0 && regions[t] == nil {
+				a = []string{"DIRECT"}
+			}
+			if len(a) > 0 {
+				chain = append(chain, a[0])
+				res["exit"] = a[0]
+				if len(a) > 1 {
+					res["note"] = "备用: " + strings.Join(a[1:], ", ")
+				}
+			} else {
+				res["status"] = "warn"
+				res["exit"] = "无可用节点"
+				res["note"] = client + " 下 " + t + " 没有兼容节点"
+			}
+		}
+		break
+	}
+	res["chain"] = chain
+	return res
+}
+
+func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *api.Failure) {
+	h := rulesets.Host(q)
+	if h == "" {
+		return api.Bad("请输入有效的域名或 URL")
+	}
+	match := idx.Matcher(h)
+	routes := api.Arr(p["routes"])
+	groups := []api.M{}
+	target := api.Or(api.S(p, "final"), "🐠 漏网之鱼")
+	confidence, detail := "final", "未命中具体规则，落入兜底 "+target
+	hit, fallback := -1, -1
+	for i, x := range routes {
+		r := api.Obj(x)
+		k := kind(r)
+		if k == "inline" && api.S(r, "tag") != "" {
+			n := 0
+			for _, f := range fields {
+				n += len(api.Strings(r[f]))
+			}
+			groups = append(groups, api.M{"tag": r["tag"], "why": api.S(r, "why"), "to": r["to"], "count": n})
+		}
+		if hit >= 0 {
+			continue
+		}
+		switch k {
+		case "inline":
+			for _, f := range fields {
+				for _, d := range api.Strings(r[f]) {
+					if matches(f, d, h) {
+						hit = i
+						confidence = "exact"
+						detail = f + ":" + d
+						break
+					}
+				}
+				if hit >= 0 {
+					break
+				}
+			}
+		case "geosite":
+			c := api.S(r, k)
+			if ok, d := match(c); ok {
+				if d != "" {
+					hit = i
+					confidence = "geosite_exact"
+					detail = "geosite:" + c + "（geosite.dat 实测命中 " + d + "）"
+				}
+				continue
+			}
+			if c == "geolocation-!cn" && !strings.HasSuffix(h, ".cn") && fallback < 0 {
+				fallback = i
+			}
+			for _, v := range rulesets.Hints[c] {
+				if matches("domain_suffix", v, h) {
+					hit = i
+					confidence = "geosite_known"
+					detail = "geosite:" + c + "（启发式特征后缀 " + v + "）"
+					break
+				}
+			}
+		}
+	}
+	if hit < 0 && fallback >= 0 {
+		hit = fallback
+		confidence = "geosite_heuristic"
+		detail = "内置启发式匹配"
+	}
+	var matched api.M
+	if hit >= 0 {
+		r := api.Obj(routes[hit])
+		target = api.S(r, "to")
+		id := ident(r, hit)
+		if kind(r) == "geosite" {
+			id = "geosite:" + id
+		}
+		matched = api.M{"index": hit, "kind": kind(r), "ident": id, "to": target, "why": api.S(r, "why")}
+	}
+	clients := api.M{}
+	for _, c := range []string{"singbox", "clash", "surge"} {
+		clients[c] = resolve(p, target, nodes, c)
+	}
+	singbox := api.Obj(clients["singbox"])
+	return api.M{
+		"query":                   q,
+		"domain":                  h,
+		"index_backed":            idx.Ready(),
+		"is_final_fallback":       hit < 0,
+		"match_confidence":        confidence,
+		"match_detail":            detail,
+		"matched_rule":            matched,
+		"target":                  target,
+		"chain":                   singbox["chain"],
+		"default_exit":            singbox["exit"],
+		"per_client":              clients,
+		"available_inline_groups": groups,
+		"matching_rulesets":       idx.Lookup(h, p, 1<<30),
+	}, nil
+}
+
+func probe(r *http.Request, b api.M) (api.M, *api.Failure) {
+	k, c := api.Or(api.S(b, "kind"), "geosite"), api.S(b, "category")
+	path := map[string]string{"geosite": "geo/geosite", "geoip": "geo/geoip", "geoip-lite": "geo-lite/geoip"}[k]
+	if path == "" || !rulesets.Safe.MatchString(c) || strings.Contains(c, "..") {
+		return api.Bad("无效分类")
+	}
+	names := api.Strings(b["surge_list"])
+	guess := strings.ToUpper(c[:1]) + c[1:]
+	if len(names) == 0 {
+		names = strings.Split(api.Or(rulesets.Sources[c], guess), ", ")
+	}
+	const base = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
+	targets := map[string][]string{"singbox": {base + "sing/" + path + "/" + c + ".srs"}, "clash": {base + "meta/" + path + "/" + c + ".yaml"}}
+	if len(names) > 20 {
+		return api.Bad("列表过长")
+	}
+	for _, n := range names {
+		if !rulesets.Safe.MatchString(n) || strings.Contains(n, "..") {
+			return api.Bad("无效名称")
+		}
+		targets["surge"] = append(targets["surge"], rulesets.B7+"/"+n+"/"+n+".list")
+	}
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var wg sync.WaitGroup
+	results := api.M{}
+	for t, list := range targets {
+		checks := make([]api.M, len(list))
+		results[t] = api.M{"checks": checks}
+		for j, u := range list {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				req, _ := http.NewRequestWithContext(r.Context(), "HEAD", u, nil)
+				resp, e := client.Do(req)
+				code := 0
+				if e == nil {
+					code = resp.StatusCode
+					resp.Body.Close()
+				}
+				checks[j] = api.M{"ok": code == 200, "url": u, "status": code}
+			}()
+		}
+	}
+	wg.Wait()
+	for _, v := range results {
+		m := api.Obj(v)
+		m["ok"] = !slices.ContainsFunc(m["checks"].([]api.M), func(x api.M) bool { return x["ok"] != true })
+	}
+	var suggestion any
+	if rulesets.Sources[c] == "" && len(api.Strings(b["surge_list"])) == 0 && api.Obj(results["surge"])["ok"] == true {
+		suggestion = guess
+	}
+	return api.M{"kind": k, "category": c, "results": results, "suggested_surge_list": suggestion}, nil
+}
+
+// ForPublish promotes blocking conflicts while preserving draft diagnostics.
+func ForPublish(p api.M) Result {
+	c := Compile(p)
+	_, issues := analyze(p)
+	for _, m := range issues {
+		if m["severity"] == "error" {
+			c.Errors = append(c.Errors, api.S(m, "message"))
+		} else {
+			c.Warnings = append(c.Warnings, api.S(m, "message"))
+		}
+	}
+	c.OK = len(c.Errors) == 0
+	return c
+}
+
+// CheckRemote verifies only fixed repository paths, never user-provided URLs.
+func CheckRemote(ctx context.Context, p api.M) []string {
+	checks := map[string]bool{}
+	for _, v := range api.Arr(p["routes"]) {
+		r := api.Obj(v)
+		k := kind(r)
+		if slices.Contains(geo, k) {
+			c := api.S(r, k)
+			if !rulesets.Safe.MatchString(c) || strings.Contains(c, "..") {
+				return []string{"分类名无效"}
+			}
+			path := map[string]string{"geosite": "geo/geosite", "geoip": "geo/geoip", "geoip-lite": "geo-lite/geoip"}[k]
+			const base = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
+			checks[base+"sing/"+path+"/"+c+".srs"] = true
+			checks[base+"meta/"+path+"/"+c+".yaml"] = true
+		}
+		for _, n := range api.Strings(api.Obj(r["surge"])["list"]) {
+			if !rulesets.Safe.MatchString(n) || strings.Contains(n, "..") {
+				return []string{"Surge 名称无效"}
+			}
+			checks[rulesets.B7+"/"+n+"/"+n+".list"] = true
+		}
+	}
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var wg sync.WaitGroup
+	limit := make(chan struct{}, 8)
+	failed := make(chan string, len(checks))
+	for u := range checks {
+		limit <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-limit; wg.Done() }()
+			req, _ := http.NewRequestWithContext(ctx, "HEAD", u, nil)
+			resp, err := client.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+			if err != nil || resp.StatusCode != 200 {
+				failed <- "规则集检查失败 " + u
+			}
+		}()
+	}
+	wg.Wait()
+	close(failed)
+	out := []string{}
+	for msg := range failed {
+		out = append(out, msg)
+	}
+	return out
+}

@@ -1,0 +1,312 @@
+[
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "rule_actions",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "路由规则动作（Rule Actions）",
+    "description": "路由规则使用 action: hijack-dns / sniff / reject 替代旧版出站式写法。",
+    "min_version": "1.11.0",
+    "requires_label": "sing-box >= 1.11.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "tun_address_array",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "TUN 地址数组语法",
+    "description": "TUN 入站使用 address 数组，低于 1.11 自动兼容拆回 inet4_address / inet6_address。",
+    "min_version": "1.11.0",
+    "requires_label": "sing-box >= 1.11.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "block_with_warning",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "typed_dns_servers",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "强类型 DNS 服务器对象",
+    "description": "DNS 服务器使用 1.12+ 强类型对象格式（type: udp / https / tls）。",
+    "min_version": "1.12.0",
+    "requires_label": "sing-box >= 1.12.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "default_domain_resolver",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "默认域名解析器（default_domain_resolver）",
+    "description": "自动注入 route.default_domain_resolver 供节点域名与直连出站解析使用。",
+    "min_version": "1.12.0",
+    "requires_label": "sing-box >= 1.12.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "legacy_inbound_fields_removed",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "1.13+ 入站遗留字段自动迁移",
+    "description": "自动剥离入站已移除的 sniff / domain_strategy 字段并补入 sniff 路由规则动作。",
+    "min_version": "1.13.0",
+    "requires_label": "sing-box >= 1.13.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "legacy_outbound_fields_removed",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "1.13+ 出站遗留字段自动迁移",
+    "description": "自动移除已废弃的 dns 出站类型及 direct/block 上的旧 domain_strategy。",
+    "min_version": "1.13.0",
+    "requires_label": "sing-box >= 1.13.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "legacy_domain_strategy_removed",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "1.14+ 节点 domain_strategy 自动迁移",
+    "description": "将代理节点上的 domain_strategy 自动迁移为 domain_resolver 对象语法。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "legacy_dns_outbound_rule_removed",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "1.14+ DNS outbound 规则自动剥离",
+    "description": "自动清理 dns.rules[] 中已在 1.14 移除的 outbound 匹配项。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "store_rdrc_deprecated",
+    "category": "compat",
+    "mode": "auto_compat",
+    "title": "1.14+ cache_file 废弃字段静默清理",
+    "description": "自动剥离 experimental.cache_file.store_rdrc 与 rdrc_timeout，消除 1.14 弃用告警。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "1.14+ 推荐开启",
+    "id": "dns_optimistic",
+    "category": "dns",
+    "mode": "auto_optimize",
+    "title": "DNS 乐观缓存（Optimistic Cache）",
+    "description": "缓存过期但在宽限期内立即返回旧记录并后台异步刷新，降低解析尾延迟。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [
+      "ruleset_seed_dir_ready"
+    ],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "ruleset_initial_path",
+    "category": "ruleset",
+    "mode": "auto_optimize",
+    "title": "规则集冷启动本地预置（initial_path）",
+    "description": "为远程规则集提供本地 .srs 种子文件，加速网关冷启动并在离线时兜底。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0 · 需本地种子目录"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "dial_tcp_keep_alive",
+    "category": "transport",
+    "mode": "user_feature",
+    "title": "TCP Keep-Alive 拨号调优",
+    "description": "支持按需透传出站 tcp_keep_alive / tcp_keep_alive_interval 高级拨号参数。",
+    "min_version": "1.13.0",
+    "requires_label": "sing-box >= 1.13.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "请前往「DNS 管理」设置具体超时值",
+    "id": "dns_timeout",
+    "category": "dns",
+    "mode": "user_feature",
+    "title": "DNS 全局与规则级超时控制",
+    "description": "允许在 1.14+ 中透传 dns.timeout 与规则级超时，避免上游异常时长时间阻塞。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "dns_evaluate",
+    "category": "dns",
+    "mode": "user_feature",
+    "title": "DNS 响应评估防污染（evaluate / race）",
+    "description": "支持 1.14+ evaluate / match_response / respond 流水线，实现 RealIP 国内优先防污染。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [
+      "same_l2_neighbor"
+    ],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "source_mac_rule",
+    "category": "routing",
+    "mode": "user_feature",
+    "title": "按局域网设备 MAC 分流",
+    "description": "通过邻居表按终端 MAC 地址匹配路由与 DNS 规则，仅在同二层旁路由拓扑下可靠生效。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0 · 仅旁路由 L2"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [
+      "dhcp_lease_source"
+    ],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "source_hostname_rule",
+    "category": "routing",
+    "mode": "user_feature",
+    "title": "按设备主机名分流（source_hostname）",
+    "description": "结合 DHCP 租约文件按局域网终端主机名进行分流匹配。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0 · 需 DHCP 租约源"
+  },
+  {
+    "required_tags": [
+      "with_quic"
+    ],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "hysteria2_v114",
+    "category": "protocol",
+    "mode": "user_feature",
+    "title": "Hysteria2 1.14 增强参数",
+    "description": "支持 bbr_profile、hop_interval_max 与伪装包长参数，低于 1.14 发布时自动安全剥离。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0 · with_quic"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "snell_outbound",
+    "category": "protocol",
+    "mode": "user_feature",
+    "title": "Snell 出站协议（v4 / v6）",
+    "description": "原生支持 Snell 节点，打通 Surge 与 sing-box 1.14+ 节点共用。",
+    "min_version": "1.14.0",
+    "requires_label": "sing-box >= 1.14.0"
+  },
+  {
+    "required_tags": [
+      "with_naive_outbound"
+    ],
+    "required_runtime": [
+      "libcronet"
+    ],
+    "downgrade_behavior": "fallback",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "naive_outbound",
+    "category": "protocol",
+    "mode": "user_feature",
+    "title": "NaiveProxy 出站协议",
+    "description": "需要编译标签 with_naive_outbound 及运行环境 libcronet.so 支持。",
+    "min_version": "1.13.0",
+    "requires_label": "sing-box >= 1.13.0 · with_naive_outbound · 需 libcronet.so"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [
+      "l3_inbound"
+    ],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "icmp_proxy",
+    "category": "routing",
+    "mode": "user_feature",
+    "title": "ICMP 代理与响应控制",
+    "description": "支持 network: icmp 规则与 reject reply / bridge 出站，仅在 TUN L3 入站下可用。",
+    "min_version": "1.13.0",
+    "requires_label": "sing-box >= 1.13.0 · 需 TUN 入站"
+  },
+  {
+    "required_tags": [],
+    "required_runtime": [
+      "linux_ktls_module"
+    ],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "",
+    "id": "tls_ktls",
+    "category": "transport",
+    "mode": "user_feature",
+    "title": "Linux kTLS 硬件加速（实验性）",
+    "description": "支持出站 tls.kernel_tx（仅建议纯 TCP+TLS 节点），依赖宿主机内核加载 tls 模块。",
+    "min_version": "1.13.0",
+    "requires_label": "sing-box >= 1.13.0 · 需内核 tls 模块"
+  }
+]

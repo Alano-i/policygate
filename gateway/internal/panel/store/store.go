@@ -36,7 +36,7 @@ func (s *PolicyStore) bootstrap() error {
 	if err := ensureDir(s.DataDir); err != nil {
 		return err
 	}
-	for _, dir := range []string{s.SecretsDir, s.path("live"), s.path("backups"), s.path("history")} {
+	for _, dir := range []string{s.SecretsDir, filepath.Join(s.SecretsDir, "subscriptions_cache"), filepath.Join(s.SecretsDir, "tmp"), s.path("live"), s.path("backups"), s.path("history"), s.path("cache")} {
 		if err := ensureDir(dir); err != nil {
 			return err
 		}

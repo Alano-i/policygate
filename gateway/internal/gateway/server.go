@@ -15,6 +15,7 @@ import (
 
 // Server wires all /v1/* HTTP/UDS endpoints for gateway-ctl.
 type Server struct {
+	localUDS     *http.Server
 	dns          *builtinDNS
 	cfg          Config
 	supervisor   *Supervisor

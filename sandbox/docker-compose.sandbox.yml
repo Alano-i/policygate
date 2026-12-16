@@ -62,7 +62,7 @@ services:
   sandbox-policygate:
     build:
       context: ..
-      dockerfile: Dockerfile
+      target: panel
     image: policygate-sandbox-panel:local
     container_name: sandbox-policygate
     restart: unless-stopped
@@ -98,16 +98,6 @@ services:
     volumes:
       - ./.runtime/policygate/data:/data
       - ./.runtime/policygate/secrets:/secrets
-      - ./.runtime/ssh:/sandbox-ssh:ro
-    command:
-      - sh
-      - -c
-      - >-
-        mkdir -p /root/.ssh && chmod 700 /root/.ssh &&
-        cp /sandbox-ssh/id_ed25519 /root/.ssh/id_ed25519 &&
-        cp /sandbox-ssh/config /root/.ssh/config &&
-        chmod 600 /root/.ssh/id_ed25519 /root/.ssh/config &&
-        exec uvicorn app.main:app --host 0.0.0.0 --port 8080
     networks:
       sandbox_lan:
         ipv4_address: 172.28.10.50

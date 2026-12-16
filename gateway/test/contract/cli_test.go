@@ -13,9 +13,6 @@ import (
 )
 
 func TestCLI(t *testing.T) {
-	if binary == "" {
-		t.Skip("Go entrypoint only")
-	}
 	dir := t.TempDir()
 	for _, name := range []string{"policygate-render", "gateway-ctl"} {
 		must(t, os.Symlink(binary, filepath.Join(dir, name)))
@@ -42,9 +39,6 @@ func TestCLI(t *testing.T) {
 }
 
 func TestAIOLifecycle(t *testing.T) {
-	if binary == "" {
-		t.Skip("Go entrypoint only")
-	}
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			v := seed(t)
@@ -66,9 +60,9 @@ esac
 `)
 			must(t, os.Chmod(fake, 0700))
 			write(t, filepath.Join(v.data, "config.json"), `{"outbounds":[]}`)
-			cmd := exec.Command(binary)
+			cmd := exec.Command(binary, "--role=aio")
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "SINGBOX_BIN=" + fake, "DATA_DIR=" + v.data, "SECRETS_DIR=" + v.secrets, "PANEL_LISTEN=" + addr,
-				"GATEWAY_NETWORK_MODE=none", "GATEWAY_CTL_STABILITY_MS=0", "GATEWAY_CTL_SOCKET=" + socket, "GATEWAY_CONFIG_PATH=" + filepath.Join(v.data, "config.json")}
+				"GATEWAY_BUILTIN_DNS_LISTEN=127.0.0.1:0", "GATEWAY_BUILTIN_DNS_REWRITES_PATH=" + filepath.Join(v.data, "dns-rewrites.json"), "GATEWAY_NETWORK_MODE=none", "GATEWAY_CTL_STABILITY_MS=0", "GATEWAY_CTL_SOCKET=" + socket, "GATEWAY_CONFIG_PATH=" + filepath.Join(v.data, "config.json")}
 			cmd.Stderr = os.Stderr
 			must(t, cmd.Start())
 			defer cmd.Process.Kill()
@@ -86,6 +80,20 @@ esac
 					time.Sleep(50 * time.Millisecond)
 				}
 			}
+			s := &instance{volume: v, url: "http://" + addr}
+			status := call(t, s, "GET", "status", nil)
+			driver := status["gateway"].(object)
+			check(t, driver, "driver_name", "native_agent")
+			check(t, driver, "is_uds_transport", true)
+			check(t, driver, "control_token_configured", false)
+			check(t, driver, "control_endpoint", "in-process")
+			check(t, status["gateway_kernel"].(object), "source", "native_agent_live")
+			check(t, call(t, s, "GET", "gateway/capabilities", nil), "source", "native_agent_live")
+			check(t, call(t, s, "GET", "dns/config", nil), "effective_provider", "builtin")
+			check(t, call(t, s, "GET", "dns/status", nil), "running", true)
+			rule := object{"domain": "unit.example", "answer": "203.0.113.4"}
+			check(t, call(t, s, "POST", "dns/rewrites", rule), "ok", true)
+			check(t, call(t, s, "DELETE", "dns/rewrites", rule), "ok", true)
 			must(t, cmd.Process.Signal(sig))
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()

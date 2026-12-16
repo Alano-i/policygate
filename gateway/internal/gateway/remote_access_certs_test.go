@@ -15,18 +15,15 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -1889,178 +1886,6 @@ func TestR3_P1_2_CrashBetweenCertRollbackAndConfigRestoreRecoversCleanly(t *test
 	}
 }
 
-// TestHelperRunRealUDSGatewayForPython is an opt-in test fixture invoked by Python Phase 1B integration tests
-// to exercise the REAL Go gateway-ctl UDS server, CertManager, ValidateConfigWithBinding, and ApplyConfigWithOptions.
-func TestHelperRunRealUDSGatewayForPython(t *testing.T) {
-	harnessDir := strings.TrimSpace(os.Getenv("PG_TEST_UDS_HARNESS_DIR"))
-	if harnessDir == "" {
-		t.Skip("opt-in helper for Python integration test (set PG_TEST_UDS_HARNESS_DIR to run)")
-	}
-
-	srv, sup, _, token, dir := startTestEnv(t, true)
-	ca := newTestCA(t)
-	now := time.Now().UTC()
-	fqdnA := "domain-a.example.test"
-	fqdnB := "domain-b.example.test"
-
-	certSource := filepath.Join(dir, "cert-source")
-	_ = os.MkdirAll(filepath.Join(certSource, "a"), 0o700)
-	_ = os.MkdirAll(filepath.Join(certSource, "b"), 0o700)
-	sup.cfg.CertSourceDir = certSource
-	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
-	sup.certManager.rootCAs = ca.pool
-	sup.certManager.settleDelay = 0
-	sup.mu.Lock()
-	sup.versionInfo.Tags = []string{"with_gvisor", "with_quic", "with_utls", "with_clash_api"}
-	sup.mu.Unlock()
-
-	certA := ca.issueLeaf(t, 951, fqdnA, []string{fqdnA}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
-	certB := ca.issueLeaf(t, 952, fqdnB, []string{fqdnB}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
-	_ = os.WriteFile(filepath.Join(certSource, "a", "chain.pem"), certA.chainPEM, 0o600)
-	_ = os.WriteFile(filepath.Join(certSource, "a", "key.pem"), certA.keyPEM, 0o600)
-	_ = os.WriteFile(filepath.Join(certSource, "b", "chain.pem"), certB.chainPEM, 0o600)
-	_ = os.WriteFile(filepath.Join(certSource, "b", "key.pem"), certB.keyPEM, 0o600)
-
-	// Discover a real non-loopback local IPv4 address + free ephemeral TCP port for realistic bind checks
-	bindIP := ""
-	listenPort := 0
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		_, testNet2, _ := net.ParseCIDR("198.51.100.0/25")
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet.IP == nil {
-				continue
-			}
-			v4 := ipNet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsMulticast() || v4.IsUnspecified() {
-				continue
-			}
-			if testNet2 != nil && testNet2.Contains(v4) {
-				continue
-			}
-			lnProbe, err := net.Listen("tcp", net.JoinHostPort(v4.String(), "0"))
-			if err != nil {
-				continue
-			}
-			port := lnProbe.Addr().(*net.TCPAddr).Port
-			_ = lnProbe.Close()
-			if port >= 10000 && port <= 60000 {
-				bindIP = v4.String()
-				listenPort = port
-				break
-			}
-		}
-	}
-	if bindIP == "" || listenPort == 0 {
-		// Minimal container fallback without non-loopback NICs
-		bindIP = "192.0.2.10"
-		listenPort = 24443
-		sup.mu.Lock()
-		sup.committedListeners = []ManagedInboundSummary{
-			{Tag: "ra-main", Type: "trojan", Listen: bindIP, ListenPort: listenPort, UserCount: 1},
-		}
-		sup.mu.Unlock()
-	}
-
-	// Start recording UDS server on a short /tmp socket path (avoids macOS 104-byte sun_path limit)
-	sockDir, err := os.MkdirTemp("/tmp", "pg-pyuds-")
-	if err != nil {
-		t.Fatalf("mkdirtemp pyuds: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	pySock := filepath.Join(sockDir, "ctl.sock")
-	reqLogPath := filepath.Join(harnessDir, "requests.ndjson")
-	var reqLogMu sync.Mutex
-
-	baseHandler := srv.Handler(transportUDS)
-	recHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var bodyBytes []byte
-		if r.Body != nil {
-			bodyBytes, _ = io.ReadAll(r.Body)
-			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-		}
-		if r.Method == http.MethodPost && (r.URL.Path == "/v1/remote-access/preflight" || r.URL.Path == "/v1/validate" || r.URL.Path == "/v1/apply") {
-			var parsedBody any
-			_ = json.Unmarshal(bodyBytes, &parsedBody)
-			entry := map[string]any{
-				"method": r.Method,
-				"path":   r.URL.Path,
-				"body":   parsedBody,
-			}
-			if enc, err := json.Marshal(entry); err == nil {
-				reqLogMu.Lock()
-				if f, err := os.OpenFile(reqLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-					_, _ = f.Write(append(enc, '\n'))
-					_ = f.Sync()
-					_ = f.Close()
-				}
-				reqLogMu.Unlock()
-			}
-		}
-		baseHandler.ServeHTTP(w, r)
-	})
-
-	ln, err := listenUnixSocket(pySock)
-	if err != nil {
-		t.Fatalf("listen pyuds: %v", err)
-	}
-	httpSrv := &http.Server{Handler: recHandler}
-	go func() {
-		_ = httpSrv.Serve(ln)
-	}()
-	t.Cleanup(func() {
-		_ = httpSrv.Close()
-		_ = os.Remove(pySock)
-	})
-
-	readyPayload := map[string]any{
-		"socket_path":          pySock,
-		"token":                token,
-		"bind_ip":              bindIP,
-		"listen_port":          listenPort,
-		"domain_a_leaf_sha256": certA.leafSHA256,
-		"domain_b_leaf_sha256": certB.leafSHA256,
-		"installed_chain_path": sup.cfg.TLSActiveChainPath(),
-		"installed_key_path":   sup.cfg.TLSActiveKeyPath(),
-		"requests_log_path":    reqLogPath,
-	}
-	readyBytes, err := json.MarshalIndent(readyPayload, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal ready payload: %v", err)
-	}
-	tmpReady := filepath.Join(harnessDir, "ready.json.tmp")
-	finalReady := filepath.Join(harnessDir, "ready.json")
-	if err := os.WriteFile(tmpReady, readyBytes, 0o600); err != nil {
-		t.Fatalf("write ready tmp: %v", err)
-	}
-	if err := os.Rename(tmpReady, finalReady); err != nil {
-		t.Fatalf("rename ready: %v", err)
-	}
-
-	stopCh := make(chan os.Signal, 2)
-	signal.Notify(stopCh, syscall.SIGTERM, syscall.SIGINT)
-	defer signal.Stop(stopCh)
-
-	stopFile := filepath.Join(harnessDir, "stop")
-	deadline := time.NewTimer(60 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-deadline.C:
-			return
-		case <-ticker.C:
-			if fileExists(stopFile) {
-				return
-			}
-		}
-	}
-}
-
 // ---------------- Phase 2B-Core Managed Certificate UDS Tests ----------------
 
 func TestManagedCertStageAndInstallUDSOnlyBoundsAndValidation(t *testing.T) {
@@ -2750,7 +2575,6 @@ func TestModeSwitchFailureRollsBackWatchConfigAndCrashRecoveryRestoresManagedWat
 		t.Fatalf("expected .install_intent.json cleared after successful managed roll-forward")
 	}
 }
-
 
 func TestR1_P1_10_ManualRollbackRestoresModeACertAndWatchConfigAfterModeBSwitch(t *testing.T) {
 	_, sup, udsClient, token, dir := startTestEnv(t, true)

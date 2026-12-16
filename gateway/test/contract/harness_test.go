@@ -1,5 +1,4 @@
-// Package contract runs the same wire and volume assertions against isolated
-// subprocesses. Set CONTRACT_TARGET=both for the v1/v2 parity gate.
+// Package contract exercises the shipped Go entrypoint on isolated volumes.
 package contract
 
 import (
@@ -16,55 +15,27 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"policygate/gateway/internal/testgit"
 )
 
 var (
-	targets                 []string
-	binary, python, backend string
-	client                  = &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	binary string
+	client = &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 )
 
 func TestMain(m *testing.M) {
 	if os.Getenv("PG_STORAGE_PROBE") == "1" {
 		os.Exit(m.Run())
 	}
-	switch os.Getenv("CONTRACT_TARGET") {
-	case "", "go":
-		targets = []string{"go"}
-	case "python":
-		targets = []string{"python"}
-	case "both":
-		targets = []string{"python", "go"}
-	default:
-		panic("CONTRACT_TARGET must be go, python or both")
-	}
 	temp, err := os.MkdirTemp("", "contract-*")
 	if err != nil {
 		panic(err)
 	}
-	backend, _ = filepath.Abs("../../../backend")
-	for _, target := range targets {
-		if target == "go" {
-			binary = filepath.Join(temp, "policygate")
-			cmd := exec.Command("go", "build", "-o", binary, "../../cmd/policygate")
-			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				panic(string(out))
-			}
-		} else {
-			python = filepath.Join(backend, ".venv/bin/python")
-			if _, err := os.Stat(python); err != nil {
-				venv := filepath.Join(temp, "venv")
-				python = filepath.Join(venv, "bin/python")
-				for _, args := range [][]string{{"venv", venv}, {"pip", "install", "--python", python, "-r", filepath.Join(backend, "requirements.txt")}} {
-					if out, err := exec.Command("uv", args...).CombinedOutput(); err != nil {
-						panic(string(out))
-					}
-				}
-			}
-		}
+	binary = filepath.Join(temp, "policygate")
+	cmd := exec.Command("go", "build", "-o", binary, "../../cmd/policygate")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		os.RemoveAll(temp)
+		panic(string(out))
 	}
 	code := m.Run()
 	os.RemoveAll(temp)
@@ -97,27 +68,23 @@ func seed(t *testing.T) volume {
 
 type instance struct {
 	volume
-	target, url string
-	env         []string
+	url string
+	env []string
 }
 
-func start(t *testing.T, target string, v volume, env ...string) *instance {
+func start(t *testing.T, v volume, env ...string) *instance {
+	t.Helper()
+	return startBinary(t, binary, v, env...)
+}
+func startBinary(t *testing.T, binary string, v volume, env ...string) *instance {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
 	addr := ln.Addr().String()
-	_, port, _ := net.SplitHostPort(addr)
 	must(t, ln.Close())
 	cmd := exec.Command(binary, "--role=panel", "--listen", addr)
-	if target == "python" {
-		// Preseed .git to avoid invoking the v1 first-boot staging workflow.
-		if _, err := os.Stat(filepath.Join(v.data, ".git")); os.IsNotExist(err) {
-			testgit.Seed(t, v.data, 0)
-		}
-		cmd = exec.Command(python, "-m", "uvicorn", "app.main:app", "--app-dir", backend, "--host", "127.0.0.1", "--port", port, "--no-proxy-headers", "--no-access-log")
-	}
 	cmd.Dir = v.data
-	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "PYTHONDONTWRITEBYTECODE=1", "HOME=" + v.data, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + v.data,
 		"DATA_DIR=" + v.data, "SECRETS_DIR=" + v.secrets, "FRONTEND_DIST_DIR=" + v.dist, "AUTO_WARMUP_RULESETS=0", "RULESET_AUTO_REFRESH=0", "VPS_AUTO_REFRESH=0", "SUB_AUTO_REFRESH=0", "TRAFFIC_COLLECTOR_ENABLED=0", "DDNS_AUTO_SYNC=0", "ACME_AUTO_RENEW=0"}, env...)
 	var log bytes.Buffer
 	cmd.Stdout = &log
@@ -130,8 +97,11 @@ func start(t *testing.T, target string, v volume, env ...string) *instance {
 		cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case <-finished:
-			if target == "go" && exit != nil {
+			if exit != nil {
 				t.Errorf("panel exit: %v", exit)
+			}
+			if log.Len() != 0 {
+				t.Errorf("unexpected panel output (%d bytes)", log.Len())
 			}
 		case <-time.After(15 * time.Second):
 			cmd.Process.Kill()
@@ -139,14 +109,14 @@ func start(t *testing.T, target string, v volume, env ...string) *instance {
 			t.Error("shutdown timeout")
 		}
 	})
-	s := &instance{v, target, "http://" + addr, cmd.Env}
+	s := &instance{v, "http://" + addr, cmd.Env}
 	deadline := time.After(25 * time.Second)
 	for {
 		select {
 		case <-finished:
-			t.Fatalf("%s exited: %v %s", target, exit, log.String())
+			t.Fatalf("panel exited: %v %s", exit, log.String())
 		case <-deadline:
-			t.Fatalf("%s startup timeout", target)
+			t.Fatalf("panel startup timeout")
 		case <-time.After(30 * time.Millisecond):
 			if resp, e := client.Get(s.url + "/health"); e == nil {
 				resp.Body.Close()
@@ -156,18 +126,6 @@ func start(t *testing.T, target string, v volume, env ...string) *instance {
 			}
 		}
 	}
-}
-
-func pair(t *testing.T, prepare func(volume), env ...string) []*instance {
-	var list []*instance
-	for _, target := range targets {
-		v := seed(t)
-		if prepare != nil {
-			prepare(v)
-		}
-		list = append(list, start(t, target, v, env...))
-	}
-	return list
 }
 
 type result struct {
@@ -197,7 +155,7 @@ func (s *instance) expect(t *testing.T, status int, method, path, body string, h
 	t.Helper()
 	r := s.request(t, method, path, body, headers...)
 	if r.status != status {
-		t.Fatalf("%s %s %s: got %d want %d", s.target, method, path, r.status, status)
+		t.Fatalf("%s %s: got %d want %d", method, path, r.status, status)
 	}
 	return r
 }

@@ -22,6 +22,24 @@ func TestAPIErrorRedaction(t *testing.T) {
 	}
 }
 
+func TestWebSocketCrossOriginRequiresExplicitAuth(t *testing.T) {
+	a := Auth{Config: config.Settings{SecretsDir: t.TempDir()}}
+	r := httptest.NewRequest("GET", "/ws/connections", nil)
+	r.Header.Set("Origin", "https://other.invalid")
+	r.Header.Set("Authorization", "Bearer incorrect")
+	if a.WebSocketDenial(r) == "" {
+		t.Fatal("anonymous browser allowed cross-origin")
+	}
+	a.Config.AdminToken = "unit-admin"
+	if a.WebSocketDenial(r) == "" {
+		t.Fatal("invalid explicit credentials accepted")
+	}
+	r.Header.Set("Authorization", "Bearer unit-admin")
+	if a.WebSocketDenial(r) != "" {
+		t.Fatal("explicit credentials rejected")
+	}
+}
+
 func TestGateRejectsUnreadableState(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "remote-access")

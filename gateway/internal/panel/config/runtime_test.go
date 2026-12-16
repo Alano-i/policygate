@@ -51,7 +51,7 @@ func TestRuntimeReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated, err := settings.Snapshot()
-	if err != nil || updated.DiagPBRProbeEnabled || updated.GatewayCtlToken != "env-control" || updated.SubBaseURL != "https://example.org" || updated.DelayTestURL != defaultDelay {
+	if err != nil || updated.DiagPBRProbeEnabled || updated.GatewayCtlToken != "env-control" || updated.SubBaseURL != "https://example.org" || updated.DelayTestURL != DefaultDelayURL {
 		t.Fatal("hot reload", err)
 	}
 	t.Setenv("SUBSCRIPTION_ALLOW_PRIVATE_CIDRS", "192.0.2.1/24")

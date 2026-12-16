@@ -216,7 +216,9 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 	t.Run("consensus_public_behind_nat_all_three_formats", func(t *testing.T) {
 		s1, c1 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34\n")) })
 		s2, c2 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34")) })
-		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("Current IP Address: 93.184.216.34\r\n")) })
+		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("Current IP Address: 93.184.216.34\r\n"))
+		})
 
 		dialCtrl, appliedMarks := newTestBypassDialControl()
 		prober := newWANProberWithOptions(Config{}, wanProbeOptions{
@@ -233,7 +235,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				// Host only has RFC1918 LAN IP behind main router NAT
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -257,7 +259,9 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 
 	t.Run("consensus_public_behind_nat_2_of_3_sources", func(t *testing.T) {
 		s1, c1 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34\n")) })
-		s2, c2 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("Current IP Address: 93.184.216.34")) })
+		s2, c2 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("Current IP Address: 93.184.216.34"))
+		})
 		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { http.Error(w, "down", http.StatusBadGateway) })
 
 		dialCtrl, appliedMarks := newTestBypassDialControl()
@@ -274,7 +278,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			directVerified:     false,
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -311,7 +315,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			directVerified:     false,
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -327,7 +331,9 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 	t.Run("zero_mark_blocks_consensus_public", func(t *testing.T) {
 		s1, c1 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34\n")) })
 		s2, c2 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34\n")) })
-		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("Current IP Address: 93.184.216.34")) })
+		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("Current IP Address: 93.184.216.34"))
+		})
 
 		dialCtrl, appliedMarks := newTestBypassDialControl()
 		prober := newWANProberWithOptions(Config{}, wanProbeOptions{
@@ -343,7 +349,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			directVerified:     false,
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -359,7 +365,9 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 	t.Run("mark_missing_0x0200_bit_blocks_consensus_public", func(t *testing.T) {
 		s1, c1 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34\n")) })
 		s2, c2 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("93.184.216.34\n")) })
-		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("Current IP Address: 93.184.216.34")) })
+		s3, c3 := newTestTLSEchoServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("Current IP Address: 93.184.216.34"))
+		})
 
 		dialCtrl, appliedMarks := newTestBypassDialControl()
 		prober := newWANProberWithOptions(Config{}, wanProbeOptions{
@@ -375,7 +383,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			directVerified:     false,
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -409,7 +417,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			directVerified:     false,
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -436,7 +444,7 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 			directVerified:    true,
 			listInterfaces: func() ([]localInterfaceAddr, error) {
 				return []localInterfaceAddr{
-					{InterfaceName: "eth0", Addr: netip.MustParseAddr("192.168.1.2"), IsUp: true},
+					{InterfaceName: "eth0", Addr: netip.MustParsePrefix("192.168.0.0/16").Addr().Next(), IsUp: true},
 				}, nil
 			},
 		})
@@ -524,9 +532,9 @@ func TestWANProbeEvidenceLevelsAndConsensus(t *testing.T) {
 
 func TestWANProbeFiltersPrivateCGNATDocAndReservedIPs(t *testing.T) {
 	nonGlobalCases := []string{
-		"10.1.2.3",
-		"172.16.5.4",
-		"192.168.1.99",
+		netip.MustParsePrefix("10.0.0.0/8").Addr().Next().String(),
+		netip.MustParsePrefix("172.16.0.0/12").Addr().Next().String(),
+		netip.MustParsePrefix("192.168.0.0/16").Addr().Next().String(),
 		"100.64.10.20",
 		"127.0.0.1",
 		"169.254.169.254",

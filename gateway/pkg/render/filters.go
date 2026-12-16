@@ -11,17 +11,27 @@ var inlineFlags = regexp.MustCompile(`^\(\?[ims]+\)`)
 // negative lookaheads. RE2 does not implement assertions, so compile each
 // prefix as a separate anchored expression, then match the remaining body.
 func regionFilter(pattern string, fallback bool) func(string) bool {
-	invalid := func(string) bool { return fallback }
+	f, ok := Filter(pattern)
+	if !ok {
+		return func(string) bool { return fallback }
+	}
+	return f
+}
+
+// Filter compiles the same lookahead-compatible filters used for rendering.
+// Invalid expressions match everything by default and return ok=false.
+func Filter(pattern string) (func(string) bool, bool) {
+	invalid := func(string) bool { return true }
 	if pattern == "" {
-		return invalid
+		return invalid, false
 	}
 	if re, err := regexp.Compile(pattern); err == nil {
-		return re.MatchString
+		return re.MatchString, true
 	}
 	flags := inlineFlags.FindString(pattern)
 	body := strings.TrimPrefix(pattern, flags)
 	if !strings.HasPrefix(body, "^") || strings.Contains(flags, "m") {
-		return invalid
+		return invalid, false
 	}
 	body = body[1:]
 	type assertion struct {
@@ -32,18 +42,18 @@ func regionFilter(pattern string, fallback bool) func(string) bool {
 	for strings.HasPrefix(body, "(?=") || strings.HasPrefix(body, "(?!") {
 		end := closingParen(body)
 		if end < 0 {
-			return invalid
+			return invalid, false
 		}
 		re, err := regexp.Compile(flags + "^(?:" + body[3:end] + ")")
 		if err != nil {
-			return invalid
+			return invalid, false
 		}
 		checks = append(checks, assertion{re, body[2] == '='})
 		body = body[end+1:]
 	}
 	re, err := regexp.Compile(flags + "^" + body)
 	if err != nil {
-		return invalid
+		return invalid, false
 	}
 	return func(name string) bool {
 		for _, check := range checks {
@@ -52,7 +62,7 @@ func regionFilter(pattern string, fallback bool) func(string) bool {
 			}
 		}
 		return re.MatchString(name)
-	}
+	}, true
 }
 
 func closingParen(s string) int {
