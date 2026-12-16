@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, ShieldCheck, AlertTriangle } from "lucide-react";
+import { CheckCircle2, ShieldCheck, AlertTriangle } from "lucide-react";
 import type { NativeGatewayHealthSummary } from "../types";
 
 export interface NativeProbeSnapshot {
@@ -49,15 +49,6 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
     );
   }
 
-  const caps = snapshot.capabilities || {};
-  const profile = typeof caps.profile === "string" && caps.profile ? caps.profile : null;
-  const tags = Array.isArray(snapshot.singboxTags) ? snapshot.singboxTags : [];
-  const capBadges: string[] = [];
-  if (profile) capBadges.push(`profile:${profile}`);
-  if (caps.rule_actions === true) capBadges.push("rule_actions");
-  if (caps.typed_dns_servers === true || caps.typed_dns === true) capBadges.push("typed_dns");
-  if (caps.default_domain_resolver === true) capBadges.push("default_domain_resolver");
-
   const healthStatus = snapshot.health?.status;
   const sbRunning = snapshot.health?.singbox?.running;
   const sbPid = snapshot.health?.singbox?.pid;
@@ -76,7 +67,7 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
         <div className="font-semibold flex items-center gap-1.5">
           <CheckCircle2 size={14} className="shrink-0" />
           <span>
-            ✅ 内置原生 sing-box 网关已就绪
+            内置原生 sing-box 网关已就绪
             {snapshot.singboxVersion ? `（sing-box ${snapshot.singboxVersion}）` : ""}
           </span>
         </div>
@@ -116,10 +107,10 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
           style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
         >
           <div className="flex items-center gap-1" style={{ color: "var(--text-muted)" }}>
-            <ShieldCheck size={11} /> LKG 回滚保护
+            <ShieldCheck size={11} /> 异常自动回滚
           </div>
           <div className="font-semibold mt-0.5">
-            {snapshot.lkgAvailable ? "已就绪（支持崩溃自动回滚）" : "待首次发布后生成 LKG 快照"}
+            {snapshot.lkgAvailable ? "已就绪（崩溃时自动回滚）" : "待首次发布后生成自动回滚快照"}
           </div>
         </div>
       </div>
@@ -133,32 +124,6 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
             : snapshot.clashApiOk === false
             ? " · Clash API 暂不可达（请核对地址或密钥）"
             : ""}
-        </div>
-      )}
-
-      {(tags.length > 0 || capBadges.length > 0) && (
-        <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-          <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            <Cpu size={11} /> 内核能力与编译标签：
-          </span>
-          {capBadges.map((cap) => (
-            <span
-              key={cap}
-              className="px-1.5 py-0.5 rounded text-[10px] mono"
-              style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
-            >
-              {cap}
-            </span>
-          ))}
-          {tags.map((tag) => (
-            <span
-              key={tag}
-              className="px-1.5 py-0.5 rounded text-[10px] mono"
-              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-            >
-              {tag}
-            </span>
-          ))}
         </div>
       )}
     </div>

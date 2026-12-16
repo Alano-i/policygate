@@ -20,7 +20,7 @@ export const GATEWAY_LEGACY_SSH_HINT =
 export const GATEWAY_UNAVAILABLE_HINT =
   "暂时无法读取网关规则集日志接口（控制口暂不可达或读取超时），可在概览页实时日志中查看";
 export const DETOUR_RECOMMENDATION_HINT =
-  "推荐优先选带兜底的策略组（如 ♻️ 自动选择 / 🚀 默认代理），避免单节点异常导致冷启动卡死；指定代理出口时，sing-box 跳过 gh_proxy 直连官方源，Clash 在所选代理可用时同步应用并跳过 gh_proxy，Surge 保持原样。";
+  "建议选带故障转移的策略组（如 🚀 默认代理）；指定代理时跳过 gh_proxy 加速。";
 export const DIRTY_YAML_BLOCK_MESSAGE =
   "YAML 编辑器存在未保存修改，请先保存或撤销 YAML 改动后再切换规则集下载出口";
 export const POLICY_BUSY_BLOCK_MESSAGE =

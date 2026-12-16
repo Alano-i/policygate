@@ -19,6 +19,7 @@ import type {
 import {
   DETOUR_RECOMMENDATION_HINT,
   buildDownloadDetourOptions,
+  formatDownloadDetourLabel,
   formatEventTimestamp,
   formatGatewayRulesetsSummary,
   formatRulesetIndexSummary,
@@ -92,6 +93,7 @@ export function RulesetStatusCard({
   onRetryPolicySync,
   onChangeDownloadDetour,
 }: RulesetStatusCardProps) {
+  const [panelOpen, setPanelOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [activeLogTab, setActiveLogTab] = useState<LogTab>("updates");
 
@@ -122,6 +124,7 @@ export function RulesetStatusCard({
   );
 
   const openDetails = (preferredTab?: LogTab) => {
+    setPanelOpen(true);
     if (preferredTab) {
       setActiveLogTab(preferredTab);
       setDetailsOpen(true);
@@ -184,18 +187,53 @@ export function RulesetStatusCard({
         color: "var(--text-primary)",
       };
 
+  const hasAnyWarning = Boolean(
+    gatewaySummary.hasErrors ||
+      indexSummary.hasError ||
+      indexSummary.loadFailed ||
+      gatewaySummary.loadFailed ||
+      indexSummary.recheckStalled
+  );
+  const compactDetourLabel = formatDownloadDetourLabel(policy.settings?.ruleset_download_detour);
+
   return (
-    <div className="pp-card p-3 sm:p-3.5 space-y-2.5">
-      {/* Compact Header Strip */}
+    <div
+      className="pp-card px-3.5 py-2.5 sm:px-4 sm:py-3 space-y-3"
+      style={hasAnyWarning ? { borderColor: "var(--warning)" } : undefined}
+    >
+      {/* Compact Single-Line Summary Header Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
           <span
             className="inline-flex items-center justify-center w-6 h-6 rounded-lg shrink-0"
             style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
           >
             <Database size={13} />
           </span>
-          <h3 className="text-[13px] font-semibold m-0">规则集更新状态与下载出口</h3>
+          <h3 className="text-[13px] font-semibold m-0">规则集状态与下载出口</h3>
+          <span
+            className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+            style={indexBadgeStyle(indexSummary.state)}
+            title={indexTooltip || undefined}
+          >
+            {indexSummary.badgeLabel}
+          </span>
+          {!panelOpen && (
+            <span className="text-[11px] truncate" style={{ color: "var(--text-secondary)" }}>
+              {hasLive && gatewaySummary.loaded && !gatewaySummary.loadFailed
+                ? `远程 ${gatewaySummary.totalRemoteRulesets} 个 · `
+                : ""}
+              下载出口：{compactDetourLabel}
+            </span>
+          )}
+          {!panelOpen && draftPending && (
+            <span
+              className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+              style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+            >
+              草稿待发布
+            </span>
+          )}
           {gatewaySummary.hasErrors && (
             <button
               type="button"
@@ -209,7 +247,22 @@ export function RulesetStatusCard({
               title="点击展开网关 .srs 规则集失败日志"
             >
               <AlertTriangle size={11} />
-              <span>{gatewaySummary.errorCount} 条规则集更新失败</span>
+              <span>{gatewaySummary.errorCount} 条更新失败</span>
+            </button>
+          )}
+          {!panelOpen && !gatewaySummary.hasErrors && (indexSummary.hasError || indexSummary.loadFailed || gatewaySummary.loadFailed) && (
+            <button
+              type="button"
+              onClick={() => setPanelOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: "var(--warning-soft)",
+                color: "var(--warning-ink)",
+                border: "1px solid var(--warning)",
+              }}
+            >
+              <AlertTriangle size={11} />
+              <span>存在异常 · 查看详情</span>
             </button>
           )}
         </div>
@@ -249,29 +302,42 @@ export function RulesetStatusCard({
                 : "刷新索引"}
             </span>
           </button>
+          {panelOpen && (
+            <button
+              type="button"
+              className="pp-btn !py-1 !px-2.5 text-xs"
+              style={
+                detailsOpen
+                  ? {
+                      background: "var(--accent-soft)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent)",
+                      fontWeight: 600,
+                    }
+                  : undefined
+              }
+              onClick={() => openDetails()}
+              aria-expanded={detailsOpen}
+            >
+              <span>{detailsOpen ? "收起日志" : "网关日志"}</span>
+              {detailsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          )}
           <button
             type="button"
             className="pp-btn !py-1 !px-2.5 text-xs"
-            style={
-              detailsOpen
-                ? {
-                    background: "var(--accent-soft)",
-                    borderColor: "var(--accent)",
-                    color: "var(--accent)",
-                    fontWeight: 600,
-                  }
-                : undefined
-            }
-            onClick={() => openDetails()}
-            aria-expanded={detailsOpen}
+            onClick={() => setPanelOpen((v) => !v)}
+            aria-expanded={panelOpen}
           >
-            <span>{detailsOpen ? "收起日志" : "网关日志"}</span>
-            {detailsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            <span>{panelOpen ? "收起" : "展开设置"}</span>
+            {panelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
           </button>
         </div>
       </div>
 
-      {/* Compact 3-Column Overview Strip */}
+      {/* Compact 3-Column Overview Strip (shown when expanded) */}
+      {panelOpen && (
+      <>
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
         {/* a) Panel Ruleset Index */}
         <div
@@ -803,6 +869,8 @@ export function RulesetStatusCard({
             </div>
           )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

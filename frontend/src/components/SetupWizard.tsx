@@ -663,7 +663,7 @@ export function SetupWizard({
       if (gwRes.ok && detectRes.ok) {
         setUnifiedResult({
           kind: "ok",
-          text: `✅ ${typeLabel} 已就绪（${verLabel} · ${gwRes.latency_ms}ms）｜已自动匹配端口 TProxy ${nextTproxy} · DNS ${nextDns} · Mixed ${nextMixed}`,
+          text: `${typeLabel} 已就绪（${verLabel} · ${gwRes.latency_ms}ms）｜已自动匹配端口 TProxy ${nextTproxy} · DNS ${nextDns} · Mixed ${nextMixed}`,
         });
         flash("ok", "检测完成，网关与端口已自动匹配");
       } else if (gwRes.status_code === 401 || gwRes.status_code === 403 || detectRes.clash_api_secret_set) {
@@ -773,7 +773,7 @@ export function SetupWizard({
         setGatewayCtlToken("");
         setClearGatewayCtlToken(false);
         setSecretPromptRequired(false);
-        flash("ok", "内置原生网关驱动与模板已保存并热生效（免重启）");
+        flash("ok", "内置原生网关驱动与模板已保存并立即生效");
         setStep(3);
       } catch (ex) {
         flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -884,7 +884,7 @@ export function SetupWizard({
       setAghConfigured(res.configured);
       setAghPasswordSet(res.password_set);
       setAghPassword("");
-      flash("ok", "AdGuard Home 连接配置已保存（0600 权限，热生效）");
+      flash("ok", "AdGuard Home 连接配置已保存（0600 权限，已生效）");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -1055,7 +1055,7 @@ export function SetupWizard({
               </h1>
             </div>
             <p className="text-xs sm:text-sm m-0" style={{ color: "var(--text-secondary)" }}>
-              此处所有配置后续均可在「系统设置」中随时修改，热生效无需重启容器。
+              此处所有配置后续均可在「系统设置」中随时修改，保存后立即生效。
             </p>
           </div>
 
@@ -1224,8 +1224,8 @@ export function SetupWizard({
                   <h2 className="text-base font-semibold m-0">2. 代理网关对接（sing-box）</h2>
                   <p className="text-xs mt-1 mb-0" style={{ color: "var(--text-secondary)" }}>
                     {gatewayType === "native_gateway"
-                      ? "推荐使用内置原生 sing-box 网关，免 SSH 零配置直连并自动探测内核版本、端口与 LKG 回滚状态。"
-                      : "选择外部兼容网关并填写局域网 IP 即可完成对接；支持一键通过 SSH 自动匹配真实端口。"}
+                      ? "推荐使用内置原生 sing-box 网关，免 SSH 直连并自动探测内核版本、端口与自动回滚状态。"
+                      : "选择外部兼容网关并填写局域网 IP 即可完成对接；支持通过 SSH 自动匹配真实端口。"}
                   </p>
                 </div>
 
@@ -1299,7 +1299,7 @@ export function SetupWizard({
                           <div className="flex items-center justify-between gap-2 flex-wrap">
                             <div className="font-semibold text-sm flex items-center gap-1.5">
                               <Radar size={15} style={{ color: "var(--accent)" }} />
-                              1. 内置原生控制口免 SSH 自动探测（同机部署零配置）
+                              1. 内置原生控制口免 SSH 自动探测
                             </div>
                             <span
                               className="pp-chip text-[11px]"
@@ -1311,7 +1311,7 @@ export function SetupWizard({
                             </span>
                           </div>
                           <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                            同机 3+1 容器栈默认通过共享 Unix Socket 与只读密钥文件自动鉴权，无需填写任何 SSH 参数；点击下方按钮即可探测 sing-box 版本、网络模式、引擎类型、能力标签及 LKG 回滚保护状态。
+                            同机 3+1 容器栈默认通过共享 Unix Socket 与只读密钥文件自动鉴权，无需填写 SSH 参数；点击下方按钮即可探测 sing-box 版本、网络模式、引擎类型及自动回滚状态。
                           </p>
 
                           <div className="flex flex-wrap items-center gap-2">
@@ -1322,7 +1322,7 @@ export function SetupWizard({
                               onClick={() => void handleNativeDetectAndTest()}
                             >
                               {nativeProbing ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
-                              一键探测原生网关
+                              探测原生网关
                             </button>
                             {!httpControl && gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
                               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -1539,7 +1539,7 @@ export function SetupWizard({
                                 </div>
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                   <div className="space-y-1">
-                                    <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
+                                    <label className="block text-xs font-medium">Clash API 监听地址</label>
                                     <input
                                       type="text"
                                       className="pp-input w-full mono"
@@ -1550,6 +1550,9 @@ export function SetupWizard({
                                         setOverlayDirty(true);
                                       }}
                                     />
+                                    <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+                                      非本机回环地址须设置密钥；Mixed 默认仅本机，远程访问需配置 users。
+                                    </p>
                                   </div>
                                   <div className="space-y-1">
                                     <label className="block text-xs font-medium">缓存文件路径</label>
@@ -1681,10 +1684,10 @@ export function SetupWizard({
                     >
                       <div className="space-y-1">
                         <div className="font-semibold text-sm flex items-center gap-1.5">
-                          <Radar size={15} style={{ color: "var(--accent)" }} /> 2. 一键授权 SSH 并自动匹配（可选，推荐）
+                          <Radar size={15} style={{ color: "var(--accent)" }} /> 2. 授权 SSH 并自动匹配（可选，推荐）
                         </div>
                         <p className="text-xs m-0" style={{ color: "var(--text-secondary)" }}>
-                          配置免密 SSH 后，可自动读取网关真实端口并支持发布后一键重载；也可跳过，仅使用订阅链接手动更新。
+                          配置免密 SSH 后，可自动读取网关真实端口并在发布后自动重载；也可跳过，仅使用订阅链接手动更新。
                         </p>
                       </div>
 
@@ -1697,7 +1700,7 @@ export function SetupWizard({
                             onClick={() => void handleGenerateSshKey()}
                           >
                             {generatingKey ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
-                            一键生成 SSH 密钥
+                            生成 SSH 密钥
                           </button>
                           <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                             生成后将显示单行网关授权命令，复制到网关执行即可免密连接。
@@ -1755,7 +1758,7 @@ export function SetupWizard({
                           onClick={() => void handleUnifiedDetectAndMatch()}
                         >
                           {unifiedRunning ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
-                          一键检测并自动匹配
+                          检测并自动匹配
                         </button>
                         <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                           依次验证 SSH、自动读取真实端口并校验 Clash API 连通性
@@ -2004,7 +2007,7 @@ export function SetupWizard({
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               <div className="space-y-1">
-                                <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
+                                <label className="block text-xs font-medium">Clash API 监听地址</label>
                                 <input
                                   type="text"
                                   className="pp-input w-full mono"
@@ -2015,6 +2018,9 @@ export function SetupWizard({
                                     setOverlayDirty(true);
                                   }}
                                 />
+                                <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+                                  非本机回环地址须设置密钥；Mixed 默认仅本机，远程访问需配置 users。
+                                </p>
                               </div>
                               <div className="space-y-1">
                                 <label className="block text-xs font-medium">缓存文件路径</label>
@@ -2167,7 +2173,7 @@ export function SetupWizard({
                         className="pp-btn text-xs"
                         onClick={() => setSubFetchProxy(`http://${gatewayHost}:${mixedPort || 7890}`)}
                       >
-                        一键填入网关代理 (:{mixedPort || 7890})
+                        填入网关代理 (:{mixedPort || 7890})
                       </button>
                     )}
                   </div>

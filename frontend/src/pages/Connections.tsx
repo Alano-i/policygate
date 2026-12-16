@@ -443,7 +443,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       await api.closeClashConnection(id);
       flash("ok", "已断开该连接");
     } catch (ex) {
-      flash("error", `断开失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `断开失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       setClosingId(null);
     }
@@ -456,7 +456,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       await api.closeAllClashConnections();
       flash("ok", "已请求断开全部连接");
     } catch (ex) {
-      flash("error", `操作失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `操作失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       setClosingAll(false);
     }
@@ -548,7 +548,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         {sourcePills.length > 0 && (
           <div className="flex items-center gap-1.5 flex-wrap text-xs">
             <span className="text-[11px] mr-0.5" style={{ color: "var(--text-muted)" }}>
-              源设备 / 容器:
+              源设备 / 容器：
             </span>
             <button
               type="button"

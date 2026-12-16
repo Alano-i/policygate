@@ -121,7 +121,7 @@ export function GatewayOverlayPanel({
 
   const handleDetect = async () => {
     if (!isNative && !routerSsh.trim()) {
-      flash("warn", "请先配置网关 SSH 地址，即可一键自动读取真实端口");
+      flash("warn", "请先配置网关 SSH 地址，即可自动读取真实端口");
       return;
     }
     setDetecting(true);
@@ -210,7 +210,7 @@ export function GatewayOverlayPanel({
                 ? "通过内置原生控制口（/v1/info）免 SSH 自动读取运行中的端口、内核版本与能力标签"
                 : hasSshTarget
                 ? "通过 SSH 只读探测网关当前运行的 sing-box 端口与缓存路径"
-                : "请先配置网关 SSH 地址，即可一键自动读取真实端口"
+                : "请先配置网关 SSH 地址，即可自动读取真实端口"
             }
             style={!canDetect ? { opacity: 0.65 } : undefined}
             onClick={() => void handleDetect()}
@@ -349,7 +349,7 @@ export function GatewayOverlayPanel({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="block text-xs font-medium">Clash API 监听地址（非回环必须设置密钥，Mixed 默认仅本机，远程需配置 users）</label>
+                <label className="block text-xs font-medium">Clash API 监听地址</label>
                 <input
                   type="text"
                   className="pp-input w-full mono"
@@ -359,6 +359,9 @@ export function GatewayOverlayPanel({
                     onFieldsChange({ clashApiListen: e.target.value, preset: "custom" });
                   }}
                 />
+                <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+                  非本机回环地址须设置密钥；Mixed 默认仅本机，远程访问需配置 users。
+                </p>
               </div>
               <div className="space-y-1">
                 <label className="block text-xs font-medium">缓存文件路径（cache_file.path）</label>

@@ -83,7 +83,7 @@ function formatReportText(res: DiagnosticsRunResponse): string {
     skipped: "跳过",
   };
   const lines: string[] = [
-    `# PolicyGate 一键链路体检报告`,
+    `# PolicyGate 链路体检报告`,
     `- 总体结论：${statusMap[res.status] || res.status}`,
     `- 体检时间：${res.checked_at}`,
     `- 总耗时：${res.total_latency_ms} ms`,
@@ -170,24 +170,18 @@ function RemoteAccessCachedSummaryRow({ summary }: { summary: DiagnosticsRemoteA
         </span>
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="font-semibold text-[13px]">远程接入（回家入站）缓存摘要</span>
+            <span className="font-semibold text-[13px]">远程接入（缓存摘要）</span>
             <span
               className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-              style={{ background: meta.bg, color: meta.fg }}
-            >
-              {meta.label}
-            </span>
-            <span
-              className="px-1.5 py-0.5 rounded text-[10px] font-medium"
               style={
                 summary.emergency_disabled
                   ? { background: "var(--critical-soft)", color: "var(--critical-ink)" }
-                  : { background: "var(--good-soft)", color: "var(--good-ink)" }
+                  : { background: meta.bg, color: meta.fg }
               }
             >
               {summary.emergency_disabled
                 ? "紧急停用隔离"
-                : `网关已生效 · ${summary.endpoint_count} 端点 · ${summary.active_grant_count} 授权`}
+                : `${meta.label} · ${summary.endpoint_count} 端点 / ${summary.active_grant_count} 授权`}
             </span>
             {certChip && (
               <span
@@ -197,12 +191,6 @@ function RemoteAccessCachedSummaryRow({ summary }: { summary: DiagnosticsRemoteA
                 {certChip.label}
               </span>
             )}
-            <span
-              className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-              style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
-            >
-              公网未外部验证
-            </span>
           </div>
           <div className="text-xs leading-snug" style={{ color: "var(--text-secondary)" }}>
             {summary.summary}
@@ -211,7 +199,7 @@ function RemoteAccessCachedSummaryRow({ summary }: { summary: DiagnosticsRemoteA
       </div>
 
       <div className="mono text-[10px] shrink-0 text-right" style={{ color: "var(--text-muted)" }}>
-        <div>仅读缓存 · 未自动发起外部探测</div>
+        <div>仅读缓存 · 公网未验证</div>
         {summary.fqdn && <div>{summary.fqdn}</div>}
       </div>
     </div>
@@ -316,7 +304,7 @@ export function ChainDiagnosticsPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
           <h3 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
-            <Stethoscope size={15} style={{ color: "var(--accent)" }} /> 🩺 一键链路体检
+            <Stethoscope size={15} style={{ color: "var(--accent)" }} /> 链路体检
           </h3>
           {ov && result && (
             <>

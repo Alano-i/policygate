@@ -42,7 +42,7 @@ volumes:
   - /path/to/your/certs:/run/policygate-cert-source:ro`;
 
 export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
-  RA_ADMIN_AUTH_MISSING: "管理员认证未配置，远程接入已 Fail-Closed 锁定",
+  RA_ADMIN_AUTH_MISSING: "未配置管理员认证，远程接入已自动锁定",
   RA_ADMIN_AUTH_REQUIRED: "启用远程接入前必须配置非空 ADMIN_TOKEN",
   RA_NATIVE_DRIVER_REQUIRED: "远程接入仅支持同机原生网关驱动 (native_agent)",
   RA_UDS_TRANSPORT_REQUIRED: "远程接入仅支持本地 Unix Socket (UDS) 控制通道",
@@ -69,10 +69,10 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   RA_GATEWAY_CAPABILITY_MISSING: "目标网关不支持受管远程接入契约，请升级 gateway-ctl",
   RA_GATEWAY_APPLY_FAILED: "网关应用配置失败，线上订阅保持旧版本不变",
   RA_GATEWAY_DIGEST_MISMATCH: "网关返回的配置摘要或代号与候选不一致",
-  RA_PUBLISH_UNCERTAIN_LOCKED: "上次受管发布状态待对账，受影响设备订阅已临时锁定",
+  RA_PUBLISH_UNCERTAIN_LOCKED: "上次发布状态待确认，受影响设备订阅已临时锁定",
   RA_EMERGENCY_LOCAL_ONLY: "紧急停用仅允许本机直连请求并提供本地哨兵凭证",
   RA_EMERGENCY_DISABLED_LOCKED: "远程接入已处于紧急停用隔离态，请恢复管理员认证后重新发布洁净配置",
-  RA_REVOCATIONS_UNREADABLE: "撤销表不可读或已损坏，已按 Fail-Closed 拒绝操作",
+  RA_REVOCATIONS_UNREADABLE: "撤销记录无法读取或已损坏，已拒绝操作",
   RA_QUIC_TAG_MISSING: "目标网关 sing-box 缺少 with_quic 编译标签，禁止启用 Hysteria2",
   RA_CERT_MISSING: "受管远程接入 TLS 证书链或私钥文件缺失",
   RA_CERT_INVALID: "外部证书校验未通过（域名 SAN、扩展用途、证书链或有效期不符合要求）",
@@ -111,7 +111,7 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   DNS_PAGINATION_TRUNCATED: "DNS 服务商分页结果超出上限且未读取完整，已中止操作",
   DNS_TTL_TOO_LOW: "当前 DNS 服务商免费/基础套餐要求 TTL 不少于 600 秒，请调高 TTL",
   DDNS_PROXY_IP_DETECTED: "探测到的公网 IP 命中已知上游代理节点地址，已拒绝写入 DDNS",
-  DDNS_PROXY_LIST_UNAVAILABLE: "无法读取已知上游代理节点列表，为防代理 IP 污染已 Fail-Closed 暂停写入 DDNS",
+  DDNS_PROXY_LIST_UNAVAILABLE: "无法读取上游代理节点列表，为防误写代理 IP 已暂停更新 DDNS",
   DDNS_CREDENTIALS_CHANGED: "DNS 凭据在同步期间已变更或被清除，已中止本次写入",
   DDNS_CONFIG_CHANGED: "远程接入配置在同步期间已停用或变更，已中止本次写入",
   DDNS_ABORTED_SHUTDOWN: "面板正在关闭停机，已中止本次 DDNS 写入",
@@ -154,7 +154,7 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   RA_CERT_PAYLOAD_TOO_LARGE: "托管证书交付请求体积超过网关安全上限 (256 KiB)",
   RA_CERT_MODE_MISMATCH: "当前网关不处于托管证书模式 (Mode B)，拒绝覆盖活动证书",
   RA_CERT_FQDN_MISMATCH: "交付证书域名与当前活动托管域名不匹配，已拒绝安装",
-  RA_CERT_INTENT_PENDING: "网关存在未收敛的证书安装事务，请等待恢复完成后再试",
+  RA_CERT_INTENT_PENDING: "网关存在未完成的证书安装任务，请等待恢复后再试",
 };
 
 export interface ParsedRemoteAccessError {
@@ -267,7 +267,7 @@ export function formatBlockingReasonGuide(code: string, fallbackMessage?: string
       };
     case "RA_ADMIN_AUTH_MISSING":
       return {
-        title: "管理员认证缺失（Fail-Closed 已锁定）",
+        title: "未配置管理员认证（远程接入已锁定）",
         remediation:
           "远程接入曾启用但当前缺少 ADMIN_TOKEN，面板 API 已自动锁定。请恢复非空 ADMIN_TOKEN 重启面板，或在面板容器内执行 policygate remote-access emergency-disable 紧急停用。",
       };
@@ -777,7 +777,7 @@ export function buildRemoteAccessUpdatePayload(
   const endpointErrors: Record<number, string[]> = {};
 
   if (form.mode !== "external" && form.mode !== "managed") {
-    errors.push("不支持的远程接入模式，请选择模式 A（外部证书）或模式 B（一键托管）");
+    errors.push("不支持的远程接入模式，请选择模式 A（外部证书）或模式 B（自动托管）");
   }
 
   const isManaged = form.mode === "managed";
@@ -1075,20 +1075,20 @@ export function resolveQuicCapability(opts: {
   if (opts.preflight && typeof opts.preflight.quic_supported === "boolean") {
     return opts.preflight.quic_supported
       ? { known: true, supported: true, reason: "网关预检已确认包含 with_quic 编译标签" }
-      : { known: true, supported: false, reason: "网关 sing-box 缺少 with_quic 编译标签，已门控 Hysteria2" };
+      : { known: true, supported: false, reason: "网关 sing-box 缺少 with_quic 编译标签，暂不可用 Hysteria2" };
   }
   const statusTags = opts.gatewayStatus?.singbox_tags;
   if (Array.isArray(statusTags) && statusTags.length > 0) {
     const hasQuic = statusTags.includes("with_quic");
     return hasQuic
       ? { known: true, supported: true, reason: "网关状态已确认包含 with_quic 编译标签" }
-      : { known: true, supported: false, reason: "网关 sing-box 缺少 with_quic 编译标签，已门控 Hysteria2" };
+      : { known: true, supported: false, reason: "网关 sing-box 缺少 with_quic 编译标签，暂不可用 Hysteria2" };
   }
   if (opts.kernelCaps?.tags_known) {
     const hasQuic = (opts.kernelCaps.tags || []).includes("with_quic");
     return hasQuic
       ? { known: true, supported: true, reason: "内核能力矩阵已确认包含 with_quic 编译标签" }
-      : { known: true, supported: false, reason: "目标网关内核缺少 with_quic 编译标签，已门控 Hysteria2" };
+      : { known: true, supported: false, reason: "目标网关内核缺少 with_quic 编译标签，暂不可用 Hysteria2" };
   }
   return {
     known: false,
@@ -1228,7 +1228,7 @@ export function computeRemoteAccessStatusBadges(
   } else if (state.emergency_disabled) {
     badges.push({ id: "lifecycle", tone: "error", label: "紧急停用隔离" });
   } else if (intentLocked) {
-    badges.push({ id: "lifecycle", tone: "warn", label: "发布待对账锁定" });
+    badges.push({ id: "lifecycle", tone: "warn", label: "发布待确认锁定" });
   } else if (state.active.enabled) {
     badges.push({ id: "lifecycle", tone: "ok", label: "网关已生效" });
   } else if (state.draft.enabled) {
@@ -2141,7 +2141,7 @@ export function evaluateDdnsFamilyStatus(
   } else if (errCode === "DDNS_PROXY_LIST_UNAVAILABLE") {
     evidenceBadge = {
       tone: "error",
-      label: "代理节点排除校验不可用（Fail-Closed）",
+      label: "无法核验上游代理 IP（已暂停写入）",
       detail: "无法读取上游代理节点列表，防污染校验未通过，已暂停写入 DNS",
     };
   } else if (errCode === "DDNS_NON_PUBLIC_IP_REJECTED") {

@@ -7,6 +7,7 @@ import {
   clientTargets,
   compileError,
   draftWarning,
+  evaluateDnsEnhancementsCardState,
   needsEvaluationRepair,
   normalizeRegionType,
   readDnsForm,
@@ -126,4 +127,40 @@ test("region group type normalizes aliases and omits default fallback on save", 
     prefer: "CN2",
     type: "selector",
   });
+});
+
+test("DNS enhancements card auto-expands and shows fallback summary on 1.12 when evaluate_cn_fallback is enabled", () => {
+  const base = {
+    loadingCaps: false,
+    evalConfiguredInPolicy: true,
+    evalEnabled: true,
+    optSupported: false,
+    optConfiguredInPolicy: false,
+    optEnabled: false,
+    timeoutSupported: false,
+    timeoutConfiguredInPolicy: false,
+    dnsTimeout: "",
+    hasCacheConflict: false,
+    hasUnsavedChanges: false,
+    hasErrors: false,
+  };
+
+  // sing-box 1.12.x: unsupported evaluate_cn_fallback must auto-expand and warn if manually collapsed.
+  const v112 = evaluateDnsEnhancementsCardState({ ...base, evalSupported: false });
+  assert.equal(v112.evalDowngraded, true);
+  assert.equal(v112.defaultCardOpen, true);
+  assert.equal(v112.collapsedSummaryWarning, true);
+  assert.equal(v112.collapsedSummaryText, "RealIP 防污染：当前内核不支持，已回退");
+
+  // sing-box 1.14+: supported evaluate_cn_fallback stays cleanly collapsed with active summary.
+  const v114 = evaluateDnsEnhancementsCardState({
+    ...base,
+    evalSupported: true,
+    optSupported: true,
+    timeoutSupported: true,
+  });
+  assert.equal(v114.evalDowngraded, false);
+  assert.equal(v114.defaultCardOpen, false);
+  assert.equal(v114.collapsedSummaryWarning, false);
+  assert.equal(v114.collapsedSummaryText, "RealIP 防污染已开");
 });

@@ -26,14 +26,14 @@ export const GATEWAY_ACCESS_OPTIONS: {
     driver: "native_agent",
     title: "内置原生 sing-box 网关",
     badge: "推荐 · 免 SSH",
-    summary: "直连内置 gateway-ctl 控制口（默认同机 Unix Socket 零配置），支持原子下发、自动回滚与内核能力协商。",
+    summary: "直连内置 gateway-ctl 控制口（默认同机 Unix Socket），支持原子下发、自动回滚与内核能力协商。",
   },
   {
     id: "openwrt_momo",
     driver: "legacy_ssh",
     title: "外部 OpenWrt momo",
     badge: "SSH 兼容",
-    summary: "兼容外部 OpenWrt / ImmortalWrt momo，保留单 IP 极简映射、Dropbear 授权与一键重载。",
+    summary: "兼容外部 OpenWrt / ImmortalWrt momo，保留单 IP 映射、Dropbear 授权与快捷重载。",
   },
   {
     id: "linux_singbox",
@@ -63,14 +63,14 @@ export const DEPLOYMENT_MODE_OPTIONS: {
     title: "传统旁路由 + sing-box 网关",
     badge: "经典兼容",
     summary: "局域网 DHCP 网关直接指向内置原生或外部 OpenWrt / Linux sing-box 透明代理网关，无需主路由 PBR 与回程配置。",
-    highlights: ["支持实时总览、远程校验与一键生效", "默认跳过对称回程探测（可随时手动开启）"],
+    highlights: ["支持实时总览、远程校验与快速发布", "默认跳过对称回程探测（可随时手动开启）"],
   },
   {
     id: "client_only",
     title: "仅多端订阅与外部订阅整合",
     badge: "轻量模式",
     summary: "不对接透明代理网关，专注融合外部订阅与自建节点，统一编译下发 sing-box、Mihomo 与 Surge 订阅。",
-    highlights: ["零网关依赖，开箱即用", "后续随时可在「系统设置」切换为网关模式"],
+    highlights: ["无需部署网关，直接生成多端订阅", "后续随时可在「系统设置」切换为网关模式"],
   },
 ];
 

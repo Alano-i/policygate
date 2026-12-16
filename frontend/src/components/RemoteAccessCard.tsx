@@ -111,6 +111,7 @@ import {
 } from "../utils/remoteAccess";
 
 export interface RemoteAccessCardProps {
+  sectionTitle?: string;
   kernelCaps: GatewayCapabilitiesResponse | null;
   subBaseUrl?: string;
   gatewayHostHint?: string;
@@ -161,6 +162,7 @@ function formatExpiryBadge(expiresAt?: string | null): { text: string; tone: Bad
 }
 
 export function RemoteAccessCard({
+  sectionTitle = "远程接入（回家入站）",
   kernelCaps,
   subBaseUrl = "",
   gatewayHostHint = "",
@@ -466,7 +468,7 @@ export function RemoteAccessCard({
     if (failClosedLock || state?.locked) return { label: "锁定", tone: "error" };
     if (state?.emergency_disabled) return { label: "紧急停用锁定", tone: "error" };
     if (["pending", "gateway_applied", "uncertain"].includes(state?.intent?.status || "")) {
-      return { label: "待对账锁定", tone: "warn" };
+      return { label: "发布待确认", tone: "warn" };
     }
     if (state?.active.enabled) return { label: "已生效", tone: "ok" };
     if (state?.draft.enabled) return { label: "草稿待发布", tone: "warn" };
@@ -598,7 +600,7 @@ export function RemoteAccessCard({
     flash(
       "ok",
       `已预填存量入站 ${primary.tag} 接管草稿（${
-        primary.strategy === "isomorphic_takeover" ? "同形接管" : "并行过渡"
+        primary.strategy === "isomorphic_takeover" ? "直接接管" : "并行过渡"
       }），请核对域名、证书路径、绑定地址与授权设备后保存`
     );
   };
@@ -1421,39 +1423,36 @@ export function RemoteAccessCard({
   );
 
   return (
-    <div
-      className="rounded-xl p-4 space-y-3.5"
-      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+    <section
+      className="pp-card p-4 sm:p-5 space-y-4"
       data-testid="remote-access-card"
     >
       {/* ==================== Header (Always Visible — Collapsed & Expanded) ==================== */}
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div className="space-y-1 min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <KeyRound size={15} style={{ color: "var(--accent)" }} />
-            <span className="text-sm font-semibold">远程接入（回家入站）</span>
+            <KeyRound size={16} style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-semibold m-0">{sectionTitle}</h3>
             <span
               className="pp-chip text-[11px] font-semibold"
               style={{
                 background: primaryBadgeStyle.bg,
                 color: primaryBadgeStyle.fg,
-                border: `1px solid ${primaryBadgeStyle.border}`,
               }}
               data-testid="ra-primary-badge"
             >
               {primaryBadge.label}
             </span>
-            {formRevision !== null && (
+            {expanded && formRevision !== null && (
               <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                 {remoteDraftRevision !== null && remoteDraftRevision !== formRevision
-                  ? `表单基线 r${formRevision} · 远端 r${remoteDraftRevision}`
+                  ? `草稿 r${formRevision} · 远端 r${remoteDraftRevision}`
                   : `草稿 r${formRevision}`}
-                {state?.active_generation ? ` · 线上 ${state.active_generation.slice(0, 18)}` : ""}
               </span>
             )}
           </div>
           <p className="text-xs m-0" style={{ color: "var(--text-secondary)" }}>
-            仅为已授权设备提供回连能力，默认不监听任何公网端口
+            为已授权设备提供回连内网能力，默认不监听公网端口。
           </p>
         </div>
 
@@ -1510,7 +1509,7 @@ export function RemoteAccessCard({
         </div>
       )}
 
-      {/* ==================== Prerequisites / Fail-Closed Lock / Legacy Cert Source Warnings ==================== */}
+      {/* ==================== Prerequisites / Auth Lock / Legacy Cert Source Warnings ==================== */}
       {blockingItems.length > 0 && (
         <div
           className="rounded-lg p-3 space-y-2 text-xs"
@@ -1524,7 +1523,7 @@ export function RemoteAccessCard({
           <div className="flex items-center gap-1.5 font-semibold">
             {failClosedLock || state?.locked ? <Lock size={14} /> : <ShieldAlert size={14} />}
             {failClosedLock || state?.locked
-              ? "远程接入已 Fail-Closed 锁定，须先恢复管理员认证"
+              ? "未配置管理员认证，远程接入已自动锁定"
               : "启用远程接入前需满足以下前置条件"}
           </div>
           <div className="space-y-1.5">
@@ -1584,8 +1583,8 @@ export function RemoteAccessCard({
           <div className="flex items-start gap-2 min-w-0 flex-1">
             <AlertTriangle size={14} className="shrink-0 mt-0.5" />
             <span>
-              检测到未完成的发布意图（状态：<span className="mono font-semibold">{state.intent.status}</span>
-              ），受影响设备订阅已临时锁定，请前往「预演与发布」执行收敛恢复。
+              上次发布未完成（状态：<span className="mono font-semibold">{state.intent.status}</span>
+              ），受影响设备订阅已临时锁定，请前往「预演与发布」重新发布以恢复。
             </span>
           </div>
           <button type="button" className="pp-btn !py-1 !px-2.5 text-xs shrink-0" onClick={handleGoPublishClick}>
@@ -1599,8 +1598,7 @@ export function RemoteAccessCard({
         <div className="space-y-4 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
           {/* Independent Status Badges Strip */}
           <div
-            className="rounded-lg px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
-            style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+            className="flex flex-wrap items-center justify-between gap-2.5 pb-1"
             data-testid="ra-status-strip"
           >
             <label
@@ -1614,23 +1612,25 @@ export function RemoteAccessCard({
                 onChange={(e) => handleToggleEnabled(e.target.checked)}
                 data-testid="ra-enable-checkbox"
               />
-              <span>启用远程接入（草稿保存后需发布生效）</span>
+              <span>启用远程接入（保存草稿后需发布生效）</span>
             </label>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {statusBadges.map((b) => {
-                const st = toneStyles(b.tone);
-                return (
-                  <span
-                    key={b.id}
-                    className="pp-chip text-[11px] font-medium"
-                    style={{ background: st.bg, color: st.fg, border: `1px solid ${st.border}` }}
-                    data-testid={`ra-badge-${b.id}`}
-                  >
-                    {b.label}
-                  </span>
-                );
-              })}
+              {statusBadges
+                .filter((b) => b.id !== "lifecycle")
+                .map((b) => {
+                  const st = toneStyles(b.tone);
+                  return (
+                    <span
+                      key={b.id}
+                      className="pp-chip text-[11px] font-medium"
+                      style={{ background: st.bg, color: st.fg }}
+                      data-testid={`ra-badge-${b.id}`}
+                    >
+                      {b.label}
+                    </span>
+                  );
+                })}
             </div>
           </div>
 
@@ -1656,7 +1656,7 @@ export function RemoteAccessCard({
                     {legacyImport.inbounds[0].user_count} 个用户 ·{" "}
                     {legacyImport.inbounds[0].tls_enabled ? "已开启 TLS" : "未开启完整 TLS"} · 建议策略：
                     <strong>
-                      {legacyImport.inbounds[0].strategy === "isomorphic_takeover" ? "同形接管" : "并行过渡"}
+                      {legacyImport.inbounds[0].strategy === "isomorphic_takeover" ? "直接接管" : "并行过渡"}
                     </strong>
                     ）。仅展示脱敏摘要，不读取明文凭据。
                   </div>
@@ -1675,7 +1675,7 @@ export function RemoteAccessCard({
                     onClick={handleApplyLegacyTakeover}
                     data-testid="ra-legacy-prefill-btn"
                   >
-                    一键预填接管草稿
+                    预填接管草稿
                   </button>
                   <button
                     type="button"
@@ -1696,8 +1696,8 @@ export function RemoteAccessCard({
             >
               <span style={{ color: "var(--text-secondary)" }}>
                 已标记接管存量入站 <span className="mono font-semibold">{form.legacy_takeover.source_tag}</span>（
-                {form.legacy_takeover.strategy === "isomorphic_takeover" ? "同形接管" : "并行过渡"}
-                ），发布后将安全停用旧入站并保留抑制标记。
+                {form.legacy_takeover.strategy === "isomorphic_takeover" ? "直接接管" : "并行过渡"}
+                ），发布后将停用旧入站。
               </span>
               <button type="button" className="pp-btn !py-0.5 !px-2 text-[11px]" onClick={handleClearLegacyTakeover}>
                 取消接管标记
@@ -1760,7 +1760,7 @@ export function RemoteAccessCard({
                     className="text-xs font-semibold"
                     style={{ color: form.mode === "managed" ? "var(--accent)" : "var(--text-primary)" }}
                   >
-                    模式 B · 一键托管 DDNS 与自动证书
+                    模式 B · 自动托管 DDNS 与证书
                   </span>
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
@@ -1928,8 +1928,8 @@ export function RemoteAccessCard({
               <div className="space-y-3" data-testid="ra-managed-panels">
                 {/* ---------- STEP 1: Write-Only DNS Provider Credentials & Read-Only Preview ---------- */}
                 <div
-                  className="rounded-lg p-3.5 space-y-3 text-xs"
-                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  className="rounded-xl p-3.5 space-y-3 text-xs"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                   data-testid="ra-managed-step1-dns"
                 >
                   <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -1942,10 +1942,10 @@ export function RemoteAccessCard({
                           Step 1
                         </span>
                         <Cloud size={14} style={{ color: "var(--accent)" }} />
-                        <span>DNS 托管凭据录入与只读预览</span>
+                        <span>DNS 服务商凭据与记录检查</span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        仅支持最小权限 API 密钥；凭据采用 0600 只写隔离落盘，页面绝不回显明文。
+                        建议使用最小权限 API 密钥；凭据仅本地只写保存，界面不回显明文。
                       </div>
                     </div>
 
@@ -2060,10 +2060,6 @@ export function RemoteAccessCard({
                     ))}
                   </div>
 
-                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    安全纪律：清空输入框绝不会删除已保存凭据；保存成功后输入框将立即清零，本地存储与界面零明文残留。
-                  </div>
-
                   {dnsActionError && (
                     <div
                       className="rounded-md px-3 py-2 text-[11px] flex items-start gap-2"
@@ -2130,7 +2126,7 @@ export function RemoteAccessCard({
                         <div className="space-y-1.5">
                           <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--critical-ink)" }}>
                             <XCircle size={13} />
-                            凭据验证未通过（只读检查，零写入）
+                            凭据验证未通过（只读检查）
                           </div>
                           <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
                             {verifyPreview.error_code && (
@@ -2152,8 +2148,8 @@ export function RemoteAccessCard({
                               <CheckCircle2 size={13} />
                               只读验证通过 · 自动发现权威托管区
                             </div>
-                            <span className="pp-chip mono text-[10px]">
-                              {getDnsProviderLabel(verifyPreview.provider)} · ZERO WRITES
+                            <span className="pp-chip text-[10px]">
+                              {getDnsProviderLabel(verifyPreview.provider)} · 只读检查
                             </span>
                           </div>
 
@@ -2171,7 +2167,7 @@ export function RemoteAccessCard({
                                 <span className="mono break-all">{verifyPreview.zone.zone_id}</span>
                               </div>
                               <div className="min-w-0">
-                                <span style={{ color: "var(--text-muted)" }}>记录前缀 (RR)：</span>
+                                <span style={{ color: "var(--text-muted)" }}>子域名：</span>
                                 <span className="mono font-semibold">{verifyPreview.zone.rr_name}</span>
                               </div>
                             </div>
@@ -2266,8 +2262,8 @@ export function RemoteAccessCard({
 
                 {/* ---------- STEP 2 & STEP 3: Built-in ACME DNS-01 Certificate Engine ---------- */}
                 <div
-                  className="rounded-lg p-3.5 space-y-3 text-xs"
-                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  className="rounded-xl p-3.5 space-y-3 text-xs"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                   data-testid="ra-managed-step23-acme"
                 >
                   <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -2283,7 +2279,7 @@ export function RemoteAccessCard({
                         <span>ACME DNS-01 自动证书（Let&apos;s Encrypt）</span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        内置 RFC 8555 客户端，Staging 与 Production 目录物理隔离；单域名签发，到期前 ≤30 天（或 1/3 生命周期）自动续签并热更新网关。
+                        自动签发并续签单域名证书，到期前 30 天内自动更新至网关。
                       </div>
                     </div>
 
@@ -2310,8 +2306,8 @@ export function RemoteAccessCard({
 
                   {/* ToS & Optional Contact Email */}
                   <div
-                    className="rounded-md p-3 space-y-2.5"
-                    style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                    className="pt-2.5 space-y-2.5"
+                    style={{ borderTop: "1px solid var(--grid)" }}
                   >
                     <label className="flex items-start gap-2 cursor-pointer text-xs">
                       <input
@@ -2351,8 +2347,8 @@ export function RemoteAccessCard({
                   {/* Two-Step Guided Issuance Buttons */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div
-                      className="rounded-md p-3 space-y-2 flex flex-col justify-between"
-                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                      className="rounded-lg p-3 space-y-2 flex flex-col justify-between"
+                      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                     >
                       <div className="space-y-1">
                         <div className="font-semibold text-xs flex items-center justify-between gap-2">
@@ -2387,8 +2383,8 @@ export function RemoteAccessCard({
                     </div>
 
                     <div
-                      className="rounded-md p-3 space-y-2 flex flex-col justify-between"
-                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                      className="rounded-lg p-3 space-y-2 flex flex-col justify-between"
+                      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                     >
                       <div className="space-y-1">
                         <div className="font-semibold text-xs flex items-center justify-between gap-2">
@@ -2398,7 +2394,7 @@ export function RemoteAccessCard({
                           </span>
                         </div>
                         <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                          向 Let&apos;s Encrypt Production 正式签发受信任证书；若当前已发布托管模式将自动热更新至网关。
+                          签发正式受信任证书；若当前已启用托管模式，签发后将自动更新至网关。
                         </div>
                       </div>
                       <button
@@ -2442,22 +2438,19 @@ export function RemoteAccessCard({
                       const stgStyle = toneStyles(stagingAcmeEval.statusBadge.tone);
                       return (
                         <div
-                          className="rounded-md p-3 space-y-2"
-                          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                          className="rounded-lg p-3 space-y-2"
+                          style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                           data-testid="ra-acme-staging-card"
                         >
                           <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="font-semibold text-xs">Staging 测试环境状态</span>
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span
-                                className="pp-chip text-[10px] font-semibold"
-                                style={{ background: stgStyle.bg, color: stgStyle.fg }}
-                                data-testid="ra-acme-staging-status"
-                              >
-                                {stagingAcmeEval.statusBadge.label}
-                              </span>
-                              <span className="pp-chip text-[10px]">绝不下发网关</span>
-                            </div>
+                            <span className="font-semibold text-xs">Staging 测试环境</span>
+                            <span
+                              className="pp-chip text-[10px] font-semibold"
+                              style={{ background: stgStyle.bg, color: stgStyle.fg }}
+                              data-testid="ra-acme-staging-status"
+                            >
+                              {stagingAcmeEval.statusBadge.label}
+                            </span>
                           </div>
 
                           <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
@@ -2483,7 +2476,7 @@ export function RemoteAccessCard({
                             )}
                             {stg?.leaf_sha256 && (
                               <div className="truncate" title={stg.leaf_sha256}>
-                                测试叶指纹：<span className="mono">{stg.leaf_sha256.slice(0, 24)}…</span>
+                                证书指纹：<span className="mono">{stg.leaf_sha256.slice(0, 24)}...</span>
                               </div>
                             )}
                           </div>
@@ -2551,9 +2544,9 @@ export function RemoteAccessCard({
                       const alignStyle = toneStyles(align.tone);
                       return (
                         <div
-                          className="rounded-md p-3 space-y-2"
+                          className="rounded-lg p-3 space-y-2"
                           style={{
-                            background: "var(--surface-2)",
+                            background: "var(--surface-1)",
                             border: `1px solid ${
                               prodAcmeEval.circuitOpen
                                 ? "var(--critical)"
@@ -2565,7 +2558,7 @@ export function RemoteAccessCard({
                           data-testid="ra-acme-production-card"
                         >
                           <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="font-semibold text-xs">Production 生产环境状态</span>
+                            <span className="font-semibold text-xs">生产证书状态</span>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span
                                 className="pp-chip text-[10px] font-semibold"
@@ -2597,13 +2590,13 @@ export function RemoteAccessCard({
 
                             {/* Leaf SHA-256 vs Gateway Installed SHA-256 Fingerprint Alignment */}
                             <div
-                              className="rounded px-2.5 py-2 space-y-1"
-                              style={{ background: "var(--surface-1)", border: `1px solid ${alignStyle.border}` }}
+                              className="pt-2 mt-1 space-y-1"
+                              style={{ borderTop: "1px solid var(--grid)" }}
                               data-testid="ra-acme-fingerprint-align"
                             >
                               <div className="flex items-center justify-between gap-2 flex-wrap">
                                 <span className="font-semibold text-[11px]" style={{ color: "var(--text-primary)" }}>
-                                  证书与网关指纹对账
+                                  网关证书同步状态
                                 </span>
                                 <span
                                   className="pp-chip text-[10px] font-semibold"
@@ -2614,12 +2607,12 @@ export function RemoteAccessCard({
                                 </span>
                               </div>
                               <div className="mono text-[10px] truncate" title={prod?.leaf_sha256 || ""}>
-                                本地叶指纹 (leaf_sha256)：{prod?.leaf_sha256 ? `${prod.leaf_sha256.slice(0, 24)}…` : "未签发"}
+                                面板证书：{prod?.leaf_sha256 ? `${prod.leaf_sha256.slice(0, 24)}...` : "未签发"}
                               </div>
                               <div className="mono text-[10px] truncate" title={prod?.gateway_installed_sha256 || ""}>
-                                网关已安装 (gateway_installed_sha256)：
+                                网关当前证书：
                                 {prod?.gateway_installed_sha256
-                                  ? `${prod.gateway_installed_sha256.slice(0, 24)}…`
+                                  ? `${prod.gateway_installed_sha256.slice(0, 24)}...`
                                   : "尚未安装"}
                               </div>
                               <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
@@ -2779,8 +2772,8 @@ export function RemoteAccessCard({
 
                 {/* ---------- STEP 4: Anti-Pollution DDNS Config & WAN Evidence Status ---------- */}
                 <div
-                  className="rounded-lg p-3.5 space-y-3 text-xs"
-                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  className="rounded-xl p-3.5 space-y-3 text-xs"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                   data-testid="ra-managed-step4-ddns"
                 >
                   <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -2793,12 +2786,12 @@ export function RemoteAccessCard({
                           Step 4
                         </span>
                         <Globe size={14} style={{ color: "var(--accent)" }} />
-                        <span>防污染 DDNS 配置与公网探测状态</span>
+                        <span>DDNS 自动同步与公网 IP 状态</span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {ddnsIpSource === "unifi_wan"
-                          ? "当前已选择从已对接的 UniFi 网关直读指定 WAN 口公网 IP，仍执行上游代理节点 IP 交叉排除、两轮 ≥60s 防抖与 300s 冷却；关闭时仅冻结记录不删除。"
-                          : "通过国内多源探测并自动绕过本机代理，交叉排除上游节点与非公网段，执行两轮 ≥60s 防抖与 300s 冷却；关闭时仅冻结记录不删除。"}
+                          ? "直接读取 UniFi 网关指定 WAN 口公网 IP 并自动防误写；关闭后保留现有记录。"
+                          : "自动探测公网 IP 并更新解析（绕过本机代理、防误写）；关闭后保留现有记录。"}
                       </div>
                     </div>
 
@@ -2817,8 +2810,8 @@ export function RemoteAccessCard({
 
                   {/* Form-Bound DDNS Settings (Saved via PUT /api/remote-access) */}
                   <div
-                    className="rounded-md p-3 space-y-2.5"
-                    style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                    className="pt-2.5 space-y-2.5"
+                    style={{ borderTop: "1px solid var(--grid)" }}
                   >
                     <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
                       <input
@@ -2928,7 +2921,7 @@ export function RemoteAccessCard({
                                 国内多源公网探测（默认）
                               </div>
                               <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                                开箱即用，经多源一致校验并自动绕过本机代理
+                                多源探测并自动绕过本机代理，默认可用
                               </div>
                             </button>
 
@@ -3224,9 +3217,9 @@ export function RemoteAccessCard({
                       return (
                         <div
                           key={fam}
-                          className="rounded-md p-3 space-y-2"
+                          className="rounded-lg p-3 space-y-2"
                           style={{
-                            background: "var(--surface-2)",
+                            background: "var(--surface-1)",
                             border: `1px solid ${
                               evalRes.isPausedUnverifiedWan
                                 ? "var(--warning)"
@@ -3248,7 +3241,7 @@ export function RemoteAccessCard({
                             </span>
                           </div>
 
-                          {/* WAN Evidence Tier Badge */}
+                          {/* WAN Evidence Badge */}
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span
                               className="pp-chip text-[10px] font-medium"
@@ -3413,7 +3406,7 @@ export function RemoteAccessCard({
                                 <div key={rec.record_id || `${rec.type}-${rec.value}`} className="mono text-[10px] break-all">
                                   • {rec.type} {rec.name} → {rec.value}
                                   {rec.proxied ? " (proxied=true)" : ""}
-                                  {rec.line ? ` (线路: ${rec.line})` : ""}
+                                  {rec.line ? ` (线路：${rec.line})` : ""}
                                 </div>
                               ))}
                             </div>
@@ -3443,8 +3436,7 @@ export function RemoteAccessCard({
                   入站端点与授权设备（{form.endpoints.length} 条）
                 </div>
                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  支持 Trojan + TLS、VMess + TLS 与 Hysteria2（Hysteria2 需网关具备{" "}
-                  <span className="mono">with_quic</span> 编译标签：{quicCap.supported ? "已就绪" : "当前门控"}）。
+                  支持 Trojan + TLS、VMess + TLS 与 Hysteria2（Hysteria2 需网关支持 QUIC：{quicCap.supported ? "已就绪" : "当前不可用"}）。
                 </div>
               </div>
               <button
@@ -3476,9 +3468,9 @@ export function RemoteAccessCard({
                   return (
                     <div
                       key={idx}
-                      className="rounded-lg p-3.5 space-y-3"
+                      className="rounded-xl p-3.5 space-y-3"
                       style={{
-                        background: "var(--surface-1)",
+                        background: "var(--surface-2)",
                         border: `1px solid ${epErrs.length > 0 ? "var(--critical)" : "var(--border)"}`,
                       }}
                       data-testid={`ra-endpoint-${idx}`}
@@ -3980,8 +3972,8 @@ export function RemoteAccessCard({
                   <AlertTriangle size={14} className="shrink-0 mt-0.5" />
                   <span>
                     {form.mode === "managed"
-                      ? "未执行网关预检：本次检查仅完成了基础配置校验，尚未调用内置网关暂存校验托管证书与端口占用（通常因草稿未启用、尚未签发匹配生产证书或缺少公网域名/入站端点）。请补全并保存草稿后重新预检。"
-                      : "未执行网关预检：本次检查仅完成了基础配置校验，尚未调用内置网关校验外部证书与端口占用（通常因草稿未启用、缺少公网域名/证书路径/入站端点或前置条件未满足）。请补全并保存草稿后重新预检。"}
+                      ? "仅完成基础校验：补全域名、生产证书和端点并保存草稿后，将校验网关证书与端口占用。"
+                      : "仅完成基础校验：补全域名、证书路径和端点并保存草稿后，将校验网关证书与端口占用。"}
                   </span>
                 </div>
               )}
@@ -4079,7 +4071,7 @@ export function RemoteAccessCard({
                         )}
                         {freshCheckResult.gateway_preflight.cert.leaf_sha256 && (
                           <div className="truncate">
-                            叶指纹：<span className="mono">{freshCheckResult.gateway_preflight.cert.leaf_sha256.slice(0, 24)}…</span>
+                            证书指纹：<span className="mono">{freshCheckResult.gateway_preflight.cert.leaf_sha256.slice(0, 24)}...</span>
                           </div>
                         )}
                         {freshCheckResult.gateway_preflight.source_generation && (
@@ -4167,7 +4159,7 @@ export function RemoteAccessCard({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="font-semibold flex items-center gap-1.5">
                   <Radar size={14} style={{ color: "var(--accent)" }} />
-                  4 级分级自检结果 · <span className="mono">{probeResult.endpoint_id}</span> ({probeResult.protocol})
+                  本地自检结果 · <span className="mono">{probeResult.endpoint_id}</span> ({probeResult.protocol})
                 </div>
                 <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                   {formatDateTimeShort(probeResult.probed_at)}
@@ -4242,7 +4234,7 @@ export function RemoteAccessCard({
                       className="pp-chip text-[10px]"
                       style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
                     >
-                      公网未验证（未外部验证）
+                      公网未验证
                     </span>
                   </div>
                   <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
@@ -4391,8 +4383,8 @@ export function RemoteAccessCard({
 
           {/* ==================== Device Exclusive Subscription Token Management ==================== */}
           <div
-            className="rounded-lg p-3.5 space-y-3 text-xs"
-            style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+            className="rounded-xl p-3.5 space-y-3 text-xs"
+            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
             data-testid="ra-tokens-section"
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -4402,7 +4394,7 @@ export function RemoteAccessCard({
                   设备专属订阅令牌管理
                 </div>
                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  每台授权设备拥有独立凭据与专属订阅令牌；明文令牌仅在签发瞬间单次展示，绝不写入本地存储或 Toast。
+                  每台授权设备拥有独立令牌，令牌仅在签发时显示一次，请立即保存。
                 </div>
               </div>
               {state.revocations_summary && (
@@ -4435,7 +4427,7 @@ export function RemoteAccessCard({
                       key={grant.id}
                       className="rounded-lg p-3 space-y-2.5"
                       style={{
-                        background: "var(--surface-2)",
+                        background: "var(--surface-1)",
                         border: `1px solid ${grant.revoked ? "var(--critical)" : "var(--border)"}`,
                         opacity: grant.revoked ? 0.72 : 1,
                       }}
@@ -4820,9 +4812,7 @@ export function RemoteAccessCard({
                 style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
                 data-testid="ra-zero-url-plaintext-note"
               >
-                严守零 URL 明文原则：推荐在客户端填入上方洁净订阅 URL 并附加{" "}
-                <span className="mono">Authorization: Bearer</span>{" "}
-                请求头；若个别客户端仅支持通过 URL 查询参数传递令牌，请由你在本地客户端中自行拼接，本界面不直接生成含明文凭据的订阅链接。
+                推荐在客户端使用上方链接并配置 <span className="mono">Authorization: Bearer</span> 请求头；若客户端仅支持 URL 传参，请自行在本地拼接。
               </div>
             </div>
 
@@ -4839,6 +4829,6 @@ export function RemoteAccessCard({
           </div>
         )}
       </Modal>
-    </div>
+    </section>
   );
 }

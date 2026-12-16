@@ -1,6 +1,6 @@
 # PolicyGate 3+1 原生 `sing-box` 网关栈指南
 
-本文档说明 PolicyGate 3+1 原生 `sing-box` 网关栈（`docker-compose.stack.yml`）的架构边界、双网络模式配置、免 SSH 本地控制面鉴权、`sing-box` 内核安全升级与回滚、从 OpenWrt `momo` 零停机迁移步骤，以及独立非特权 LXC 旁挂验收流程。
+本文档说明 PolicyGate 3+1 原生 `sing-box` 网关栈（`docker-compose.stack.yml`）的架构边界、双网络模式配置、免 SSH 本地控制面鉴权、`sing-box` 内核升级与回滚、从 OpenWrt `momo` 平滑迁移步骤，以及独立非特权 LXC 旁挂验收流程。
 
 > 下文示例统一使用 RFC1918 地址：`192.168.1.1`（主路由）、`192.168.1.2`（原生网关宿主机/LXC）、`192.168.1.3`（AdGuard Home 若独立部署）、`192.168.1.88`（测试终端）、`10.20.0.1` / `10.20.0.2`（Transit VLAN，接口示例 `eth0.90`）。实际部署时请替换为你的局域网参数。
 
@@ -18,12 +18,12 @@ flowchart TB
     end
 
     subgraph Stack["PolicyGate 3+1 标准栈 (docker-compose.stack.yml)"]
-        subgraph DataPlane["数据面（独立运行 · 零控制面依赖）"]
+        subgraph DataPlane["数据面（独立运行 · 不依赖控制面）"]
             DNS["1. dns (AdGuard Home)\nRealIP DNS :53 · 乐观缓存"]
             GW["2. gateway (policygate-gateway)\nsing-box + gateway-ctl + nftables\nTProxy :7895 | DNS :1053 | Mixed :7890 | Clash API :9095"]
         end
 
-        subgraph ControlPlane["控制面（零网络特权 · 可随时重启）"]
+        subgraph ControlPlane["控制面（无网络特权 · 可随时重启）"]
             PANEL["3. panel (policygate-panel)\nWeb UI + 策略编译 + /sub + SQLite 统计"]
         end
 
@@ -51,7 +51,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`gateway`** | `policygate-gateway:singbox-<ver>`（`target: gateway`，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；轮换期间可同时读取新旧令牌 |
 | **`dns`** | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW` |
-| **`panel`** | `policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 零网络特权、无 `host` 网络、无 Docker Socket |
+| **`panel`** | `policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 无网络特权、无 `host` 网络、无 Docker Socket |
 | **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
 
 ### 重启/升级 `panel` 不断网、不断 DNS 机制
@@ -88,7 +88,7 @@ flowchart TB
 
 #### Proxmox 非特权 LXC 兼容与排障要点
 
-- **Docker 29 / `runc 1.3+` 非特权 LXC 桥接网络兼容**：在较新的内核（如 6.14+）与 Docker 29 环境下，非特权 LXC 内启用桥接网络的容器可能因 AppArmor 拦截 `open sysctl net.ipv4.ip_unprivileged_port_start: permission denied` 而无法启动。若遇到此报错，可新建未追踪的 `docker-compose.lxc-override.yml` 将 `panel` 切换为 `network_mode: host`，同时**完整保留 `cap_drop: [ALL]` 与 `no-new-privileges:true` 零网络特权**：
+- **Docker 29 / `runc 1.3+` 非特权 LXC 桥接网络兼容**：在较新的内核（如 6.14+）与 Docker 29 环境下，非特权 LXC 内启用桥接网络的容器可能因 AppArmor 拦截 `open sysctl net.ipv4.ip_unprivileged_port_start: permission denied` 而无法启动。若遇到此报错，可新建未追踪的 `docker-compose.lxc-override.yml` 将 `panel` 切换为 `network_mode: host`，同时**保留 `cap_drop: [ALL]` 与 `no-new-privileges:true` 无网络特权约束**：
   ```yaml
   # docker-compose.lxc-override.yml
   services:
@@ -107,7 +107,7 @@ flowchart TB
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
   ```
 
-### 2.2 一键初始化并启动
+### 2.2 初始化并启动
 
 ```bash
 git clone https://github.com/jsl9208/policygate.git policygate
@@ -142,7 +142,7 @@ Mixed 与 Clash API 默认仅监听网关回环地址。桥接网络中的面板
 
 `gateway/scripts/policygate-dataplane.sh` 由 `gateway-ctl` 在启动时幂等执行 `apply`，并在容器收到 `SIGTERM` / `SIGINT` 优雅退出时执行 `clear`，仅管理 PolicyGate 自建的命名 `nftables` 表与固定优先级策略路由，不改动宿主机其他防火墙规则。
 
-#### 正交 Fwmark 与路由表规划（零位冲突）
+#### 正交 Fwmark 与路由表规划（互不冲突）
 
 | 用途 | Mark（十六进制 / 十进制） | 路由表 | `ip rule` 优先级 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -198,11 +198,11 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 ## 3. `NativeAgentDriver` 本地控制面与双模鉴权
 
-`gateway-ctl` 是 `gateway` 容器的 Go 零依赖静态 PID 1 守护进程，负责托管 `sing-box`、执行数据面钩子与提供 `/v1/*` 控制 API，彻底替代 SSH 与 `logread`。
+`gateway-ctl` 是 `gateway` 容器内的 Go 静态 PID 1 守护进程，负责托管 `sing-box`、执行数据面钩子与提供 `/v1/*` 控制 API，替代 SSH 与 `logread`。
 
 ### 两种通信与鉴权形态
 
-1. **同机 3+1 标准栈（默认，零暴露端口）**：
+1. **同机 3+1 标准栈（默认，不暴露监听端口）**：
    - 通道：共享卷内 Unix Domain Socket `/run/policygate/gateway-ctl.sock`（`0660`）。
    - 鉴权：除文件系统权限隔离外，仍强制校验 `Authorization: Bearer <token>`（`subtle.ConstantTimeCompare` 常量时间比对），令牌存放于 `./secrets/gateway-ctl.token`（`0600`），可用 `GATEWAY_CTL_TOKEN_HOST_PATH` 指定其他宿主路径。`gateway` 和 `panel` 只读挂载同一文件至 `/run/secrets/gateway-ctl/token`。
 2. **跨机独立网关与远端 `panel`**：
@@ -267,7 +267,7 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 1. **构建期强制官方 SHA256 校验与双轨兼容**：原生栈默认构建 `sing-box 1.14.9`（根 `Dockerfile`、`docker-compose.stack.yml`、`.env.stack.example` 默认值均为 `1.14.9`），同时在 `gateway/singbox-checksums.txt` 完整保留 `1.12.25` 与 `1.14.9` 官方 SHA256 校验和，支持按 `SINGBOX_VERSION=1.12.25` 构建或双轨回滚。未收录版本需传入 `--build-arg SINGBOX_SHA256=<hex>`（1.14 起使用对应架构的 `-musl.tar.gz` 摘要，不能覆盖仓库固定值），从官方 `SagerNet/sing-box` Release 下载后强制校验，不匹配立即终止构建。
 2. **目标内核优先校验 + 能力协商**：`panel` 在预演与发布时优先以目标 `gateway` 的 `/v1/validate` 为权威结果，并根据 `/v1/info` 上报的 `capabilities` 与编译标签给出版本差异或缺失标签告警。
-3. **升级前零影响只读预检**：使用 `scripts/upgrade-gateway.sh` 在不停止运行中 `gateway` 的前提下，以 `--network none` + 只读挂载 `gateway-state` 对当前生产 `config.json` 实跑新版本 `sing-box check`。
+3. **升级前只读预检**：使用 `scripts/upgrade-gateway.sh` 在不停止运行中 `gateway` 的前提下，以 `--network none` + 只读挂载 `gateway-state` 对当前生产 `config.json` 实跑新版本 `sing-box check`。
 4. **双层回滚**：配置回滚同时恢复 `config.json.lkg` 和对应提交号。升级脚本校验 Compose 合并后的镜像引用，以本地镜像 ID 预检，禁止重建和重新拉取镜像。切换后若镜像 ID 不符或默认 45 秒内未通过 Docker 健康检查和即时就绪检查，自动恢复旧镜像并再次验收。回滚本身失败时返回 2。
 
 请沿用部署时的全部 `-f` 文件和顺序。脚本把运行中容器的完整镜像引用、ID、项目名、环境文件和有序 Compose 文件备份到 `${XDG_STATE_HOME:-$HOME/.local/state}/policygate` 下的私有目录，`.gateway-upgrade.prev` 指向最近一次快照。保留本地 `policygate-rollback` 标签和快照以备恢复。手动回滚会覆盖这些文件后续的修改，也可能恢复旧凭据设置，执行前请检查并另存改动。不要提交或分享快照。
@@ -275,7 +275,7 @@ check_info ./secrets/gateway-ctl.token  # 401
 ### 常用升级与回滚命令
 
 ```bash
-# 1. 仅做升级前只读预检（零影响，不改容器）
+# 1. 仅做升级前只读预检（不改容器、不中断转发）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
@@ -295,7 +295,7 @@ check_info ./secrets/gateway-ctl.token  # 401
   --rollback
 ```
 
-若非特权 LXC 启用了覆盖文件（如 `docker-compose.lxc-override.yml`），可重复追加 `--override-file`（或 `-f`）一并完成升级与回滚；预检默认 `--preflight-network auto` 在遇到 Docker 29 非特权 LXC `ip_unprivileged_port_start` 限制时会自动以零特权 `--network host` 重试只读校验：
+若非特权 LXC 启用了覆盖文件（如 `docker-compose.lxc-override.yml`），可重复追加 `--override-file`（或 `-f`）一并完成升级与回滚；预检默认 `--preflight-network auto` 在遇到 Docker 29 非特权 LXC `ip_unprivileged_port_start` 限制时会自动以无特权 `--network host` 重试只读校验：
 
 ```bash
 ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag singbox-1.14.9 --skip-pull
@@ -319,9 +319,9 @@ docker build --target gateway \
 
 ---
 
-## 5. 从外部 OpenWrt `momo`（`LegacySSHDriver`）平滑零停机迁移
+## 5. 从外部 OpenWrt `momo`（`LegacySSHDriver`）平滑迁移
 
-PolicyGate 支持运行时免重启热切换驱动，无需推倒重建 `policy.yaml` 或重新录入订阅与节点：
+PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重新录入订阅与节点：
 
 1. **备份现有数据**：保留原 `./data`（含 `policy.yaml`、历史索引和旧版 `.git`）和 `./secrets`（含外部订阅、节点与 AGH 凭据）。
 2. **旁挂拉起原生 `gateway`（与 `dns`）**：在新 Linux 宿主机或独立 LXC 使用 `docker-compose.stack.yml` 启动 3+1 栈，并将原 `./data` 与 `./secrets` 迁移至新实例（额外生成 `./secrets/gateway-ctl.token`）。
@@ -335,13 +335,13 @@ PolicyGate 支持运行时免重启热切换驱动，无需推倒重建 `policy.
 
 在不改动现网主路由默认规则与 DHCP 的前提下，按以下 4 阶段完成生产级旁挂验收：
 
-### 阶段 A：宿主机与 LXC 环境预检（对现网零改动）
+### 阶段 A：宿主机与 LXC 环境预检（不改动现网）
 
 - [ ] 宿主机内核 ≥ 5.10，已加载 `nf_tables`、`nft_tproxy`、`nf_tproxy_ipv4`、`nf_conntrack`。
 - [ ] 新建独立非特权 LXC（开启 `nesting=1,keyctl=1`），分配独立静态 LAN IP（如 `192.168.1.2`）；若测试 `pbr_return`，额外配置独立 Transit VLAN 网卡 IP（如 `10.20.0.2`）。
 - [ ] 在 LXC 内确认 `:53` 未被 `systemd-resolved` 占用，且 `ip_forward=1`、`rp_filter=0`、`send_redirects=0` 已配置生效。
 
-### 阶段 B：3+1 标准栈旁挂启动与控制面自检（零生产流量切入）
+### 阶段 B：3+1 标准栈旁挂启动与控制面自检（尚未切入流量）
 
 - [ ] 使用 `docker-compose.stack.yml` 启动 `gateway`、`dns`、`panel`，确认 `docker compose ps` 状态健康。
 - [ ] 核验权限边界：
@@ -351,7 +351,7 @@ PolicyGate 支持运行时免重启热切换驱动，无需推倒重建 `policy.
   ```
   预期：`panel` 为 `Privileged=false CapDrop=[ALL] CapAdd=[]`；`gateway` 为 `Privileged=false CapAdd=[NET_ADMIN NET_RAW NET_BIND_SERVICE]`。
 - [ ] 访问 Web UI 完成初始化向导（选择「内置原生 `sing-box` 网关」），全程免 SSH 自动探测端口与版本，导入节点并完成首次预演与发布。
-- [ ] 运行「实时总览 → 一键链路体检」（`POST /api/diagnostics/run`），确认 `agh`、`dns_realip`、`gateway_proxy`、`pbr_return`（`side_router` 自动显示跳过并附带 TProxy + `send_redirects=0` 状态）按预期通过。
+- [ ] 运行「实时总览 → 链路体检」（`POST /api/diagnostics/run`），确认 `agh`、`dns_realip`、`gateway_proxy`、`pbr_return`（`side_router` 自动显示跳过并附带 TProxy + `send_redirects=0` 状态）按预期通过。
 
 ### 阶段 C：单测试终端金丝雀验证（仅 1 台测试设备）
 
@@ -364,7 +364,7 @@ PolicyGate 支持运行时免重启热切换驱动，无需推倒重建 `policy.
   ```bash
   docker compose -f docker-compose.stack.yml --env-file .env.stack restart panel
   ```
-  确认测试机业务连接零中断、DNS 解析零失败，且 `policygate-gateway` 未重启。
+  确认测试机业务连接未中断、DNS 解析无失败，且 `policygate-gateway` 未重启。
 - [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag singbox-1.14.9 --dry-run --skip-pull`（或指定回滚版本 `singbox-1.12.25`），确认返回码 `0`。
 - [ ] **24 小时稳定性观察**：检查 `docker stats policygate-gateway` 内存稳定、`gateway-ctl` `/v1/healthz` 中 `singbox.restarts == 0`。
 

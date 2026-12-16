@@ -78,6 +78,7 @@ interface SystemSettingsProps {
 }
 
 function SourceBadge({ source }: { source?: SettingSource }) {
+  if (!source || source === "default") return null;
   const meta = sourceBadgeMeta(source);
   return (
     <span
@@ -343,7 +344,7 @@ export function SystemSettings({
       applyRuntimeSettings(updated);
       setRaRefreshSignal((n) => n + 1);
       await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
-      flash("ok", "基础运行模式与面板访问地址已保存并即时生效");
+      flash("ok", "基础运行模式与面板访问地址已保存");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -408,7 +409,7 @@ export function SystemSettings({
         ...prev, [featureId]: updated.kernel_feature_toggles?.[featureId] ?? enabled,
       }));
       await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
-      flash("ok", enabled ? `已开启 ${featureId}，下次预演/发布即时生效` : `已关闭 ${featureId}`);
+      flash("ok", enabled ? `已开启 ${featureId}，下次发布生效` : `已关闭 ${featureId}`);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -552,8 +553,8 @@ export function SystemSettings({
       flash(
         "ok",
         gatewayDriver === "native_agent"
-          ? "内置原生网关驱动与控制口配置已保存并免重启热生效"
-          : "代理网关驱动与 Clash API 配置已保存并免重启热生效"
+          ? "原生网关驱动与控制口配置已保存"
+          : "代理网关驱动与 Clash API 配置已保存"
       );
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -636,7 +637,7 @@ export function SystemSettings({
       const sshRes = await api.getSshSettings();
       setSshInfo(sshRes);
       await onSettingsChanged();
-      flash("ok", "网关 SSH 控制参数已保存并即时生效");
+      flash("ok", "网关 SSH 控制参数已保存");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -741,18 +742,18 @@ export function SystemSettings({
         flash(
           "ok",
           res.builtin_available
-            ? "已切换为内置轻量 DNS 并热生效"
-            : `已保存为内置轻量 DNS 模式（请释放 53 端口并在网关配置 ${BUILTIN_DNS_ENABLE_ENV} 后生效）`
+            ? "已切换为内置 DNS 服务"
+            : `已保存为内置 DNS 服务模式（请释放 53 端口并在网关配置 ${BUILTIN_DNS_ENABLE_ENV} 后生效）`
         );
       } else if (dnsProvider === "disabled") {
         flash("ok", "已停用面板 DNS 入口管理");
       } else if (dnsProvider === "adguard") {
-        flash("ok", "外接 AdGuard Home 配置已保存并热生效");
+        flash("ok", "外接 AdGuard Home 配置已保存");
       } else {
         const eff = res.effective_provider
           ? effectiveProviderLabel(res.effective_provider)
           : "自动选择";
-        flash("ok", `DNS 引擎配置已保存并热生效（当前生效：${eff}）`);
+        flash("ok", `DNS 引擎配置已保存（当前生效：${eff}）`);
       }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -787,7 +788,7 @@ export function SystemSettings({
       });
       applyRuntimeSettings(updated);
       await onSettingsChanged();
-      flash("ok", "外部订阅拉取代理与容器探针配置已保存并热生效");
+      flash("ok", "外部订阅拉取代理与容器探针配置已保存");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -840,7 +841,7 @@ export function SystemSettings({
       setUnifiHasKey(res.has_api_key);
       setUnifiApiKey("");
       await onSettingsChanged();
-      flash("ok", "UniFi 设备同步配置已保存（0600 权限，热生效）");
+      flash("ok", "UniFi 设备同步配置已保存");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -879,7 +880,7 @@ export function SystemSettings({
       });
       applyRuntimeSettings(updated);
       await onSettingsChanged();
-      flash("ok", "测速与体检参数已保存并即时生效");
+      flash("ok", "测速与体检参数已保存");
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -907,7 +908,7 @@ export function SystemSettings({
         <div>
           <h2 className="text-lg sm:text-xl font-semibold m-0">系统设置</h2>
           <p className="text-xs mt-1 mb-0" style={{ color: "var(--text-secondary)" }}>
-            所有设置保存后即时生效，无需重启容器；初始化引导中的每一项配置均可在此灵活调整。
+            修改后保存即可生效，无需重启容器；初始化引导中的配置均可在下方调整。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -1111,7 +1112,7 @@ export function SystemSettings({
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="text-xs font-semibold flex items-center gap-1.5">
                 <Radar size={14} style={{ color: "var(--accent)" }} />
-                内置原生控制口（免 SSH · 默认同机 UDS 零配置）
+                内置原生控制口（免 SSH · 默认使用同机 Unix Socket）
               </div>
               <div className="flex items-center gap-2 text-[11px] mono" style={{ color: "var(--text-muted)" }}>
                 <span>
@@ -1327,17 +1328,6 @@ export function SystemSettings({
           onNativeDetected={handleNativeOverlayDetected}
           onSaveOverlay={handleSaveOverlay}
         />
-
-        {/* Managed Remote Access (Phase 1B Mode A) */}
-        <RemoteAccessCard
-          kernelCaps={kernelCaps}
-          subBaseUrl={subBaseUrl}
-          gatewayHostHint={gatewayHost}
-          policyDevices={policyDevices}
-          refreshSignal={raRefreshSignal}
-          onSettingsChanged={onSettingsChanged}
-          onGoPublish={onGoPublish}
-        />
       </section>
 
       {/* ==================== Card 3: Gateway SSH & Key Management (Hidden in Native Gateway Mode) ==================== */}
@@ -1476,7 +1466,7 @@ export function SystemSettings({
                   onClick={() => void handleGenerateSshKey(false)}
                 >
                   {generatingKey ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
-                  一键生成 SSH 密钥
+                  生成 SSH 密钥
                 </button>
               ) : confirmRotate ? (
                 <div className="flex items-center gap-1.5">
@@ -1514,7 +1504,7 @@ export function SystemSettings({
           {sshInfo?.public_key && (
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span style={{ color: "var(--text-secondary)" }}>一键复制网关公钥写入命令：</span>
+                <span style={{ color: "var(--text-secondary)" }}>复制网关公钥写入命令：</span>
                 <div className="inline-flex items-center gap-1">
                   <button
                     type="button"
@@ -1590,6 +1580,18 @@ export function SystemSettings({
       </section>
       )}
 
+      {/* ==================== Top-Level Card: Managed Remote Access ==================== */}
+      <RemoteAccessCard
+        sectionTitle={`${gatewayDriver === "legacy_ssh" ? "4." : "3."} 远程接入（回家入站）`}
+        kernelCaps={kernelCaps}
+        subBaseUrl={subBaseUrl}
+        gatewayHostHint={gatewayHost}
+        policyDevices={policyDevices}
+        refreshSignal={raRefreshSignal}
+        onSettingsChanged={onSettingsChanged}
+        onGoPublish={onGoPublish}
+      />
+
       {/* ==================== Card 4: DNS Service (Builtin Lightweight DNS & AdGuard Home) ==================== */}
       {(() => {
         const showAghInputs = shouldShowAghFields(dnsProvider);
@@ -1616,7 +1618,7 @@ export function SystemSettings({
         const statusChipText =
           effectiveProv === "builtin"
             ? builtinAvailable
-              ? "当前生效：内置轻量 DNS"
+              ? "当前生效：内置 DNS 服务"
               : "内置 DNS 待开启"
             : effectiveProv === "adguard"
             ? aghConfigured
@@ -1630,7 +1632,7 @@ export function SystemSettings({
               <div className="flex items-center gap-2 flex-wrap">
                 <Shield size={16} style={{ color: "var(--accent)" }} />
                 <h3 className="text-sm font-semibold m-0">
-                  {gatewayDriver === "legacy_ssh" ? "4." : "3."} DNS 服务
+                  {gatewayDriver === "legacy_ssh" ? "5." : "4."} DNS 服务
                 </h3>
                 <SourceBadge source={sources.dns_provider} />
                 <span
@@ -1733,7 +1735,7 @@ export function SystemSettings({
                 >
                   <div className="flex items-center gap-2 flex-wrap font-medium">
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--good)" }} />
-                    <span>内置轻量 DNS 运行中</span>
+                    <span>内置 DNS 服务运行中</span>
                     <span className="mono text-[11px] opacity-90">
                       监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
                     </span>
@@ -1751,10 +1753,10 @@ export function SystemSettings({
                 >
                   <div className="font-semibold flex items-center gap-1.5">
                     <AlertTriangle size={14} className="shrink-0" />
-                    <span>原生网关尚未开启内置轻量 DNS</span>
+                    <span>原生网关尚未开启内置 DNS 服务</span>
                   </div>
                   <p className="m-0 leading-relaxed text-[11px]">
-                    如需零容器启用内置 DNS，请先释放网关宿主机 <code className="mono">53</code> 端口（停止占用 53 端口的 AdGuard Home / dnsmasq / systemd-resolved），并在原生网关环境配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
+                    如需启用内置 DNS，请先释放网关宿主机 <code className="mono">53</code> 端口（停止占用 53 端口的 AdGuard Home / dnsmasq / systemd-resolved），并在原生网关环境配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
                   </p>
                 </div>
               )
@@ -1765,7 +1767,7 @@ export function SystemSettings({
               <div className="space-y-3">
                 {dnsProvider === "auto" && (
                   <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
-                    自动模式下若已保存外接 AGH 配置仍会优先沿用；如需切回内置，请直接选择「内置轻量 DNS」或点击「移除 AGH 配置」。
+                    自动模式下若已保存外接 AGH 配置仍会优先沿用；如需切回内置，请直接选择「内置 DNS 服务」或点击「移除 AGH 配置」。
                   </p>
                 )}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1864,7 +1866,7 @@ export function SystemSettings({
           <div className="flex items-center gap-2">
             <Network size={16} style={{ color: "var(--accent)" }} />
             <h3 className="text-sm font-semibold m-0">
-              {gatewayDriver === "legacy_ssh" ? "5." : "4."} 外部订阅代理与可选集成
+              {gatewayDriver === "legacy_ssh" ? "6." : "5."} 外部订阅代理与可选集成
             </h3>
           </div>
           <button
@@ -2073,7 +2075,7 @@ export function SystemSettings({
           <div className="flex items-center gap-2">
             <Stethoscope size={16} style={{ color: "var(--accent)" }} />
             <h3 className="text-sm font-semibold m-0">
-              {gatewayDriver === "legacy_ssh" ? "6." : "5."} 节点测速与链路体检
+              {gatewayDriver === "legacy_ssh" ? "7." : "6."} 节点测速与链路体检
             </h3>
           </div>
           <button

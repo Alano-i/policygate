@@ -70,7 +70,7 @@ export function App() {
 
   if (!auth) return (
     <main className="p-8 text-center text-sm">
-      {error || "正在连接 PolicyGate…"}
+      {error || "正在连接 PolicyGate..."}
       {error && <button className="pp-btn ml-3" onClick={() => location.reload()}>重试</button>}
     </main>
   );
@@ -99,7 +99,7 @@ export function App() {
           <input name="token" className="pp-input mt-2 w-full" type="password" required autoComplete="current-password" />
         </label>
         {error && <p role="alert" className="text-sm" style={{ color: "var(--critical-ink)" }}>{error}</p>}
-        <button className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录…" : "登录"}</button>
+        <button className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录..." : "登录"}</button>
       </form>
     </main>
   );

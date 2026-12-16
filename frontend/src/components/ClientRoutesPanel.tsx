@@ -15,6 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { Modal } from "./Modal";
 import { useToast } from "./ToastProvider";
 import type {
@@ -101,6 +102,7 @@ export function ClientRoutesPanel({
   const [formWhy, setFormWhy] = useState("");
   const [showHostnameInput, setShowHostnameInput] = useState(false);
   const [deviceFilter, setDeviceFilter] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<{ idx: number; tag: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -263,11 +265,22 @@ export function ClientRoutesPanel({
     );
   };
 
-  const handleDelete = async (idx: number) => {
+  const handleDelete = (idx: number) => {
     const item = clientRoutes[idx];
     if (!item) return;
-    const next = clientRoutes.filter((_, i) => i !== idx);
+    setDeleteTarget({ idx, tag: item.tag });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const item = clientRoutes[deleteTarget.idx];
+    if (!item) {
+      setDeleteTarget(null);
+      return;
+    }
+    const next = clientRoutes.filter((_, i) => i !== deleteTarget.idx);
     await persistClientRoutes(next, `已删除设备分流规则 ${item.tag}`);
+    setDeleteTarget(null);
   };
 
   const appendUniqueToken = (current: string, value: string): string => {
@@ -414,7 +427,7 @@ export function ClientRoutesPanel({
           >
             <AlertTriangle size={14} className="shrink-0 mt-0.5" />
             <div>
-              当前目标内核为 <span className="mono font-semibold">{effectiveVersion}</span>（低于 1.14.0）：已配置的 MAC / 主机名规则完整保留在 <span className="mono">policy.yaml</span> 中；发布时若同条规则包含 <span className="mono">source_ip_cidr</span> 将自动回退为源 IP 匹配，无 IP 回退的非严格规则将安全跳过，严格模式规则将阻断发布。
+              当前目标内核为 <span className="mono font-semibold">{effectiveVersion}</span>（低于 1.14.0）：MAC / 主机名规则会保留在配置中；发布时有源 IP 的规则回退为 IP 匹配，无 IP 的非严格规则跳过，严格模式规则将阻断发布。
             </div>
           </div>
         )}
@@ -431,7 +444,7 @@ export function ClientRoutesPanel({
           >
             <AlertTriangle size={13} className="shrink-0 mt-0.5" style={{ color: "var(--warning)" }} />
             <div>
-              当前网关处于 <span className="mono font-semibold">pbr_return</span> 跨三层转发模式：经主路由转发后数据包以太网源 MAC 会被改写，同条规则按 AND 匹配，建议仅使用 <span className="mono font-semibold">source_ip_cidr</span>（支持从已同步设备表一键填入固定 IP）。
+              当前处于策略路由模式：主路由转发会改写源 MAC，且同条规则按 AND 匹配，建议仅填源 IP（可从已发现设备直接填入）。
             </div>
           </div>
         )}
@@ -507,7 +520,7 @@ export function ClientRoutesPanel({
                           <span
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
                             style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-                            title="降级到 < 1.14.0 且无 source_ip_cidr 回退时将阻断发布"
+                            title="内核低于 1.14.0 且无源 IP 回退时阻断发布"
                           >
                             <ShieldAlert size={10} /> 严格模式
                           </span>
@@ -578,10 +591,10 @@ export function ClientRoutesPanel({
                           <AlertTriangle size={12} className="shrink-0" />
                           <span>
                             {ips.length > 0
-                              ? `当前内核 ${effectiveVersion} 暂不支持 MAC/主机名 · 发布时将回退为源 IP，原配置完整保留`
+                              ? `当前内核 ${effectiveVersion} 暂不支持 MAC/主机名 · 发布时将回退为源 IP`
                               : rule.strict
-                                ? `当前内核 ${effectiveVersion} 暂不生效 · 严格模式无 IP 回退将阻断发布（原配置完整保留）`
-                                : `当前内核 ${effectiveVersion} 暂不生效 · 发布时将安全跳过，原配置完整保留`}
+                                ? `当前内核 ${effectiveVersion} 暂不生效 · 严格模式无 IP 回退将阻断发布`
+                                : `当前内核 ${effectiveVersion} 暂不生效 · 发布时将跳过此规则`}
                           </span>
                         </div>
                       )}
@@ -596,7 +609,7 @@ export function ClientRoutesPanel({
                         >
                           <AlertTriangle size={12} className="shrink-0" />
                           <span>
-                            pbr_return 跨三层模式下终端 MAC 不可见，建议仅使用 source_ip_cidr
+                            策略路由模式下无法获取终端真实 MAC，建议仅使用源 IP
                           </span>
                         </div>
                       )}
@@ -616,7 +629,7 @@ export function ClientRoutesPanel({
                       className="pp-btn !py-1 !px-2 text-[11px]"
                       style={{ color: "var(--critical-ink)" }}
                       disabled={saving}
-                      onClick={() => void handleDelete(idx)}
+                      onClick={() => handleDelete(idx)}
                     >
                       <Trash2 size={12} /> 删除
                     </button>
@@ -636,15 +649,15 @@ export function ClientRoutesPanel({
       >
         <form onSubmit={handleSubmitModal} className="space-y-3.5 text-xs">
           {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
-          <p>sing-box 1.14 及以上按 AND 匹配同条规则的 IP、MAC 和主机名，任一条件不满足都不会回退到 IP。pbr_return 模式建议仅填写源 IP。</p>
-          {/* DeviceRegistry 1-click Picker */}
+          <p>sing-box 1.14 及以上按 AND 匹配同条规则的 IP、MAC 和主机名，任一条件不满足都不会回退到 IP。策略路由模式建议仅填源 IP。</p>
+          {/* Discovered Devices Picker */}
           <div
             className="rounded-xl p-3 space-y-2"
             style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                从已发现局域网设备一键填入（DeviceRegistry）
+                从已发现设备选择
               </span>
               <button
                 type="button"
@@ -699,7 +712,7 @@ export function ClientRoutesPanel({
                               !ge114
                                 ? `需 sing-box >= 1.14.0（当前 ${effectiveVersion}）`
                                 : isPbrReturn
-                                  ? "pbr_return 跨三层模式下 MAC 不可靠，建议仅使用 IP"
+                                  ? "策略路由模式下 MAC 不可靠，建议仅使用源 IP"
                                   : "填入该设备 MAC"
                             }
                             onClick={() => handlePickDeviceMac(dev)}
@@ -757,7 +770,7 @@ export function ClientRoutesPanel({
           {/* source_ip_cidr (all versions & topologies) */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="font-medium">源 IP / 网段 (source_ip_cidr)</label>
+              <label className="font-medium">源 IP / 网段</label>
               <span
                 className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                 style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
@@ -788,7 +801,7 @@ export function ClientRoutesPanel({
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-medium">源 MAC 地址 (source_mac_address)</span>
+                <span className="font-medium">MAC 地址</span>
                 {ge114 && isSideRouterL2 ? (
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-medium"
@@ -822,7 +835,7 @@ export function ClientRoutesPanel({
               >
                 <AlertTriangle size={12} className="shrink-0" />
                 <span>
-                  当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全降级/跳过，原配置完整保留
+                  当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将跳过或回退，已填项会保留
                 </span>
               </div>
             )}
@@ -834,7 +847,7 @@ export function ClientRoutesPanel({
               >
                 <AlertTriangle size={12} className="shrink-0" />
                 <span>
-                  当前为 pbr_return 跨三层模式，主路由转发会改写以太网源 MAC 导致 MAC 规则难以命中，强烈建议改用上方的 source_ip_cidr。
+                  策略路由模式下主路由转发会改写源 MAC，可能导致规则不命中，建议改用上方的源 IP。
                 </span>
               </div>
             )}
@@ -867,7 +880,7 @@ export function ClientRoutesPanel({
                 ) : (
                   <ChevronRight size={13} />
                 )}
-                <span className="font-medium">设备主机名匹配（可选 · source_hostname）</span>
+                <span className="font-medium">主机名（可选）</span>
                 <span
                   className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                   style={{ background: "var(--chip)", color: "var(--text-muted)" }}
@@ -886,7 +899,7 @@ export function ClientRoutesPanel({
                   >
                     <AlertTriangle size={12} className="shrink-0" />
                     <span>
-                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 原配置完整保留
+                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0），已填项会保留
                     </span>
                   </div>
                 )}
@@ -916,7 +929,7 @@ export function ClientRoutesPanel({
             <div className="space-y-1.5 pt-2 sm:pt-4">
               <label
                 className="inline-flex items-center gap-2 cursor-pointer"
-                title="降级至 sing-box < 1.14.0 且该规则仅含 MAC/主机名、没有 source_ip_cidr 回退时，勾选此项将阻断发布以防策略意图被静默跳过"
+                title="内核低于 1.14.0 且规则仅含 MAC/主机名、没有源 IP 回退时，勾选此项将阻断发布"
               >
                 <input
                   type="checkbox"
@@ -948,6 +961,16 @@ export function ClientRoutesPanel({
           </div>
         </form>
       </Modal>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="确认删除设备分流规则"
+        targetName={deleteTarget?.tag}
+        description="删除后该设备的专属分流规则将从草稿中移除，发布后该设备将恢复按全局规则分流。"
+        confirmLabel="确认删除"
+        busy={saving}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void confirmDelete()}
+      />
     </div>
   );
 }

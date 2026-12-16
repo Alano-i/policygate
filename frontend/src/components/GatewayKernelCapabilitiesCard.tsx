@@ -274,14 +274,14 @@ export function GatewayKernelCapabilitiesCard({
             </div>
           )}
 
-          {/* Tier A: Single-line Auto-Compat Summary */}
+          {/* Syntax Compatibility Summary */}
           <div
             className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-[11px]"
             style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
           >
             <span className="inline-flex items-center gap-1.5 font-medium">
               <ShieldCheck size={13} />
-              已自动适配 {effectiveProfile} 语法兼容（{summary?.tier_a_active ?? 0} 项 Tier A 迁移规则自动生效）
+              已自动适配 {effectiveProfile} 语法兼容（{summary?.tier_a_active ?? 0} 项语法规则已启用）
             </span>
             <span className="mono opacity-80">
               {snapshot?.driver || "legacy_ssh"} · {snapshot?.network_mode || "pbr_return"} ·{" "}
@@ -289,12 +289,12 @@ export function GatewayKernelCapabilitiesCard({
             </span>
           </div>
 
-          {/* Tier B: Opt-In Optimizations (Default OFF) */}
+          {/* Opt-In Optimizations (Default OFF) */}
           {tierBItems.length > 0 && (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold" style={{ color: "var(--text-secondary)" }}>
-                  版本门控优化项（默认关闭，按需开启）
+                  可选内核优化（默认关闭，按需开启）
                 </span>
                 <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
                   仅作用于 sing-box 渲染输出，不影响 Clash / Surge

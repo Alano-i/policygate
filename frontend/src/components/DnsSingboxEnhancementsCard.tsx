@@ -8,7 +8,15 @@ import {
   Loader2,
   SlidersHorizontal,
 } from "lucide-react";
-import { compileError, draftWarning, needsEvaluationRepair, readDnsForm, saveDnsForm, type OptimisticMode } from "../utils/policyForms";
+import {
+  compileError,
+  draftWarning,
+  evaluateDnsEnhancementsCardState,
+  needsEvaluationRepair,
+  readDnsForm,
+  saveDnsForm,
+  type OptimisticMode,
+} from "../utils/policyForms";
 import { api } from "../api/client";
 import { useToast } from "./ToastProvider";
 import type {
@@ -53,6 +61,7 @@ export function DnsSingboxEnhancementsCard({
   const [localSaving, setLocalSaving] = useState(false);
   const saving = Boolean(policyBusy || localSaving);
   const [evalDetailsOpen, setEvalDetailsOpen] = useState(false);
+  const [cardOpenOverride, setCardOpenOverride] = useState<boolean | null>(null);
   const [advancedOpenOverride, setAdvancedOpenOverride] = useState<boolean | null>(null);
 
   const policy = policyData?.policy;
@@ -140,12 +149,28 @@ export function DnsSingboxEnhancementsCard({
   const optInheritedEnabled = mode === "inherit" && tierBOptToggleOn && optSupported;
   const optActiveOrConfigured = optConfiguredInPolicy || mode !== "inherit" || optInheritedEnabled;
   const timeoutActiveOrConfigured = timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim());
-  const optDowngraded = !loadingCaps && !optSupported && (optConfiguredInPolicy || optEnabled);
-  const timeoutDowngraded =
-    !loadingCaps && !timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim()));
-  const optConflictActive = optEnabled && hasCacheConflict;
-  const hasAdvancedWarning = optDowngraded || timeoutDowngraded || optConflictActive;
-  const hasAdvancedAlert = Boolean(errors) || hasAdvancedWarning;
+  const {
+    hasAdvancedWarning,
+    hasAdvancedAlert,
+    defaultCardOpen,
+    collapsedSummaryText,
+    collapsedSummaryWarning,
+  } = evaluateDnsEnhancementsCardState({
+    loadingCaps,
+    evalSupported,
+    evalConfiguredInPolicy,
+    evalEnabled,
+    optSupported,
+    optConfiguredInPolicy,
+    optEnabled,
+    timeoutSupported,
+    timeoutConfiguredInPolicy,
+    dnsTimeout,
+    hasCacheConflict,
+    hasUnsavedChanges,
+    hasErrors: Boolean(errors),
+  });
+  const cardOpen = cardOpenOverride ?? defaultCardOpen;
   const isBuiltinMode = effectiveProvider === "builtin";
   const defaultAdvancedOpen =
     (!isBuiltinMode && aghConfigured === false) || optActiveOrConfigured || timeoutActiveOrConfigured || hasAdvancedAlert;
@@ -164,7 +189,7 @@ export function DnsSingboxEnhancementsCard({
       activeParts.push(`超时 ${dnsTimeout.trim()}`);
     }
     if (activeParts.length > 0) return activeParts.join(" · ");
-    if (isBuiltinMode) return "已启用内置轻量 DNS · 保持默认即可";
+    if (isBuiltinMode) return "已启用内置 DNS 服务 · 保持默认即可";
     if (aghConfigured === true) return "已接入 AdGuard Home · 保持默认即可";
     if (aghConfigured === undefined) return "正在检测 DNS 状态...";
     return "默认配置（按需展开）";
@@ -237,7 +262,17 @@ export function DnsSingboxEnhancementsCard({
       {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
       {/* Section Header */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2 flex-wrap">
+        <button
+          type="button"
+          className="flex items-center gap-2 flex-wrap text-left cursor-pointer bg-transparent border-0 p-0"
+          aria-expanded={cardOpen}
+          onClick={() => setCardOpenOverride(!cardOpen)}
+        >
+          {cardOpen ? (
+            <ChevronDown size={14} style={{ color: "var(--text-muted)" }} />
+          ) : (
+            <ChevronRight size={14} style={{ color: "var(--text-muted)" }} />
+          )}
           <SlidersHorizontal size={15} style={{ color: "var(--accent)" }} />
           <h3 className="text-sm font-semibold m-0">sing-box 1.14+ 高级 DNS 增强</h3>
           <span
@@ -248,35 +283,47 @@ export function DnsSingboxEnhancementsCard({
             }}
           >
             <Cpu size={11} />
-            {loadingCaps ? "探测中..." : `目标 ${effectiveVersion} · ${effectiveProfile}`}
+            {loadingCaps ? "探测中..." : `${effectiveVersion} · ${effectiveProfile}`}
           </span>
-        </div>
+          {!cardOpen && (
+            <span
+              className="text-[11px]"
+              style={{ color: collapsedSummaryWarning ? "var(--warning-ink)" : "var(--text-muted)" }}
+            >
+              {collapsedSummaryText}
+            </span>
+          )}
+        </button>
 
-        <div className="flex items-center gap-2">
-          {hasUnsavedChanges && (
+        {cardOpen && (
+          <div className="flex items-center gap-2">
+            {hasUnsavedChanges && (
+              <button
+                type="button"
+                className="pp-btn !py-1 !px-2.5 text-xs"
+                disabled={saving}
+                onClick={handleReset}
+              >
+                还原
+              </button>
+            )}
             <button
               type="button"
-              className="pp-btn !py-1 !px-2.5 text-xs"
-              disabled={saving}
-              onClick={handleReset}
+              className="pp-btn pp-btn-primary !py-1 !px-3 text-xs"
+              disabled={saving || !hasUnsavedChanges}
+              onClick={() => void handleSave()}
             >
-              还原
+              {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+              <span>{saving ? "保存中..." : "保存 DNS 策略"}</span>
             </button>
-          )}
-          <button
-            type="button"
-            className="pp-btn pp-btn-primary !py-1 !px-3 text-xs"
-            disabled={saving || !hasUnsavedChanges}
-            onClick={() => void handleSave()}
-          >
-            {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
-            <span>{saving ? "保存中..." : "保存 DNS 策略"}</span>
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
+      {cardOpen && (
+      <>
       <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-        后端分流解析层（<span className="mono">sing-box 1.14+</span>）· 负责国内外上游路由，承接{isBuiltinMode ? "内置轻量 DNS" : "前级 DNS"}转发与强制劫持流量；仅作用于网关渲染，不影响 Clash / Surge，低于 1.14.0 时自动安全跳过或回退。
+        用于 sing-box 1.14+ 网关上游分流解析，不影响 Clash / Surge，低版本发布时自动回退。
       </p>
 
       <div className="space-y-2.5">
@@ -349,7 +396,7 @@ export function DnsSingboxEnhancementsCard({
             >
               <AlertTriangle size={12} className="shrink-0" />
               <span>
-                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全回退为标准 rule_set 静态 DNS 规则，原配置完整保留
+                当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将回退为静态 DNS 规则，已填选项会保留
               </span>
             </div>
           )}
@@ -418,15 +465,14 @@ export function DnsSingboxEnhancementsCard({
 
         {/* 2. Secondary Collapsible Section: Optimistic Cache & Query Timeout */}
         <div
-          className="rounded-xl transition"
+          className="pt-2 transition"
           style={{
-            background: "var(--surface-1)",
-            border: `1px solid ${hasAdvancedWarning ? "var(--warning)" : "var(--border)"}`,
+            borderTop: `1px solid ${hasAdvancedWarning ? "var(--warning)" : "var(--grid)"}`,
           }}
         >
           <button
             type="button"
-            className="w-full flex items-center justify-between gap-2 flex-wrap px-3 py-2.5 text-left cursor-pointer bg-transparent border-0"
+            className="w-full flex items-center justify-between gap-2 flex-wrap py-1.5 text-left cursor-pointer bg-transparent border-0"
             aria-expanded={advancedOpen}
             onClick={() => setAdvancedOpenOverride(!advancedOpen)}
           >
@@ -439,20 +485,14 @@ export function DnsSingboxEnhancementsCard({
             </span>
 
             {!advancedOpen && (
-              <span
-                className="px-2 py-0.5 rounded-md text-[10px] font-medium"
-                style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
-              >
+              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 {collapsedSummaryPill}
               </span>
             )}
           </button>
 
           {advancedOpen && (
-            <div
-              className="px-3 pb-3 pt-2.5 space-y-2.5"
-              style={{ borderTop: "1px solid var(--grid)" }}
-            >
+            <div className="pt-2 space-y-2.5">
               {/* 2a. DNS Optimistic Cache */}
               <div
                 className={`rounded-xl p-3 space-y-2 transition ${optLockedAndUnconfigured ? "opacity-60" : ""}`}
@@ -502,10 +542,10 @@ export function DnsSingboxEnhancementsCard({
                     </div>
                     <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                       {aghConfigured === true
-                        ? "已接入 AdGuard Home 一级缓存；此处仅对绕过 AGH 的强制劫持流量与节点域名解析生效，通常保持关闭以避免双层缓存增加排查难度。"
+                        ? "已接入 AdGuard Home 一级缓存；此处仅对绕过 AGH 的强制劫持流量与节点域名解析生效，通常保持关闭以避免双层缓存。"
                         : aghConfigured === false
-                        ? "未部署 AdGuard Home 时推荐开启，缓存过期宽限期内可零延迟返回并后台刷新。"
-                        : "缓存过期宽限期内可零延迟返回并后台刷新；若已接入 AdGuard Home 一级缓存，通常保持关闭以避免双层缓存。"}
+                        ? "未部署 AdGuard Home 时推荐开启，缓存过期宽限期内直接返回旧记录并在后台刷新。"
+                        : "缓存过期宽限期内直接返回旧记录并在后台刷新；若已接入 AdGuard Home 通常保持关闭。"}
                     </div>
                   </div>
 
@@ -533,7 +573,7 @@ export function DnsSingboxEnhancementsCard({
                   >
                     <AlertTriangle size={12} className="shrink-0" />
                     <span>
-                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
+                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将跳过此项，已填选项会保留
                     </span>
                   </div>
                 )}
@@ -556,7 +596,7 @@ export function DnsSingboxEnhancementsCard({
 
                 {mode === "inherit" && tierBOptToggleOn && optSupported && (
                   <div className="text-[11px]" style={{ color: "var(--good-ink)" }}>
-                    系统设置中的 Tier B 乐观缓存优化已开启，当前策略未显式覆盖，发布时将自动启用。
+                    系统设置中的乐观缓存优化已开启，当前策略未显式覆盖，发布时将自动启用。
                   </div>
                 )}
 
@@ -689,7 +729,7 @@ export function DnsSingboxEnhancementsCard({
                   >
                     <AlertTriangle size={12} className="shrink-0" />
                     <span>
-                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将安全跳过，原配置完整保留
+                      当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将跳过此项，已填选项会保留
                     </span>
                   </div>
                 )}
@@ -698,6 +738,8 @@ export function DnsSingboxEnhancementsCard({
           )}
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

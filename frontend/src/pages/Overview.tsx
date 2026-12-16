@@ -6,6 +6,8 @@ import {
   ArrowRight,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Gauge,
   HardDrive,
@@ -14,6 +16,8 @@ import {
   Network,
   Plus,
   RefreshCw,
+  ScrollText,
+  Search,
   Settings2,
   Shield,
   Stethoscope,
@@ -46,6 +50,11 @@ import {
   formatSpeed,
   quotaColor,
 } from "../utils/format";
+import {
+  formatGatewayLogDisplay,
+  isGatewayWarnOrError,
+  sliceWithPinnedItem,
+} from "../utils/uiHelpers";
 
 interface OverviewProps {
   features?: FeatureFlags;
@@ -150,6 +159,12 @@ export function Overview({
   const [testingDelays, setTestingDelays] = useState<Record<string, boolean>>({});
   const [testingAll, setTestingAll] = useState(false);
   const [showUtilityGroups, setShowUtilityGroups] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [groupMemberQueries, setGroupMemberQueries] = useState<Record<string, string>>({});
+  const [globalGroupQuery, setGlobalGroupQuery] = useState("");
+  const [sceneSectionOpen, setSceneSectionOpen] = useState(true);
+  const [regionSectionOpen, setRegionSectionOpen] = useState(true);
+  const [logFilter, setLogFilter] = useState<"all" | "warn">("all");
   const { flash } = useToast();
 
   // Live WS states
@@ -362,7 +377,7 @@ export function Overview({
       flash("ok", `已临时切换「${group.name}」→ ${target}`);
       await fetchOverview(true);
     } catch (ex) {
-      flash("error", `切换失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `切换失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       if (mountedRef.current) setSwitchingGroup(null);
     }
@@ -391,7 +406,7 @@ export function Overview({
       flash("ok", `「${group.name}」测速完成（${okCount}/${names.length} 可达）`);
       await fetchOverview(true);
     } catch (ex) {
-      flash("error", `测速失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `测速失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       if (mountedRef.current) {
         setTestingDelays((prev) => {
@@ -416,7 +431,7 @@ export function Overview({
       flash("ok", `全量节点测速完成（${okCount}/${leafNames.length} 可达）`);
       await fetchOverview(true);
     } catch (ex) {
-      flash("error", `全量测速失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `全量测速失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       if (mountedRef.current) setTestingAll(false);
     }
@@ -432,7 +447,7 @@ export function Overview({
         flash("ok", "VPS 流量配额已刷新");
       }
     } catch (ex) {
-      flash("error", `刷新 VPS 配额失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `刷新 VPS 配额失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       if (mountedRef.current) {
         setRefreshingVpsId(null);
@@ -557,6 +572,17 @@ export function Overview({
     const hasTestableMembers = g.all.some(isTestableMember);
     const isTesting = Boolean(testingDelays[g.name]) || (testingAll && hasTestableMembers);
     const isSwitching = switchingGroup === g.name;
+    const isExpanded = Boolean(expandedGroups[g.name]);
+    const memberQuery = (groupMemberQueries[g.name] || "").trim().toLowerCase();
+    const showMemberSearch = isExpanded && g.all.length > 12;
+    const filteredMembers = memberQuery
+      ? g.all.filter((m) => m.toLowerCase().includes(memberQuery))
+      : g.all;
+    const { visible: displayedMembers } =
+      isExpanded || memberQuery
+        ? { visible: filteredMembers }
+        : sliceWithPinnedItem(filteredMembers, 6, (m) => m === g.now);
+
     return (
       <div
         key={g.name}
@@ -604,7 +630,7 @@ export function Overview({
           </div>
 
           <div className="flex items-center gap-1 text-[11px] flex-wrap" style={{ color: "var(--text-secondary)" }}>
-            <span>当前:</span>
+            <span>当前：</span>
             <span className="font-medium" style={{ color: "var(--text-primary)" }}>
               {g.now || "-"}
             </span>
@@ -619,50 +645,107 @@ export function Overview({
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-1.5 pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
-          {g.all.map((member) => {
-            const active = g.now === member;
-            const d = getMemberDelay(member);
-            const testable = isTestableMember(member);
-            return (
-              <button
-                key={member}
-                type="button"
-                disabled={!g.selectable || isSwitching}
-                onClick={() => void handleSelectMember(g, member)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition"
-                style={{
-                  background: active ? "var(--accent)" : "var(--surface-1)",
-                  color: active ? "#ffffff" : "var(--text-primary)",
-                  border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                  fontWeight: active ? 600 : 400,
-                  cursor: g.selectable ? "pointer" : "default",
-                  opacity: isSwitching && !active ? 0.65 : 1,
-                }}
-                title={g.selectable ? `临时切换至 ${member}` : `${g.type} 自动选择`}
-              >
-                <span className="truncate max-w-[140px]">{member}</span>
-                {isTesting && testable ? (
-                  <span
-                    className="inline-flex items-center justify-center min-w-[28px]"
-                    style={{ color: "currentColor", opacity: active ? 0.9 : 0.72 }}
-                    aria-label="测速中"
-                  >
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  </span>
-                ) : (
-                  d !== null && (
+        <div className="space-y-2 pt-1.5" style={{ borderTop: "1px solid var(--grid)" }}>
+          {showMemberSearch && (
+            <div className="relative">
+              <Search
+                size={11}
+                className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                style={{ color: "var(--text-muted)" }}
+              />
+              <input
+                type="text"
+                className="pp-input w-full !py-1 !pl-6 !pr-2 text-[11px]"
+                placeholder={`筛选 ${g.all.length} 个候选项...`}
+                value={groupMemberQueries[g.name] || ""}
+                onChange={(e) =>
+                  setGroupMemberQueries((prev) => ({ ...prev, [g.name]: e.target.value }))
+                }
+              />
+            </div>
+          )}
+
+          <div
+            className={`flex flex-wrap gap-1.5 ${
+              isExpanded && g.all.length > 12 ? "max-h-56 overflow-y-auto pr-0.5" : ""
+            }`}
+          >
+            {displayedMembers.map((member) => {
+              const active = g.now === member;
+              const d = getMemberDelay(member);
+              const testable = isTestableMember(member);
+              return (
+                <button
+                  key={member}
+                  type="button"
+                  disabled={!g.selectable || isSwitching}
+                  onClick={() => void handleSelectMember(g, member)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition"
+                  style={{
+                    background: active ? "var(--accent)" : "var(--surface-1)",
+                    color: active ? "#ffffff" : "var(--text-primary)",
+                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                    fontWeight: active ? 600 : 400,
+                    cursor: g.selectable ? "pointer" : "default",
+                    opacity: isSwitching && !active ? 0.65 : 1,
+                  }}
+                  title={g.selectable ? `临时切换至 ${member}` : `${g.type} 自动选择`}
+                >
+                  <span className="truncate max-w-[140px]">{member}</span>
+                  {isTesting && testable ? (
                     <span
-                      className="mono text-[10px] inline-block text-right min-w-[28px] tabular-nums"
-                      style={{ color: active ? "rgba(255,255,255,0.88)" : delayColor(d) }}
+                      className="inline-flex items-center justify-center min-w-[28px]"
+                      style={{ color: "currentColor", opacity: active ? 0.9 : 0.72 }}
+                      aria-label="测速中"
                     >
-                      {d}ms
+                      <Loader2 className="w-3 h-3 animate-spin" />
                     </span>
-                  )
-                )}
-              </button>
-            );
-          })}
+                  ) : (
+                    d !== null && (
+                      <span
+                        className="mono text-[10px] inline-block text-right min-w-[28px] tabular-nums"
+                        style={{ color: active ? "rgba(255,255,255,0.88)" : delayColor(d) }}
+                      >
+                        {d}ms
+                      </span>
+                    )
+                  )}
+                </button>
+              );
+            })}
+            {memberQuery && displayedMembers.length === 0 && (
+              <span className="text-[11px] py-1" style={{ color: "var(--text-muted)" }}>
+                无匹配候选项
+              </span>
+            )}
+          </div>
+
+          {g.all.length > 6 && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0 transition hover:opacity-80"
+              style={{ color: "var(--accent)" }}
+              onClick={() => {
+                setExpandedGroups((prev) => {
+                  const nextOpen = !prev[g.name];
+                  if (!nextOpen) {
+                    setGroupMemberQueries((q) => {
+                      if (!q[g.name]) return q;
+                      const copy = { ...q };
+                      delete copy[g.name];
+                      return copy;
+                    });
+                  }
+                  return { ...prev, [g.name]: nextOpen };
+                });
+              }}
+            >
+              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>
+                {isExpanded ? "收起" : `展开全部 (${g.all.length})`}
+              </span>
+            </button>
+          )}
         </div>
       </div>
     );
@@ -712,7 +795,7 @@ export function Overview({
             onClick={() => void handleRunDiagnostics()}
           >
             <Stethoscope size={13} className={diagRunning ? "animate-pulse" : ""} />
-            {diagRunning ? "体检中..." : "一键链路体检"}
+            {diagRunning ? "体检中..." : "链路体检"}
           </button>
           <button
             className="pp-btn text-xs"
@@ -781,7 +864,7 @@ export function Overview({
           </div>
           <div>
             <div className="flex items-center justify-between gap-2">
-              <div className="text-base font-semibold mono truncate">
+              <div className="text-[15px] font-semibold mono whitespace-nowrap">
                 {isClientOnly
                   ? "仅多端订阅模式"
                   : !gatewayConfigured
@@ -814,9 +897,7 @@ export function Overview({
                       style={{ background: "var(--warning)" }}
                     />
                   )}
-                  <span>
-                    sing-box {gatewayKernel.effective_version} · {gatewayKernel.effective_profile}
-                  </span>
+                  <span>{gatewayKernel.effective_profile}</span>
                 </button>
               )}
             </div>
@@ -988,7 +1069,7 @@ export function Overview({
                     </>
                   ) : (
                     <div className="text-[11px] truncate" style={{ color: feat.last_error ? "var(--critical-ink)" : "var(--text-muted)" }}>
-                      {feat.last_error ? `获取失败: ${feat.last_error}` : "暂无配额数据，点击查看"}
+                      {feat.last_error ? `获取失败：${feat.last_error}` : "暂无配额数据，点击查看"}
                     </div>
                   )}
                 </div>
@@ -1048,7 +1129,7 @@ export function Overview({
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-sm font-semibold">
                     {dnsMode.isBuiltin
-                      ? "内置轻量 DNS"
+                      ? "内置 DNS 服务"
                       : dnsMode.isAdguard
                       ? "AdGuard Home DNS"
                       : "DNS 管理"}
@@ -1104,7 +1185,7 @@ export function Overview({
                 </div>
                 <div className="text-xs mt-0.5 truncate" style={{ color: "var(--text-secondary)" }}>
                   {!dnsStatus || dnsMode.isDisabled || !dnsStatus.configured
-                    ? "尚未启用内置轻量 DNS 或外接 AdGuard Home，点击前往配置"
+                    ? "尚未启用内置 DNS 服务或外接 AdGuard Home，点击前往配置"
                     : dnsStatus.reachable
                     ? dnsMode.isBuiltin
                       ? `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 重写命中 ${(dnsStatus.num_rewritten ?? 0).toLocaleString()} 次 · 平均耗时 ${formatLatencyMs(dnsStatus.avg_processing_time_ms)} ms · 监听 ${dnsStatus.listen || ":53"}`
@@ -1133,7 +1214,7 @@ export function Overview({
               当前运行在「仅多端订阅与外部订阅整合」模式
             </div>
             <div style={{ color: "var(--text-secondary)" }}>
-              透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式（热生效无需重启容器）。
+              透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式。
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -1194,6 +1275,18 @@ export function Overview({
       )}
 
       {/* Scene & Region Quick Switch Section */}
+      {(() => {
+        const totalGroupCount = sceneGroups.length + regionGroups.length + utilityGroups.length;
+        const gq = globalGroupQuery.trim().toLowerCase();
+        const matchesGroup = (g: RuntimeGroup) =>
+          !gq ||
+          g.name.toLowerCase().includes(gq) ||
+          g.now.toLowerCase().includes(gq) ||
+          g.all.some((m) => m.toLowerCase().includes(gq));
+        const visibleScenes = sceneGroups.filter(matchesGroup);
+        const visibleRegions = regionGroups.filter(matchesGroup);
+        const visibleUtilities = utilityGroups.filter(matchesGroup);
+        return (
       <div className="pp-card p-3.5 sm:p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1211,7 +1304,23 @@ export function Overview({
               </button>
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {totalGroupCount > 8 && (
+              <div className="relative">
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <input
+                  type="text"
+                  className="pp-input !py-1 !pl-7 !pr-2.5 text-xs w-44"
+                  placeholder="筛选策略组 / 节点..."
+                  value={globalGroupQuery}
+                  onChange={(e) => setGlobalGroupQuery(e.target.value)}
+                />
+              </div>
+            )}
             {utilityGroups.length > 0 && (
               <button
                 type="button"
@@ -1228,41 +1337,65 @@ export function Overview({
               onClick={() => void handleTestAllNodes()}
             >
               {testingAll ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
-              {testingAll ? "测速中..." : "一键测速"}
+              {testingAll ? "测速中..." : "全部测速"}
             </button>
           </div>
         </div>
 
-        {sceneGroups.length > 0 && (
+        {visibleScenes.length > 0 && (
           <div className="space-y-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-              场景策略组 ({sceneGroups.length})
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {sceneGroups.map(renderGroupCard)}
-            </div>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider cursor-pointer bg-transparent border-0 p-0"
+              style={{ color: "var(--text-muted)" }}
+              aria-expanded={sceneSectionOpen}
+              onClick={() => setSceneSectionOpen((v) => !v)}
+            >
+              {sceneSectionOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>场景策略组 ({visibleScenes.length})</span>
+            </button>
+            {sceneSectionOpen && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {visibleScenes.map(renderGroupCard)}
+              </div>
+            )}
           </div>
         )}
 
-        {regionGroups.length > 0 && (
+        {visibleRegions.length > 0 && (
           <div className="space-y-2 pt-1">
-            <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-              地区节点组 ({regionGroups.length})
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {regionGroups.map(renderGroupCard)}
-            </div>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider cursor-pointer bg-transparent border-0 p-0"
+              style={{ color: "var(--text-muted)" }}
+              aria-expanded={regionSectionOpen}
+              onClick={() => setRegionSectionOpen((v) => !v)}
+            >
+              {regionSectionOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>地区节点组 ({visibleRegions.length})</span>
+            </button>
+            {regionSectionOpen && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {visibleRegions.map(renderGroupCard)}
+              </div>
+            )}
           </div>
         )}
 
-        {showUtilityGroups && utilityGroups.length > 0 && (
+        {showUtilityGroups && visibleUtilities.length > 0 && (
           <div className="space-y-2 pt-1">
             <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-              手动与自动选择组 ({utilityGroups.length})
+              手动与自动选择组 ({visibleUtilities.length})
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {utilityGroups.map(renderGroupCard)}
+              {visibleUtilities.map(renderGroupCard)}
             </div>
+          </div>
+        )}
+
+        {gq && visibleScenes.length === 0 && visibleRegions.length === 0 && (!showUtilityGroups || visibleUtilities.length === 0) && (
+          <div className="text-xs py-4 text-center" style={{ color: "var(--text-muted)" }}>
+            没有匹配「{globalGroupQuery.trim()}」的策略组或节点
           </div>
         )}
 
@@ -1272,6 +1405,8 @@ export function Overview({
           </div>
         )}
       </div>
+        );
+      })()}
 
       {/* Bottom Grid: VPS Quota Board (shown only when monitors exist) + Gateway Failover Logs */}
       <div className={`grid grid-cols-1 ${vpsMonitors.length > 0 ? "lg:grid-cols-2" : ""} gap-4`}>
@@ -1407,13 +1542,14 @@ export function Overview({
                       </>
                     ) : (
                       <div className="text-[11px]" style={{ color: m.last_error ? "var(--critical-ink)" : "var(--text-muted)" }}>
-                        {m.last_error ? `获取失败: ${m.last_error}` : "暂无配额数据，点击右侧刷新"}
+                        {m.last_error ? `获取失败：${m.last_error}` : "暂无配额数据，点击右侧刷新"}
                       </div>
                     )}
 
                     {u && m.last_error && (
-                      <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
-                        ⚠️ 最近刷新失败（保留上次缓存）: {m.last_error}
+                      <div className="text-[10px] inline-flex items-center gap-1" style={{ color: "var(--warning-ink)" }}>
+                        <AlertTriangle size={11} className="shrink-0" />
+                        <span>最近刷新失败（保留上次缓存）：{m.last_error}</span>
                       </div>
                     )}
                   </div>
@@ -1424,67 +1560,134 @@ export function Overview({
         </div>
         )}
 
-        {/* Gateway Failover Logs Card */}
-        <div className="pp-card p-3.5 sm:p-4 space-y-3 flex flex-col">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
-              <AlertTriangle size={15} style={{ color: "var(--warning)" }} /> 网关故障切换日志
-            </h3>
-            <button
-              type="button"
-              className="pp-btn !py-1 !px-2.5 text-xs"
-              disabled={refreshingOverview}
-              onClick={() => void fetchOverview(false)}
-            >
-              <RefreshCw size={12} className={refreshingOverview ? "animate-spin" : ""} /> 刷新
-            </button>
-          </div>
+        {/* Gateway Runtime / Failover Logs Card */}
+        {(() => {
+          const rawLogs = overview?.failover_logs || [];
+          const isNativeLogs =
+            gatewayKernel?.driver === "native_agent" ||
+            features?.gateway_driver === "native_agent" ||
+            rawLogs.some((e) => /\b(INFO|DEBUG|WARN|ERROR|FATAL)\b/.test(e.message));
+          const displayLogs = rawLogs
+            .map((entry) => {
+              const formatted = formatGatewayLogDisplay(entry.message, entry.timestamp);
+              const warnOrErr = isGatewayWarnOrError(formatted.message, entry.level);
+              return { entry, formatted, warnOrErr };
+            })
+            .filter((item) => logFilter === "all" || item.warnOrErr);
 
-          {overview && overview.failover_logs.length > 0 ? (
-            <div className="space-y-1.5 max-h-[360px] overflow-y-auto pr-1">
-              {overview.failover_logs.slice(0, 20).map((entry, idx) => {
-                const badgeStyle =
-                  entry.level === "up"
-                    ? { bg: "var(--good-soft)", fg: "var(--good-ink)", label: "UP" }
-                    : entry.level === "down"
-                    ? { bg: "var(--critical-soft)", fg: "var(--critical-ink)", label: "DOWN" }
-                    : entry.level === "switch"
-                    ? { bg: "var(--accent-soft)", fg: "var(--accent)", label: "切换" }
-                    : { bg: "var(--chip)", fg: "var(--text-secondary)", label: "信息" };
-                return (
-                  <div
-                    key={`${entry.timestamp}-${idx}`}
-                    className="flex items-start gap-2 px-2.5 py-1.5 rounded-lg text-xs"
-                    style={{ background: "var(--surface-2)", border: "1px solid var(--grid)" }}
-                  >
-                    <span
-                      className="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 mt-0.5"
-                      style={{ background: badgeStyle.bg, color: badgeStyle.fg }}
+          return (
+            <div className="pp-card p-3.5 sm:p-4 space-y-3 flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
+                  {isNativeLogs ? (
+                    <>
+                      <ScrollText size={15} style={{ color: "var(--accent)" }} /> 网关运行日志
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle size={15} style={{ color: "var(--warning)" }} /> 网关故障切换日志
+                    </>
+                  )}
+                </h3>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isNativeLogs && (
+                    <div
+                      className="inline-flex items-center p-0.5 rounded-lg text-[11px]"
+                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                     >
-                      {badgeStyle.label}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="break-all leading-snug">{entry.message}</div>
-                      {entry.timestamp && (
-                        <div className="mono text-[10px] mt-0.5" style={{ color: "var(--text-muted)" }}>
-                          {entry.timestamp}
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setLogFilter("all")}
+                        className="px-2 py-0.5 rounded-md cursor-pointer transition"
+                        style={{
+                          background: logFilter === "all" ? "var(--surface-1)" : "transparent",
+                          color: logFilter === "all" ? "var(--text-primary)" : "var(--text-secondary)",
+                          fontWeight: logFilter === "all" ? 600 : 400,
+                        }}
+                      >
+                        全部
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLogFilter("warn")}
+                        className="px-2 py-0.5 rounded-md cursor-pointer transition"
+                        style={{
+                          background: logFilter === "warn" ? "var(--surface-1)" : "transparent",
+                          color: logFilter === "warn" ? "var(--warning-ink)" : "var(--text-secondary)",
+                          fontWeight: logFilter === "warn" ? 600 : 400,
+                        }}
+                      >
+                        仅告警与错误
+                      </button>
                     </div>
+                  )}
+                  <button
+                    type="button"
+                    className="pp-btn !py-1 !px-2.5 text-xs"
+                    disabled={refreshingOverview}
+                    onClick={() => void fetchOverview(false)}
+                  >
+                    <RefreshCw size={12} className={refreshingOverview ? "animate-spin" : ""} /> 刷新
+                  </button>
+                </div>
+              </div>
+
+              {displayLogs.length > 0 ? (
+                <div className="space-y-1.5 max-h-[360px] overflow-y-auto pr-1">
+                  {displayLogs.slice(0, 20).map(({ entry, formatted, warnOrErr }, idx) => {
+                    const isErr = /\b(ERROR|FATAL|PANIC)\b/i.test(formatted.message) || entry.level === "down";
+                    const badgeStyle =
+                      entry.level === "up"
+                        ? { bg: "var(--good-soft)", fg: "var(--good-ink)", label: "UP" }
+                        : isErr
+                        ? { bg: "var(--critical-soft)", fg: "var(--critical-ink)", label: entry.level === "down" ? "DOWN" : "错误" }
+                        : warnOrErr
+                        ? { bg: "var(--warning-soft)", fg: "var(--warning-ink)", label: "告警" }
+                        : entry.level === "switch"
+                        ? { bg: "var(--accent-soft)", fg: "var(--accent)", label: "切换" }
+                        : { bg: "var(--chip)", fg: "var(--text-secondary)", label: "信息" };
+                    return (
+                      <div
+                        key={`${entry.timestamp}-${idx}`}
+                        className="flex items-start gap-2 px-2.5 py-1.5 rounded-lg text-xs"
+                        style={{ background: "var(--surface-2)", border: "1px solid var(--grid)" }}
+                      >
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 mt-0.5"
+                          style={{ background: badgeStyle.bg, color: badgeStyle.fg }}
+                        >
+                          {badgeStyle.label}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="break-all leading-snug">{formatted.message}</div>
+                          {formatted.time && (
+                            <div className="mono text-[10px] mt-0.5 tabular-nums" style={{ color: "var(--text-muted)" }}>
+                              {formatted.time}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div
+                  className="rounded-xl p-6 text-center text-xs flex-1 flex flex-col items-center justify-center gap-1.5"
+                  style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
+                >
+                  <CheckCircle2 size={20} style={{ color: "var(--good)" }} />
+                  <div>
+                    {rawLogs.length > 0 && logFilter === "warn"
+                      ? "近期日志中无告警或错误记录"
+                      : isNativeLogs
+                      ? "暂无近期网关运行日志"
+                      : "暂无近期网关故障切换事件（或未启用网关 SSH 日志采集）"}
                   </div>
-                );
-              })}
+                </div>
+              )}
             </div>
-          ) : (
-            <div
-              className="rounded-xl p-6 text-center text-xs flex-1 flex flex-col items-center justify-center gap-1.5"
-              style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
-            >
-              <CheckCircle2 size={20} style={{ color: "var(--good)" }} />
-              <div>暂无近期网关故障切换事件（或未启用网关 SSH 日志采集）</div>
-            </div>
-          )}
-        </div>
+          );
+        })()}
       </div>
         </>
       )}

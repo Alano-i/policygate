@@ -2246,7 +2246,7 @@ test("R1-Review P1-3: evaluateDdnsFamilyStatus NEVER displays green ok badge whe
     last_error_message: "无法读取已知上游代理节点列表",
   });
   assert.equal(unifiProxyList.evidenceBadge.tone, "error");
-  assert.ok(unifiProxyList.evidenceBadge.label.includes("Fail-Closed"));
+  assert.ok(unifiProxyList.evidenceBadge.label.includes("已暂停写入"));
 
   // 3. consensus_public + DDNS_PROXY_IP_DETECTED -> error badge, never green ok
   const consensusProxy = evaluateDdnsFamilyStatus({

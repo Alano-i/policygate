@@ -3,9 +3,13 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Database,
   Eraser,
   Globe,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
@@ -21,9 +25,11 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DnsSingboxEnhancementsCard } from "../components/DnsSingboxEnhancementsCard";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
+import { copyToClipboard } from "../utils/settingsMeta";
 import type {
   DnsConfigResponse,
   DnsConfigTestResponse,
@@ -113,6 +119,7 @@ export function DnsManager({
   const [clientFilter, setClientFilter] = useState("");
   const [queryMode, setQueryMode] = useState<"fast" | "deep">("fast");
   const [scannedCount, setScannedCount] = useState(0);
+  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(null);
 
   // Rewrites state
   const [rewrites, setRewrites] = useState<DnsRewriteItem[]>([]);
@@ -197,7 +204,7 @@ export function DnsManager({
         }
       } catch (ex) {
         if (mountedRef.current) {
-          flash("error", `查询日志加载失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+          flash("error", `查询日志加载失败：${ex instanceof Error ? ex.message : String(ex)}`);
         }
       } finally {
         if (mountedRef.current) setLoadingLogs(false);
@@ -215,7 +222,7 @@ export function DnsManager({
       }
     } catch (ex) {
       if (mountedRef.current) {
-        flash("error", `域名重写列表加载失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+        flash("error", `域名重写列表加载失败：${ex instanceof Error ? ex.message : String(ex)}`);
       }
     } finally {
       if (mountedRef.current) setLoadingRewrites(false);
@@ -395,8 +402,8 @@ export function DnsManager({
         flash(
           "ok",
           saved.builtin_available
-            ? "已切换为内置轻量 DNS 并热生效"
-            : `已切换为内置轻量 DNS（请释放 53 端口并在网关配置 ${BUILTIN_DNS_ENABLE_ENV} 后生效）`
+            ? "已切换为内置 DNS 服务并立即生效"
+            : `已切换为内置 DNS 服务（请释放 53 端口并在网关配置 ${BUILTIN_DNS_ENABLE_ENV} 后生效）`
         );
       } else if (providerForSave === "disabled") {
         flash("ok", "已停用面板 DNS 入口管理");
@@ -549,10 +556,10 @@ export function DnsManager({
     try {
       if (editingTarget) {
         await api.updateDnsRewrite(editingTarget, { domain: d, answer: a, enabled: effectiveEnabled });
-        flash("ok", `已更新重写规则：${d} → ${a}${dnsViewMode.isBuiltin ? "（已热生效）" : ""}`);
+        flash("ok", `已更新重写规则：${d} → ${a}`);
       } else {
         await api.addDnsRewrite({ domain: d, answer: a, enabled: effectiveEnabled });
-        flash("ok", `已新增重写规则：${d} → ${a}${dnsViewMode.isBuiltin ? "（已热生效）" : ""}`);
+        flash("ok", `已新增重写规则：${d} → ${a}`);
       }
       setRewriteModalOpen(false);
       await Promise.all([fetchRewrites(), fetchStatus()]);
@@ -583,7 +590,7 @@ export function DnsManager({
     setSavingRewrite(true);
     try {
       await api.deleteDnsRewrite(deleteTarget.domain, deleteTarget.answer);
-      flash("ok", `已删除重写规则：${deleteTarget.domain}${dnsViewMode.isBuiltin ? "（已热生效）" : ""}`);
+      flash("ok", `已删除重写规则：${deleteTarget.domain}`);
       setDeleteTarget(null);
       await Promise.all([fetchRewrites(), fetchStatus()]);
     } catch (ex) {
@@ -660,7 +667,7 @@ export function DnsManager({
                   className="w-1.5 h-1.5 rounded-full"
                   style={{ background: isReachable && status?.running ? "var(--good)" : "var(--warning)" }}
                 />
-                {isReachable && status?.running ? "内置轻量 DNS · 运行中" : "内置轻量 DNS · 未开启"}
+                {isReachable && status?.running ? "内置 DNS 服务 · 运行中" : "内置 DNS 服务 · 未开启"}
               </span>
             )}
             {!loadingStatus && dnsViewMode.isAdguard && status?.configured && (
@@ -688,7 +695,7 @@ export function DnsManager({
           </div>
           {dnsViewMode.isBuiltin && (
             <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              内置轻量 DNS 入口层 · 零额外容器，提供设备关联查询日志、自定义域名重写与内存缓存，上游转发至网关 sing-box
+              内置 DNS 服务 · 提供设备关联查询日志、域名重写与内存缓存，上游转发至网关 sing-box
             </p>
           )}
           {dnsViewMode.isAdguard && isConfigured && (
@@ -743,17 +750,6 @@ export function DnsManager({
         </div>
       </div>
 
-      {/* sing-box 1.14+ Advanced DNS Enhancements (policy.yaml) */}
-      <DnsSingboxEnhancementsCard
-        policyData={policyData}
-        onPolicyUpdated={onPolicyUpdated}
-        policyBusy={policyBusy}
-        runPolicyMutation={runPolicyMutation}
-        aghConfigured={aghConfigured}
-        aghTimeoutSeconds={dnsViewMode.isAdguard ? dnsConfig?.timeout_seconds ?? null : null}
-        effectiveProvider={dnsViewMode.effectiveProvider}
-      />
-
       {/* Friendly Guidance Card when Builtin DNS is selected but not yet enabled on gateway */}
       {!loadingStatus && dnsViewMode.isBuiltin && !dnsViewMode.activeReady && (
         <div className="pp-card p-5 sm:p-6 space-y-4">
@@ -761,10 +757,10 @@ export function DnsManager({
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-base font-semibold">
                 <Server size={18} style={{ color: "var(--accent)" }} />
-                内置轻量 DNS 尚未在网关开启
+                内置 DNS 服务尚未在网关开启
               </div>
               <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                当前已选择使用原生网关内置 Go DNS（零额外容器，专注设备查询日志、域名重写与内存缓存，不含去广告），但网关侧尚未启动该服务。
+                当前已选择网关内置 DNS 服务（支持设备查询日志、域名重写与内存缓存，不含去广告），但网关侧尚未启动该服务。
               </p>
             </div>
             <span
@@ -826,7 +822,7 @@ export function DnsManager({
             <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
               {dnsViewMode.dnsProvider === "disabled"
                 ? "当前面板 DNS 引擎已设为「停用」。底层 sing-box 网关路由与分流解析不受影响；如需查看设备查询日志或管理内网域名重写，可随时前往系统设置重新开启。"
-                : "当前为「自动选择」模式，但未检测到已开启的网关内置轻量 DNS，也未配置外接 AdGuard Home。你可以选择以下任一方式启用："}
+                : "当前为「自动选择」模式，但未检测到已开启的网关内置 DNS 服务，也未配置外接 AdGuard Home。你可以选择以下任一方式启用："}
             </p>
           </div>
 
@@ -837,16 +833,16 @@ export function DnsManager({
                 style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">内置轻量 DNS</span>
+                  <span className="font-semibold">内置 DNS 服务</span>
                   <span
                     className="text-[10px] px-1.5 py-0.5 rounded font-semibold"
                     style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                   >
-                    推荐 · 零额外容器
+                    推荐 · 无需额外容器
                   </span>
                 </div>
                 <p className="m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  释放网关 <code className="mono">53</code> 端口并配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code>，即可在零额外容器下获得设备查询日志、泛域名重写与内存缓存。
+                  释放网关 <code className="mono">53</code> 端口并配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code>，即可直接使用内置 DNS 的查询日志、泛域名重写与内存缓存。
                 </p>
               </div>
               <div
@@ -953,8 +949,9 @@ export function DnsManager({
               >
                 {testResult.ok ? (
                   <>
-                    <div className="font-semibold">
-                      ✅ 连接成功 · AdGuard Home {testResult.version || "已响应"}（{testResult.latency_ms} ms）
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <CheckCircle2 size={13} className="shrink-0" />
+                      <span>连接成功 · AdGuard Home {testResult.version || "已响应"}（{testResult.latency_ms} ms）</span>
                     </div>
                     <div className="opacity-90">
                       运行状态：{testResult.running ? "运行中" : "已停止"} · 过滤保护：
@@ -962,7 +959,10 @@ export function DnsManager({
                     </div>
                   </>
                 ) : (
-                  <div>❌ 连接测试失败：{testResult.error || "未知错误"}</div>
+                  <div className="flex items-center gap-1.5">
+                    <AlertTriangle size={13} className="shrink-0" />
+                    <span>连接测试失败：{testResult.error || "未知错误"}</span>
+                  </div>
                 )}
               </div>
             )}
@@ -989,10 +989,11 @@ export function DnsManager({
           </form>
 
           <div
-            className="text-[11px] pt-2.5 leading-relaxed"
+            className="text-[11px] pt-2.5 leading-relaxed flex items-start gap-1.5"
             style={{ borderTop: "1px solid var(--grid)", color: "var(--text-muted)" }}
           >
-            🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+            <Lock size={12} className="shrink-0 mt-0.5" />
+            <span>凭据以 <code className="mono">0600</code> 权限保存在 <code className="mono">/secrets/agh.env</code>，仅后端本地使用，界面不回显明文密码。</span>
           </div>
         </div>
       )}
@@ -1053,15 +1054,17 @@ export function DnsManager({
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   监听与上游地址
                 </div>
-                <div className="text-xs mono truncate" title={builtinSummary.listen}>
-                  监听：{builtinSummary.listen}
+                <div className="text-xs font-sans truncate" title={builtinSummary.listen}>
+                  <span>监听：</span>
+                  <span className="font-mono tabular-nums">{builtinSummary.listen}</span>
                 </div>
                 <div
-                  className="text-[11px] mono truncate"
+                  className="text-[11px] font-sans truncate"
                   style={{ color: "var(--text-muted)" }}
                   title={builtinSummary.upstream}
                 >
-                  上游：{builtinSummary.upstream}
+                  <span>上游：</span>
+                  <span className="font-mono tabular-nums">{builtinSummary.upstream}</span>
                 </div>
               </div>
             </div>
@@ -1330,10 +1333,11 @@ export function DnsManager({
                       logs.map((row, idx) => {
                         const badge = getQuerylogBadge(row, dnsViewMode.effectiveProvider);
                         const srcTag = sourceLabel(row.device_source);
-                        const answersSummary =
-                          row.answers.length > 0
-                            ? `${row.answers.slice(0, 3).join(", ")}${row.answers.length > 3 ? ` +${row.answers.length - 3}` : ""}`
-                            : "";
+                        const rowKey = `${row.time}-${row.domain}-${idx}`;
+                        const isExpanded = expandedLogKey === rowKey;
+                        const extraAnswers = Math.max(0, row.answers.length - 2);
+                        const answersPreview =
+                          row.answers.length > 0 ? row.answers.slice(0, 2).join(", ") : "";
                         const upstreamSummary =
                           !row.cached && row.upstream && !(dnsViewMode.isBuiltin && row.upstream === "rewrite")
                             ? `via ${row.upstream}`
@@ -1342,9 +1346,14 @@ export function DnsManager({
                           .filter(Boolean)
                           .join(" · ");
                         return (
+                          <React.Fragment key={rowKey}>
                           <tr
-                            key={`${row.time}-${row.domain}-${idx}`}
-                            style={{ borderBottom: "1px solid var(--grid)" }}
+                            className="cursor-pointer transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
+                            style={{
+                              borderBottom: isExpanded ? "none" : "1px solid var(--grid)",
+                              background: isExpanded ? "var(--surface-2)" : undefined,
+                            }}
+                            onClick={() => setExpandedLogKey(isExpanded ? null : rowKey)}
                           >
                             <td
                               className="py-2 px-3 align-middle mono whitespace-nowrap tabular-nums"
@@ -1407,13 +1416,13 @@ export function DnsManager({
                                 >
                                   {badge.label}
                                 </span>
-                                {(answersSummary || upstreamSummary) && (
+                                {(answersPreview || upstreamSummary) && (
                                   <span
-                                    className="mono text-[11px] truncate min-w-0"
+                                    className="mono text-[11px] truncate min-w-0 flex-1"
                                     style={{ color: "var(--text-primary)" }}
                                   >
-                                    {answersSummary}
-                                    {answersSummary && upstreamSummary ? " " : ""}
+                                    {answersPreview}
+                                    {answersPreview && upstreamSummary ? " " : ""}
                                     {upstreamSummary && (
                                       <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
                                         {upstreamSummary}
@@ -1421,6 +1430,17 @@ export function DnsManager({
                                     )}
                                   </span>
                                 )}
+                                {extraAnswers > 0 && (
+                                  <span
+                                    className="px-1.5 py-0 rounded text-[10px] mono font-medium shrink-0"
+                                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                                  >
+                                    +{extraAnswers}
+                                  </span>
+                                )}
+                                <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                                  {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                </span>
                               </div>
                             </td>
                             <td
@@ -1429,7 +1449,10 @@ export function DnsManager({
                             >
                               {formatLatencyMs(row.elapsed_ms)} ms
                             </td>
-                            <td className="py-2 px-3 align-middle text-right whitespace-nowrap">
+                            <td
+                              className="py-2 px-3 align-middle text-right whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
@@ -1450,6 +1473,74 @@ export function DnsManager({
                               </div>
                             </td>
                           </tr>
+                          {isExpanded && (
+                            <tr style={{ borderBottom: "1px solid var(--grid)", background: "var(--surface-2)" }}>
+                              <td colSpan={6} className="px-3.5 pb-3 pt-1">
+                                <div
+                                  className="rounded-xl p-3 space-y-2.5 text-[11px]"
+                                  style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                                >
+                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1" style={{ color: "var(--text-secondary)" }}>
+                                    <span>
+                                      客户端：
+                                      <span className="mono font-medium" style={{ color: "var(--text-primary)" }}>
+                                        {row.device_name && row.device_name !== row.client
+                                          ? `${row.device_name} (${row.client})`
+                                          : row.client || "-"}
+                                      </span>
+                                    </span>
+                                    <span>
+                                      类型：<span className="mono font-medium" style={{ color: "var(--text-primary)" }}>{row.query_type || "-"}</span>
+                                    </span>
+                                    <span>
+                                      状态：<span className="font-medium" style={{ color: "var(--text-primary)" }}>{badge.label}{row.rcode ? ` (${row.rcode})` : ""}</span>
+                                    </span>
+                                    <span>
+                                      上游：<span className="mono" style={{ color: "var(--text-primary)" }}>{row.upstream || (row.cached ? "本地缓存" : "-")}</span>
+                                    </span>
+                                    <span>
+                                      时间：<span className="mono tabular-nums">{row.time || "-"}</span>
+                                    </span>
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                      完整解析记录（{row.answers.length} 条，点击胶囊可复制）
+                                    </div>
+                                    {row.answers.length > 0 ? (
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {row.answers.map((ans, ai) => (
+                                          <button
+                                            key={`${ans}-${ai}`}
+                                            type="button"
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md mono text-[11px] cursor-pointer transition hover:opacity-85"
+                                            style={{
+                                              background: "var(--surface-2)",
+                                              border: "1px solid var(--border)",
+                                              color: "var(--text-primary)",
+                                            }}
+                                            title="点击复制该解析记录"
+                                            onClick={() => {
+                                              void copyToClipboard(ans);
+                                              flash("ok", `已复制：${ans}`);
+                                            }}
+                                          >
+                                            <span className="break-all text-left">{ans}</span>
+                                            <Copy size={10} style={{ color: "var(--text-muted)" }} className="shrink-0" />
+                                          </button>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                        无返回记录
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                          </React.Fragment>
                         );
                       })
                     )}
@@ -1670,6 +1761,17 @@ export function DnsManager({
         </>
       )}
 
+      {/* sing-box 1.14+ Advanced DNS Enhancements (policy.yaml) */}
+      <DnsSingboxEnhancementsCard
+        policyData={policyData}
+        onPolicyUpdated={onPolicyUpdated}
+        policyBusy={policyBusy}
+        runPolicyMutation={runPolicyMutation}
+        aghConfigured={aghConfigured}
+        aghTimeoutSeconds={dnsViewMode.isAdguard ? dnsConfig?.timeout_seconds ?? null : null}
+        effectiveProvider={dnsViewMode.effectiveProvider}
+      />
+
       {/* Modal: Clear Cache Confirmation */}
       <Modal
         open={confirmClearCache}
@@ -1680,7 +1782,7 @@ export function DnsManager({
         <div className="space-y-4 text-xs">
           <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
             {dnsViewMode.isBuiltin
-              ? "清空内置轻量 DNS 缓存后，后续 DNS 查询将重新向网关 sing-box 上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？"
+              ? "清空内置 DNS 服务缓存后，后续 DNS 查询将重新向网关 sing-box 上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？"
               : "清空 AdGuard Home 缓存后，后续 DNS 查询将重新向上游解析，短时间内可能略微增加首次解析延迟。确定继续吗？"}
           </p>
           <div className="flex justify-end gap-2">
@@ -1771,7 +1873,7 @@ export function DnsManager({
             </label>
           ) : (
             <div className="text-[11px] pt-0.5" style={{ color: "var(--text-muted)" }}>
-              内置轻量 DNS 重写规则保存后立即启用并热生效（自动刷新缓存）。
+              保存后立即启用并自动刷新缓存。
             </div>
           )}
           <div className="flex justify-end gap-2 pt-2">
@@ -1785,40 +1887,17 @@ export function DnsManager({
         </form>
       </Modal>
 
-      {/* Modal: Delete Rewrite Confirmation */}
-      <Modal
+      {/* Confirm Dialog: Delete Rewrite */}
+      <ConfirmDialog
         open={deleteTarget !== null}
         title="确认删除域名重写"
-        onClose={() => setDeleteTarget(null)}
-        maxWidth="max-w-md"
-      >
-        <div className="space-y-4 text-xs">
-          <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            确定删除以下内网域名重写规则吗？
-          </p>
-          {deleteTarget && (
-            <div
-              className="p-2.5 rounded-lg mono"
-              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-            >
-              {deleteTarget.domain} → {deleteTarget.answer}
-            </div>
-          )}
-          <div className="flex justify-end gap-2">
-            <button type="button" className="pp-btn" onClick={() => setDeleteTarget(null)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="pp-btn pp-btn-danger"
-              disabled={savingRewrite}
-              onClick={() => void handleConfirmDeleteRewrite()}
-            >
-              {savingRewrite ? "删除中..." : "确认删除"}
-            </button>
-          </div>
-        </div>
-      </Modal>
+        targetName={deleteTarget ? `${deleteTarget.domain} → ${deleteTarget.answer}` : undefined}
+        description="删除后该内网域名将恢复走常规 DNS 上游解析，操作立即生效。"
+        confirmLabel="确认删除"
+        busy={savingRewrite}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDeleteRewrite()}
+      />
 
       {/* Modal: Domain Policy Match Simulation ("查命中") */}
       <Modal
@@ -1963,7 +2042,7 @@ export function DnsManager({
                   color: "var(--good-ink)",
                 }}
               >
-                <div className="font-semibold">内置轻量 DNS 已就绪</div>
+                <div className="font-semibold">内置 DNS 服务已就绪</div>
                 <div className="mono text-[11px] opacity-90">
                   监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
                 </div>
@@ -1977,7 +2056,7 @@ export function DnsManager({
                   color: "var(--warning-ink)",
                 }}
               >
-                <div className="font-semibold">原生网关尚未开启内置轻量 DNS</div>
+                <div className="font-semibold">原生网关尚未开启内置 DNS 服务</div>
                 <div className="text-[11px] leading-relaxed">
                   请先释放网关宿主机 <code className="mono">53</code> 端口并在网关配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
                 </div>
@@ -2021,7 +2100,7 @@ export function DnsManager({
                   />
                   {cfgProvider === "auto" && (
                     <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-                      自动模式下若已保存外接 AGH 配置仍会优先沿用；如需切回内置，请直接选择「内置轻量 DNS」或点击下方「断开连接并清除配置」。
+                      自动模式下若已保存外接 AGH 配置仍会优先沿用；如需切回内置，请直接选择「内置 DNS 服务」或点击下方「断开连接并清除配置」。
                     </p>
                   )}
                 </div>
@@ -2101,8 +2180,9 @@ export function DnsManager({
                 >
                   {testResult.ok ? (
                     <>
-                      <div className="font-semibold">
-                        ✅ 连接成功 · AdGuard Home {testResult.version || "已响应"}（{testResult.latency_ms} ms）
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <CheckCircle2 size={13} className="shrink-0" />
+                        <span>连接成功 · AdGuard Home {testResult.version || "已响应"}（{testResult.latency_ms} ms）</span>
                       </div>
                       <div className="opacity-90">
                         运行状态：{testResult.running ? "运行中" : "已停止"} · 过滤保护：
@@ -2110,16 +2190,20 @@ export function DnsManager({
                       </div>
                     </>
                   ) : (
-                    <div>❌ 连接测试失败：{testResult.error || "未知错误"}</div>
+                    <div className="flex items-center gap-1.5">
+                      <AlertTriangle size={13} className="shrink-0" />
+                      <span>连接测试失败：{testResult.error || "未知错误"}</span>
+                    </div>
                   )}
                 </div>
               )}
 
               <div
-                className="text-[11px] leading-relaxed"
+                className="text-[11px] leading-relaxed flex items-start gap-1.5"
                 style={{ color: "var(--text-muted)" }}
               >
-                🔒 凭据以 <code className="mono">0600</code> 权限保存在容器挂载的 <code className="mono">/secrets/agh.env</code> 中，仅后端本地使用，界面不回显明文密码。
+                <Lock size={12} className="shrink-0 mt-0.5" />
+                <span>凭据以 <code className="mono">0600</code> 权限保存在 <code className="mono">/secrets/agh.env</code>，仅后端本地使用，界面不回显明文密码。</span>
               </div>
             </>
           )}

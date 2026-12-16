@@ -108,7 +108,7 @@ test("buildDownloadDetourOptions consumes authoritative backend lists in exact o
     label: DIRECT_DETOUR_OPTION_LABEL,
   });
   assert.match(DIRECT_DETOUR_OPTION_LABEL, /如已配置 gh_proxy/);
-  assert.match(DETOUR_RECOMMENDATION_HINT, /Clash 在所选代理可用时/);
+  assert.match(DETOUR_RECOMMENDATION_HINT, /跳过 gh_proxy 加速/);
 
   assert.deepEqual(
     options.groupOptions.map((o) => o.value),

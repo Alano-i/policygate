@@ -824,7 +824,7 @@ export async function streamPublishSSE(
     body: JSON.stringify(payload),
   });
   if (!res.ok || !res.body) {
-    throw new Error(`SSE 请求失败: HTTP ${res.status}`);
+    throw new Error(`SSE 请求失败：HTTP ${res.status}`);
   }
 
   const reader = res.body.getReader();

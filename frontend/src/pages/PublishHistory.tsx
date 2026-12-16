@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
 import { api, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import {
+  formatArtifactBytes,
+  formatArtifactDeltaBytes,
+  formatRenderTargetName,
+} from "../utils/uiHelpers";
 import type {
   HistoryCommit,
   PipelineDegradation,
@@ -164,6 +169,7 @@ export function PublishHistory({
   const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
   const gatewayControlAvailable =
     status.capabilities.gateway_control_available ?? status.capabilities.router_ssh_configured;
+  const isClientOnly = status.features?.deployment_mode === "client_only";
   const isNativeAgent =
     (status.gateway?.driver_name ?? status.features?.gateway_driver) === "native_agent";
   const effectiveCheckRouter = gatewayControlAvailable ? checkRouter : false;
@@ -279,7 +285,7 @@ export function PublishHistory({
           message: commitMessage.trim(),
           check_remote: checkRemote,
           check_router: effectiveCheckRouter,
-          reload_momo: reloadMomo,
+          reload_momo: isClientOnly ? false : reloadMomo,
         },
         {
           onStep: (st) =>
@@ -539,14 +545,36 @@ export function PublishHistory({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={reloadMomo}
-              onChange={(e) => setReloadMomo(e.target.checked)}
-            />
-            <span>发布后立即重载代理网关（断网约 1 秒）</span>
-          </label>
+          {!isClientOnly ? (
+            <div className="space-y-0.5">
+              <label
+                className="inline-flex items-center gap-2 text-xs cursor-pointer select-none"
+                title={
+                  isNativeAgent && !reloadMomo
+                    ? "仅更新客户端订阅快照，不重载运行中的内置 sing-box"
+                    : undefined
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={reloadMomo}
+                  onChange={(e) => setReloadMomo(e.target.checked)}
+                />
+                <span>
+                  {isNativeAgent
+                    ? "发布后立即应用到内置 sing-box（连接瞬断约 1 秒）"
+                    : "发布后立即重载远端代理网关（断网约 1 秒）"}
+                </span>
+              </label>
+              {isNativeAgent && !reloadMomo && (
+                <div className="text-[11px] pl-5" style={{ color: "var(--text-muted)" }}>
+                  仅更新客户端订阅快照，不重载运行中的内置 sing-box
+                </div>
+              )}
+            </div>
+          ) : (
+            <div />
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             {needsSync && status.live && (
@@ -730,65 +758,104 @@ export function PublishHistory({
       </div>
 
       {/* Structured Diff Viewer */}
-      {diff && (
+      {diff && !diff.has_changes && (
+        <div className="pp-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="inline-flex items-center gap-2 font-medium" style={{ color: "var(--text-primary)" }}>
+            <CheckCircle2 size={15} style={{ color: "var(--good)" }} className="shrink-0" />
+            <span>草稿与当前线上版本一致</span>
+          </div>
+          {diff.sizes && (diff.sizes.singbox || diff.sizes.clash || diff.sizes.surge) && (
+            <div className="mono text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+              {(["singbox", "clash", "surge"] as const)
+                .map((tgt) => {
+                  const s = diff.sizes[tgt];
+                  return s ? `${formatRenderTargetName(tgt)} ${formatArtifactBytes(s.draft)}` : null;
+                })
+                .filter(Boolean)
+                .join(" · ")}
+            </div>
+          )}
+        </div>
+      )}
+
+      {diff && diff.has_changes && (
         <div className="pp-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold m-0">策略差异（草稿 vs 线上）</h3>
-            {!diff.has_changes && (
-              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-                草稿与当前线上版本一致
-              </span>
-            )}
           </div>
 
-          <div className="flex flex-wrap gap-2 text-xs">
-            {diff.groups.added.map((g) => (
-              <span key={`ga-${g.id}`} className="pp-chip" style={{ color: "var(--good-ink)", background: "var(--good-soft)" }}>
-                + 分组 {g.id}
-              </span>
-            ))}
-            {diff.groups.removed.map((g) => (
-              <span key={`gr-${g.id}`} className="pp-chip" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>
-                - 分组 {g.id}
-              </span>
-            ))}
-            {diff.groups.changed.map((g) => (
-              <span key={`gc-${g.id}`} className="pp-chip" style={{ color: "var(--warning-ink)", background: "var(--warning-soft)" }}>
-                ~ 分组 {g.id}: {g.before[0]} → {g.after[0]}
-              </span>
-            ))}
-            {diff.rules.added.map((r, i) => (
-              <span key={`ra-${i}`} className="pp-chip mono" style={{ color: "var(--good-ink)", background: "var(--good-soft)" }}>
-                + {r}
-              </span>
-            ))}
-            {diff.rules.removed.map((r, i) => (
-              <span key={`rr-${i}`} className="pp-chip mono" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>
-                - {r}
-              </span>
-            ))}
-            {diff.rules.order_changed && (
-              <span className="pp-chip" style={{ color: "var(--warning-ink)", background: "var(--warning-soft)" }}>
-                ~ 规则顺序有变化
-              </span>
-            )}
-          </div>
+          {(diff.groups.added.length > 0 ||
+            diff.groups.removed.length > 0 ||
+            diff.groups.changed.length > 0 ||
+            diff.rules.added.length > 0 ||
+            diff.rules.removed.length > 0 ||
+            diff.rules.order_changed) && (
+            <div className="flex flex-wrap gap-2 text-xs">
+              {diff.groups.added.map((g) => (
+                <span key={`ga-${g.id}`} className="pp-chip" style={{ color: "var(--good-ink)", background: "var(--good-soft)" }}>
+                  + 分组 {g.id}
+                </span>
+              ))}
+              {diff.groups.removed.map((g) => (
+                <span key={`gr-${g.id}`} className="pp-chip" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>
+                  - 分组 {g.id}
+                </span>
+              ))}
+              {diff.groups.changed.map((g) => (
+                <span key={`gc-${g.id}`} className="pp-chip" style={{ color: "var(--warning-ink)", background: "var(--warning-soft)" }}>
+                  ~ 分组 {g.id}：{g.before[0]} → {g.after[0]}
+                </span>
+              ))}
+              {diff.rules.added.map((r, i) => (
+                <span key={`ra-${i}`} className="pp-chip mono" style={{ color: "var(--good-ink)", background: "var(--good-soft)" }}>
+                  + {r}
+                </span>
+              ))}
+              {diff.rules.removed.map((r, i) => (
+                <span key={`rr-${i}`} className="pp-chip mono" style={{ color: "var(--critical-ink)", background: "var(--critical-soft)" }}>
+                  - {r}
+                </span>
+              ))}
+              {diff.rules.order_changed && (
+                <span className="pp-chip" style={{ color: "var(--warning-ink)", background: "var(--warning-soft)" }}>
+                  ~ 规则顺序有变化
+                </span>
+              )}
+            </div>
+          )}
 
           {diff.sizes && (diff.sizes.singbox || diff.sizes.clash || diff.sizes.surge) && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
               {(["singbox", "clash", "surge"] as const).map((tgt) => {
                 const s = diff.sizes[tgt];
                 if (!s) return null;
+                const delta = s.live === null ? null : s.draft - s.live;
+                const deltaLabel = delta === null ? "首次" : formatArtifactDeltaBytes(delta);
+                const deltaStyle =
+                  delta === null
+                    ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                    : delta > 0
+                    ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                    : delta < 0
+                    ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                    : { background: "var(--chip)", color: "var(--text-muted)" };
                 return (
                   <div
                     key={tgt}
-                    className="rounded-lg px-3 py-2 flex items-center justify-between"
+                    className="rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2"
                     style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
                   >
-                    <span className="uppercase font-semibold">{tgt}</span>
-                    <span className="mono">
-                      草稿 {s.draft.toLocaleString()} B
-                      {s.live !== null ? ` / 线上 ${s.live.toLocaleString()} B` : " (首次)"}
+                    <div className="min-w-0">
+                      <div className="font-semibold text-xs">{formatRenderTargetName(tgt)}</div>
+                      <div className="mono text-[11px] tabular-nums mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                        {formatArtifactBytes(s.draft)}
+                      </div>
+                    </div>
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold mono tabular-nums shrink-0"
+                      style={deltaStyle}
+                    >
+                      {deltaLabel}
                     </span>
                   </div>
                 );
@@ -816,7 +883,7 @@ export function PublishHistory({
                       className="pp-chip mono text-[11px]"
                       style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
                     >
-                      {t}
+                      {formatRenderTargetName(t)}
                     </span>
                   ))}
                 </div>
@@ -824,7 +891,7 @@ export function PublishHistory({
             </div>
           )}
 
-          {diff.yaml_diff ? (
+          {diff.yaml_diff && (
             <pre
               className="mono text-xs p-3 rounded-lg overflow-auto max-h-72 m-0 leading-relaxed"
               style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
@@ -847,10 +914,6 @@ export function PublishHistory({
                 </div>
               ))}
             </pre>
-          ) : (
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-              无 YAML 文本差异。
-            </div>
           )}
         </div>
       )}
@@ -859,26 +922,28 @@ export function PublishHistory({
       <div className="pp-card overflow-hidden">
         <div className="px-4 py-3 flex items-center gap-2" style={{ borderBottom: "1px solid var(--border)" }}>
           <History size={15} style={{ color: "var(--accent)" }} />
-          <h3 className="text-sm font-semibold m-0">历史版本与一键回滚</h3>
+          <h3 className="text-sm font-semibold m-0">历史版本与回滚</h3>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
-                <th className="py-2.5 px-4 font-semibold w-28">版本</th>
-                <th className="py-2.5 px-4 font-semibold w-44">时间</th>
+                <th className="py-2.5 px-4 font-semibold w-40 whitespace-nowrap">版本</th>
+                <th className="py-2.5 px-4 font-semibold w-44 whitespace-nowrap">时间</th>
                 <th className="py-2.5 px-4 font-semibold">提交说明</th>
-                <th className="py-2.5 px-4 font-semibold text-right w-56">操作</th>
+                <th className="py-2.5 px-4 font-semibold text-right w-56 whitespace-nowrap">操作</th>
               </tr>
             </thead>
             <tbody>
               {commits.map((c) => (
                 <tr key={c.sha} style={{ borderBottom: "1px solid var(--grid)" }}>
-                  <td className="py-2.5 px-4 mono">
-                    <span className="font-semibold">{c.short_sha}</span>
-                    {c.is_live && (
-                      <span className="pp-chip pp-chip-scene ml-1.5 text-[10px]">当前线上</span>
-                    )}
+                  <td className="py-2.5 px-4 mono whitespace-nowrap">
+                    <div className="inline-flex items-center gap-2 whitespace-nowrap">
+                      <span className="font-semibold">{c.short_sha}</span>
+                      {c.is_live && (
+                        <span className="pp-chip pp-chip-scene text-[10px] whitespace-nowrap">当前线上</span>
+                      )}
+                    </div>
                   </td>
                   <td className="py-2.5 px-4 mono" style={{ color: "var(--text-secondary)" }}>
                     {c.timestamp.replace("T", " ").slice(0, 19)}

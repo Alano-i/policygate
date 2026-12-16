@@ -20,12 +20,12 @@ export const DNS_PROVIDER_OPTIONS: {
     id: "auto",
     title: "自动选择",
     badge: "默认",
-    summary: "已配置外接 AdGuard Home 时优先使用；否则自动启用原生网关内置轻量 DNS。",
+    summary: "已配置外接 AdGuard Home 时优先使用；否则自动启用原生网关内置 DNS 服务。",
   },
   {
     id: "builtin",
-    title: "内置轻量 DNS",
-    badge: "推荐 · 零额外容器",
+    title: "内置 DNS 服务",
+    badge: "推荐 · 无需额外容器",
     summary: "由原生网关内置 Go DNS 提供设备关联查询日志、域名重写与内存缓存，不含去广告。",
   },
   {
@@ -436,7 +436,7 @@ export function getBuiltinStatusSummary(
 }
 
 export function effectiveProviderLabel(provider: EffectiveDnsProvider): string {
-  if (provider === "builtin") return "内置轻量 DNS";
+  if (provider === "builtin") return "内置 DNS 服务";
   if (provider === "adguard") return "外接 AdGuard Home";
   return "未启用 / 已停用";
 }

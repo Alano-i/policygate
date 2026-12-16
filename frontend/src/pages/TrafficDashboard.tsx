@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Box,
+  CheckCircle2,
   Cpu,
   Filter,
   Gauge,
@@ -13,7 +14,6 @@ import {
   Plus,
   RefreshCw,
   Server,
-  ShieldAlert,
   Sparkles,
   Trash2,
   X,
@@ -244,47 +244,65 @@ function StackedTrendChart({
         })}
       </svg>
 
-      {/* Interactive Tooltip */}
-      {hovered && hoverIdx !== null && (
-        <div
-          className="mt-1 px-3 py-2 rounded-lg text-[11px] flex flex-wrap items-center justify-between gap-x-4 gap-y-1"
-          style={{
-            background: "var(--surface-2)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="mono font-semibold">{formatFullTs(hovered.ts, bucketSec)}</span>
-            <span className="mono font-semibold">总计 {formatBytes(hovered.total_bytes)}</span>
-            <span className="mono" style={{ color: "var(--text-secondary)" }}>
-              (↓ {formatBytes(hovered.download_bytes)} / ↑ {formatBytes(hovered.upload_bytes)})
-            </span>
-          </div>
-          <div className="flex items-center gap-3 flex-wrap mono">
-            <span style={{ color: "var(--warning-ink)" }}>
-              ● 配额节点 {formatBytes(hovered.metered_bytes)}
-            </span>
-            <span style={{ color: "var(--accent)" }}>
-              ● 其他代理 {formatBytes(hovered.other_proxy_bytes)}
-            </span>
-            <span style={{ color: "var(--good-ink)" }}>
-              ● 直连 {formatBytes(hovered.direct_bytes)}
-            </span>
-          </div>
-          {Object.keys(hovered.by_outbound || {}).length > 0 && (
-            <div className="w-full flex items-center gap-2 flex-wrap text-[10px]" style={{ color: "var(--text-muted)" }}>
-              <span>Top 出口:</span>
-              {Object.entries(hovered.by_outbound)
-                .slice(0, 4)
-                .map(([ob, bytes]) => (
-                  <span key={ob} className="pp-chip !py-0 !px-1.5 text-[10px] mono">
-                    {ob}: {formatBytes(bytes)}
-                  </span>
-                ))}
+      {/* Fixed-Height Interactive Summary Bar (0px layout shift on hover) */}
+      <div
+        className="mt-1.5 px-3 py-2 rounded-lg text-[11px] h-[58px] overflow-hidden flex flex-col justify-center gap-1 transition-colors"
+        style={{
+          background: "var(--surface-2)",
+          border: "1px solid var(--border)",
+        }}
+      >
+        {hovered && hoverIdx !== null ? (
+          <>
+            <div className="flex items-center justify-between gap-3 min-w-0 whitespace-nowrap overflow-hidden font-sans">
+              <div className="flex items-center gap-2 min-w-0 truncate">
+                <span className="font-mono tabular-nums font-semibold">{formatFullTs(hovered.ts, bucketSec)}</span>
+                <span className="font-semibold">
+                  总计 <span className="font-mono tabular-nums">{formatBytes(hovered.total_bytes)}</span>
+                </span>
+                <span className="font-mono tabular-nums hidden sm:inline" style={{ color: "var(--text-secondary)" }}>
+                  (↓ {formatBytes(hovered.download_bytes)} / ↑ {formatBytes(hovered.upload_bytes)})
+                </span>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <span style={{ color: "var(--warning-ink)" }}>
+                  ● 配额 <span className="font-mono tabular-nums">{formatBytes(hovered.metered_bytes)}</span>
+                </span>
+                <span style={{ color: "var(--accent)" }}>
+                  ● 代理 <span className="font-mono tabular-nums">{formatBytes(hovered.other_proxy_bytes)}</span>
+                </span>
+                <span style={{ color: "var(--good-ink)" }}>
+                  ● 直连 <span className="font-mono tabular-nums">{formatBytes(hovered.direct_bytes)}</span>
+                </span>
+              </div>
             </div>
-          )}
-        </div>
-      )}
+            <div
+              className="flex items-center gap-1.5 text-[10px] font-sans whitespace-nowrap overflow-hidden"
+              style={{ color: "var(--text-muted)" }}
+            >
+              {Object.keys(hovered.by_outbound || {}).length > 0 ? (
+                <>
+                  <span className="shrink-0">Top 出口：</span>
+                  {Object.entries(hovered.by_outbound)
+                    .slice(0, 4)
+                    .map(([ob, bytes]) => (
+                      <span key={ob} className="pp-chip !py-0 !px-1.5 text-[10px] shrink-0">
+                        <span>{ob}</span>
+                        <span className="font-mono tabular-nums">{formatBytes(bytes)}</span>
+                      </span>
+                    ))}
+                </>
+              ) : (
+                <span>该时段无额外出口明细</span>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="text-[11px] text-center" style={{ color: "var(--text-muted)" }}>
+            悬停柱状图查看各时段流量与 Top 出口明细
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -351,7 +369,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         await Promise.all([fetchSummary(), fetchAux()]);
       } catch (ex) {
         if (!silent) {
-          flash("error", `加载流量统计失败: ${ex instanceof Error ? ex.message : String(ex)}`);
+          flash("error", `加载流量统计失败：${ex instanceof Error ? ex.message : String(ex)}`);
         }
       } finally {
         setLoading(false);
@@ -465,7 +483,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               }}
               title={
                 collector.last_flush_at
-                  ? `最近落盘: ${new Date(collector.last_flush_at).toLocaleString("zh-CN", { hour12: false })} · DB ${formatBytes(collector.db_size_bytes)}`
+                  ? `最近落盘：${new Date(collector.last_flush_at).toLocaleString("zh-CN", { hour12: false })} · DB ${formatBytes(collector.db_size_bytes)}`
                   : "等待首次落盘"
               }
             >
@@ -554,7 +572,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         {/* Secondary node metadata filters (Tier / Tags / Specific Outbound) */}
         <div className="flex flex-wrap items-center gap-2 text-xs pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
           <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            <Filter size={12} /> 节点筛选:
+            <Filter size={12} /> 节点筛选：
           </span>
 
           <div className="flex items-center gap-1 flex-wrap">
@@ -582,7 +600,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
           {(summary?.available_tags || []).length > 0 && (
             <div className="flex items-center gap-1 flex-wrap">
               <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                标签:
+                标签：
               </span>
               {summary?.available_tags.map((t) => {
                 const active = tag === t;
@@ -625,11 +643,11 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         {hasActiveDrilldown && (
           <div className="flex items-center gap-1.5 flex-wrap pt-1.5 text-xs" style={{ borderTop: "1px solid var(--grid)" }}>
             <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-              当前筛选:
+              当前筛选：
             </span>
             {clientKey && (
               <span className="pp-chip pp-chip-scene text-[11px]">
-                客户端: {clientLabel || clientKey}
+                客户端：{clientLabel || clientKey}
                 <button
                   type="button"
                   className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
@@ -644,7 +662,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
             {outbound && (
               <span className="pp-chip pp-chip-scene text-[11px]">
-                出口: {outbound}
+                出口：{outbound}
                 <button
                   type="button"
                   className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
@@ -656,7 +674,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
             {scene && (
               <span className="pp-chip pp-chip-scene text-[11px]">
-                场景: {scene}
+                场景：{scene}
                 <button
                   type="button"
                   className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
@@ -668,7 +686,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
             {tier && (
               <span className="pp-chip pp-chip-scene text-[11px]">
-                等级: {tierLabel(tier)}
+                等级：{tierLabel(tier)}
                 <button
                   type="button"
                   className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
@@ -680,7 +698,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
             {tag && (
               <span className="pp-chip pp-chip-scene text-[11px]">
-                标签: #{tag}
+                标签：#{tag}
                 <button
                   type="button"
                   className="ml-1 cursor-pointer bg-transparent border-0 p-0 text-inherit"
@@ -703,21 +721,25 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       </div>
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 font-sans">
         {/* KPI 1: Total Traffic */}
-        <div className="pp-card p-3.5 space-y-1.5">
-          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+        <div className="pp-card p-3.5 flex flex-col justify-between gap-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span>总流量（{RANGE_OPTIONS.find((r) => r.value === range)?.label}）</span>
-            <span className="mono">{kpis?.conn_count ?? 0} 连接</span>
+            <span className="pp-chip !py-0 !px-1.5 text-[10px] tabular-nums shrink-0">
+              {kpis?.conn_count ?? 0} 连接
+            </span>
           </div>
-          <div className="text-xl font-bold mono">{loading ? "..." : formatBytes(kpis?.total_bytes)}</div>
-          <div className="flex items-center justify-between text-[11px] mono" style={{ color: "var(--text-muted)" }}>
-            <span>↓ {formatBytes(kpis?.download_bytes)} · ↑ {formatBytes(kpis?.upload_bytes)}</span>
-            <span style={{ color: "var(--accent)" }}>代理 {kpis?.proxy_ratio_pct ?? 0}%</span>
-          </div>
-          <div className="h-1.5 rounded-full overflow-hidden flex" style={{ background: "var(--surface-2)" }}>
-            <div style={{ width: `${Math.min(100, kpis?.proxy_ratio_pct ?? 0)}%`, background: "var(--accent)" }} />
-            <div style={{ width: `${Math.max(0, 100 - (kpis?.proxy_ratio_pct ?? 0))}%`, background: "var(--good)", opacity: 0.5 }} />
+          <div className="text-xl font-bold mono tabular-nums">{loading ? "..." : formatBytes(kpis?.total_bytes)}</div>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+              <span className="mono">↓ {formatBytes(kpis?.download_bytes)} · ↑ {formatBytes(kpis?.upload_bytes)}</span>
+              <span className="font-medium" style={{ color: "var(--accent)" }}>代理 {kpis?.proxy_ratio_pct ?? 0}%</span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden flex" style={{ background: "var(--surface-2)" }}>
+              <div style={{ width: `${Math.min(100, kpis?.proxy_ratio_pct ?? 0)}%`, background: "var(--accent)" }} />
+              <div style={{ width: `${Math.max(0, 100 - (kpis?.proxy_ratio_pct ?? 0))}%`, background: "var(--good)", opacity: 0.5 }} />
+            </div>
           </div>
         </div>
 
@@ -725,31 +747,36 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         <button
           type="button"
           onClick={() => setScope(scope === "metered" ? "all" : "metered")}
-          className="pp-card p-3.5 space-y-1.5 text-left cursor-pointer transition"
+          className="pp-card p-3.5 flex flex-col justify-between gap-1.5 text-left cursor-pointer transition"
           style={{
             borderColor: scope === "metered" ? "var(--warning)" : "var(--border)",
           }}
         >
-          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span className="inline-flex items-center gap-1">
               <Gauge size={12} style={{ color: "var(--warning-ink)" }} /> 配额节点流量
             </span>
-            <span className="pp-chip !py-0 !px-1.5 text-[10px]">
+            <span className="pp-chip !py-0 !px-1.5 text-[10px] tabular-nums shrink-0">
               {summary?.metered_nodes.length ?? 0} 节点
             </span>
           </div>
-          <div className="text-xl font-bold mono" style={{ color: "var(--warning-ink)" }}>
+          <div className="text-xl font-bold mono tabular-nums" style={{ color: "var(--warning-ink)" }}>
             {loading ? "..." : formatBytes(kpis?.metered_bytes)}
           </div>
-          <div className="text-[11px] flex items-center justify-between" style={{ color: "var(--text-muted)" }}>
-            <span>占当前视图 {kpis?.metered_ratio_pct ?? 0}%</span>
-            <span className="underline">{scope === "metered" ? "查看全部" : "仅看配额节点"}</span>
+          <div className="text-[11px] flex items-center justify-between gap-2" style={{ color: "var(--text-muted)" }}>
+            <span className="tabular-nums">占当前视图 {kpis?.metered_ratio_pct ?? 0}%</span>
+            <span
+              className="text-[11px] font-medium transition hover:opacity-75 shrink-0"
+              style={{ color: "var(--accent)" }}
+            >
+              {scope === "metered" ? "查看全部" : "仅看配额节点"}
+            </span>
           </div>
         </button>
 
         {/* KPI 3: Top Client / Container */}
         <div
-          className="pp-card p-3.5 space-y-1.5 cursor-pointer transition"
+          className="pp-card p-3.5 flex flex-col justify-between gap-1.5 cursor-pointer transition"
           onClick={() => {
             if (kpis?.top_client) {
               setClientKey(kpis.top_client.client_key);
@@ -757,7 +784,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             }
           }}
         >
-          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span>最高流量客户端 / 容器</span>
             {kpis?.top_client?.container_name ? (
               <Box size={12} style={{ color: "var(--accent)" }} />
@@ -765,32 +792,39 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <Laptop size={12} style={{ color: "var(--text-muted)" }} />
             )}
           </div>
-          <div className="text-sm font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
+          <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
             {kpis?.top_client?.display_name || "暂无数据"}
           </div>
-          <div className="flex items-center justify-between text-[11px] mono" style={{ color: "var(--text-muted)" }}>
-            <span>{kpis?.top_client ? formatBytes(kpis.top_client.total_bytes) : "-"}</span>
-            {kpis?.top_client && <span style={{ color: "var(--accent)" }}>筛选此项 →</span>}
+          <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <span className="mono tabular-nums">{kpis?.top_client ? formatBytes(kpis.top_client.total_bytes) : "-"}</span>
+            {kpis?.top_client && (
+              <span
+                className="text-[11px] font-medium transition hover:opacity-75 shrink-0"
+                style={{ color: "var(--accent)" }}
+              >
+                筛选此项 →
+              </span>
+            )}
           </div>
         </div>
 
         {/* KPI 4: Top Domain */}
-        <div className="pp-card p-3.5 space-y-1.5">
-          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+        <div className="pp-card p-3.5 flex flex-col justify-between gap-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span>最高流量域名</span>
             <Globe size={12} style={{ color: "var(--text-muted)" }} />
           </div>
-          <div className="text-sm font-semibold mono truncate" title={kpis?.top_domain?.sample_host || "-"}>
+          <div className="text-[15px] font-semibold mono truncate" title={kpis?.top_domain?.sample_host || "-"}>
             {kpis?.top_domain?.domain_root || "暂无数据"}
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="mono" style={{ color: "var(--text-muted)" }}>
+            <span className="mono tabular-nums" style={{ color: "var(--text-muted)" }}>
               {kpis?.top_domain ? formatBytes(kpis.top_domain.total_bytes) : "-"}
             </span>
             {kpis?.top_domain && (
               <button
                 type="button"
-                className="text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0"
+                className="text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0 transition hover:opacity-75 shrink-0"
                 style={{ color: "var(--accent)" }}
                 onClick={() => onAddRule(kpis.top_domain!.domain_root)}
               >
@@ -939,7 +973,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               return (
                 <div
                   key={d.domain_root}
-                  className="p-2.5 rounded-lg space-y-1"
+                  className="group p-2.5 rounded-lg space-y-1 transition-colors"
                   style={{ background: "var(--surface-2)" }}
                 >
                   <div className="flex items-center justify-between gap-2 text-xs">
@@ -956,21 +990,19 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="mono font-semibold">{formatBytes(d.total_bytes)}</span>
-                      <button
-                        type="button"
-                        className="pp-btn !py-0.5 !px-1.5 text-[10px]"
-                        style={{
-                          borderColor: "var(--accent)",
-                          color: "var(--accent)",
-                          background: "var(--accent-soft)",
-                        }}
-                        onClick={() => onAddRule(d.domain_root)}
-                        title={`为 ${d.domain_root} 测试路由并加规则`}
-                      >
-                        <Plus size={10} /> 加规则
-                      </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="font-mono font-semibold tabular-nums">{formatBytes(d.total_bytes)}</span>
+                      <div className="w-6 flex justify-end shrink-0">
+                        <button
+                          type="button"
+                          className="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer border-0 bg-transparent text-[var(--text-muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] focus-visible:bg-[var(--accent-soft)] focus-visible:text-[var(--accent)] sm:opacity-0 sm:pointer-events-none sm:group-hover:opacity-100 sm:group-hover:pointer-events-auto sm:group-focus-within:opacity-100 sm:group-focus-within:pointer-events-auto transition-all duration-150 ease-out"
+                          onClick={() => onAddRule(d.domain_root)}
+                          title={`添加分流规则：${d.domain_root}`}
+                          aria-label="添加分流规则"
+                        >
+                          <Plus size={14} />
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -1145,7 +1177,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         <div className="pp-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
-              <ShieldAlert size={15} style={{ color: "var(--warning-ink)" }} /> 🐠 兜底流量分析
+              🐠 兜底流量分析
             </h3>
             {leaks && (
               <span
@@ -1164,7 +1196,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             {(leaks?.items || []).slice(0, 12).map((item) => (
               <div
                 key={item.domain_root}
-                className="p-2.5 rounded-lg text-xs space-y-1.5"
+                className="group p-2.5 rounded-lg text-xs space-y-1.5 transition-colors"
                 style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -1173,28 +1205,32 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                       {item.domain_root}
                     </div>
                     <div className="text-[10px] truncate" style={{ color: "var(--text-muted)" }}>
-                      {item.top_client ? `主要客户端: ${item.top_client}` : ""}
-                      {item.top_outbound ? ` · 出口: ${item.top_outbound}` : ""}
+                      {item.top_client ? `主要客户端：${item.top_client}` : ""}
+                      {item.top_outbound ? ` · 出口：${item.top_outbound}` : ""}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="mono font-semibold" style={{ color: item.is_metered ? "var(--warning-ink)" : undefined }}>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono font-semibold tabular-nums" style={{ color: item.is_metered ? "var(--warning-ink)" : undefined }}>
                       {formatBytes(item.total_bytes)}
                     </span>
-                    <button
-                      type="button"
-                      className="pp-btn pp-btn-primary !py-1 !px-2 text-[11px]"
-                      onClick={() => onAddRule(item.domain_root)}
-                    >
-                      <Plus size={11} /> 加规则
-                    </button>
+                    <div className="w-6 flex justify-end shrink-0">
+                      <button
+                        type="button"
+                        className="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer border-0 bg-transparent text-[var(--text-muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] focus-visible:bg-[var(--accent-soft)] focus-visible:text-[var(--accent)] sm:opacity-0 sm:pointer-events-none sm:group-hover:opacity-100 sm:group-hover:pointer-events-auto sm:group-focus-within:opacity-100 sm:group-focus-within:pointer-events-auto transition-all duration-150 ease-out"
+                        onClick={() => onAddRule(item.domain_root)}
+                        title={`添加分流规则：${item.domain_root}`}
+                        aria-label="添加分流规则"
+                      >
+                        <Plus size={14} />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
                 {item.suggested_geosites.length > 0 ? (
                   <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
                     <span className="inline-flex items-center gap-0.5" style={{ color: "var(--accent)" }}>
-                      <Sparkles size={10} /> 推荐规则集:
+                      <Sparkles size={10} /> 推荐规则集：
                     </span>
                     {item.suggested_geosites.map((sg) => (
                       <span key={sg.category} className="pp-chip pp-chip-scene !py-0 !px-1.5 text-[10px] mono">
@@ -1217,18 +1253,19 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               </div>
             ))}
             {(!leaks || leaks.items.length === 0) && (
-              <div className="py-8 text-center text-xs" style={{ color: "var(--good-ink)" }}>
-                ✅ 当前周期内没有显著的兜底流量
+              <div className="py-8 text-center text-xs inline-flex items-center justify-center gap-1.5 w-full" style={{ color: "var(--good-ink)" }}>
+                <CheckCircle2 size={14} />
+                <span>当前周期内没有显著的兜底流量</span>
               </div>
             )}
           </div>
         </div>
 
-        {/* 📉 VPS 配额预测 */}
+        {/* VPS 配额预测 */}
         <div className="pp-card p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
-              <Gauge size={15} style={{ color: "var(--accent)" }} /> 📉 VPS 配额预测
+              <Gauge size={15} style={{ color: "var(--accent)" }} /> VPS 配额预测
             </h3>
             <button
               type="button"
@@ -1380,7 +1417,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             {showAgents && (
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                  <Cpu size={13} /> 容器探针:
+                  <Cpu size={13} /> 容器探针：
                 </span>
                 {agents.map((ag) => (
                   <span

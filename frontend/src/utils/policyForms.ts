@@ -27,6 +27,84 @@ export function needsEvaluationRepair(dns: PolicyDnsConfig, enabled: boolean, se
   return Boolean(enabled && dns.evaluate_cn_fallback?.server && server !== dns.evaluate_cn_fallback.server);
 }
 
+export interface DnsEnhancementsCardStateInput {
+  loadingCaps: boolean;
+  evalSupported: boolean;
+  evalConfiguredInPolicy: boolean;
+  evalEnabled: boolean;
+  optSupported: boolean;
+  optConfiguredInPolicy: boolean;
+  optEnabled: boolean;
+  timeoutSupported: boolean;
+  timeoutConfiguredInPolicy: boolean;
+  dnsTimeout: string;
+  hasCacheConflict: boolean;
+  hasUnsavedChanges: boolean;
+  hasErrors: boolean;
+}
+
+export interface DnsEnhancementsCardState {
+  evalDowngraded: boolean;
+  optDowngraded: boolean;
+  timeoutDowngraded: boolean;
+  optConflictActive: boolean;
+  hasAdvancedWarning: boolean;
+  hasAdvancedAlert: boolean;
+  hasCardAlert: boolean;
+  defaultCardOpen: boolean;
+  collapsedSummaryText: string;
+  collapsedSummaryWarning: boolean;
+}
+
+export function evaluateDnsEnhancementsCardState(
+  input: DnsEnhancementsCardStateInput
+): DnsEnhancementsCardState {
+  const evalDowngraded =
+    !input.loadingCaps && !input.evalSupported && (input.evalConfiguredInPolicy || input.evalEnabled);
+  const optDowngraded =
+    !input.loadingCaps && !input.optSupported && (input.optConfiguredInPolicy || input.optEnabled);
+  const timeoutDowngraded =
+    !input.loadingCaps &&
+    !input.timeoutSupported &&
+    (input.timeoutConfiguredInPolicy || Boolean(input.dnsTimeout.trim()));
+  const optConflictActive = input.optEnabled && input.hasCacheConflict;
+  const hasAdvancedWarning = optDowngraded || timeoutDowngraded || optConflictActive;
+  const hasAdvancedAlert = input.hasErrors || hasAdvancedWarning;
+  const hasCardAlert = hasAdvancedAlert || evalDowngraded;
+  const defaultCardOpen = input.hasUnsavedChanges || hasCardAlert;
+
+  let collapsedSummaryText = "默认配置";
+  let collapsedSummaryWarning = false;
+  if (evalDowngraded) {
+    collapsedSummaryText = "RealIP 防污染：当前内核不支持，已回退";
+    collapsedSummaryWarning = true;
+  } else if (hasAdvancedWarning) {
+    collapsedSummaryText =
+      input.evalEnabled && !input.loadingCaps && input.evalSupported
+        ? "RealIP 防污染已开 · 存在调优告警"
+        : "存在高级解析告警";
+    collapsedSummaryWarning = true;
+  } else if (input.hasErrors) {
+    collapsedSummaryText = "存在编译错误";
+    collapsedSummaryWarning = true;
+  } else if (input.evalEnabled) {
+    collapsedSummaryText = input.loadingCaps ? "RealIP 防污染已配置" : "RealIP 防污染已开";
+  }
+
+  return {
+    evalDowngraded,
+    optDowngraded,
+    timeoutDowngraded,
+    optConflictActive,
+    hasAdvancedWarning,
+    hasAdvancedAlert,
+    hasCardAlert,
+    defaultCardOpen,
+    collapsedSummaryText,
+    collapsedSummaryWarning,
+  };
+}
+
 // Only rewrite edited fields. In particular, omission and explicit false have different meanings.
 export function saveDnsForm(dns: PolicyDnsConfig, form: ReturnType<typeof readDnsForm>): PolicyDnsConfig {
   const next = { ...dns };

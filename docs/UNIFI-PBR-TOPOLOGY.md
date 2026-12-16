@@ -4,12 +4,12 @@
 
 ---
 
-## 🧭 架构总览：为什么采用 RealIP + UniFi PBR（而非 FakeIP）？
+## 架构总览：为什么采用 RealIP + UniFi PBR（而非 FakeIP）？
 
 ```mermaid
 flowchart LR
     LAN["局域网终端 / Docker 宿主机\n(192.168.1.0/24)"] -->|"DNS:53"| AGH["AdGuard Home\n(192.168.1.3)\n乐观缓存 / AAAA 禁用"]
-    AGH -->|"上游 :1053\n(Fallback: 223.5.5.5)"| GW["OpenWrt 代理网关\nsing-box 1.12.x + pbr-return\n(LAN 192.168.1.2 / PBR 10.20.0.2)"]
+    AGH -->|"上游 :1053\n(Fallback: 223.5.5.5)"| GW["OpenWrt 代理网关\nsing-box 1.12+ + pbr-return\n(LAN 192.168.1.2 / PBR 10.20.0.2)"]
     LAN -->|"默认网关 192.168.1.1"| UNIFI["UniFi 主路由 (UCG)\nPBR + Exclude NAT"]
     UNIFI -->|"Transit VLAN (br0-lan.90)\n保留真实源 IP"| GW
     GW -->|"对称回程 (pbr-return table 90)"| UNIFI
@@ -17,12 +17,12 @@ flowchart LR
     PG -.->|"查询日志 / 重写管理"| AGH
 ```
 
-与传统的「旁路由修改全网 DHCP 网关 + FakeIP」方案相比，这套拓扑具有四大优势：
+与「旁路由接管全网 DHCP 网关 + FakeIP」相比，这套拓扑有四点实际收益：
 
-1. **零单点故障（主路由始终在线）**：局域网终端默认网关始终指向稳定的 UniFi 主路由；即便代理网关维护重启，关闭 PBR 或切换回退策略即可瞬间恢复直连，AdGuard Home 的 `fallback_dns` 保证国内解析不断网。
-2. **全程 RealIP + 真实客户端源 IP**：不使用 FakeIP（`198.18.0.0/15`），避免 NAS、游戏主机、局域网服务与 DNS 缓存污染问题；同时通过 `Exclude NAT` 让 `sing-box` 与 PolicyGate 看到每台局域网设备的真实源 IP。
-3. **规则与节点集中治理**：所有外部订阅、自建节点、地区正则、分流场景均在 PolicyGate 中一份维护，经过预演校验后同时下发给 OpenWrt (`sing-box`) 与移动终端（`Mihomo` / `Surge`）。
-4. **全链路可观测**：PolicyGate 内置「一键链路体检」与「实时日志」，可随时验证 AdGuard Home、RealIP DNS 纯净度、`sing-box` 代理连通性以及 `pbr-return` 对称回程状态。
+1. **主路由保持为默认网关**：终端默认网关始终指向 UniFi 主路由；代理网关维护或重启时，关闭 PBR 规则即可恢复直连，AdGuard Home 的 `fallback_dns` 保障国内基础解析不中断。
+2. **RealIP + 真实客户端源 IP**：不使用 FakeIP（`198.18.0.0/15`），减少 NAS、游戏主机和局域网服务的 DNS 兼容问题；配合 `Exclude NAT`，`sing-box` 与 PolicyGate 能看到每台终端的真实源 IP。
+3. **规则与节点集中维护**：外部订阅、自建节点、地区分组和分流场景都在 PolicyGate 中维护一份，经预演校验后同步输出给 OpenWrt (`sing-box`) 与移动终端（`Mihomo` / `Surge`）。
+4. **链路状态可观测**：PolicyGate 内置「链路体检」与「实时日志」，可按需检查 AdGuard Home、RealIP DNS、代理网关连通性与 `pbr-return` 对称回程状态。
 
 > 以下示例统一使用 RFC1918 示例网段：局域网 `192.168.1.0/24`、UniFi 网关 `192.168.1.1`、OpenWrt 网关 `192.168.1.2`、AdGuard Home `192.168.1.3`、PolicyGate Docker 宿主机 `192.168.1.50`、中转 VLAN 接口 `br0-lan.90`（UniFi 侧 `10.20.0.1`）。请按你的实际网段替换。
 
@@ -45,8 +45,8 @@ flowchart LR
 
 ## 第二步：配置 OpenWrt `sing-box` 网关并部署 `pbr-return`
 
-1. **准备 `sing-box` 1.12.x 运行环境**：
-   - 在 OpenWrt / ImmortalWrt 网关上安装 `sing-box` 1.12.x，确保支持 TProxy 入站（示例端口 `7895`）、DNS 入站（`1053`）以及 Clash API（`0.0.0.0:9095`）。
+1. **准备 `sing-box` 1.12+ 运行环境**：
+   - 在 OpenWrt / ImmortalWrt 网关上安装 `sing-box`（1.12+），确保支持 TProxy 入站（示例端口 `7895`）、DNS 入站（`1053`）以及 Clash API（`0.0.0.0:9095`）。
    - 将仓库中的 [`examples/singbox-overlay.example.json`](../examples/singbox-overlay.example.json) 复制到 PolicyGate 的 `./secrets/singbox-overlay.json`，按实际入站与 `clash_api.secret` 修改。
 2. **部署 `extras/pbr-return`（对称回程 + 外网 UDP/53 DNAT 修复）**：
    ```bash
@@ -117,10 +117,10 @@ flowchart LR
 
 ---
 
-## 🛠️ 回滚与故障排查清单
+## 回滚与故障排查清单
 
-1. **一键链路体检**：
-   - 打开 **「实时总览 → 一键链路体检」**，并发检测 5 个环节：
+1. **链路体检**：
+   - 打开 **「实时总览 → 链路体检」**，并发检测 5 个环节：
      - **AdGuard Home**：检查在线状态与上游/后备配置。
      - **RealIP DNS 纯净度**：自动拦截并告警 FakeIP（`198.18.0.0/15`、`28.0.0.0/8`）。
      - **代理网关连通性**：校验 Clash API 版本并对主策略组进行非破坏性延迟探测。
@@ -128,7 +128,7 @@ flowchart LR
      - **容器探针 (`conn-agent`)**：检查已配置宿主机的探针在线状态。
 2. **实时日志定位**：
    - 打开 **「实时总览 → 实时日志」**，实时订阅网关 `sing-box` / `Mihomo` 日志流，可按级别与关键词过滤，快速定位规则命中或 DNS 异常。
-3. **配置一键回滚**：
-   - 每次发布均在 `./data/history/` 保留策略快照；如新策略不符合预期，前往 **「预演与发布 → 历史版本」** 一键恢复到草稿区或直接回滚发布。
+3. **配置回滚**：
+   - 每次发布均在 `./data/history/` 保留策略快照；如新策略不符合预期，前往 **「预演与发布 → 历史版本」** 恢复到草稿区或直接回滚发布。
 4. **紧急旁路回退**：
    - 若 OpenWrt 网关需停机维护，在 UniFi 控制台临时关闭 PBR 规则即可立即切回主路由直连；如需临时清除 OpenWrt 侧回程规则，执行 `/etc/init.d/pbr-return stop`。

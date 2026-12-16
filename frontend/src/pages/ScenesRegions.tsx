@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, Pencil, Plus, Trash2, X } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
@@ -11,6 +12,7 @@ import {
   runSaveWithSecondaryReload,
   type RunPolicyMutation,
 } from "../utils/rulesetDownload";
+import { computeDragPreviewOrder, hasOrderChanged } from "../utils/uiHelpers";
 
 interface ScenesRegionsProps {
   policyData: PolicyResponse;
@@ -53,6 +55,26 @@ export function ScenesRegions({
   });
   const [showAddRegion, setShowAddRegion] = useState(false);
   const [newRegion, setNewRegion] = useState<RegionConfig>({ name: "", filter: "", prefer: "" });
+  const [sceneQuery, setSceneQuery] = useState("");
+  const [expandedSceneOptions, setExpandedSceneOptions] = useState<Record<string, boolean>>({});
+  const [sceneDrag, setSceneDrag] = useState<{
+    sceneIdx: number;
+    draggedOpt: string;
+    previewOptions: string[];
+  } | null>(null);
+  const sceneDragRef = useRef<{
+    sceneIdx: number;
+    draggedOpt: string;
+    initialOptions: string[];
+    previewOptions: string[];
+    rafId: number | null;
+  } | null>(null);
+  const pillRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "scene"; idx: number; name: string; routeCount: number }
+    | { kind: "region"; idx: number; name: string }
+    | null
+  >(null);
 
   const candidateOptions = useMemo(() => {
     const regions = (policy.regions?.list || []).map((r) => r.name);
@@ -130,15 +152,32 @@ export function ScenesRegions({
     void savePolicy({ ...policy, scenes });
   };
 
-  const moveSceneOption = (sceneIdx: number, optIdx: number, delta: number) => {
-    const s = policy.scenes[sceneIdx];
-    const targetIdx = optIdx + delta;
-    if (targetIdx < 0 || targetIdx >= s.options.length) return;
-    const nextOpts = [...s.options];
-    const [item] = nextOpts.splice(optIdx, 1);
-    nextOpts.splice(targetIdx, 0, item);
+  const clearSceneDrag = () => {
+    if (sceneDragRef.current?.rafId != null) {
+      window.cancelAnimationFrame(sceneDragRef.current.rafId);
+    }
+    sceneDragRef.current = null;
+    setSceneDrag(null);
+  };
+
+  const commitSceneOptionsOrder = (sceneIdx: number, nextOpts: string[]) => {
     const scenes = policy.scenes.map((sc, i) => (i === sceneIdx ? { ...sc, options: nextOpts } : sc));
     void savePolicy({ ...policy, scenes });
+  };
+
+  const commitSceneDragDrop = (sceneIdx: number) => {
+    const active = sceneDragRef.current;
+    clearSceneDrag();
+    if (!active || active.sceneIdx !== sceneIdx) return;
+    if (hasOrderChanged(active.initialOptions, active.previewOptions)) {
+      commitSceneOptionsOrder(sceneIdx, active.previewOptions);
+    }
+  };
+
+  const deleteScene = async (idx: number) => {
+    const scenes = policy.scenes.filter((_, i) => i !== idx);
+    const ok = await savePolicy({ ...policy, scenes });
+    if (ok) setPendingDelete(null);
   };
 
   const removeSceneOption = (sceneIdx: number, opt: string) => {
@@ -224,9 +263,10 @@ export function ScenesRegions({
     }
   };
 
-  const deleteRegion = (idx: number) => {
+  const deleteRegion = async (idx: number) => {
     const list = policy.regions.list.filter((_, i) => i !== idx);
-    void savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    if (ok) setPendingDelete(null);
   };
 
   const previewMap = useMemo(() => {
@@ -263,25 +303,72 @@ export function ScenesRegions({
       )}
       {/* Scenes Section */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold m-0">场景组 (Scenes)</h2>
-          <button className="pp-btn" onClick={() => setShowAddScene(true)}>
-            <Plus size={14} /> 新增场景
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            {policy.scenes.length > 4 && (
+              <div className="relative">
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <input
+                  type="text"
+                  className="pp-input !py-1 !pl-7 !pr-2.5 text-xs w-44"
+                  placeholder="筛选场景组..."
+                  value={sceneQuery}
+                  onChange={(e) => setSceneQuery(e.target.value)}
+                />
+              </div>
+            )}
+            <button className="pp-btn" onClick={() => setShowAddScene(true)}>
+              <Plus size={14} /> 新增场景
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {policy.scenes.map((scene, sIdx) => {
+            const sq = sceneQuery.trim().toLowerCase();
+            if (
+              sq &&
+              !scene.name.toLowerCase().includes(sq) &&
+              !(scene.note || "").toLowerCase().includes(sq) &&
+              !scene.options.some((o) => o.toLowerCase().includes(sq))
+            ) {
+              return null;
+            }
             const addable = candidateOptions.filter((o) => o !== scene.name && !scene.options.includes(o));
             const routeCount = (policy.routes || []).filter((r) => r.to === scene.name).length;
             const isEditingNote = editingNoteIdx === sIdx;
+            const isDraggingScene = sceneDrag?.sceneIdx === sIdx;
+            const activeOptions = isDraggingScene ? sceneDrag.previewOptions : scene.options;
+            const isOptsExpanded = Boolean(expandedSceneOptions[scene.name]);
+            const visibleOptions =
+              isOptsExpanded || activeOptions.length <= 6 ? activeOptions : activeOptions.slice(0, 6);
 
             return (
               <div key={scene.name} className="pp-card p-4 flex flex-col gap-3">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="font-semibold text-[15px]">{scene.name}</div>
-                    <span className="pp-chip text-[11px] shrink-0">{routeCount} 条规则</span>
+                    <div className="font-semibold text-[15px] truncate">{scene.name}</div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="pp-chip text-[11px]">{routeCount} 条规则</span>
+                      {policy.scenes.length > 1 && (
+                        <button
+                          type="button"
+                          className="pp-btn !p-1 pp-btn-danger"
+                          title="删除场景组"
+                          disabled={saving}
+                          onClick={() =>
+                            setPendingDelete({ kind: "scene", idx: sIdx, name: scene.name, routeCount })
+                          }
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Multi-line wrapping scene note with inline click-to-edit textarea */}
@@ -361,10 +448,10 @@ export function ScenesRegions({
                   <select
                     className="pp-input flex-1 text-xs"
                     disabled={saving}
-                    value={scene.options[0] || ""}
+                    value={activeOptions[0] || ""}
                     onChange={(e) => setSceneDefault(sIdx, e.target.value)}
                   >
-                    {scene.options.map((opt) => (
+                    {activeOptions.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
                       </option>
@@ -373,45 +460,171 @@ export function ScenesRegions({
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    候选顺序
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      候选顺序
+                    </span>
+                    <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                      拖拽排序，首位为默认
+                    </span>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {scene.options.map((opt, oIdx) => (
-                      <span
-                        key={opt}
-                        className={`pp-chip ${oIdx === 0 ? "pp-chip-scene" : ""}`}
-                        style={{ paddingRight: "4px" }}
-                      >
-                        <span>{opt}</span>
-                        <button
-                          className="opacity-60 hover:opacity-100 cursor-pointer"
-                          disabled={oIdx === 0 || saving}
-                          onClick={() => moveSceneOption(sIdx, oIdx, -1)}
-                          title="前移"
+                  <div
+                    className="flex flex-wrap gap-1.5"
+                    onDragOver={(e) => {
+                      if (sceneDragRef.current?.sceneIdx !== sIdx) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                    }}
+                    onDrop={(e) => {
+                      if (sceneDragRef.current?.sceneIdx !== sIdx) return;
+                      e.preventDefault();
+                      commitSceneDragDrop(sIdx);
+                    }}
+                  >
+                    {visibleOptions.map((opt, oIdx) => {
+                      const isPlaceholder =
+                        isDraggingScene && sceneDrag?.draggedOpt === opt;
+                      const pillKey = `${sIdx}::${opt}`;
+                      return (
+                        <span
+                          key={opt}
+                          ref={(el) => {
+                            if (el) pillRefs.current.set(pillKey, el);
+                            else pillRefs.current.delete(pillKey);
+                          }}
+                          draggable={!saving}
+                          onDragStart={(e) => {
+                            if (saving) {
+                              e.preventDefault();
+                              return;
+                            }
+                            e.dataTransfer.effectAllowed = "move";
+                            e.dataTransfer.setData("text/plain", opt);
+                            const initial = [...scene.options];
+                            const rafId = window.requestAnimationFrame(() => {
+                              const cur = sceneDragRef.current;
+                              if (!cur || cur.sceneIdx !== sIdx || cur.draggedOpt !== opt) return;
+                              cur.rafId = null;
+                              setSceneDrag({
+                                sceneIdx: sIdx,
+                                draggedOpt: opt,
+                                previewOptions: [...cur.previewOptions],
+                              });
+                            });
+                            sceneDragRef.current = {
+                              sceneIdx: sIdx,
+                              draggedOpt: opt,
+                              initialOptions: initial,
+                              previewOptions: [...initial],
+                              rafId,
+                            };
+                          }}
+                          onDragOver={(e) => {
+                            const cur = sceneDragRef.current;
+                            if (!cur || cur.sceneIdx !== sIdx) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = "move";
+                            if (cur.draggedOpt === opt) return;
+                            const targetRect = e.currentTarget.getBoundingClientRect();
+                            const dragEl = pillRefs.current.get(`${sIdx}::${cur.draggedOpt}`);
+                            const dragRect = dragEl?.getBoundingClientRect();
+                            const crossRow = Boolean(
+                              dragRect && Math.abs(targetRect.top - dragRect.top) > targetRect.height * 0.5
+                            );
+                            const nextPreview = computeDragPreviewOrder(
+                              cur.previewOptions,
+                              cur.draggedOpt,
+                              opt,
+                              e.clientX,
+                              targetRect.left + targetRect.width / 2,
+                              crossRow
+                            );
+                            if (nextPreview !== cur.previewOptions) {
+                              if (cur.rafId != null) {
+                                window.cancelAnimationFrame(cur.rafId);
+                                cur.rafId = null;
+                              }
+                              cur.previewOptions = nextPreview;
+                              setSceneDrag({
+                                sceneIdx: sIdx,
+                                draggedOpt: cur.draggedOpt,
+                                previewOptions: nextPreview,
+                              });
+                            }
+                          }}
+                          onDrop={(e) => {
+                            if (sceneDragRef.current?.sceneIdx !== sIdx) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            commitSceneDragDrop(sIdx);
+                          }}
+                          onDragEnd={() => {
+                            clearSceneDrag();
+                          }}
+                          className={`group/pill pp-chip ${
+                            !isPlaceholder && oIdx === 0 ? "pp-chip-scene" : ""
+                          } select-none transition-all duration-150 ${
+                            saving ? "cursor-default" : "cursor-grab active:cursor-grabbing"
+                          }`}
+                          style={
+                            isPlaceholder
+                              ? {
+                                  border: "2px dashed color-mix(in srgb, var(--accent) 70%, transparent)",
+                                  background: "color-mix(in srgb, var(--accent) 10%, transparent)",
+                                  color: "color-mix(in srgb, var(--accent) 78%, transparent)",
+                                  paddingTop: "0px",
+                                  paddingBottom: "0px",
+                                }
+                              : undefined
+                          }
+                          title="拖拽调整候选顺序，拖至第 1 位即设为默认出口"
                         >
-                          <ArrowLeft size={11} />
-                        </button>
-                        <button
-                          className="opacity-60 hover:opacity-100 cursor-pointer"
-                          disabled={oIdx === scene.options.length - 1 || saving}
-                          onClick={() => moveSceneOption(sIdx, oIdx, 1)}
-                          title="后移"
-                        >
-                          <ArrowRight size={11} />
-                        </button>
-                        {scene.options.length > 1 && (
-                          <button
-                            className="opacity-60 hover:opacity-100 cursor-pointer ml-0.5"
-                            onClick={() => removeSceneOption(sIdx, opt)}
-                            title="移除选项"
-                          >
-                            ×
-                          </button>
-                        )}
-                      </span>
-                    ))}
+                          <GripVertical
+                            size={11}
+                            className={`shrink-0 -ml-0.5 ${
+                              isPlaceholder ? "opacity-60" : "opacity-40 group-hover/pill:opacity-80"
+                            }`}
+                          />
+                          <span>{opt}</span>
+                          {scene.options.length > 1 && (
+                            <button
+                              type="button"
+                              className={`${
+                                isPlaceholder
+                                  ? "opacity-0 pointer-events-none"
+                                  : "opacity-0 group-hover/pill:opacity-70 hover:!opacity-100 focus:opacity-100"
+                              } transition-opacity cursor-pointer ml-0.5 bg-transparent border-0 p-0 text-inherit leading-none`}
+                              disabled={saving || isPlaceholder}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeSceneOption(sIdx, opt);
+                              }}
+                              title="移除选项"
+                              aria-label={`移除 ${opt}`}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
                   </div>
+                  {scene.options.length > 6 && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0 transition hover:opacity-80"
+                      style={{ color: "var(--accent)" }}
+                      onClick={() =>
+                        setExpandedSceneOptions((prev) => ({
+                          ...prev,
+                          [scene.name]: !prev[scene.name],
+                        }))
+                      }
+                    >
+                      {isOptsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span>{isOptsExpanded ? "收起" : `展开全部 (${scene.options.length})`}</span>
+                    </button>
+                  )}
                 </div>
 
                 {addable.length > 0 && (
@@ -461,9 +674,11 @@ export function ScenesRegions({
                       {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
                     </span>
                     <button
+                      type="button"
                       className="pp-btn !p-1 pp-btn-danger"
-                      title="删除地区"
-                      onClick={() => deleteRegion(idx)}
+                      title="删除地区组"
+                      disabled={saving}
+                      onClick={() => setPendingDelete({ kind: "region", idx, name: reg.name })}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -681,6 +896,30 @@ export function ScenesRegions({
           </div>
         </div>
       </Modal>
+      {/* Confirm Delete Scene / Region */}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={pendingDelete?.kind === "scene" ? "确认删除场景组" : "确认删除地区组"}
+        targetName={pendingDelete?.name}
+        description={
+          pendingDelete?.kind === "scene"
+            ? pendingDelete.routeCount > 0
+              ? `当前有 ${pendingDelete.routeCount} 条分流规则指向该场景组。删除将写入草稿，请记得同步调整对应规则后再发布。`
+              : "删除该场景组将保存到策略草稿，发布后从三端配置中移除。"
+            : "删除该地区组将保存到策略草稿，引用它的场景组需同步调整，发布后生效。"
+        }
+        confirmLabel="确认删除"
+        busy={saving}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => {
+          if (!pendingDelete) return;
+          if (pendingDelete.kind === "scene") {
+            void deleteScene(pendingDelete.idx);
+          } else {
+            void deleteRegion(pendingDelete.idx);
+          }
+        }}
+      />
     </div>
   );
 }

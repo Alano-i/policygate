@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { ClientRoutesPanel } from "../components/ClientRoutesPanel";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { RulesetStatusCard } from "../components/RulesetStatusCard";
 import { StatusBadge } from "../components/StatusBadge";
@@ -373,6 +374,7 @@ export function RulesWorkbench({
   const [filterKind, setFilterKind] = useState<"all" | "inline" | "geosite" | "geoip" | "constraint" | "conflict">("all");
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [highlightedTarget, setHighlightedTarget] = useState<number | "final" | null>(null);
+  const [deleteRouteTarget, setDeleteRouteTarget] = useState<{ idx: number; label: string; target: string } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const rowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
   const finalRowRef = useRef<HTMLDivElement | null>(null);
@@ -783,7 +785,7 @@ export function RulesWorkbench({
       if (st.refreshing) {
         flash("info", "规则库索引正在后台刷新中，完成后将自动同步最新状态");
       } else if (st.last_error) {
-        flash("error", `规则库部分更新失败: ${st.last_error}`);
+        flash("error", `规则库部分更新失败：${st.last_error}`);
       } else {
         flash(
           "ok",
@@ -1302,8 +1304,22 @@ export function RulesWorkbench({
 
   const deleteRoute = (idx: number) => {
     if (saving) return;
-    const arr = policy.routes.filter((_, i) => i !== idx);
-    void commitRoutes(arr);
+    const r = policy.routes[idx];
+    if (!r) return;
+    const label =
+      r.geosite
+        ? `geosite:${r.geosite}`
+        : r.geoip
+        ? `geoip:${r.geoip}`
+        : r.tag || r.domain_suffix?.[0] || r.domain?.[0] || r.domain_keyword?.[0] || `第 ${idx + 1} 条规则`;
+    setDeleteRouteTarget({ idx, label, target: r.to });
+  };
+
+  const confirmDeleteRoute = async () => {
+    if (!deleteRouteTarget || saving) return;
+    const arr = policy.routes.filter((_, i) => i !== deleteRouteTarget.idx);
+    await commitRoutes(arr);
+    setDeleteRouteTarget(null);
   };
 
   const openEditModal = (idx: number) => {
@@ -3718,6 +3734,19 @@ export function RulesWorkbench({
           </div>
         )}
       </Modal>
+
+      <ConfirmDialog
+        open={deleteRouteTarget !== null}
+        title="确认删除分流规则"
+        targetName={
+          deleteRouteTarget ? `${deleteRouteTarget.label} → ${deleteRouteTarget.target}` : undefined
+        }
+        description="删除该条分流规则将保存到策略草稿，在「预演与发布」发布后从线上生效。"
+        confirmLabel="确认删除"
+        busy={saving}
+        onCancel={() => setDeleteRouteTarget(null)}
+        onConfirm={() => void confirmDeleteRoute()}
+      />
     </div>
   );
 }

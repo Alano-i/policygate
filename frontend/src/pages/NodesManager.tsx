@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
+  AlertTriangle,
+  ArrowRight,
   Check,
+  CheckCircle2,
   ClipboardPaste,
   CloudDownload,
   Copy,
@@ -10,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  GripVertical,
   KeyRound,
   ListFilter,
   Pencil,
@@ -17,16 +19,17 @@ import {
   RefreshCw,
   Search,
   Server,
-  Settings,
   Shield,
   Trash2,
   Tv,
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { computeDragPreviewOrder, hasOrderChanged } from "../utils/uiHelpers";
 import type {
   ExternalSubscription,
   FeatureFlags,
@@ -206,6 +209,22 @@ export function NodesManager({
     }
   };
   const [busy, setBusy] = useState(false);
+  const [nodeDrag, setNodeDrag] = useState<{
+    draggedId: string;
+    previewOrder: string[];
+  } | null>(null);
+  const nodeDragRef = useRef<{
+    draggedId: string;
+    initialOrder: string[];
+    previewOrder: string[];
+    rafId: number | null;
+  } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "sub"; sub: ExternalSubscription }
+    | { kind: "node"; node: MaskedNode }
+    | { kind: "vps"; monitor: VPSMonitor }
+    | null
+  >(null);
   const { flash } = useToast();
 
   // External Subscriptions state
@@ -422,13 +441,25 @@ export function NodesManager({
     }
   };
 
-  const handleDeleteSub = async (s: ExternalSubscription) => {
-    if (!window.confirm(`确定删除外部订阅「${s.name}」及其缓存节点吗？`)) return;
+  const handleDeleteSub = (s: ExternalSubscription) => {
+    setPendingDelete({ kind: "sub", sub: s });
+  };
+
+  const confirmDeleteSub = async (s: ExternalSubscription) => {
     setBusy(true);
     try {
       const res = await api.deleteSubscription(s.id);
       setSubscriptions(res.subscriptions || []);
-      if (onRefreshNodes) await onRefreshNodes();
+      setPendingDelete(null);
+      if (onRefreshNodes) {
+        try {
+          await onRefreshNodes();
+        } catch (refreshEx) {
+          const msg = refreshEx instanceof Error ? refreshEx.message : String(refreshEx);
+          flash("warn", `已删除订阅「${s.name}」，但刷新节点列表失败：${msg}`);
+          return;
+        }
+      }
       flash("ok", `已删除订阅「${s.name}」`);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -598,14 +629,21 @@ export function NodesManager({
     }
   };
 
-  const handleDeleteVps = async (m: VPSMonitor) => {
-    if (!window.confirm(`确定删除 VPS 流量监控「${m.name}」吗？`)) return;
+  const handleDeleteVps = (m: VPSMonitor) => {
+    setPendingDelete({ kind: "vps", monitor: m });
+  };
+
+  const confirmDeleteVps = async (m: VPSMonitor) => {
+    setBusy(true);
     try {
       const res = await api.deleteVpsMonitor(m.id);
       setVpsMonitors(res.monitors || []);
+      setPendingDelete(null);
       flash("ok", `已删除监控 ${m.name}`);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -739,26 +777,63 @@ export function NodesManager({
     }
   };
 
-  const handleMove = async (idx: number, delta: number) => {
-    const target = idx + delta;
-    if (target < 0 || target >= data.nodes.length) return;
-    const ids = data.nodes.map((n) => n.id);
-    const [moved] = ids.splice(idx, 1);
-    ids.splice(target, 0, moved);
+  const clearNodeDrag = () => {
+    if (nodeDragRef.current?.rafId != null) {
+      window.cancelAnimationFrame(nodeDragRef.current.rafId);
+    }
+    nodeDragRef.current = null;
+    setNodeDrag(null);
+  };
+
+  const handleCommitNodeOrder = async (ids: string[]) => {
     setBusy(true);
     try {
       onUpdated(await api.reorderNodes(ids));
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDelete = async (n: MaskedNode) => {
-    if (!window.confirm(`确定删除节点「${n.tag}」吗？`)) return;
+  const commitNodeDragDrop = () => {
+    const active = nodeDragRef.current;
+    clearNodeDrag();
+    if (!active) return;
+    if (hasOrderChanged(active.initialOrder, active.previewOrder)) {
+      void handleCommitNodeOrder(active.previewOrder);
+    }
+  };
+
+  const displayedManualNodes = useMemo(() => {
+    if (!nodeDrag) return data.nodes;
+    const byId = new Map(data.nodes.map((n) => [n.id, n]));
+    const ordered: MaskedNode[] = [];
+    for (const id of nodeDrag.previewOrder) {
+      const item = byId.get(id);
+      if (item) {
+        ordered.push(item);
+        byId.delete(id);
+      }
+    }
+    for (const leftover of byId.values()) {
+      ordered.push(leftover);
+    }
+    return ordered;
+  }, [data.nodes, nodeDrag]);
+
+  const handleDelete = (n: MaskedNode) => {
+    setPendingDelete({ kind: "node", node: n });
+  };
+
+  const confirmDeleteNode = async (n: MaskedNode) => {
     setBusy(true);
     try {
       onUpdated(await api.deleteNode(n.id));
+      setPendingDelete(null);
       flash("ok", `已删除节点 ${n.tag}`);
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setBusy(false);
     }
@@ -942,7 +1017,7 @@ export function NodesManager({
                         </div>
                         <div className="mono text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
                           {sub.url_masked}
-                          {sub.name_prefix ? ` · 前缀: ${sub.name_prefix}` : ""}
+                          {sub.name_prefix ? ` · 前缀：${sub.name_prefix}` : ""}
                         </div>
                       </div>
 
@@ -1083,6 +1158,7 @@ export function NodesManager({
               <table className="w-full min-w-[880px] text-left border-collapse text-[13px]">
                 <thead>
                   <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
+                    <th className="py-2.5 pl-2.5 pr-1 w-8 text-xs font-semibold whitespace-nowrap" aria-label="排序" />
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">节点名称</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">协议</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">服务器</th>
@@ -1092,16 +1168,117 @@ export function NodesManager({
                     <th className="py-2.5 px-3 text-xs font-semibold text-right whitespace-nowrap">操作</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {data.nodes.map((n, idx) => (
+                <tbody
+                  onDragOver={(e) => {
+                    if (!nodeDragRef.current) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(e) => {
+                    if (!nodeDragRef.current) return;
+                    e.preventDefault();
+                    commitNodeDragDrop();
+                  }}
+                >
+                  {displayedManualNodes.map((n) => {
+                    const isPlaceholder = nodeDrag?.draggedId === n.id;
+                    const dashedLine = "2px dashed color-mix(in srgb, var(--accent) 70%, transparent)";
+                    const phCellStyle: React.CSSProperties | undefined = isPlaceholder
+                      ? { borderTop: dashedLine, borderBottom: dashedLine }
+                      : undefined;
+                    return (
                     <tr
                       key={n.id}
+                      draggable={!busy}
+                      onDragStart={(e) => {
+                        if (busy) {
+                          e.preventDefault();
+                          return;
+                        }
+                        const targetEl = e.target as HTMLElement | null;
+                        if (targetEl && targetEl.closest("button, a, input, select, textarea")) {
+                          e.preventDefault();
+                          return;
+                        }
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("text/plain", n.id);
+                        const initialOrder = data.nodes.map((item) => item.id);
+                        const rafId = window.requestAnimationFrame(() => {
+                          const cur = nodeDragRef.current;
+                          if (!cur || cur.draggedId !== n.id) return;
+                          cur.rafId = null;
+                          setNodeDrag({
+                            draggedId: n.id,
+                            previewOrder: [...cur.previewOrder],
+                          });
+                        });
+                        nodeDragRef.current = {
+                          draggedId: n.id,
+                          initialOrder,
+                          previewOrder: [...initialOrder],
+                          rafId,
+                        };
+                      }}
+                      onDragOver={(e) => {
+                        const cur = nodeDragRef.current;
+                        if (!cur) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (cur.draggedId === n.id) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const nextPreview = computeDragPreviewOrder(
+                          cur.previewOrder,
+                          cur.draggedId,
+                          n.id,
+                          e.clientY,
+                          rect.top + rect.height / 2
+                        );
+                        if (nextPreview !== cur.previewOrder) {
+                          if (cur.rafId != null) {
+                            window.cancelAnimationFrame(cur.rafId);
+                            cur.rafId = null;
+                          }
+                          cur.previewOrder = nextPreview;
+                          setNodeDrag({
+                            draggedId: cur.draggedId,
+                            previewOrder: nextPreview,
+                          });
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!nodeDragRef.current) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        commitNodeDragDrop();
+                      }}
+                      onDragEnd={() => {
+                        clearNodeDrag();
+                      }}
+                      className="transition-colors duration-150"
                       style={{
-                        borderBottom: "1px solid var(--grid)",
-                        opacity: n.enabled ? 1 : 0.55,
+                        borderBottom: isPlaceholder ? undefined : "1px solid var(--grid)",
+                        background: isPlaceholder
+                          ? "color-mix(in srgb, var(--accent) 10%, transparent)"
+                          : undefined,
+                        opacity: isPlaceholder ? 1 : n.enabled ? 1 : 0.55,
                       }}
                     >
-                      <td className="py-2.5 px-3">
+                      <td
+                        className={`py-2.5 pl-2.5 pr-1 align-middle ${
+                          busy ? "cursor-default" : "cursor-grab active:cursor-grabbing"
+                        }`}
+                        style={{
+                          color: isPlaceholder ? "var(--accent)" : "var(--text-muted)",
+                          ...(isPlaceholder ? { ...phCellStyle, borderLeft: dashedLine } : {}),
+                        }}
+                        title="拖拽调整节点顺序"
+                      >
+                        <GripVertical size={14} className={isPlaceholder ? "opacity-80" : "opacity-55 hover:opacity-100"} />
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 ${isPlaceholder ? "opacity-45 select-none" : ""}`}
+                        style={phCellStyle}
+                      >
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium">{n.tag}</span>
                           {n.tier === "premium" && (
@@ -1166,10 +1343,10 @@ export function NodesManager({
                           );
                         })()}
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
                         <span className="pp-chip mono text-[11px]">{n.proto_label}</span>
                       </td>
-                      <td className="py-2.5 px-3 mono text-xs whitespace-nowrap">
+                      <td className={`py-2.5 px-3 mono text-xs whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
                         <div>
                           {n.server}:{n.server_port}
                         </div>
@@ -1179,7 +1356,7 @@ export function NodesManager({
                           </div>
                         )}
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
                         {n.matched_regions.length > 0 ? (
                           <div className="flex flex-wrap gap-1">
                             {n.matched_regions.map((r) => (
@@ -1194,14 +1371,14 @@ export function NodesManager({
                           </span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
                         <div className="flex items-center gap-2">
                           <StatusBadge state={n.client_compat.singbox ? "ok" : "warn"} label="sing-box" />
                           <StatusBadge state={n.client_compat.clash ? "ok" : "warn"} label="Mihomo" />
                           <StatusBadge state={n.client_compat.surge ? "ok" : "warn"} label="Surge" />
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
                         <button
                           className="pp-btn !py-1 !px-2.5 text-xs"
                           disabled={busy}
@@ -1214,42 +1391,36 @@ export function NodesManager({
                           {n.enabled ? "已启用" : "已停用"}
                         </button>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            className="pp-btn !p-1"
-                            disabled={idx === 0 || busy}
-                            onClick={() => handleMove(idx, -1)}
-                            title="上移"
-                          >
-                            <ArrowUp size={13} />
-                          </button>
-                          <button
-                            className="pp-btn !p-1"
-                            disabled={idx === data.nodes.length - 1 || busy}
-                            onClick={() => handleMove(idx, 1)}
-                            title="下移"
-                          >
-                            <ArrowDown size={13} />
-                          </button>
-                          <button className="pp-btn !p-1" onClick={() => openEdit(n)} title="编辑">
-                            <Pencil size={13} />
-                          </button>
-                          <button
-                            className="pp-btn !p-1 pp-btn-danger"
-                            onClick={() => handleDelete(n)}
-                            disabled={busy}
-                            title="删除"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
+                      <td
+                        className="py-2.5 px-3 whitespace-nowrap text-right"
+                        style={isPlaceholder ? { ...phCellStyle, borderRight: dashedLine } : undefined}
+                      >
+                        {isPlaceholder ? (
+                          <span className="text-[11px] font-medium" style={{ color: "var(--accent)" }}>
+                            松开放置到此处
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center gap-1">
+                            <button className="pp-btn !p-1" onClick={() => openEdit(n)} title="编辑">
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              className="pp-btn !p-1 pp-btn-danger"
+                              onClick={() => handleDelete(n)}
+                              disabled={busy}
+                              title="删除"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                   {data.nodes.length === 0 && (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                      <td colSpan={8} className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
                         暂无自建节点。点击右上角「粘贴 URI 导入」添加节点，或切换到「外部订阅」标签接入订阅源。
                       </td>
                     </tr>
@@ -1380,13 +1551,14 @@ export function NodesManager({
                         </>
                       ) : (
                         <div className="text-[11px]" style={{ color: m.last_error ? "var(--critical-ink)" : "var(--text-muted)" }}>
-                          {m.last_error ? `获取失败: ${m.last_error}` : "暂无用量数据"}
+                          {m.last_error ? `获取失败：${m.last_error}` : "暂无用量数据"}
                         </div>
                       )}
 
                       {u && m.last_error && (
-                        <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
-                          ⚠️ 最近刷新失败（保留缓存）: {m.last_error}
+                        <div className="text-[10px] inline-flex items-center gap-1" style={{ color: "var(--warning-ink)" }}>
+                          <AlertTriangle size={11} className="shrink-0" />
+                          <span>最近刷新失败（保留缓存）：{m.last_error}</span>
                         </div>
                       )}
                     </div>
@@ -1415,25 +1587,29 @@ export function NodesManager({
             )}
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            {subLinks?.remote_access_enabled && (
-              <button
-                type="button"
-                className="pp-btn text-xs"
-                onClick={() => {
-                  if (onGoSettings) onGoSettings();
-                  else window.location.assign("/settings");
-                }}
-                data-testid="nodes-go-settings-tokens-btn"
-              >
-                <Settings size={13} /> 前往系统设置管理令牌
-              </button>
-            )}
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-xs font-medium cursor-pointer bg-transparent border-0 px-1.5 py-1 transition hover:opacity-75"
+              style={{ color: "var(--accent)" }}
+              onClick={() => {
+                if (onGoSettings) onGoSettings();
+                else window.location.assign("/settings");
+              }}
+              data-testid="nodes-go-settings-tokens-btn"
+            >
+              <span>管理订阅设置</span>
+              <ArrowRight size={12} />
+            </button>
             <button className="pp-btn text-xs" onClick={() => loadLinks(!revealed)}>
               {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
               {revealed ? "隐藏令牌" : "显示真实令牌"}
             </button>
           </div>
         </div>
+
+        <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+          通用订阅地址与令牌可在系统设置调整；按设备生成的专属链接来自 <code className="mono">policy.yaml</code> 的 <code className="mono">devices</code> 配置。
+        </p>
 
         {subLinks?.remote_access_enabled && (
           <div
@@ -2310,7 +2486,10 @@ export function NodesManager({
             >
               {vpsTestRes.ok && vpsTestRes.usage ? (
                 <>
-                  <div className="font-semibold">✅ 连接成功 · 获取到实时配额</div>
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <CheckCircle2 size={13} className="shrink-0" />
+                    <span>连接成功 · 获取到实时配额</span>
+                  </div>
                   <div className="mono">
                     已用 {formatGB(vpsTestRes.usage.used_bytes)} / {formatGB(vpsTestRes.usage.plan_bytes)} (
                     {vpsTestRes.usage.used_pct}%)
@@ -2330,7 +2509,10 @@ export function NodesManager({
                   </div>
                 </>
               ) : (
-                <div>❌ 测试失败：{vpsTestRes.error || "未知错误"}</div>
+                <div className="flex items-center gap-1.5">
+                  <AlertTriangle size={13} className="shrink-0" />
+                  <span>测试失败：{vpsTestRes.error || "未知错误"}</span>
+                </div>
               )}
             </div>
           )}
@@ -2356,6 +2538,44 @@ export function NodesManager({
           </div>
         </form>
       </Modal>
+      {/* Confirm Delete Node / Subscription / VPS Monitor */}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={
+          pendingDelete?.kind === "sub"
+            ? "确认删除外部订阅"
+            : pendingDelete?.kind === "vps"
+            ? "确认删除 VPS 流量监控"
+            : "确认删除自建节点"
+        }
+        targetName={
+          pendingDelete?.kind === "sub"
+            ? pendingDelete.sub.name
+            : pendingDelete?.kind === "vps"
+            ? pendingDelete.monitor.name
+            : pendingDelete?.node.tag
+        }
+        description={
+          pendingDelete?.kind === "sub"
+            ? "将移除该外部订阅及其本地缓存节点，后续发布后从三端配置中生效。"
+            : pendingDelete?.kind === "vps"
+            ? "将删除该 VPS 配额监控条目及本地保存的凭据，不影响节点本身。"
+            : "删除后该自建节点将从节点列表中移除，需在「预演与发布」发布后同步至线上。"
+        }
+        confirmLabel="确认删除"
+        busy={busy}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => {
+          if (!pendingDelete) return;
+          if (pendingDelete.kind === "sub") {
+            void confirmDeleteSub(pendingDelete.sub);
+          } else if (pendingDelete.kind === "vps") {
+            void confirmDeleteVps(pendingDelete.monitor);
+          } else {
+            void confirmDeleteNode(pendingDelete.node);
+          }
+        }}
+      />
     </div>
   );
 }
