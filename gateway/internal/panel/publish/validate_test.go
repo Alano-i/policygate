@@ -97,22 +97,61 @@ test ! -e "$dir/GeoIP.dat"
 		t.Fatalf("expected ok, got %q", got)
 	}
 	assertNoTmpLeftovers(t, s.SecretsDir)
+}
 
-	// Verify read-only copy fallback when symlink creation fails.
-	prevSymlink := symlinkFile
-	symlinkFile = func(string, string) error { return errors.New("symlink unsupported") }
-	t.Cleanup(func() { symlinkFile = prevSymlink })
+func TestMihomoGeoCopyIsIndependent(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "geoip.metadb")
+	dst := filepath.Join(t.TempDir(), "geoip.metadb")
+	if err := os.WriteFile(src, []byte("original"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := mountReadOnlyFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dst)
+	if err != nil || info.Mode() != 0400 {
+		t.Fatalf("expected read-only regular copy: %v, %v", info, err)
+	}
+	if err := os.Chmod(dst, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(src)
+	if err != nil || info.Mode() != 0400 {
+		t.Fatalf("source mode changed: %v, %v", info, err)
+	}
+	if data, err := os.ReadFile(src); err != nil || string(data) != "original" {
+		t.Fatalf("source changed: %q, %v", data, err)
+	}
+}
 
-	s.Config.MihomoBin = writeStubScript(t, "mihomo-copy", `#!/bin/sh
-set -eu
-dir="$3"
-test ! -L "$dir/geoip.metadb"
-test -f "$dir/geoip.metadb"
-test ! -w "$dir/geoip.metadb"
-test "$(cat "$dir/geoip.metadb")" = "cached-geoip-metadb"
+func TestMihomoMissingBinaryUsesStaticValidation(t *testing.T) {
+	s := fixture(t)
+	s.Config.MihomoBin = filepath.Join(t.TempDir(), "missing")
+	if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "static-only" {
+		t.Fatalf("expected static-only, got %q", got)
+	}
+	assertNoTmpLeftovers(t, s.SecretsDir)
+}
+
+func TestMihomoFailureDiscardsProxyCredentials(t *testing.T) {
+	isolateMihomoPresets(t)
+	clearProxyEnv(t)
+	s := fixture(t)
+	const proxyURL = "http://fixture:r@proxy.example.com:8080"
+	if err := s.Settings.SavePanelData(api.M{"sub_fetch_proxy": proxyURL}); err != nil {
+		t.Fatal(err)
+	}
+	s.Config.MihomoBin = writeStubScript(t, "mihomo", `#!/bin/sh
+[ "$HTTPS_PROXY" = "`+proxyURL+`" ] || exit 0
+echo "$HTTPS_PROXY"
+echo "$HTTPS_PROXY" >&2
+exit 1
 `)
-	if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "ok" {
-		t.Fatalf("expected ok on copy fallback, got %q", got)
+	if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "error" {
+		t.Fatal("expected only the generic error status")
 	}
 	assertNoTmpLeftovers(t, s.SecretsDir)
 }

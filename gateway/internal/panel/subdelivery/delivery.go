@@ -133,83 +133,90 @@ func hasSurgeManagedConfig(body []byte) bool {
 	return bytes.HasPrefix(trimmed, []byte(surgeManagedConfigPrefix))
 }
 
-// buildManagedConfigURL reconstructs the client-reachable subscription URL for
-// Surge's #!MANAGED-CONFIG header.
-//
-// Priority and safety notes:
-//   - Prefer the request's X-Forwarded-Host / Host (+ X-Forwarded-Proto / r.TLS)
-//     over Runtime().SubBaseURL so LAN clients (e.g. http://10.0.0.10:8080/sub?...)
-//     and reverse-proxy clients (e.g. https://sub.example.com/sub?...) each get a
-//     URL reachable from their network instead of an unreachable configured base.
-//   - Fall back to Runtime().SubBaseURL only when the request carries neither
-//     X-Forwarded-Host nor Host.
-//   - Preserve r.URL.RequestURI() verbatim; never copy Authorization: Bearer
-//     credentials into the generated URL.
-//   - Reject any malformed host, unsafe prefix, or whitespace/control character
-//     and return "" so the caller safely skips header injection.
+// Use the configured public base exclusively when present.
 func buildManagedConfigURL(s *api.State, r *http.Request) string {
 	if r == nil || r.URL == nil {
 		return ""
 	}
-	uri := r.URL.RequestURI()
+	// Surge cannot replay Authorization. Only retain the token used by resolve.
+	q := r.URL.Query()
+	token := strings.TrimSpace(q.Get("token"))
+	if r.URL.Path == "/sub" {
+		kind, value, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		if token == "" || (strings.EqualFold(kind, "Bearer") && strings.TrimSpace(value) != "" && !equal(token, strings.TrimSpace(value))) {
+			return ""
+		}
+	}
+	params := url.Values{}
+	if token != "" {
+		params.Set("token", token)
+	}
+	if q.Get("target") != "" {
+		params.Set("target", "surge")
+	}
+	if device := strings.ToLower(q.Get("device")); device != "" {
+		params.Set("device", device)
+	}
+	uri := r.URL.EscapedPath()
+	if len(params) > 0 {
+		uri += "?" + params.Encode()
+	}
 	if !strings.HasPrefix(uri, "/") || hasUnsafeURLChar(uri) {
 		return ""
 	}
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if rawProto := r.Header.Get("X-Forwarded-Proto"); rawProto != "" && !hasControlChar(rawProto) {
-		first, _, _ := strings.Cut(rawProto, ",")
-		switch strings.ToLower(strings.Trim(first, " \t")) {
-		case "http":
-			scheme = "http"
-		case "https":
+	var scheme, host, prefix string
+	if base := runtimeSubBaseURL(s); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || !validHost(u.Host) || strings.ContainsAny(base, "?#") {
+			return ""
+		}
+		if _, ok := cleanSafePrefix(u.Path); !ok {
+			return ""
+		}
+		scheme, host, prefix = u.Scheme, u.Host, strings.TrimRight(u.EscapedPath(), "/")
+	} else {
+		scheme = "http"
+		if r.TLS != nil {
 			scheme = "https"
 		}
-	}
+		if rawProto := r.Header.Get("X-Forwarded-Proto"); rawProto != "" && !hasControlChar(rawProto) {
+			first, _, _ := strings.Cut(rawProto, ",")
+			switch strings.ToLower(strings.Trim(first, " \t")) {
+			case "http":
+				scheme = "http"
+			case "https":
+				scheme = "https"
+			}
+		}
 
-	var host, basePrefix string
-	if rawHost := r.Header.Get("X-Forwarded-Host"); rawHost != "" {
-		if hasControlChar(rawHost) {
+		if rawHost := r.Header.Get("X-Forwarded-Host"); rawHost != "" {
+			if hasControlChar(rawHost) {
+				return ""
+			}
+			first, _, _ := strings.Cut(rawHost, ",")
+			host = strings.Trim(first, " \t")
+			if !validHost(host) {
+				return ""
+			}
+		} else if r.Host != "" {
+			host = r.Host
+			if !validHost(host) {
+				return ""
+			}
+		} else {
 			return ""
 		}
-		first, _, _ := strings.Cut(rawHost, ",")
-		host = strings.Trim(first, " \t")
-		if !validHost(host) {
-			return ""
-		}
-	} else if r.Host != "" {
-		host = r.Host
-		if !validHost(host) {
-			return ""
-		}
-	} else if base := runtimeSubBaseURL(s); base != "" {
-		u, err := url.Parse(base)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || !validHost(u.Host) {
-			return ""
-		}
-		scheme = u.Scheme
-		host = u.Host
-		basePrefix = u.Path
-	} else {
-		return ""
-	}
 
-	prefix := ""
-	if rawPrefix := r.Header.Get("X-Forwarded-Prefix"); rawPrefix != "" {
-		if hasControlChar(rawPrefix) {
-			return ""
-		}
-		first, _, _ := strings.Cut(rawPrefix, ",")
-		p, ok := cleanSafePrefix(strings.Trim(first, " \t"))
-		if !ok {
-			return ""
-		}
-		prefix = p
-	} else if basePrefix != "" {
-		if p, ok := cleanSafePrefix(basePrefix); ok {
+		if rawPrefix := r.Header.Get("X-Forwarded-Prefix"); rawPrefix != "" {
+			if hasControlChar(rawPrefix) {
+				return ""
+			}
+			first, _, _ := strings.Cut(rawPrefix, ",")
+			p, ok := cleanSafePrefix(strings.Trim(first, " \t"))
+			if !ok {
+				return ""
+			}
 			prefix = p
 		}
 	}

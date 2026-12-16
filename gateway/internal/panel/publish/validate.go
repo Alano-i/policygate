@@ -336,6 +336,7 @@ func (s *Service) validate(ctx context.Context, target, raw, ip string, compat a
 	} else {
 		cmd.Env = s.mihomoEnv(dir)
 	}
+	// Discard validator output: diagnostics may echo proxy credentials.
 	if cmd.Run() != nil {
 		return "error"
 	}
@@ -376,7 +377,6 @@ var (
 		"all_proxy",
 		"no_proxy",
 	}
-	symlinkFile = os.Symlink
 )
 
 func mihomoGeoSearchDirs(dataDir string) []string {
@@ -429,15 +429,6 @@ func findGeoFile(searchDirs []string, spec geoFileSpec) string {
 }
 
 func mountReadOnlyFile(src, dst string) error {
-	if abs, err := filepath.Abs(src); err == nil {
-		if err = symlinkFile(abs, dst); err == nil {
-			return nil
-		}
-	}
-	return copyReadOnlyFile(src, dst)
-}
-
-func copyReadOnlyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err

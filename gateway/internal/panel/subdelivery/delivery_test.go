@@ -86,21 +86,22 @@ func newFixture(t *testing.T, surgeBody string, mutateCfg func(*config.Settings)
 	return &fixture{state: state, mux: mux, token: token, digests: digests}
 }
 
-func TestSurgeManagedConfigLANAndArtifactIntegrity(t *testing.T) {
+func TestSurgeManagedConfigPublicBaseAndArtifactIntegrity(t *testing.T) {
 	f := newFixture(t, sampleSurgeBody, func(c *config.Settings) {
-		// Even when SubBaseURL points to a public domain, a direct LAN request
-		// with an explicit Host must receive its client-reachable LAN URL.
-		c.Runtime.SubBaseURL = "https://public.example.com"
+		c.Runtime.SubBaseURL = "https://public.example.com/pg"
 	})
 
-	req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+	req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token+"&extra=omit&token=ignore", nil)
+	req.Header.Set("X-Forwarded-Host", "other.example.com")
+	req.Header.Set("X-Forwarded-Prefix", "/other")
+	req.Header.Set("X-Forwarded-Proto", "http")
 	rec := httptest.NewRecorder()
 	f.mux.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	want := "#!MANAGED-CONFIG http://10.0.0.10:8080/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
+	want := "#!MANAGED-CONFIG https://public.example.com/pg/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
 	if rec.Body.String() != want {
 		t.Fatalf("body mismatch:\ngot:\n%s\nwant:\n%s", rec.Body.String(), want)
 	}
@@ -207,7 +208,7 @@ func TestSurgeManagedConfigUserAgentBearerAndLegacyRoutes(t *testing.T) {
 	f := newFixture(t, sampleSurgeBody, nil)
 
 	t.Run("user-agent auto detect with bearer auth does not leak token into URL", func(t *testing.T) {
-		req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub", nil)
+		req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub", nil)
 		req.Header.Set("Authorization", "Bearer "+f.token)
 		req.Header.Set("User-Agent", "Surge iOS/3200")
 		rec := httptest.NewRecorder()
@@ -216,7 +217,7 @@ func TestSurgeManagedConfigUserAgentBearerAndLegacyRoutes(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		want := "#!MANAGED-CONFIG http://10.0.0.10:8080/sub interval=86400 strict=false\n" + sampleSurgeBody
+		want := sampleSurgeBody
 		if rec.Body.String() != want {
 			t.Fatalf("got:\n%s\nwant:\n%s", rec.Body.String(), want)
 		}
@@ -225,10 +226,20 @@ func TestSurgeManagedConfigUserAgentBearerAndLegacyRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("unverified query token with bearer", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/sub?target=surge&token=ignored", nil)
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		rec := httptest.NewRecorder()
+		f.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != sampleSurgeBody {
+			t.Fatal("unexpected managed config for mismatched credentials")
+		}
+	})
+
 	t.Run("legacy share and api routes", func(t *testing.T) {
 		for _, suffix := range []string{"/share/file/proxy-config", "/api/file/proxy-config"} {
 			path := "/legacy/prefix" + suffix + "?target=surge"
-			req := httptest.NewRequest("GET", "http://10.0.0.10:8080"+path, nil)
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080"+path, nil)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			req.Header.Set("X-Forwarded-Host", "sub.example.com")
 			rec := httptest.NewRecorder()
@@ -246,7 +257,7 @@ func TestSurgeManagedConfigUserAgentBearerAndLegacyRoutes(t *testing.T) {
 
 	t.Run("legacy route with Surge User-Agent and no target param", func(t *testing.T) {
 		path := "/legacy/prefix/share/file/proxy-config"
-		req := httptest.NewRequest("GET", "http://10.0.0.10:8080"+path, nil)
+		req := httptest.NewRequest("GET", "http://198.51.100.10:8080"+path, nil)
 		req.Header.Set("User-Agent", "Surge Mac/5.0")
 		rec := httptest.NewRecorder()
 		f.mux.ServeHTTP(rec, req)
@@ -254,7 +265,7 @@ func TestSurgeManagedConfigUserAgentBearerAndLegacyRoutes(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		want := "#!MANAGED-CONFIG http://10.0.0.10:8080" + path + " interval=86400 strict=false\n" + sampleSurgeBody
+		want := "#!MANAGED-CONFIG http://198.51.100.10:8080" + path + " interval=86400 strict=false\n" + sampleSurgeBody
 		if rec.Body.String() != want {
 			t.Fatalf("got:\n%s\nwant:\n%s", rec.Body.String(), want)
 		}
@@ -279,7 +290,7 @@ func TestSurgeManagedConfigNoDuplicateInjection(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, tc.body, nil)
-			req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token, nil)
 			rec := httptest.NewRecorder()
 			f.mux.ServeHTTP(rec, req)
 
@@ -295,14 +306,14 @@ func TestSurgeManagedConfigNoDuplicateInjection(t *testing.T) {
 	t.Run("utf8 bom without managed-config keeps bom at start", func(t *testing.T) {
 		bomBody := "\xef\xbb\xbf" + sampleSurgeBody
 		f := newFixture(t, bomBody, nil)
-		req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+		req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token, nil)
 		rec := httptest.NewRecorder()
 		f.mux.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d", rec.Code)
 		}
-		want := "\xef\xbb\xbf#!MANAGED-CONFIG http://10.0.0.10:8080/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
+		want := "\xef\xbb\xbf#!MANAGED-CONFIG http://198.51.100.10:8080/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
 		if rec.Body.String() != want {
 			t.Fatalf("got %q, want %q", rec.Body.String(), want)
 		}
@@ -326,7 +337,7 @@ func TestSurgeManagedConfigSanitizationAndFallback(t *testing.T) {
 	}
 	for _, tc := range malformedHosts {
 		t.Run("malformed X-Forwarded-Host: "+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token, nil)
 			req.Header.Set("X-Forwarded-Host", tc.value)
 			rec := httptest.NewRecorder()
 			f.mux.ServeHTTP(rec, req)
@@ -351,7 +362,7 @@ func TestSurgeManagedConfigSanitizationAndFallback(t *testing.T) {
 	}
 	for _, tc := range malformedProtos {
 		t.Run("malformed X-Forwarded-Proto: "+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token, nil)
 			req.Header.Set("X-Forwarded-Proto", tc.value)
 			rec := httptest.NewRecorder()
 			f.mux.ServeHTTP(rec, req)
@@ -360,7 +371,7 @@ func TestSurgeManagedConfigSanitizationAndFallback(t *testing.T) {
 				t.Fatalf("status = %d", rec.Code)
 			}
 			// Invalid X-Forwarded-Proto falls back safely to r.TLS ("http"), never injecting header bytes.
-			want := "#!MANAGED-CONFIG http://10.0.0.10:8080/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
+			want := "#!MANAGED-CONFIG http://198.51.100.10:8080/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
 			if rec.Body.String() != want {
 				t.Fatalf("got:\n%q\nwant:\n%q", rec.Body.String(), want)
 			}
@@ -369,7 +380,7 @@ func TestSurgeManagedConfigSanitizationAndFallback(t *testing.T) {
 
 	t.Run("malformed X-Forwarded-Prefix skips injection", func(t *testing.T) {
 		for _, bad := range []string{"//evil.example", "/../etc", "/pg\r\nFINAL,REJECT", "/pg bad", "/pg?x=1"} {
-			req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token, nil)
 			req.Header.Set("X-Forwarded-Prefix", bad)
 			rec := httptest.NewRecorder()
 			f.mux.ServeHTTP(rec, req)
@@ -422,7 +433,7 @@ func TestNonSurgeTargetsUntouched(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.target, func(t *testing.T) {
-			req := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target="+tc.target+"&token="+f.token, nil)
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target="+tc.target+"&token="+f.token, nil)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			req.Header.Set("X-Forwarded-Host", "sub.example.com")
 			rec := httptest.NewRecorder()
@@ -477,7 +488,7 @@ func TestSurgeManagedConfigIsolatedRemoteAccessPath(t *testing.T) {
 		t.Fatal("expected PrivateIsolation() to be true")
 	}
 
-	surgeReq := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=surge&token="+f.token, nil)
+	surgeReq := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=surge&token="+f.token, nil)
 	surgeReq.Header.Set("X-Forwarded-Proto", "https")
 	surgeReq.Header.Set("X-Forwarded-Host", "sub.example.com")
 	surgeRec := httptest.NewRecorder()
@@ -494,7 +505,7 @@ func TestSurgeManagedConfigIsolatedRemoteAccessPath(t *testing.T) {
 		t.Fatalf("isolated surge body mismatch:\ngot:\n%s\nwant:\n%s", surgeRec.Body.String(), wantSurge)
 	}
 
-	clashReq := httptest.NewRequest("GET", "http://10.0.0.10:8080/sub?target=clash&token="+f.token, nil)
+	clashReq := httptest.NewRequest("GET", "http://198.51.100.10:8080/sub?target=clash&token="+f.token, nil)
 	clashRec := httptest.NewRecorder()
 	f.mux.ServeHTTP(clashRec, clashReq)
 	if clashRec.Code != http.StatusOK || clashRec.Body.String() != sampleClashBody {

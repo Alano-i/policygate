@@ -119,6 +119,10 @@ func TestRegionGroupTypesAndRender(t *testing.T) {
 		t.Fatalf("compile failed: %v", res.Errors)
 	}
 
+	warnings := strings.Join(res.Warnings, "\n")
+	if strings.Count(warnings, "已按 fallback 处理") != 1 || !strings.Contains(warnings, "区域 eu-unknown 的 type \"unknown-type\" 未知") {
+		t.Fatalf("unexpected region warnings: %v", res.Warnings)
+	}
 	compiledRegions := map[string]api.M{}
 	for _, item := range res.Rules["regions"].([]api.M) {
 		compiledRegions[api.S(item, "id")] = item
@@ -199,14 +203,14 @@ func TestRegionGroupTypesAndRender(t *testing.T) {
 	}
 
 	// 1. sing-box
-	var sb struct {
+	var singBoxConfig struct {
 		Outbounds []map[string]any `json:"outbounds"`
 	}
-	if err := json.Unmarshal([]byte(renderTarget("singbox")), &sb); err != nil {
+	if err := json.Unmarshal([]byte(renderTarget("singbox")), &singBoxConfig); err != nil {
 		t.Fatal(err)
 	}
 	sbByTag := map[string]map[string]any{}
-	for _, ob := range sb.Outbounds {
+	for _, ob := range singBoxConfig.Outbounds {
 		if tag, _ := ob["tag"].(string); tag != "" {
 			sbByTag[tag] = ob
 		}

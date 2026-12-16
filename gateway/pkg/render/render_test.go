@@ -145,14 +145,14 @@ func TestRegionSelectorOmitsProbeFields(t *testing.T) {
 	}
 
 	// sing-box
-	var sb struct {
+	var singBoxConfig struct {
 		Outbounds []map[string]any `json:"outbounds"`
 	}
-	if err := json.Unmarshal([]byte(renderContent("singbox")), &sb); err != nil {
+	if err := json.Unmarshal([]byte(renderContent("singbox")), &singBoxConfig); err != nil {
 		t.Fatal(err)
 	}
 	var sbGroup map[string]any
-	for _, ob := range sb.Outbounds {
+	for _, ob := range singBoxConfig.Outbounds {
 		if ob["tag"] == "jp-manual" {
 			sbGroup = ob
 			break

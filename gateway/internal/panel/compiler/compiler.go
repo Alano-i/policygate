@@ -97,13 +97,17 @@ func (c *Result) bools(m api.M, ks ...string) {
 }
 
 func (c *Result) probe(m api.M, t string) api.M {
-	switch api.S(m, "type") {
+	switch typ := api.S(m, "type"); typ {
 	case "urltest", "url-test":
 		t = "urltest"
 	case "fallback":
 		t = "fallback"
 	case "selector", "select":
 		t = "selector"
+	default:
+		if t == "fallback" && strings.TrimSpace(typ) != "" {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("区域 %s 的 type %q 未知，已按 fallback 处理", api.S(m, "name"), typ))
+		}
 	}
 	g := api.M{"id": api.S(m, "name"), "type": t}
 	if m["url"] != nil && m["url"] != "" {
