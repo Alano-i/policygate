@@ -3,7 +3,10 @@ package publish
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -307,6 +310,7 @@ func (s *Service) validate(ctx context.Context, target, raw, ip string, compat a
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "config.yaml")
 	args := []string{"-t", "-d", dir, "-f", file}
+	var mounted map[string]bool
 	if doc != nil {
 		file = filepath.Join(dir, "config.json")
 		args = []string{"check", "-c", file}
@@ -317,6 +321,8 @@ func (s *Service) validate(ctx context.Context, target, raw, ip string, compat a
 		if b != nil {
 			raw = string(b)
 		}
+	} else {
+		mounted = prepareMihomoGeoFiles(s.DataDir, dir)
 	}
 	if store.AtomicWrite(file, []byte(raw)) != nil {
 		return "error"
@@ -325,9 +331,252 @@ func (s *Service) validate(ctx context.Context, target, raw, ip string, compat a
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir}
+	if doc != nil {
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir}
+	} else {
+		cmd.Env = s.mihomoEnv(dir)
+	}
 	if cmd.Run() != nil {
 		return "error"
 	}
+	if doc == nil {
+		persistMihomoGeoCache(s.DataDir, dir, mounted)
+	}
 	return "ok"
+}
+
+const maxMihomoGeoFileBytes = 64 << 20
+
+type geoFileSpec struct {
+	name    string
+	aliases []string
+}
+
+var (
+	mihomoGeoFiles = []geoFileSpec{
+		{name: "geoip.metadb"},
+		{name: "Country.mmdb"},
+		{name: "GeoIP.dat", aliases: []string{"geoip.dat"}},
+		{name: "geoip.dat", aliases: []string{"GeoIP.dat"}},
+		{name: "geosite.dat", aliases: []string{"GeoSite.dat"}},
+		{name: "GeoSite.dat", aliases: []string{"geosite.dat"}},
+	}
+	mihomoPresetGeoDirs = []string{
+		"/usr/share/mihomo",
+		"/etc/mihomo",
+		"/root/.config/mihomo",
+	}
+	mihomoProxyEnvKeys = []string{
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"ALL_PROXY",
+		"NO_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"all_proxy",
+		"no_proxy",
+	}
+	symlinkFile = os.Symlink
+)
+
+func mihomoGeoSearchDirs(dataDir string) []string {
+	dirs := make([]string, 0, 2+len(mihomoPresetGeoDirs))
+	if dataDir != "" {
+		dirs = append(dirs, filepath.Join(dataDir, "cache"), dataDir)
+	}
+	return append(dirs, mihomoPresetGeoDirs...)
+}
+
+func prepareMihomoGeoFiles(dataDir, dir string) map[string]bool {
+	mounted := map[string]bool{}
+	searchDirs := mihomoGeoSearchDirs(dataDir)
+	for _, spec := range mihomoGeoFiles {
+		dst := filepath.Join(dir, spec.name)
+		// On case-insensitive filesystems, an already-mounted alias satisfies this name.
+		if _, err := os.Lstat(dst); err == nil {
+			mounted[spec.name] = true
+			continue
+		}
+		src := findGeoFile(searchDirs, spec)
+		if src == "" {
+			continue
+		}
+		if mountReadOnlyFile(src, dst) == nil {
+			mounted[spec.name] = true
+		}
+	}
+	return mounted
+}
+
+func findGeoFile(searchDirs []string, spec geoFileSpec) string {
+	names := make([]string, 0, 1+len(spec.aliases))
+	names = append(names, spec.name)
+	names = append(names, spec.aliases...)
+	for _, base := range searchDirs {
+		if base == "" {
+			continue
+		}
+		for _, name := range names {
+			path := filepath.Join(base, name)
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxMihomoGeoFileBytes {
+				continue
+			}
+			return path
+		}
+	}
+	return ""
+}
+
+func mountReadOnlyFile(src, dst string) error {
+	if abs, err := filepath.Abs(src); err == nil {
+		if err = symlinkFile(abs, dst); err == nil {
+			return nil
+		}
+	}
+	return copyReadOnlyFile(src, dst)
+}
+
+func copyReadOnlyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxMihomoGeoFileBytes {
+		return os.ErrInvalid
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, maxMihomoGeoFileBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || n == 0 || n > maxMihomoGeoFileBytes {
+		os.Remove(dst)
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return os.ErrInvalid
+	}
+	return nil
+}
+
+func persistMihomoGeoCache(dataDir, dir string, mounted map[string]bool) {
+	if dataDir == "" {
+		return
+	}
+	cacheDir := filepath.Join(dataDir, "cache")
+	if info, err := os.Lstat(cacheDir); errors.Is(err, fs.ErrNotExist) {
+		if os.MkdirAll(cacheDir, 0700) != nil {
+			return
+		}
+	} else if err != nil || !info.IsDir() {
+		return
+	}
+	for _, spec := range mihomoGeoFiles {
+		if mounted[spec.name] {
+			continue
+		}
+		dst := filepath.Join(cacheDir, spec.name)
+		if dstInfo, err := os.Lstat(dst); err == nil {
+			if !dstInfo.Mode().IsRegular() || dstInfo.Size() > 0 {
+				continue
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		src := filepath.Join(dir, spec.name)
+		info, err := os.Lstat(src)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxMihomoGeoFileBytes {
+			continue
+		}
+		data, err := readRegularBounded(src, maxMihomoGeoFileBytes)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		_ = store.AtomicWrite(dst, data)
+	}
+}
+
+func readRegularBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return nil, os.ErrInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, os.ErrInvalid
+	}
+	return data, nil
+}
+
+func (s *Service) fetchProxy() string {
+	var via string
+	if s.Settings != nil {
+		via = s.Runtime().SubFetchProxy
+	} else {
+		via = s.Config.SubFetchProxy
+	}
+	return validProxyEnv(via)
+}
+
+func (s *Service) mihomoEnv(dir string) []string {
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir}
+	if via := s.fetchProxy(); via != "" {
+		env = append(env,
+			"HTTP_PROXY="+via,
+			"HTTPS_PROXY="+via,
+			"ALL_PROXY="+via,
+			"http_proxy="+via,
+			"https_proxy="+via,
+			"all_proxy="+via,
+		)
+		for _, k := range []string{"NO_PROXY", "no_proxy"} {
+			if v := sanitizeEnvValue(os.Getenv(k)); v != "" {
+				env = append(env, k+"="+v)
+			}
+		}
+		return env
+	}
+	for _, k := range mihomoProxyEnvKeys {
+		if v := sanitizeEnvValue(os.Getenv(k)); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+func sanitizeEnvValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "\r\n\x00") {
+		return ""
+	}
+	return raw
+}
+
+func validProxyEnv(raw string) string {
+	raw = sanitizeEnvValue(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return raw
+	default:
+		return ""
+	}
 }
