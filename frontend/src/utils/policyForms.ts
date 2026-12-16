@@ -1,4 +1,4 @@
-import type { PolicyDnsConfig, PolicyResponse } from "../types";
+import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType } from "../types";
 
 export type OptimisticMode = "inherit" | "on" | "off";
 
@@ -65,4 +65,43 @@ export const draftWarning = "草稿已保存但存在编译错误，修正后方
 
 export function compileError(res: PolicyResponse) {
   return res.compile?.ok === false ? res.compile.errors.join("；") || draftWarning : "";
+}
+
+export function normalizeRegionType(value?: string): RegionGroupType {
+  const raw = text(value);
+  if (raw === "selector" || raw === "select") return "selector";
+  if (raw === "urltest" || raw === "url-test") return "urltest";
+  return "fallback";
+}
+
+export function applyRegionPatch(region: RegionConfig, patch: Partial<RegionConfig>): RegionConfig {
+  const next: RegionConfig = { ...region, ...patch };
+  if ("prefer" in patch && !next.prefer) {
+    delete next.prefer;
+  }
+  if ("type" in patch) {
+    const normalized = normalizeRegionType(patch.type);
+    if (normalized === "fallback") {
+      delete next.type;
+    } else {
+      next.type = normalized;
+    }
+  }
+  return next;
+}
+
+export function buildRegionConfig(draft: RegionConfig): RegionConfig {
+  const next: RegionConfig = {
+    name: draft.name.trim(),
+    filter: draft.filter.trim(),
+  };
+  const prefer = draft.prefer?.trim();
+  if (prefer) {
+    next.prefer = prefer;
+  }
+  const normalized = normalizeRegionType(draft.type);
+  if (normalized !== "fallback") {
+    next.type = normalized;
+  }
+  return next;
 }

@@ -1,7 +1,10 @@
+export type RegionGroupType = "fallback" | "urltest" | "selector";
+
 export interface RegionConfig {
   name: string;
   filter: string;
   prefer?: string;
+  type?: RegionGroupType;
 }
 
 export interface SceneConfig {

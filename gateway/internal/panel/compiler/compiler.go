@@ -102,6 +102,8 @@ func (c *Result) probe(m api.M, t string) api.M {
 		t = "urltest"
 	case "fallback":
 		t = "fallback"
+	case "selector", "select":
+		t = "selector"
 	}
 	g := api.M{"id": api.S(m, "name"), "type": t}
 	if m["url"] != nil && m["url"] != "" {
@@ -160,7 +162,9 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 			}
 			g[k] = x
 		}
-		g["interval"] = api.Default(reg["probe_interval"], "60s")
+		if g["type"] != "selector" {
+			g["interval"] = api.Default(reg["probe_interval"], "60s")
+		}
 		regions = append(regions, g)
 	}
 	regions = append(regions, api.M{"id": manual, "type": "selector", "filter": ".*"}, api.M{

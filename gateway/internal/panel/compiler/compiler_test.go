@@ -1,9 +1,11 @@
 package compiler
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/rulesets"
+	"policygate/gateway/pkg/render"
 )
 
 func TestValidation(t *testing.T) {
@@ -85,5 +88,213 @@ func TestEmptyListSuggestion(t *testing.T) {
 		if err != nil || res["suggested_surge_list"] != "Example" {
 			t.Errorf("missing suggestion for %v", arg)
 		}
+	}
+}
+
+func TestRegionGroupTypesAndRender(t *testing.T) {
+	p := api.M{
+		"regions": api.M{
+			"probe_interval": "45s",
+			"list": []any{
+				api.M{"name": "hk-default", "filter": "^HK"},
+				api.M{"name": "jp-selector", "filter": "^JP", "type": "selector"},
+				api.M{"name": "us-select", "filter": "^US", "type": "select"},
+				api.M{"name": "sg-urltest", "filter": "^SG", "type": "urltest"},
+				api.M{"name": "tw-url-test", "filter": "^TW", "type": "url-test"},
+				api.M{"name": "eu-unknown", "filter": "^EU", "type": "unknown-type"},
+			},
+		},
+		"scenes": []any{
+			api.M{"name": "scene-default", "options": []any{"hk-default", "jp-selector"}},
+			api.M{"name": "scene-select", "type": "select", "options": []any{"us-select", "DIRECT"}},
+			api.M{"name": "scene-fallback", "type": "fallback", "options": []any{"hk-default", "sg-urltest"}},
+			api.M{"name": "scene-urltest", "type": "url-test", "options": []any{"sg-urltest", "tw-url-test"}},
+		},
+		"routes": []any{},
+		"final":  "scene-default",
+	}
+
+	res := Compile(p)
+	if !res.OK {
+		t.Fatalf("compile failed: %v", res.Errors)
+	}
+
+	compiledRegions := map[string]api.M{}
+	for _, item := range res.Rules["regions"].([]api.M) {
+		compiledRegions[api.S(item, "id")] = item
+	}
+	wantRegions := []struct {
+		id          string
+		typ         string
+		hasInterval bool
+	}{
+		{"hk-default", "fallback", true},
+		{"jp-selector", "selector", false},
+		{"us-select", "selector", false},
+		{"sg-urltest", "urltest", true},
+		{"tw-url-test", "urltest", true},
+		{"eu-unknown", "fallback", true},
+	}
+	for _, tc := range wantRegions {
+		g, ok := compiledRegions[tc.id]
+		if !ok {
+			t.Fatalf("missing compiled region %q", tc.id)
+		}
+		if got := api.S(g, "type"); got != tc.typ {
+			t.Errorf("region %q type = %q, want %q", tc.id, got, tc.typ)
+		}
+		_, hasInterval := g["interval"]
+		if hasInterval != tc.hasInterval {
+			t.Errorf("region %q has interval = %v, want %v (group=%v)", tc.id, hasInterval, tc.hasInterval, g)
+		}
+		if tc.hasInterval && g["interval"] != "45s" {
+			t.Errorf("region %q interval = %v, want 45s", tc.id, g["interval"])
+		}
+	}
+
+	compiledScenes := map[string]api.M{}
+	for _, item := range res.Rules["groups"].([]api.M) {
+		compiledScenes[api.S(item, "id")] = item
+	}
+	for id, want := range map[string]string{
+		"scene-default":  "selector",
+		"scene-select":   "selector",
+		"scene-fallback": "fallback",
+		"scene-urltest":  "urltest",
+	} {
+		if got := api.S(compiledScenes[id], "type"); got != want {
+			t.Errorf("scene %q type = %q, want %q", id, got, want)
+		}
+	}
+
+	proxies := []api.M{
+		{"tag": "HK-1", "type": "trojan", "server": "198.51.100.1", "server_port": 443, "password": "secret"},
+		{"tag": "JP-1", "type": "trojan", "server": "198.51.100.2", "server_port": 443, "password": "secret"},
+		{"tag": "JP-2", "type": "trojan", "server": "198.51.100.3", "server_port": 443, "password": "secret"},
+		{"tag": "US-1", "type": "trojan", "server": "198.51.100.4", "server_port": 443, "password": "secret"},
+		{"tag": "SG-1", "type": "trojan", "server": "198.51.100.5", "server_port": 443, "password": "secret"},
+	}
+
+	renderTarget := func(target string) string {
+		t.Helper()
+		req, err := json.Marshal(api.M{
+			"target":  target,
+			"config":  res.Rules,
+			"proxies": proxies,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := render.Render(req)
+		if err != nil {
+			t.Fatalf("render %s failed: %v", target, err)
+		}
+		var out struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Content
+	}
+
+	// 1. sing-box
+	var sb struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal([]byte(renderTarget("singbox")), &sb); err != nil {
+		t.Fatal(err)
+	}
+	sbByTag := map[string]map[string]any{}
+	for _, ob := range sb.Outbounds {
+		if tag, _ := ob["tag"].(string); tag != "" {
+			sbByTag[tag] = ob
+		}
+	}
+	for _, id := range []string{"jp-selector", "us-select"} {
+		ob := sbByTag[id]
+		if ob == nil {
+			t.Fatalf("sing-box missing region %q", id)
+		}
+		if ob["type"] != "selector" {
+			t.Errorf("sing-box %q type = %v, want selector", id, ob["type"])
+		}
+		for _, forbidden := range []string{"url", "interval", "default"} {
+			if _, exists := ob[forbidden]; exists {
+				t.Errorf("sing-box %q should not contain %q: %v", id, forbidden, ob)
+			}
+		}
+	}
+	if !slices.Equal(api.Strings(sbByTag["jp-selector"]["outbounds"]), []string{"JP-1", "JP-2"}) {
+		t.Errorf("sing-box jp-selector outbounds = %v", sbByTag["jp-selector"]["outbounds"])
+	}
+	if sbByTag["hk-default"]["default"] != "HK-1" {
+		t.Errorf("sing-box hk-default fallback default = %v, want HK-1", sbByTag["hk-default"]["default"])
+	}
+	if sbByTag["sg-urltest"]["type"] != "urltest" || sbByTag["sg-urltest"]["url"] == nil || sbByTag["sg-urltest"]["interval"] != "45s" {
+		t.Errorf("sing-box sg-urltest unexpected: %v", sbByTag["sg-urltest"])
+	}
+
+	// 2. Clash
+	var clashDoc struct {
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte(renderTarget("clash")), &clashDoc); err != nil {
+		t.Fatal(err)
+	}
+	clashByName := map[string]map[string]any{}
+	for _, g := range clashDoc.ProxyGroups {
+		if name, _ := g["name"].(string); name != "" {
+			clashByName[name] = g
+		}
+	}
+	for _, id := range []string{"jp-selector", "us-select"} {
+		g := clashByName[id]
+		if g == nil {
+			t.Fatalf("clash missing region %q", id)
+		}
+		if g["type"] != "select" {
+			t.Errorf("clash %q type = %v, want select", id, g["type"])
+		}
+		for _, forbidden := range []string{"url", "interval", "tolerance"} {
+			if _, exists := g[forbidden]; exists {
+				t.Errorf("clash %q should not contain %q: %v", id, forbidden, g)
+			}
+		}
+	}
+	if clashByName["hk-default"]["type"] != "fallback" || clashByName["hk-default"]["url"] == nil || clashByName["hk-default"]["interval"] != 45 {
+		t.Errorf("clash hk-default unexpected: %v", clashByName["hk-default"])
+	}
+	if clashByName["sg-urltest"]["type"] != "url-test" || clashByName["sg-urltest"]["url"] == nil || clashByName["sg-urltest"]["interval"] != 45 {
+		t.Errorf("clash sg-urltest unexpected: %v", clashByName["sg-urltest"])
+	}
+
+	// 3. Surge
+	surgeLines := map[string]string{}
+	inProxyGroup := false
+	for _, line := range strings.Split(renderTarget("surge"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inProxyGroup = trimmed == "[Proxy Group]"
+			continue
+		}
+		if !inProxyGroup || trimmed == "" {
+			continue
+		}
+		if name, _, ok := strings.Cut(trimmed, " = "); ok {
+			surgeLines[name] = trimmed
+		}
+	}
+	if got, want := surgeLines["jp-selector"], "jp-selector = select, JP-1, JP-2"; got != want {
+		t.Errorf("surge jp-selector = %q, want %q", got, want)
+	}
+	if got, want := surgeLines["us-select"], "us-select = select, US-1"; got != want {
+		t.Errorf("surge us-select = %q, want %q", got, want)
+	}
+	if !strings.HasPrefix(surgeLines["hk-default"], "hk-default = fallback, HK-1, url = ") || !strings.Contains(surgeLines["hk-default"], ", interval = 45, timeout = 5") {
+		t.Errorf("surge hk-default unexpected: %q", surgeLines["hk-default"])
+	}
+	if !strings.HasPrefix(surgeLines["sg-urltest"], "sg-urltest = url-test, SG-1, url = ") || !strings.Contains(surgeLines["sg-urltest"], ", interval = 45, tolerance = 100") {
+		t.Errorf("surge sg-urltest unexpected: %q", surgeLines["sg-urltest"])
 	}
 }

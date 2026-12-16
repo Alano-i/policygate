@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -123,5 +124,67 @@ func TestCanonicalFingerprintCharacters(t *testing.T) {
 	want := "{\"a\":\"<>&\u2028\u2029\",\"z\":\"\\\\u2028\"}"
 	if string(got) != want {
 		t.Fatalf("unexpected canonical encoding %q", got)
+	}
+}
+
+func TestRegionSelectorOmitsProbeFields(t *testing.T) {
+	const cfg = `"config":{"regions":[{"id":"jp-manual","type":"selector","filter":"^JP","url":"http://cp.cloudflare.com/generate_204","interval":"60s"}],"groups":[],"rules":[],"final":"DIRECT"},"proxies":[{"tag":"JP-A","type":"trojan","server":"198.51.100.11","server_port":443,"password":"p"},{"tag":"JP-B","type":"trojan","server":"198.51.100.12","server_port":443,"password":"p"}]`
+	renderContent := func(target string) string {
+		t.Helper()
+		raw, err := Render([]byte(`{"target":"` + target + `",` + cfg + `}`))
+		if err != nil {
+			t.Fatalf("%s render failed: %v", target, err)
+		}
+		var out struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Content
+	}
+
+	// sing-box
+	var sb struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal([]byte(renderContent("singbox")), &sb); err != nil {
+		t.Fatal(err)
+	}
+	var sbGroup map[string]any
+	for _, ob := range sb.Outbounds {
+		if ob["tag"] == "jp-manual" {
+			sbGroup = ob
+			break
+		}
+	}
+	if sbGroup == nil || sbGroup["type"] != "selector" {
+		t.Fatalf("sing-box selector region missing or wrong type: %v", sbGroup)
+	}
+	for _, k := range []string{"url", "interval", "default"} {
+		if _, ok := sbGroup[k]; ok {
+			t.Errorf("sing-box selector region should omit %q: %v", k, sbGroup)
+		}
+	}
+
+	// Clash
+	clash := renderContent("clash")
+	const wantClash = "- name: 'jp-manual'\n    type: 'select'\n    proxies:\n      - 'JP-A'\n      - 'JP-B'\n"
+	if !strings.Contains(clash, wantClash) {
+		t.Fatalf("clash selector region mismatch:\n%s", clash)
+	}
+	// Ensure no url/interval immediately follows jp-manual before next group.
+	after := clash[strings.Index(clash, wantClash)+len(wantClash):]
+	if next := strings.Index(after, "\n  - name:"); next >= 0 {
+		after = after[:next]
+	}
+	if strings.Contains(after, "url:") || strings.Contains(after, "interval:") {
+		t.Fatalf("clash selector region should omit probe fields: %q", after)
+	}
+
+	// Surge
+	surge := renderContent("surge")
+	if !strings.Contains(surge, "\njp-manual = select, JP-A, JP-B\n") {
+		t.Fatalf("surge selector region mismatch:\n%s", surge)
 	}
 }

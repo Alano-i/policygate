@@ -3,7 +3,8 @@ import { ArrowLeft, ArrowRight, Check, Pencil, Plus, Trash2, X } from "lucide-re
 import { api } from "../api/client";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
-import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, SceneConfig } from "../types";
+import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
+import { applyRegionPatch, buildRegionConfig, normalizeRegionType } from "../utils/policyForms";
 import {
   DRAFT_STALE_BLOCK_MESSAGE,
   POLICY_BUSY_BLOCK_MESSAGE,
@@ -21,6 +22,12 @@ interface ScenesRegionsProps {
 }
 
 const SPECIAL_OPTIONS = ["DIRECT", "🐸 手动选择", "♻️ 自动选择"];
+
+const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string }[] = [
+  { value: "fallback", label: "故障转移 · 默认 (fallback)" },
+  { value: "urltest", label: "自动测速 (urltest)" },
+  { value: "selector", label: "手动选择 (selector)" },
+];
 
 export function ScenesRegions({
   policyData,
@@ -203,20 +210,13 @@ export function ScenesRegions({
 
   // --- Region Helpers ---
   const updateRegion = (idx: number, patch: Partial<RegionConfig>): Promise<boolean> => {
-    const list = policy.regions.list.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    const list = policy.regions.list.map((r, i) => (i === idx ? applyRegionPatch(r, patch) : r));
     return savePolicy({ ...policy, regions: { ...policy.regions, list } });
   };
 
   const createRegion = async () => {
     if (!newRegion.name.trim() || !newRegion.filter.trim() || saving) return;
-    const list = [
-      ...policy.regions.list,
-      {
-        name: newRegion.name.trim(),
-        filter: newRegion.filter.trim(),
-        ...(newRegion.prefer?.trim() ? { prefer: newRegion.prefer.trim() } : {}),
-      },
-    ];
+    const list = [...policy.regions.list, buildRegionConfig(newRegion)];
     const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
     if (ok) {
       setShowAddRegion(false);
@@ -451,6 +451,7 @@ export function ScenesRegions({
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {policy.regions.list.map((reg, idx) => {
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
+            const regionType = normalizeRegionType(reg.type);
             return (
               <div key={reg.name} className="pp-card p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -467,6 +468,29 @@ export function ScenesRegions({
                       <Trash2 size={12} />
                     </button>
                   </div>
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="w-14 shrink-0" style={{ color: "var(--text-secondary)" }}>
+                    策略类型
+                  </span>
+                  <select
+                    className="pp-input flex-1 text-xs"
+                    disabled={saving}
+                    value={regionType}
+                    onChange={(e) => {
+                      const nextType = e.target.value as RegionGroupType;
+                      if (nextType !== regionType) {
+                        void updateRegion(idx, { type: nextType });
+                      }
+                    }}
+                  >
+                    {REGION_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
@@ -627,6 +651,21 @@ export function ScenesRegions({
               value={newRegion.prefer || ""}
               onChange={(e) => setNewRegion({ ...newRegion, prefer: e.target.value })}
             />
+          </div>
+          <div>
+            <label className="block mb-1 font-medium">策略类型 (type)</label>
+            <select
+              className="pp-input w-full"
+              disabled={saving}
+              value={normalizeRegionType(newRegion.type)}
+              onChange={(e) => setNewRegion({ ...newRegion, type: e.target.value as RegionGroupType })}
+            >
+              {REGION_TYPE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <button className="pp-btn" onClick={() => setShowAddRegion(false)} disabled={saving}>

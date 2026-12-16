@@ -1,6 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clientTarget, clientTargets, compileError, draftWarning, needsEvaluationRepair, readDnsForm, saveDnsForm } from "../src/utils/policyForms.ts";
+import {
+  applyRegionPatch,
+  buildRegionConfig,
+  clientTarget,
+  clientTargets,
+  compileError,
+  draftWarning,
+  needsEvaluationRepair,
+  normalizeRegionType,
+  readDnsForm,
+  saveDnsForm,
+} from "../src/utils/policyForms.ts";
 import { controlTransport, gatewayStepAction, mixedLoopbackPatch, requiresControllerSecret } from "../src/utils/settingsMeta.ts";
 
 test("HTTP probes and writes explicitly clear UDS and reject incomplete endpoints", () => {
@@ -79,4 +90,40 @@ test("legacy wizard skips overlay validation without a target or template edits"
     assert.equal(gatewayStepAction(gateway, false, true, false), "overlay");
   }
   assert.equal(gatewayStepAction("native_gateway", false, false, false), "overlay");
+});
+
+test("region group type normalizes aliases and omits default fallback on save", () => {
+  assert.equal(normalizeRegionType(undefined), "fallback");
+  assert.equal(normalizeRegionType(""), "fallback");
+  assert.equal(normalizeRegionType("fallback"), "fallback");
+  assert.equal(normalizeRegionType("selector"), "selector");
+  assert.equal(normalizeRegionType("select"), "selector");
+  assert.equal(normalizeRegionType("urltest"), "urltest");
+  assert.equal(normalizeRegionType("url-test"), "urltest");
+
+  const existing = { name: "🇯🇵 日本", filter: "JP", prefer: "IEPL", url: "http://cp.cloudflare.com/generate_204" };
+  const asSelector = applyRegionPatch(existing, { type: "selector" });
+  assert.deepEqual(asSelector, { ...existing, type: "selector" });
+
+  // Editing unrelated fields preserves existing type without stripping unknown properties.
+  assert.deepEqual(applyRegionPatch(asSelector, { filter: "JP|Tokyo" }), {
+    ...asSelector,
+    filter: "JP|Tokyo",
+  });
+
+  // Switching back to default fallback removes the redundant type key while keeping other fields.
+  const backToDefault = applyRegionPatch(asSelector, { type: "fallback" });
+  assert.equal("type" in backToDefault, false);
+  assert.deepEqual(backToDefault, existing);
+
+  assert.deepEqual(buildRegionConfig({ name: " 🇹🇼 台湾 ", filter: " TW ", prefer: "  ", type: "fallback" }), {
+    name: "🇹🇼 台湾",
+    filter: "TW",
+  });
+  assert.deepEqual(buildRegionConfig({ name: " 🇯🇵 日本 ", filter: " JP ", prefer: " CN2 ", type: "selector" }), {
+    name: "🇯🇵 日本",
+    filter: "JP",
+    prefer: "CN2",
+    type: "selector",
+  });
 });
