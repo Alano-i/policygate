@@ -34,23 +34,55 @@ PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在�
 
 ## 单容器 AIO
 
-在 Linux 宿主机上预留 TCP/UDP 53、1053 和面板端口，按需检查 7890、7895、9095。只允许可信客户端访问 DNS，限制管理和控制端口。容器使用宿主网络及 `NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE`。首次启动保持 `GATEWAY_NETWORK_MODE=none`。
+在 Linux 宿主机上预留 TCP/UDP 53、1053 和面板端口，按需检查 7890、7895、9095。只允许可信客户端访问 DNS，限制管理和控制端口。容器使用宿主网络及 `NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE`。首次启动保持 `GATEWAY_NETWORK_MODE=none`。`--build` 会拉取基础镜像与 GitHub 官方 `sing-box` Release（构建时校验 SHA256），网络受限时请先配置 Docker 代理或镜像加速。
 
 ```bash
 git clone https://github.com/jsl9208/policygate.git policygate
 cd policygate
 umask 077
-mkdir -p data secrets
+mkdir -p data secrets && chmod 700 secrets
 cp -n .env.aio.example .env.aio
-# 在本地设置 ADMIN_TOKEN 和 SUB_BASE_URL
+# 在本地设置 SUB_BASE_URL（以及远程/局域网直连所需的 ADMIN_TOKEN）
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
-curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 ```
 
-常驻两个进程，`policygate` 和官方 sing-box 1.14.9（静态 musl，构建时校验 SHA256）。内置 DNS 从 `:53` 转发至 `127.0.0.1:1053`。面板通过进程内接口控制网关，无需网关令牌。远程管理需配置管理员令牌、HTTPS 和防火墙。
+启动后在宿主机验证就绪探针、双常驻进程（`policygate --role=aio` 与官方 `sing-box 1.14.9` 静态 musl）、`:53` 监听与本机解析：
 
-在宿主机打开 `http://127.0.0.1:8080`，保存原生网关 Overlay，添加节点并预演发布。要启用透明转发，先按下文方式一核对内核和网络参数，将所选模式及接口写入 `.env.aio`，重新运行上面的 `up` 命令。先用一台终端验证转发和 DNS。重建 AIO 会中断两项服务，维护前先将客户端切至备用网关和 DNS。
+```bash
+# 优先使用容器内建探针（自动按容器实际 PANEL_LISTEN 探测 /health?ready=1，兼容自定义端口与仅 LAN 绑定）
+docker exec policygate policygate healthcheck
+# 若从宿主机 curl，请显式使用 .env.aio 中配置的 <PANEL_BIND_IP>:<POLICYGATE_PORT>（仅绑定 127.0.0.1 或 0.0.0.0 时才可用 127.0.0.1）：
+# curl -fsS "http://<PANEL_BIND_IP>:<POLICYGATE_PORT>/health?ready=1" && echo ""
+docker top policygate
+docker exec policygate sing-box version
+ss -lunpt 2>/dev/null | grep ':53 ' || true
+dig +short +time=2 @127.0.0.1 example.com || nslookup example.com 127.0.0.1
+```
+
+面板通过进程内接口（`in-process`）控制网关，无需网关令牌；内置 Go DNS 监听 `:53` 并转发至 `127.0.0.1:1053`。
+
+- **无头宿主机局域网访问（二选一）**：
+  1. 推荐通过 SSH 本地转发保持回环监听：`ssh -L 8080:127.0.0.1:8080 <host>`，在本机浏览器打开 `http://127.0.0.1:8080`。注意：仅绑定 `127.0.0.1` 时，局域网客户端也无法直接拉取该地址的 `/sub` 订阅，需通过反向代理/转发暴露，或改用下方方式 2 绑定局域网 IP。
+  2. 或在宿主机 `.env.aio` 设置强随机 `ADMIN_TOKEN` 与 `PANEL_BIND_IP=192.168.1.2`（或 `0.0.0.0`）并限制宿主机防火墙来源，重建后在局域网浏览器打开 `http://192.168.1.2:8080` 登录（跨公网远程管理仍需配置 HTTPS 反向代理）。
+- **内置 DNS、迁移设置优先级与外部 AdGuard Home 注意**：
+  - `DNS_PROVIDER=auto` 依据是否配置了有效 AdGuard Home URL（来自 `secrets/agh.env` 或 `AGH_URL`）判断，而非仅凭 `agh.env` 文件存在。
+  - 若保留/迁移既有 `./data` 与 `./secrets`，`secrets/runtime_settings.json` 中已保存的 `dns_provider` 和 `sub_fetch_proxy` 会覆盖 `.env.aio` 环境变量默认值；启动后请在「系统设置」或调用 `GET /api/dns/config` 核对并按需切换实际生效的 DNS Provider。
+  - 若同机外部 AdGuard Home 已占用 `:53`，在 `.env.aio` 设置 `GATEWAY_BUILTIN_DNS_ENABLED=0`（切入透明转发时按需设置 `GATEWAY_DNS_PORT=1053`），避免 `:53` 冲突。
+- **本机拉取代理提示**：AIO 内置 `sing-box` 在 `127.0.0.1:7890` 提供本地 mixed 代理，但首次冷启动时的 `bootstrap-config.json` 仅有 `direct` 出站；需先导入节点并发布含有效代理出站与分流规则的策略后，再在 `.env.aio` 设置 `SUB_FETCH_PROXY=http://127.0.0.1:7890` 或在「系统设置 → 拉取代理」配置（系统设置保存到 `secrets/runtime_settings.json` 的值优先于环境变量），即可让规则集索引刷新、外部订阅拉取与发布前远端 URL 校验经本机网关代理完成（适用于宿主机直连 GitHub 受限或规则集下载切换代理出口且未配 `gh_proxy` 的场景）。
+
+`.env.aio` 关键参数速查：
+
+| 变量 | 说明与推荐值 |
+| :--- | :--- |
+| `PANEL_BIND_IP` / `POLICYGATE_PORT` | 默认 `127.0.0.1` / `8080`；局域网直连或向局域网直接提供 `/sub` 前须配置 `ADMIN_TOKEN` 与防火墙限源 |
+| `SUB_BASE_URL` | 客户端与网关可达地址（如 `http://192.168.1.2:8080`） |
+| `GATEWAY_NETWORK_MODE` | 首次启动用 `none`（不安装任何防火墙转发或 DNS 劫持）；完成首次发布后再切换为 `pbr_return` 或 `side_router` |
+| `GATEWAY_LAN_IFACE` / `GATEWAY_LAN_SUBNET` / `GATEWAY_LAN_IP` | LAN 网卡、网段与本机 IP（如 `eth0`、`192.168.1.0/24`、`192.168.1.2`） |
+| `GATEWAY_TRANSIT_IFACE` / `GATEWAY_PBR_GW` | 仅 `pbr_return` 填写（如 `eth0.90` / `10.20.0.1`）；`side_router` 留空 |
+| `GATEWAY_INTERCEPT_EXT_DNS` / `GATEWAY_DNS_PORT` | 切入 `pbr_return` / `side_router` 后生效（`none` 模式不生效）；默认 `GATEWAY_INTERCEPT_EXT_DNS=1` 且 `GATEWAY_DNS_PORT` 留空（内置 DNS 启用时同时劫持 **UDP/TCP `:53`** 至内置 `:53`）；显式设 `GATEWAY_DNS_PORT=1053` 时仅劫持 **UDP `:53`** 直转 `sing-box :1053` |
+
+在浏览器打开面板，选择原生网关（`in-process`）并保存原生网关 Overlay；向导第 3 步仅提供可选 AdGuard Home 配置（不展示内置 DNS 状态），使用内置 DNS 时直接跳过并在完成后到「DNS 管理」/「系统设置」（或 `GET /api/dns/config`）核对生效状态，外接独立 AGH 时则在第 3 步填写测试。随后添加节点并预演发布（若复用已有线上 `./data` 卷且提示未同步，可在「预演与发布」点击「网关未同步 · 重新下发」）。启用透明转发前，先按下文方式一核对宿主机内核参数，再将目标模式及接口写入 `.env.aio` 并重新运行 `up -d --wait`。先用一台终端验证转发和 DNS。重建 AIO 会同时中断转发与 DNS，维护前先将客户端切至备用网关和 DNS。
 
 ## 方式一：3+1 原生 `sing-box` 网关全栈（推荐，免 SSH）
 
@@ -211,6 +243,7 @@ chmod 600 secrets/*.json
 | 故障场景 | 回滚方法 |
 | :--- | :--- |
 | **新发布的路由/节点策略异常** | 在 **「预演与发布 → 历史版本」** 一键回滚发布；原生网关运行期启动失败会自动恢复至 `config.json.lkg`。 |
+| **单容器 AIO 升级或转发异常** | 先将客户端切回备用网关和 DNS，再恢复旧镜像与备份（或改回 `GATEWAY_NETWORK_MODE=none` 重建停用透明转发）。 |
 | **分离栈 `sing-box` 内核升级异常** | 执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --rollback`。 |
 | **OpenWrt `pbr-return` 规则异常（兼容模式）** | SSH 登录 OpenWrt 执行 `/etc/init.d/pbr-return stop`。 |
 | **网关维护或宕机，需全网秒级恢复直连** | 在主路由临时禁用 PBR 规则（或切回原网关），配合 AdGuard Home `fallback_dns` 保持解析不断网。 |

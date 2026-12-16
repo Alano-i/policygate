@@ -279,14 +279,14 @@ check_info ./secrets/gateway-ctl.token  # 401
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag singbox-1.12.26 \
+  --target-tag singbox-1.14.10 \
   --dry-run
 
 # 2. 执行网关内核安全升级（仅重建 gateway，不触碰 panel 与 dns）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag singbox-1.12.26
+  --target-tag singbox-1.14.10
 
 # 3. 手动回退使用快照中记录的路径和顺序
 ./scripts/upgrade-gateway.sh \
@@ -305,15 +305,15 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 ```bash
 docker build --target gateway \
-  --build-arg SINGBOX_VERSION=1.12.26 \
-  --build-arg SINGBOX_SHA256="<官方发布的tar.gz SHA256>" \
-  -t policygate-gateway:singbox-1.12.26 .
+  --build-arg SINGBOX_VERSION=1.14.10 \
+  --build-arg SINGBOX_SHA256="<官方发布的 linux-<arch>-musl.tar.gz SHA256>" \
+  -t policygate-gateway:singbox-1.14.10 .
 
 # 使用本地构建镜像执行预检并升级
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag singbox-1.12.26 \
+  --target-tag singbox-1.14.10 \
   --skip-pull
 ```
 

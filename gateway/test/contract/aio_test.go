@@ -49,6 +49,26 @@ func TestCT10AIOContainer(t *testing.T) {
 
 	network := docker(t, "network", "create", "policygate-ct10-"+strconv.FormatInt(time.Now().UnixNano(), 10))
 	t.Cleanup(func() { docker(t, "network", "rm", network) })
+	// Serve an offline binary .srs fixture on the isolated bridge so sing-box loads a real remote rule-set.
+	srsID := docker(t, "run", "-d", "--network", network, "--cap-drop=ALL", "--entrypoint", "sh", "policygate:v2-aio", "-ec", `
+printf '{"version":1,"rules":[{"domain_suffix":["remote.fixture.test"]}]}\n' >/tmp/r.json
+sing-box rule-set compile /tmp/r.json -o /tmp/r.srs
+cat >/tmp/serve.sh <<'EOF'
+#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$(printf '%s' "$line" | tr -d '\r')" ] && break
+done
+len=$(wc -c < /tmp/r.srs | tr -d ' ')
+printf 'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %s\r\nConnection: close\r\n\r\n' "$len"
+cat /tmp/r.srs
+EOF
+chmod +x /tmp/serve.sh
+exec nc -lk -s 0.0.0.0 -p 8080 -e /tmp/serve.sh`)
+	t.Cleanup(func() { docker(t, "rm", "-fv", srsID) })
+	srsIP := docker(t, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", srsID)
+	if srsIP == "" {
+		t.Fatal("missing remote ruleset fixture IP")
+	}
 	id := docker(t, "run", "-d", "--network", network, "--cap-drop=ALL", "--cap-add=NET_ADMIN", "--cap-add=NET_RAW",
 		"--cap-add=NET_BIND_SERVICE", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::53/udp",
 		"-e", "AUTO_WARMUP_RULESETS=0", "-e", "RULESET_AUTO_REFRESH=0",
@@ -127,10 +147,36 @@ func TestCT10AIOContainer(t *testing.T) {
 	check(t, call(t, s, "GET", "features", nil), "gateway_driver", "native_agent")
 	check(t, call(t, s, "GET", "dns/config", nil), "effective_provider", "builtin")
 
-	// Configure the native listeners and use only local rules in this fixture.
+	// Configure the native listeners with one inline rule and one offline remote rule-set fixture.
 	check(t, call(t, s, "PUT", "settings/gateway/overlay", object{"preset": "native_gateway"}), "exists", true)
-	policy := call(t, s, "GET", "policy", nil)["policy"].(object)
-	policy["routes"] = []object{{"tag": "fixture", "domain_suffix": []string{"fixture.test"}, "to": "DIRECT"}}
+	policyResp := call(t, s, "GET", "policy", nil)
+	detourOpts, ok := policyResp["download_detour_options"].(object)
+	if !ok {
+		t.Fatalf("missing download_detour_options: %#v", policyResp["download_detour_options"])
+	}
+	groups, ok := detourOpts["groups"].([]any)
+	if !ok || len(groups) == 0 {
+		t.Fatalf("expected non-empty download_detour_options.groups, got %#v", detourOpts["groups"])
+	}
+	nodes, ok := detourOpts["nodes"].([]any)
+	if !ok {
+		t.Fatalf("expected valid download_detour_options.nodes, got %#v", detourOpts["nodes"])
+	}
+	for _, entry := range append(append([]any{}, groups...), nodes...) {
+		if tag, ok := entry.(string); !ok || strings.TrimSpace(tag) == "" {
+			t.Fatalf("invalid download_detour_options entry: %#v", entry)
+		}
+	}
+	docker(t, "exec", srsID, "sh", "-ec", `i=0; while ! grep -q ':1F90 ' /proc/net/tcp 2>/dev/null; do i=$((i+1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1; done`)
+	policy := policyResp["policy"].(object)
+	policy["routes"] = []object{
+		{"tag": "fixture", "domain_suffix": []string{"fixture.test"}, "to": "DIRECT"},
+		{"tag": "remote-fixture", "custom": object{"urls": object{
+			"singbox": "http://" + srsIP + ":8080/r.srs",
+			"clash":   "http://" + srsIP + ":8080/r.yaml",
+			"surge":   "http://" + srsIP + ":8080/r.list",
+		}}, "to": "DIRECT"},
+	}
 	// The hosts resolver makes the full :53 -> :1053 path deterministic offline.
 	const forwarded = "forward.fixture.test"
 	policy["dns"] = object{
@@ -165,6 +211,16 @@ func TestCT10AIOContainer(t *testing.T) {
 		!reflect.DeepEqual(sub.json(t), live) || len(live["inbounds"].([]any)) != 3 {
 		t.Fatal("subscription differs from applied generation")
 	}
+	rsStatus := call(t, s, "GET", "rulesets/status", nil)
+	gwRulesets, ok := rsStatus["gateway_rulesets"].(object)
+	if !ok {
+		t.Fatalf("missing gateway_rulesets: %#v", rsStatus)
+	}
+	check(t, gwRulesets, "available", true)
+	check(t, gwRulesets, "source", "native_agent")
+	if total, ok := gwRulesets["total_remote_rulesets"].(float64); !ok || total <= 0 {
+		t.Fatalf("expected total_remote_rulesets > 0, got %#v", gwRulesets["total_remote_rulesets"])
+	}
 
 	const name, answer = "rewrite.fixture.test", "203.0.113.42"
 	check(t, call(t, s, "POST", "dns/rewrites", object{"domain": name, "answer": answer}), "ok", true)
@@ -181,7 +237,7 @@ func TestCT10AIOContainer(t *testing.T) {
 			t.Fatalf("unexpected DNS response for %s: %v", domain, ips)
 		}
 	}
-	t.Logf("static ELF, SPA, two processes, in-process publish (child %s -> %s), live /sub, UDP DNS rewrite and forwarding verified", before, after)
+	t.Logf("static ELF, SPA, two processes, in-process publish (child %s -> %s), live /sub, detour options, gateway rulesets, UDP DNS rewrite and forwarding verified", before, after)
 	docker(t, "stop", "--signal=SIGTERM", "--timeout=30", id)
 	if inspect("ExitCode") != "0" || inspect("OOMKilled") != "false" {
 		t.Fatal("unclean shutdown")
