@@ -3,8 +3,6 @@ package rulesets
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -16,6 +14,7 @@ import (
 	"time"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
 )
 
@@ -28,16 +27,17 @@ type cached struct {
 	until time.Time
 }
 type Service struct {
-	s     *api.State
-	mu    sync.Mutex
-	index *Index
-	meta  api.M
-	lists map[string]cached
+	s       *api.State
+	drivers *gwdriver.Manager
+	mu      sync.Mutex
+	index   *Index
+	meta    api.M
+	lists   map[string]cached
 }
 
 func (s *Service) Index() *Index { s.mu.Lock(); defer s.mu.Unlock(); return s.index }
 
-func Register(m *http.ServeMux, state *api.State) *Service {
+func Register(m *http.ServeMux, state *api.State, drivers *gwdriver.Manager) *Service {
 	root := state.DataDir
 	b, _ := store.ReadFile(root, "cache/geosite.dat")
 	idx, e := decode(b)
@@ -54,9 +54,12 @@ func Register(m *http.ServeMux, state *api.State) *Service {
 	meta["geosite_size_bytes"] = len(b)
 	meta["surge_updated_at"] = api.Default(meta["surge_updated_at"], cat["updated_at"])
 	meta["refreshing"] = false
-	s := &Service{state, sync.Mutex{}, idx, meta, map[string]cached{}}
-	api.Bind(m, "GET /api/rulesets/status", func(*http.Request, api.M) (api.M, *api.Failure) { return s.status(), nil })
-	api.Bind(m, "POST /api/rulesets/refresh", func(r *http.Request, b api.M) (api.M, *api.Failure) { s.refresh(r.Context()); return s.status(), nil })
+	s := &Service{s: state, drivers: drivers, index: idx, meta: meta, lists: map[string]cached{}}
+	api.Bind(m, "GET /api/rulesets/status", func(r *http.Request, _ api.M) (api.M, *api.Failure) { return s.status(r.Context()), nil })
+	api.Bind(m, "POST /api/rulesets/refresh", func(r *http.Request, b api.M) (api.M, *api.Failure) {
+		s.refresh(r.Context(), NewFetcher(s.s))
+		return s.status(r.Context()), nil
+	})
 	api.Bind(m, "POST /api/rulesets/verify-surge", s.verify)
 	for _, route := range []string{"GET /api/rulesets/search", "GET /api/rulesets/geosite/{category}"} {
 		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
@@ -83,11 +86,15 @@ func Register(m *http.ServeMux, state *api.State) *Service {
 	return s
 }
 
-func (s *Service) status() api.M {
+func (s *Service) status(ctx context.Context) api.M {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	i := s.index
 	m := maps.Clone(s.meta)
+	s.mu.Unlock()
+	rt := s.s.Runtime()
+	m["fetch_proxy_configured"] = rt.SubFetchProxy != ""
+	m["last_refresh_via_proxy"] = m["last_refresh_via_proxy"] == true
+	m["gateway_rulesets"] = s.gatewayStatus(ctx, rt)
 	cfg := s.s.Config
 	m["geosite_ready"] = i.Ready()
 	m["geosite_domains"] = i.count
@@ -97,14 +104,8 @@ func (s *Service) status() api.M {
 	m["auto_refresh_enabled"] = cfg.RulesetAutoRefresh
 	m["auto_refresh_time"] = cfg.RulesetRefreshTime
 	m["next_auto_refresh_at"] = nil
-	if cfg.RulesetAutoRefresh {
-		now := time.Now()
-		if t, e := time.ParseInLocation("2006-01-02 15:04", now.Format("2006-01-02 ")+cfg.RulesetRefreshTime, now.Location()); e == nil {
-			if t.Before(now) {
-				t = t.AddDate(0, 0, 1)
-			}
-			m["next_auto_refresh_at"] = t
-		}
+	if t, ok := s.nextRefresh(time.Now()); ok {
+		m["next_auto_refresh_at"] = t
 	}
 	for _, k := range []string{"geosite_updated_at", "last_error"} {
 		if m[k] == nil {
@@ -124,32 +125,6 @@ func redirectAllowed(u *url.URL, prefix string) bool {
 	}
 	proxy, err := url.Parse(prefix)
 	return err == nil && h != "" && strings.EqualFold(h, proxy.Hostname())
-}
-
-func (s *Service) download(ctx context.Context, u string) ([]byte, int) {
-	c := http.Client{Timeout: 20 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 4 || !redirectAllowed(r.URL, s.s.Config.GithubProxyPrefix) {
-			return errors.New("redirect denied")
-		}
-		return nil
-	}}
-	req, e := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if e != nil {
-		return nil, 0
-	}
-	resp, e := c.Do(req)
-	if e != nil {
-		return nil, 0
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, resp.StatusCode
-	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 64<<20+1))
-	if e != nil || len(b) > 64<<20 {
-		return nil, 0
-	}
-	return b, 200
 }
 
 const repoAPI = "https://api.github.com/repos/blackmatrix7/ios_rule_script"
@@ -200,7 +175,7 @@ func surgeCatalog(get func(string) []byte) []string {
 	return names
 }
 
-func (s *Service) refresh(ctx context.Context) {
+func (s *Service) refresh(ctx context.Context, f Fetcher) {
 	s.mu.Lock()
 	if s.meta["refreshing"] == true {
 		s.mu.Unlock()
@@ -209,14 +184,19 @@ func (s *Service) refresh(ctx context.Context) {
 	s.meta["refreshing"] = true
 	s.mu.Unlock()
 	dir := filepath.Join(s.s.DataDir, "cache")
-	u := "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat"
-	if p := s.s.Config.GithubProxyPrefix; p != "" {
-		u = strings.TrimRight(p, "/") + "/" + u
+	var i *Index
+	b, _, via := f.fetch(ctx, http.MethodGet, geositeURL, func(b []byte) bool {
+		var err error
+		i, err = decode(b)
+		return err == nil
+	})
+	var e error
+	if !via {
+		i, e = decode(b)
 	}
-	b, _ := s.download(ctx, u)
-	i, e := decode(b)
 	names := surgeCatalog(func(url string) []byte {
-		body, _ := s.download(ctx, url)
+		body, _, proxied := f.fetch(ctx, http.MethodGet, url, json.Valid)
+		via = via || proxied
 		return body
 	})
 	s.mu.Lock()
@@ -241,6 +221,9 @@ func (s *Service) refresh(ctx context.Context) {
 	} else {
 		meta["last_error"] = "Surge 更新失败"
 	}
+	if meta["last_error"] == nil {
+		meta["last_refresh_via_proxy"] = via
+	}
 	s.index = i
 	meta["geosite_categories"] = len(i.cats)
 	meta["surge_lists"] = len(i.names)
@@ -260,7 +243,7 @@ func (s *Service) verify(r *http.Request, b api.M) (api.M, *api.Failure) {
 	s.mu.Unlock()
 	code := 200
 	if time.Now().After(c.until) {
-		raw, status := s.download(r.Context(), u)
+		raw, status, _ := NewFetcher(s.s).fetch(r.Context(), http.MethodGet, u, nil)
 		code = status
 		c = cached{string(raw), time.Now().Add(10 * time.Minute)}
 		if code == 200 {
@@ -296,4 +279,40 @@ func (s *Service) verify(r *http.Request, b api.M) (api.M, *api.Failure) {
 	m["sample_rules"] = a[:min(len(a), 20)]
 	m["rule_count"] = len(a)
 	return m, nil
+}
+
+func (s *Service) nextRefresh(now time.Time) (time.Time, bool) {
+	cfg := s.s.Config
+	if !cfg.RulesetAutoRefresh {
+		return time.Time{}, false
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04", now.Format("2006-01-02 ")+cfg.RulesetRefreshTime, now.Location())
+	if err != nil {
+		return time.Time{}, false
+	}
+	if !t.After(now) {
+		t = t.AddDate(0, 0, 1)
+	}
+	return t, true
+}
+
+// Run warms missing caches once, then follows the configured local clock.
+func (s *Service) Run(ctx context.Context) {
+	if idx := s.Index(); s.s.Config.AutoWarmupRulesets && (!idx.Ready() || len(idx.names) == 0) {
+		s.refresh(ctx, NewFetcher(s.s))
+	}
+	for ctx.Err() == nil {
+		next, ok := s.nextRefresh(time.Now())
+		if !ok {
+			return
+		}
+		timer := time.NewTimer(time.Until(next))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			s.refresh(ctx, NewFetcher(s.s))
+		}
+	}
 }

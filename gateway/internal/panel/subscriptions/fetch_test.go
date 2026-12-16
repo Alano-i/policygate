@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/fetchproxy"
 )
 
 func TestAddressPolicy(t *testing.T) {
@@ -92,7 +93,7 @@ func TestConnectPreservesReadAhead(t *testing.T) {
 		io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\nfirst")
 	}))
 	defer srv.Close()
-	conn, err := dial(context.Background(), "192.0.2.1:443", srv.URL)
+	conn, err := fetchproxy.Dial(context.Background(), "192.0.2.1:443", srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}

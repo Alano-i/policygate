@@ -2,6 +2,7 @@ version: 1
 
 settings:
   gh_proxy: ""
+  ruleset_download_detour: ""
 
 regions:
   probe_interval: 60s

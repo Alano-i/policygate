@@ -24,11 +24,14 @@ import type {
   PolicyResponse,
   TrafficDeviceItem,
 } from "../types";
+import { DRAFT_STALE_BLOCK_MESSAGE, POLICY_BUSY_BLOCK_MESSAGE, type RunPolicyMutation } from "../utils/rulesetDownload";
 
 export interface ClientRoutesPanelProps {
   data: PolicyResponse;
   onUpdated: (next: PolicyResponse) => void;
   allTargets: string[];
+  policyBusy?: boolean;
+  runPolicyMutation?: RunPolicyMutation;
 }
 
 const MAC_REGEX = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
@@ -66,6 +69,8 @@ export function ClientRoutesPanel({
   data,
   onUpdated,
   allTargets,
+  policyBusy = false,
+  runPolicyMutation,
 }: ClientRoutesPanelProps) {
   const { flash } = useToast();
   const policy = data.policy;
@@ -80,7 +85,8 @@ export function ClientRoutesPanel({
   const [loadingCaps, setLoadingCaps] = useState(true);
   const [devices, setDevices] = useState<TrafficDeviceItem[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [localSaving, setLocalSaving] = useState(false);
+  const saving = Boolean(policyBusy || localSaving);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -175,14 +181,27 @@ export function ClientRoutesPanel({
     nextList: ClientRouteRule[],
     successMsg: string
   ) => {
+    if (saving) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return false;
+    }
     const nextPolicy: PolicyDocument = {
       ...policy,
       client_routes: nextList,
     };
-    setSaving(true);
+    setLocalSaving(true);
     try {
-      const res = await api.savePolicy(nextPolicy);
-      onUpdated(res);
+      const exec = runPolicyMutation
+        ? await runPolicyMutation(() => api.savePolicy(nextPolicy), onUpdated)
+        : { started: true as const, value: await api.savePolicy(nextPolicy), needsDeferredRefresh: false };
+      if (!exec.started) {
+        flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+        return false;
+      }
+      const res = exec.value;
+      if (!runPolicyMutation) {
+        onUpdated(res);
+      }
       if (compileError(res)) {
         // PUT persists invalid drafts. A retry must edit the saved row instead of adding it again.
         if (modalOpen && editingIndex === null) setEditingIndex(nextList.length - 1);
@@ -195,7 +214,7 @@ export function ClientRoutesPanel({
       flash("error", `保存失败：${ex instanceof Error ? ex.message : String(ex)}`);
       return false;
     } finally {
-      setSaving(false);
+      setLocalSaving(false);
     }
   };
 

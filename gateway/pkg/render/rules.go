@@ -31,9 +31,29 @@ func ruleTag(r obj) string {
 	return "unknown"
 }
 
-func (j job) github(raw string) string {
+func (j job) downloadDetour() string {
+	d := j.cfg.sub("settings").trim("ruleset_download_detour")
+	if j.target == "surge" || d == "" || d == "DIRECT" {
+		return direct
+	}
+	return d
+}
+
+func githubURL(raw string) bool {
+	return strings.HasPrefix(raw, "https://raw.githubusercontent.com/") || strings.HasPrefix(raw, "https://github.com/")
+}
+
+func (j job) github(raw, detour string) string {
 	prefix := j.cfg.sub("settings").s("gh_proxy")
-	if !strings.HasPrefix(raw, prefix) && (strings.HasPrefix(raw, "https://raw.githubusercontent.com/") || strings.HasPrefix(raw, "https://github.com/")) {
+	if detour != direct {
+		if upstream, ok := strings.CutPrefix(raw, prefix); ok && prefix != "" {
+			if upstream = strings.TrimPrefix(upstream, "/"); githubURL(upstream) {
+				return upstream
+			}
+		}
+		return raw
+	}
+	if !strings.HasPrefix(raw, prefix) && githubURL(raw) {
 		return prefix + raw
 	}
 	return raw
@@ -51,7 +71,7 @@ func (j job) source(r obj) (obj, []string) {
 			raw = urls.s("clash")
 		}
 		if raw != "" {
-			return nil, []string{j.github(raw)}
+			return nil, []string{raw}
 		}
 		return nil, nil
 	}
@@ -72,7 +92,7 @@ func (j job) source(r obj) (obj, []string) {
 		}
 		var urls []string
 		for _, name := range lists {
-			urls = append(urls, j.github("https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge/"+name+"/"+name+".list"))
+			urls = append(urls, "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge/"+name+"/"+name+".list")
 		}
 		return nil, urls
 	}
@@ -87,7 +107,7 @@ func (j job) source(r obj) (obj, []string) {
 	if kind == "geoip-lite" {
 		path = "geo-lite/geoip"
 	}
-	return nil, []string{j.github("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/" + branch + "/" + path + "/" + category + ext)}
+	return nil, []string{"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/" + branch + "/" + path + "/" + category + ext}
 }
 
 func (j job) ruleSet(r obj) obj {
@@ -105,7 +125,8 @@ func (j job) ruleSet(r obj) obj {
 	if len(urls) == 0 {
 		fail("rule_set 缺少有效定义")
 	}
-	return newObj("tag", tag, "type", "remote", "format", "binary", "url", urls[0], "download_detour", direct)
+	detour := j.downloadDetour()
+	return newObj("tag", tag, "type", "remote", "format", "binary", "url", j.github(urls[0], detour), "download_detour", detour)
 }
 
 func policyLine(r obj, managed bool) string {
@@ -168,6 +189,12 @@ func (j job) clientRules(known set) ([]string, obj) {
 	if !clash {
 		rules = append(rules, extra.list("process_rules")...)
 	}
+	// Choose the provider proxy before rewriting its URL. A target pruned
+	// for Clash must keep the direct download mirror.
+	detour := j.downloadDetour()
+	if clash && (!known[detour] || detour == "REJECT" || detour == "REJECT-DROP" || detour == "PASS") {
+		detour = direct
+	}
 	providers := newObj()
 	for _, r := range j.cfg.objects("rules") {
 		out, tag, t := r.s("outbound"), ruleTag(r), r.s("type")
@@ -183,7 +210,7 @@ func (j job) clientRules(known set) ([]string, obj) {
 			}
 		} else if !clash {
 			for _, url := range urls {
-				rules = append(rules, "RULE-SET,"+url+","+out)
+				rules = append(rules, "RULE-SET,"+j.github(url, detour)+","+out)
 			}
 			if len(urls) == 0 {
 				rules = append(rules, "# [no surge source] "+r.or("category", r.or("tag", "?"))+" -> "+out)
@@ -199,7 +226,10 @@ func (j job) clientRules(known set) ([]string, obj) {
 			if r.s("format") == "mrs" {
 				ext = ".mrs"
 			}
-			p := newObj("type", "http", "behavior", r.or("behavior", behavior), "url", urls[0], "path", "./ruleset/"+tag+ext, "interval", 86400)
+			p := newObj("type", "http", "behavior", r.or("behavior", behavior), "url", j.github(urls[0], detour), "path", "./ruleset/"+tag+ext, "interval", 86400)
+			if detour != direct {
+				p.set("proxy", detour)
+			}
 			p.optional("format", r, "format")
 			providers.set(tag, p)
 			if ip || r.s("behavior") == "ipcidr" {

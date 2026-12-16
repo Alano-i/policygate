@@ -4,19 +4,37 @@ import { api } from "../api/client";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, SceneConfig } from "../types";
+import {
+  DRAFT_STALE_BLOCK_MESSAGE,
+  POLICY_BUSY_BLOCK_MESSAGE,
+  runSaveWithSecondaryReload,
+  type RunPolicyMutation,
+} from "../utils/rulesetDownload";
 
 interface ScenesRegionsProps {
   policyData: PolicyResponse;
   nodesData: NodesResponse;
   onPolicyUpdated: (next: PolicyResponse) => void;
   onRefreshNodes: () => Promise<void>;
+  policyBusy?: boolean;
+  runPolicyMutation?: RunPolicyMutation;
 }
 
 const SPECIAL_OPTIONS = ["DIRECT", "🐸 手动选择", "♻️ 自动选择"];
 
-export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefreshNodes }: ScenesRegionsProps) {
+export function ScenesRegions({
+  policyData,
+  nodesData,
+  onPolicyUpdated,
+  onRefreshNodes,
+  policyBusy = false,
+  runPolicyMutation,
+}: ScenesRegionsProps) {
   const policy = policyData.policy;
-  const [saving, setSaving] = useState(false);
+  const [localSaving, setLocalSaving] = useState(false);
+  const [reloadingNodes, setReloadingNodes] = useState(false);
+  const [nodesReloadError, setNodesReloadError] = useState<string | null>(null);
+  const saving = Boolean(policyBusy || localSaving);
   const { flash } = useToast();
   const [editingNoteIdx, setEditingNoteIdx] = useState<number | null>(null);
   const [editingNoteVal, setEditingNoteVal] = useState("");
@@ -35,16 +53,63 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
     return [...regions, ...scenes, ...SPECIAL_OPTIONS];
   }, [policy]);
 
-  const savePolicy = async (next: PolicyDocument) => {
-    setSaving(true);
+  const retryReloadNodes = async () => {
+    setReloadingNodes(true);
     try {
-      const res = await api.savePolicy(next);
-      onPolicyUpdated(res);
       await onRefreshNodes();
+      setNodesReloadError(null);
+      flash("ok", "已刷新节点匹配预览");
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setNodesReloadError(msg);
+      flash("error", `刷新节点匹配预览失败：${msg}`);
+    } finally {
+      setReloadingNodes(false);
+    }
+  };
+
+  const savePolicy = async (next: PolicyDocument): Promise<boolean> => {
+    if (saving) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return false;
+    }
+    setLocalSaving(true);
+    try {
+      const outcome = await runSaveWithSecondaryReload({
+        saveFn: async () => {
+          const exec = runPolicyMutation
+            ? await runPolicyMutation(() => api.savePolicy(next), onPolicyUpdated)
+            : { started: true as const, value: await api.savePolicy(next), needsDeferredRefresh: false };
+          if (!exec.started) {
+            flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+            return { saved: false };
+          }
+          if (!runPolicyMutation) {
+            onPolicyUpdated(exec.value);
+          }
+          return { saved: true, value: exec.value };
+        },
+        reloadFn: onRefreshNodes,
+      });
+      if (!outcome.saved) {
+        return false;
+      }
+      if (outcome.reloadOk) {
+        setNodesReloadError(null);
+      } else {
+        const msg =
+          outcome.reloadError instanceof Error
+            ? outcome.reloadError.message
+            : String(outcome.reloadError || "未知错误");
+        setNodesReloadError(msg);
+        flash("warn", `策略草稿已保存，但刷新节点匹配预览失败（${msg}），可点击重试刷新`);
+      }
+      return true;
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
+      return false;
     } finally {
-      setSaving(false);
+      setLocalSaving(false);
     }
   };
 
@@ -89,15 +154,25 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
   };
 
   const startEditNote = (idx: number, current: string) => {
+    if (saving) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
     setEditingNoteIdx(idx);
     setEditingNoteVal(current);
   };
 
-  const commitSceneNote = (idx: number) => {
+  const commitSceneNote = async (idx: number) => {
     const trimmed = editingNoteVal.trim();
     const orig = (policy.scenes[idx]?.note || "").trim();
-    setEditingNoteIdx(null);
-    if (trimmed === orig) return;
+    if (trimmed === orig) {
+      setEditingNoteIdx(null);
+      return;
+    }
+    if (saving) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
     const scenes = policy.scenes.map((sc, i) => {
       if (i !== idx) return sc;
       const copy = { ...sc };
@@ -105,30 +180,35 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
       else delete copy.note;
       return copy;
     });
-    void savePolicy({ ...policy, scenes });
+    const ok = await savePolicy({ ...policy, scenes });
+    if (ok) {
+      setEditingNoteIdx(null);
+    }
   };
 
-  const createScene = () => {
+  const createScene = async () => {
     const name = newScene.name.trim();
-    if (!name) return;
+    if (!name || saving) return;
     const sc: SceneConfig = {
       name,
       note: newScene.note.trim() || undefined,
       options: [newScene.defaultTarget, "🐸 手动选择"].filter((v, i, a) => a.indexOf(v) === i),
     };
-    setShowAddScene(false);
-    setNewScene({ name: "", note: "", defaultTarget: "🚀 默认代理" });
-    void savePolicy({ ...policy, scenes: [...policy.scenes, sc] });
+    const ok = await savePolicy({ ...policy, scenes: [...policy.scenes, sc] });
+    if (ok) {
+      setShowAddScene(false);
+      setNewScene({ name: "", note: "", defaultTarget: "🚀 默认代理" });
+    }
   };
 
   // --- Region Helpers ---
-  const updateRegion = (idx: number, patch: Partial<RegionConfig>) => {
+  const updateRegion = (idx: number, patch: Partial<RegionConfig>): Promise<boolean> => {
     const list = policy.regions.list.map((r, i) => (i === idx ? { ...r, ...patch } : r));
-    void savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    return savePolicy({ ...policy, regions: { ...policy.regions, list } });
   };
 
-  const createRegion = () => {
-    if (!newRegion.name.trim() || !newRegion.filter.trim()) return;
+  const createRegion = async () => {
+    if (!newRegion.name.trim() || !newRegion.filter.trim() || saving) return;
     const list = [
       ...policy.regions.list,
       {
@@ -137,9 +217,11 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
         ...(newRegion.prefer?.trim() ? { prefer: newRegion.prefer.trim() } : {}),
       },
     ];
-    setShowAddRegion(false);
-    setNewRegion({ name: "", filter: "", prefer: "" });
-    void savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    if (ok) {
+      setShowAddRegion(false);
+      setNewRegion({ name: "", filter: "", prefer: "" });
+    }
   };
 
   const deleteRegion = (idx: number) => {
@@ -157,6 +239,28 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
 
   return (
     <div className="space-y-6">
+      {nodesReloadError && (
+        <div
+          className="px-3.5 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs"
+          style={{
+            background: "var(--warning-soft)",
+            border: "1px solid var(--warning)",
+            color: "var(--warning-ink)",
+          }}
+        >
+          <span>
+            策略草稿已保存，但节点匹配预览刷新失败（{nodesReloadError}），无需重复提交。
+          </span>
+          <button
+            type="button"
+            className="pp-btn !py-1 !px-2.5 text-xs shrink-0"
+            disabled={reloadingNodes}
+            onClick={() => void retryReloadNodes()}
+          >
+            {reloadingNodes ? "刷新中..." : "重试刷新节点预览"}
+          </button>
+        </div>
+      )}
       {/* Scenes Section */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -187,10 +291,13 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
                         className="pp-input w-full text-xs leading-relaxed"
                         rows={2}
                         autoFocus
+                        disabled={saving}
                         placeholder="输入场景说明..."
                         value={editingNoteVal}
                         onChange={(e) => setEditingNoteVal(e.target.value)}
-                        onBlur={() => commitSceneNote(sIdx)}
+                        onBlur={() => {
+                          void commitSceneNote(sIdx);
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === "Escape") {
                             e.preventDefault();
@@ -202,6 +309,7 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
                         <button
                           type="button"
                           className="pp-btn !py-0.5 !px-2 text-[11px]"
+                          disabled={saving}
                           onMouseDown={(e) => {
                             e.preventDefault();
                             setEditingNoteIdx(null);
@@ -212,12 +320,13 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
                         <button
                           type="button"
                           className="pp-btn pp-btn-primary !py-0.5 !px-2 text-[11px]"
+                          disabled={saving}
                           onMouseDown={(e) => {
                             e.preventDefault();
-                            commitSceneNote(sIdx);
+                            void commitSceneNote(sIdx);
                           }}
                         >
-                          <Check size={11} /> 保存
+                          <Check size={11} /> {saving ? "保存中..." : "保存"}
                         </button>
                       </div>
                     </div>
@@ -366,10 +475,18 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
                       匹配正则 (filter)
                     </label>
                     <input
+                      key={`filter-${reg.name}-${reg.filter}`}
                       className="pp-input w-full mono text-xs"
                       defaultValue={reg.filter}
+                      disabled={saving}
                       onBlur={(e) => {
-                        if (e.target.value !== reg.filter) updateRegion(idx, { filter: e.target.value });
+                        const target = e.currentTarget;
+                        const nextVal = target.value;
+                        if (nextVal !== reg.filter) {
+                          void updateRegion(idx, { filter: nextVal }).then((ok) => {
+                            if (!ok) target.value = reg.filter;
+                          });
+                        }
                       }}
                     />
                   </div>
@@ -378,12 +495,19 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
                       优先关键词 (prefer)
                     </label>
                     <input
+                      key={`prefer-${reg.name}-${reg.prefer || ""}`}
                       className="pp-input w-full mono text-xs"
                       defaultValue={reg.prefer || ""}
+                      disabled={saving}
                       placeholder="如 IEPL|专线（可选）"
                       onBlur={(e) => {
-                        if (e.target.value !== (reg.prefer || "")) {
-                          updateRegion(idx, { prefer: e.target.value || undefined });
+                        const target = e.currentTarget;
+                        const nextVal = target.value;
+                        const prevVal = reg.prefer || "";
+                        if (nextVal !== prevVal) {
+                          void updateRegion(idx, { prefer: nextVal || undefined }).then((ok) => {
+                            if (!ok) target.value = prevVal;
+                          });
                         }
                       }}
                     />
@@ -460,11 +584,15 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
             </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button className="pp-btn" onClick={() => setShowAddScene(false)}>
+            <button className="pp-btn" onClick={() => setShowAddScene(false)} disabled={saving}>
               取消
             </button>
-            <button className="pp-btn pp-btn-primary" onClick={createScene} disabled={!newScene.name.trim()}>
-              创建场景
+            <button
+              className="pp-btn pp-btn-primary"
+              onClick={() => void createScene()}
+              disabled={saving || !newScene.name.trim()}
+            >
+              {saving ? "保存中..." : "创建场景"}
             </button>
           </div>
         </div>
@@ -501,15 +629,15 @@ export function ScenesRegions({ policyData, nodesData, onPolicyUpdated, onRefres
             />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button className="pp-btn" onClick={() => setShowAddRegion(false)}>
+            <button className="pp-btn" onClick={() => setShowAddRegion(false)} disabled={saving}>
               取消
             </button>
             <button
               className="pp-btn pp-btn-primary"
-              onClick={createRegion}
-              disabled={!newRegion.name.trim() || !newRegion.filter.trim()}
+              onClick={() => void createRegion()}
+              disabled={saving || !newRegion.name.trim() || !newRegion.filter.trim()}
             >
-              创建地区
+              {saving ? "保存中..." : "创建地区"}
             </button>
           </div>
         </div>

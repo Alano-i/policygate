@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -18,7 +18,6 @@ import {
   Pencil,
   Plus,
   Radar,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   Trash2,
@@ -27,6 +26,7 @@ import {
 import { api } from "../api/client";
 import { ClientRoutesPanel } from "../components/ClientRoutesPanel";
 import { Modal } from "../components/Modal";
+import { RulesetStatusCard } from "../components/RulesetStatusCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import {
@@ -35,6 +35,16 @@ import {
   isDomainAncestorOrEqual,
   normalizeDomainCandidateInput,
 } from "../utils/domainHierarchy";
+import {
+  DRAFT_STALE_BLOCK_MESSAGE,
+  POLICY_BUSY_BLOCK_MESSAGE,
+  buildPolicyWithDownloadDetour,
+  createPolicyMutationCoordinator,
+  evaluateDetourMutationGuard,
+  executeCoordinatedPolicyMutation,
+  summarizeDetourSaveResult,
+  type RunPolicyMutation,
+} from "../utils/rulesetDownload";
 import type {
   ConflictFinding,
   DomainTestResponse,
@@ -49,9 +59,19 @@ import type {
   SurgeVerifyResponse,
 } from "../types";
 
+const MAX_REFRESH_RECHECKS = 12;
+const REFRESH_RECHECK_DELAY_MS = 2500;
+
 interface RulesWorkbenchProps {
   data: PolicyResponse;
   onUpdated: (next: PolicyResponse) => void;
+  policyBusy?: boolean;
+  draftStale?: boolean;
+  detourOptionsStale?: boolean;
+  syncingPolicy?: boolean;
+  policySyncError?: string | null;
+  onRetryPolicySync?: () => void;
+  runPolicyMutation?: RunPolicyMutation;
   initialDomain?: string;
   prefillDomain?: string;
   onClearPrefill?: () => void;
@@ -254,6 +274,13 @@ function makeUniqueInlineTag(routes: RouteRule[], preferred: string, fallbackDom
 export function RulesWorkbench({
   data,
   onUpdated,
+  policyBusy = false,
+  draftStale = false,
+  detourOptionsStale = false,
+  syncingPolicy = false,
+  policySyncError = null,
+  onRetryPolicySync,
+  runPolicyMutation,
   initialDomain,
   prefillDomain,
   onClearPrefill,
@@ -270,7 +297,10 @@ export function RulesWorkbench({
     }
   };
   const [yamlText, setYamlText] = useState(data.raw_yaml);
-  const [saving, setSaving] = useState(false);
+  const localCoordinatorRef = useRef(createPolicyMutationCoordinator());
+  const [localPolicyBusy, setLocalPolicyBusy] = useState(false);
+  const saving = Boolean(policyBusy || localPolicyBusy || draftStale);
+  const yamlDirty = yamlText !== data.raw_yaml;
   const { flash } = useToast();
 
   // Route Diagnostics state
@@ -318,7 +348,15 @@ export function RulesWorkbench({
 
   // Ruleset Index, Autocomplete & Preview Modal
   const [indexStatus, setIndexStatus] = useState<RulesetIndexStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [recheckExhausted, setRecheckExhausted] = useState(false);
+  const [recheckError, setRecheckError] = useState<string | null>(null);
   const [refreshingIndex, setRefreshingIndex] = useState(false);
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
+  const mountedRef = useRef(true);
+  const statusReqSeqRef = useRef(0);
+  const refreshRecheckCountRef = useRef(0);
+  const refreshRecheckTimerRef = useRef<number | null>(null);
   const [searchResults, setSearchResults] = useState<RulesetSearchResponse | null>(null);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [searchingCatalog, setSearchingCatalog] = useState(false);
@@ -377,16 +415,155 @@ export function RulesWorkbench({
     return items;
   }, [policy]);
 
+  const clearRefreshRecheckTimer = useCallback(() => {
+    if (refreshRecheckTimerRef.current !== null) {
+      window.clearTimeout(refreshRecheckTimerRef.current);
+      refreshRecheckTimerRef.current = null;
+    }
+  }, []);
+
+  const fetchRulesetsStatus = useCallback(
+    async (opts?: { manual?: boolean; isRecheck?: boolean }) => {
+      const seq = ++statusReqSeqRef.current;
+      if (opts?.manual) {
+        refreshRecheckCountRef.current = 0;
+        setRecheckExhausted(false);
+        setRecheckError(null);
+        setRefreshingStatus(true);
+      }
+      try {
+        const st = await api.getRulesetsStatus();
+        if (!mountedRef.current || seq !== statusReqSeqRef.current) return null;
+        setIndexStatus(st);
+        setStatusError(null);
+        setRecheckError(null);
+        if (!st.refreshing) {
+          refreshRecheckCountRef.current = 0;
+          setRecheckExhausted(false);
+        } else if (opts?.isRecheck && refreshRecheckCountRef.current >= MAX_REFRESH_RECHECKS) {
+          setRecheckExhausted(true);
+        }
+        if (opts?.manual) {
+          const gw = st.gateway_rulesets;
+          if (gw && !gw.available) {
+            flash(
+              "info",
+              gw.source === "legacy_ssh"
+                ? "当前网关驱动（SSH 模式）未提供规则集日志接口，已同步最新规则库状态"
+                : "网关规则集日志接口暂不可达，已同步最新规则库状态"
+            );
+          } else if (gw && gw.recent_errors.length > 0) {
+            flash("warn", `已刷新网关日志：发现 ${gw.recent_errors.length} 条规则集更新失败记录`);
+          } else {
+            flash("ok", "已刷新网关远程规则集日志");
+          }
+        }
+        return st;
+      } catch (ex) {
+        if (!mountedRef.current || seq !== statusReqSeqRef.current) return null;
+        const msg = ex instanceof Error ? ex.message : String(ex);
+        setStatusError(msg);
+        if (opts?.isRecheck || opts?.manual) {
+          setRecheckError(msg);
+        }
+        if (opts?.manual) {
+          flash("error", msg);
+        }
+        return null;
+      } finally {
+        if (mountedRef.current && opts?.manual) {
+          setRefreshingStatus(false);
+        }
+      }
+    },
+    [flash]
+  );
+
   useEffect(() => {
     setYamlText(data.raw_yaml);
   }, [data.raw_yaml]);
 
   useEffect(() => {
-    void api
-      .getRulesetsStatus()
-      .then(setIndexStatus)
-      .catch(() => {});
-  }, []);
+    mountedRef.current = true;
+    void fetchRulesetsStatus();
+    return () => {
+      mountedRef.current = false;
+      clearRefreshRecheckTimer();
+    };
+  }, [fetchRulesetsStatus, clearRefreshRecheckTimer]);
+
+  // Bounded recheck when server reports ruleset index is actively refreshing
+  useEffect(() => {
+    clearRefreshRecheckTimer();
+    if (!indexStatus?.refreshing) {
+      refreshRecheckCountRef.current = 0;
+      setRecheckExhausted(false);
+      setRecheckError(null);
+      return;
+    }
+    if (recheckError || recheckExhausted) {
+      return;
+    }
+    if (refreshRecheckCountRef.current >= MAX_REFRESH_RECHECKS) {
+      setRecheckExhausted(true);
+      return;
+    }
+    refreshRecheckTimerRef.current = window.setTimeout(() => {
+      refreshRecheckTimerRef.current = null;
+      refreshRecheckCountRef.current += 1;
+      void fetchRulesetsStatus({ isRecheck: true });
+    }, REFRESH_RECHECK_DELAY_MS);
+    return clearRefreshRecheckTimer;
+  }, [indexStatus, recheckError, recheckExhausted, fetchRulesetsStatus, clearRefreshRecheckTimer]);
+
+  const executePolicyWrite = useCallback(
+    async (
+      fn: () => Promise<PolicyResponse>,
+      onAccepted?: (res: PolicyResponse) => void
+    ): Promise<PolicyResponse | null> => {
+      if (draftStale) {
+        flash("warn", DRAFT_STALE_BLOCK_MESSAGE);
+        return null;
+      }
+      if (runPolicyMutation) {
+        const exec = await runPolicyMutation(fn, (res) => {
+          onUpdated(res);
+          onAccepted?.(res);
+        });
+        if (!exec.started) {
+          flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+          return null;
+        }
+        return exec.value;
+      }
+      const coordinator = localCoordinatorRef.current;
+      if (coordinator.isBusy()) {
+        flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+        return null;
+      }
+      if (coordinator.isDraftStale()) {
+        flash("warn", DRAFT_STALE_BLOCK_MESSAGE);
+        return null;
+      }
+      setLocalPolicyBusy(true);
+      try {
+        const exec = await executeCoordinatedPolicyMutation(coordinator, fn, (res) => {
+          onUpdated(res);
+          onAccepted?.(res);
+        });
+        if (!exec.started) {
+          flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+          return null;
+        }
+        return exec.value;
+      } finally {
+        if (mountedRef.current) {
+          setLocalPolicyBusy(coordinator.isBusy());
+        }
+      }
+    },
+    [draftStale, runPolicyMutation, onUpdated, flash]
+  );
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -590,22 +767,72 @@ export function RulesWorkbench({
   };
 
   const handleRefreshIndex = async () => {
+    if (refreshingIndex || indexStatus?.refreshing) return;
     setRefreshingIndex(true);
+    setRecheckExhausted(false);
+    setRecheckError(null);
+    refreshRecheckCountRef.current = 0;
     try {
       const st = await api.refreshRulesets();
+      if (!mountedRef.current) return;
+      // Bump status sequence on POST completion so any mid-refresh log GET cannot
+      // overwrite the post-refresh snapshot or drop POST completion feedback.
+      statusReqSeqRef.current += 1;
       setIndexStatus(st);
-      if (st.last_error) {
+      setStatusError(null);
+      if (st.refreshing) {
+        flash("info", "规则库索引正在后台刷新中，完成后将自动同步最新状态");
+      } else if (st.last_error) {
         flash("error", `规则库部分更新失败: ${st.last_error}`);
       } else {
-        flash("ok", `规则库已更新：${st.geosite_categories} 个 Geosite 合集 / ${st.surge_lists} 个 Surge 列表`);
+        flash(
+          "ok",
+          `规则库已更新：${st.geosite_categories} 个 Geosite 合集 / ${st.surge_lists} 个 Surge 列表${
+            st.last_refresh_via_proxy ? "（上次成功经拉取代理）" : ""
+          }`
+        );
       }
-      if (domainInput.trim() && testResult) {
+      if (!st.refreshing && domainInput.trim() && testResult) {
         void runDomainTest(domainInput, false);
       }
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (!mountedRef.current) return;
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      if (!indexStatus) setStatusError(msg);
+      flash("error", msg);
     } finally {
-      setRefreshingIndex(false);
+      if (mountedRef.current) {
+        setRefreshingIndex(false);
+      }
+    }
+  };
+
+  const handleRefreshRulesetStatus = async () => {
+    await fetchRulesetsStatus({ manual: true });
+  };
+
+  const handleChangeDownloadDetour = async (nextDetour: string) => {
+    const guard = evaluateDetourMutationGuard({
+      yamlDirty,
+      policyBusy: Boolean(policyBusy || localPolicyBusy),
+      draftStale,
+      optionsStale: detourOptionsStale,
+    });
+    if (!guard.allowed) {
+      flash("warn", guard.message);
+      return;
+    }
+    try {
+      const nextPolicy = buildPolicyWithDownloadDetour(policy, nextDetour);
+      await executePolicyWrite(
+        () => api.savePolicy(nextPolicy),
+        (res) => {
+          const feedback = summarizeDetourSaveResult(res, nextDetour);
+          flash(feedback.kind, feedback.message);
+        }
+      );
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
     }
   };
 
@@ -818,9 +1045,10 @@ export function RulesWorkbench({
 
   const handleSaveOverride = async () => {
     if (!testResult || !diagMeta || !canSaveOverride) return;
-    setSaving(true);
     try {
-      let next: PolicyResponse;
+      let successMsg = "";
+      let requestFn: () => Promise<PolicyResponse>;
+
       if (overrideScope === "edit_matched_rule" && diagMeta.matchedIdx !== null) {
         const idx = diagMeta.matchedIdx;
         const nextRoutes = policy.routes.map((r, i) => {
@@ -830,8 +1058,8 @@ export function RulesWorkbench({
           else if (overrideAdvOpen) delete updated.why;
           return updated;
         });
-        next = await api.savePolicy({ ...policy, routes: nextRoutes });
-        flash("ok", `已将规则 #${idx + 1} (${diagMeta.matched?.ident}) 出口修改为 ${formatExitLabel(overrideTarget)}`);
+        requestFn = () => api.savePolicy({ ...policy, routes: nextRoutes });
+        successMsg = `已将规则 #${idx + 1} (${diagMeta.matched?.ident}) 出口修改为 ${formatExitLabel(overrideTarget)}`;
       } else if (overrideScope === "migrate_inline" && diagMeta.matchedIdx !== null && migrateInlinePlan) {
         const origIdx = diagMeta.matchedIdx;
         const routesCopy: RouteRule[] = policy.routes.map((r) => ({
@@ -883,8 +1111,8 @@ export function RulesWorkbench({
           routesCopy.splice(insertAt, 0, newRule);
         }
 
-        next = await api.savePolicy({ ...policy, routes: routesCopy });
-        flash("ok", `已将 ${valueToMove} 迁移至 ${formatExitLabel(overrideTarget)}`);
+        requestFn = () => api.savePolicy({ ...policy, routes: routesCopy });
+        successMsg = `已将 ${valueToMove} 迁移至 ${formatExitLabel(overrideTarget)}`;
       } else if (overrideScope === "add_geosite") {
         const payload: Record<string, unknown> = {
           mode: "new_geosite",
@@ -903,22 +1131,21 @@ export function RulesWorkbench({
         if (diagMeta.matchedIdx !== null && !diagMeta.isCatchAll) {
           payload.insert_index = diagMeta.matchedIdx;
         }
-        next = await api.quickAdd(payload);
-        flash("ok", `已新增应用规则 geosite:${overrideAppCat.trim()} → ${formatExitLabel(overrideTarget)}`);
+        requestFn = () => api.quickAdd(payload);
+        successMsg = `已新增应用规则 geosite:${overrideAppCat.trim()} → ${formatExitLabel(overrideTarget)}`;
       } else {
         // override_domain
         const targetDomainVal = effectiveOverrideDomain || testResult.domain;
         if (overrideDomainPlan?.canMerge && overrideDomainPlan.groupMatch) {
-          next = await api.quickAdd({
-            mode: "merge_group",
-            group_tag: overrideDomainPlan.groupMatch.rule.tag,
-            domain: targetDomainVal,
-            match_type: overrideMatchType,
-          });
-          flash(
-            "ok",
-            `已将 ${targetDomainVal} 归入 #${overrideDomainPlan.groupMatch.index + 1} ${overrideDomainPlan.groupMatch.rule.tag}`
-          );
+          const groupMatch = overrideDomainPlan.groupMatch;
+          requestFn = () =>
+            api.quickAdd({
+              mode: "merge_group",
+              group_tag: groupMatch.rule.tag,
+              domain: targetDomainVal,
+              match_type: overrideMatchType,
+            });
+          successMsg = `已将 ${targetDomainVal} 归入 #${groupMatch.index + 1} ${groupMatch.rule.tag}`;
         } else {
           const payload: Record<string, unknown> = {
             mode: "new_inline",
@@ -931,18 +1158,20 @@ export function RulesWorkbench({
           if (diagMeta.matchedIdx !== null) {
             payload.insert_index = diagMeta.matchedIdx;
           }
-          next = await api.quickAdd(payload);
-          flash("ok", `已新建规则：${targetDomainVal} → ${formatExitLabel(overrideTarget)}`);
+          requestFn = () => api.quickAdd(payload);
+          successMsg = `已新建规则：${targetDomainVal} → ${formatExitLabel(overrideTarget)}`;
         }
       }
 
-      onUpdated(next);
-      setOverrideOpen(false);
-      await runDomainTest(testResult.domain, false, next.policy.routes);
+      const next = await executePolicyWrite(requestFn, () => {
+        flash("ok", successMsg);
+        setOverrideOpen(false);
+      });
+      if (next) {
+        await runDomainTest(testResult.domain, false, next.policy.routes);
+      }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -969,18 +1198,25 @@ export function RulesWorkbench({
 
   const handleStandaloneSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
+    if (saMode === "geosite" && !saGeosite.trim()) {
+      flash("error", "请输入或选择一个 Geosite 合集");
+      return;
+    }
+    if (saMode !== "geosite" && !saDomainInput.trim()) {
+      flash("error", "请输入至少一个域名（多个可用逗号分隔）");
+      return;
+    }
     try {
-      let next: PolicyResponse;
+      let requestFn: () => Promise<PolicyResponse>;
+      let onSuccess: () => void;
+
       if (saMode === "geosite") {
-        if (!saGeosite.trim()) {
-          flash("error", "请输入或选择一个 Geosite 合集");
-          return;
-        }
+        const geositeCat = saGeosite.trim();
+        const targetExit = saTarget;
         const payload: Record<string, unknown> = {
           mode: "new_geosite",
-          geosite: saGeosite.trim(),
-          to: saTarget,
+          geosite: geositeCat,
+          to: targetExit,
           why: saWhy.trim() || undefined,
         };
         if (saSurgeList.trim()) {
@@ -990,70 +1226,74 @@ export function RulesWorkbench({
             .filter(Boolean);
           payload.surge_list = parts.length === 1 ? parts[0] : parts;
         }
-        next = await api.quickAdd(payload);
-        flash("ok", `已添加 geosite:${saGeosite.trim()} → ${formatExitLabel(saTarget)} 到草稿`);
-        setSaGeosite("");
-        setSaSurgeList("");
-        setSaWhy("");
-        setSaProbeResult(null);
-        setSaSurgeVerifyRes(null);
+        requestFn = () => api.quickAdd(payload);
+        onSuccess = () => {
+          flash("ok", `已添加 geosite:${geositeCat} → ${formatExitLabel(targetExit)} 到草稿`);
+          setSaGeosite("");
+          setSaSurgeList("");
+          setSaWhy("");
+          setSaProbeResult(null);
+          setSaSurgeVerifyRes(null);
+        };
       } else {
-        if (!saDomainInput.trim()) {
-          flash("error", "请输入至少一个域名（多个可用逗号分隔）");
-          return;
-        }
+        const targetExit = saTarget;
         if (saDomainCanMerge && saDomainGroupMatch) {
-          next = await api.quickAdd({
-            mode: "merge_group",
-            group_tag: saDomainGroupMatch.rule.tag,
-            domain: saDomainInput,
-            match_type: saMatchType,
-          });
-          flash("ok", `已归入 #${saDomainGroupMatch.index + 1} ${saDomainGroupMatch.rule.tag}（草稿）`);
+          const groupMatch = saDomainGroupMatch;
+          requestFn = () =>
+            api.quickAdd({
+              mode: "merge_group",
+              group_tag: groupMatch.rule.tag,
+              domain: saDomainInput,
+              match_type: saMatchType,
+            });
+          onSuccess = () => {
+            flash("ok", `已归入 #${groupMatch.index + 1} ${groupMatch.rule.tag}（草稿）`);
+            setSaDomainInput("");
+            setSaDomainAnchor("");
+            setSaNewTag("");
+            setSaWhy("");
+          };
         } else {
-          next = await api.quickAdd({
-            mode: "new_inline",
-            domain: saDomainInput,
-            match_type: saMatchType,
-            to: saTarget,
-            tag: saNewTag.trim() || undefined,
-            why: saWhy.trim() || undefined,
-          });
-          flash("ok", `已新建域名规则指向 ${formatExitLabel(saTarget)}（草稿）`);
+          requestFn = () =>
+            api.quickAdd({
+              mode: "new_inline",
+              domain: saDomainInput,
+              match_type: saMatchType,
+              to: targetExit,
+              tag: saNewTag.trim() || undefined,
+              why: saWhy.trim() || undefined,
+            });
+          onSuccess = () => {
+            flash("ok", `已新建域名规则指向 ${formatExitLabel(targetExit)}（草稿）`);
+            setSaDomainInput("");
+            setSaDomainAnchor("");
+            setSaNewTag("");
+            setSaWhy("");
+          };
         }
-        setSaDomainInput("");
-        setSaDomainAnchor("");
-        setSaNewTag("");
-        setSaWhy("");
       }
 
-      onUpdated(next);
-      if (testResult && domainInput.trim()) {
+      const next = await executePolicyWrite(requestFn, onSuccess);
+      if (next && testResult && domainInput.trim()) {
         void runDomainTest(domainInput, false, next.policy.routes);
       }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
-    } finally {
-      setSaving(false);
     }
   };
 
   // --- Rules table mutations ---
   const commitRoutes = async (nextRoutes: RouteRule[]) => {
-    setSaving(true);
     try {
       const nextPolicy: PolicyDocument = { ...policy, routes: nextRoutes };
-      const res = await api.savePolicy(nextPolicy);
-      onUpdated(res);
+      await executePolicyWrite(() => api.savePolicy(nextPolicy));
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
-    } finally {
-      setSaving(false);
     }
   };
 
   const moveRoute = (from: number, to: number) => {
-    if (to < 0 || to >= policy.routes.length || from === to) return;
+    if (saving || to < 0 || to >= policy.routes.length || from === to) return;
     const arr = [...policy.routes];
     const [item] = arr.splice(from, 1);
     arr.splice(to, 0, item);
@@ -1061,6 +1301,7 @@ export function RulesWorkbench({
   };
 
   const deleteRoute = (idx: number) => {
+    if (saving) return;
     const arr = policy.routes.filter((_, i) => i !== idx);
     void commitRoutes(arr);
   };
@@ -1081,7 +1322,7 @@ export function RulesWorkbench({
   };
 
   const saveEditModal = () => {
-    if (editIdx === null || !editDraft) return;
+    if (saving || editIdx === null || !editDraft) return;
     const orig = policy.routes[editIdx];
     const kind = getRuleKind(orig);
     const updated: RouteRule = { ...orig, to: editDraft.to };
@@ -1119,15 +1360,16 @@ export function RulesWorkbench({
   };
 
   const saveYaml = async () => {
-    setSaving(true);
     try {
-      const res = await api.saveRawYaml(yamlText);
-      onUpdated(res);
-      flash("ok", "policy.yaml 草稿已保存");
+      const rawSnapshot = yamlText;
+      await executePolicyWrite(
+        () => api.saveRawYaml(rawSnapshot),
+        () => {
+          flash("ok", "policy.yaml 草稿已保存");
+        }
+      );
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -1417,41 +1659,17 @@ export function RulesWorkbench({
             <div className="flex items-center gap-3">
               {saMode === "geosite" && (
                 <div
-                  className="inline-flex flex-wrap items-center gap-1.5 text-[11px]"
+                  className="inline-flex items-center gap-1.5 text-[11px]"
                   style={{ color: "var(--text-muted)" }}
-                  title={[
-                    indexStatus?.geosite_updated_at
-                      ? `上次更新：${new Date(indexStatus.geosite_updated_at).toLocaleString("zh-CN", { hour12: false })}`
-                      : "",
-                    indexStatus?.next_auto_refresh_at
-                      ? `下次自动刷新：${new Date(indexStatus.next_auto_refresh_at).toLocaleString("zh-CN", { hour12: false })}`
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join("\n")}
                 >
                   <Database size={12} />
                   <span>
-                    规则库：
                     {indexStatus?.geosite_ready
-                      ? `${indexStatus.geosite_categories} 个合集 / ${indexStatus.surge_lists} 个 Surge 列表`
-                      : indexStatus?.refreshing
-                      ? "正在加载索引..."
-                      : "未加载"}
+                      ? `搜索索引就绪（${indexStatus.geosite_categories} 个合集）`
+                      : indexStatus?.refreshing || refreshingIndex
+                      ? "搜索索引刷新中..."
+                      : "搜索索引未就绪"}
                   </span>
-                  {indexStatus?.auto_refresh_enabled && (
-                    <span className="hidden sm:inline">· 每天 {indexStatus.auto_refresh_time || "04:30"} 自动刷新</span>
-                  )}
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 underline cursor-pointer disabled:opacity-50"
-                    style={{ color: "var(--accent)" }}
-                    disabled={refreshingIndex}
-                    onClick={handleRefreshIndex}
-                  >
-                    <RefreshCw size={11} className={refreshingIndex ? "animate-spin" : ""} />
-                    {refreshingIndex ? "刷新中..." : "刷新索引"}
-                  </button>
                 </div>
               )}
 
@@ -1611,7 +1829,7 @@ export function RulesWorkbench({
                               <div className="px-2 py-2" style={{ color: "var(--text-muted)" }}>
                                 {searchResults.index_ready
                                   ? "未找到匹配的 Geosite 合集"
-                                  : "规则库索引尚未就绪，请点击右上角「刷新索引」"}
+                                  : "规则库索引尚未就绪，请在「规则集更新状态与下载出口」卡片中点击「刷新索引」"}
                               </div>
                             )}
                           </>
@@ -1953,6 +2171,31 @@ export function RulesWorkbench({
             )}
           </form>
         </div>
+      )}
+
+      {/* Compact Outer Card: Ruleset Index Status, Gateway .srs Logs & Download Detour */}
+      {viewMode !== "devices" && (
+        <RulesetStatusCard
+          policy={policy}
+          downloadDetourOptions={data.download_detour_options}
+          hasLive={data.has_live}
+          indexStatus={indexStatus}
+          statusError={statusError}
+          recheckStalled={Boolean(recheckExhausted || recheckError)}
+          recheckError={recheckError}
+          refreshingIndex={refreshingIndex}
+          refreshingStatus={refreshingStatus}
+          policyBusy={Boolean(policyBusy || localPolicyBusy)}
+          draftStale={draftStale}
+          detourOptionsStale={detourOptionsStale}
+          syncingPolicy={syncingPolicy}
+          policySyncError={policySyncError}
+          yamlDirty={yamlDirty}
+          onRefreshIndex={() => void handleRefreshIndex()}
+          onRefreshStatus={() => void handleRefreshRulesetStatus()}
+          onRetryPolicySync={onRetryPolicySync}
+          onChangeDownloadDetour={(next) => void handleChangeDownloadDetour(next)}
+        />
       )}
 
       {/* Primary Card: Focused Route Diagnostics (domain rules & YAML views) */}
@@ -3005,27 +3248,44 @@ export function RulesWorkbench({
           data={data}
           onUpdated={onUpdated}
           allTargets={allTargets}
+          policyBusy={saving}
+          runPolicyMutation={runPolicyMutation}
         />
       ) : viewMode === "yaml" ? (
         <div className="pp-card p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
               <span className="mono">policy.yaml</span> 草稿
+              {yamlDirty && (
+                <span
+                  className="ml-2 px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
+                  style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                >
+                  未保存修改
+                </span>
+              )}
             </span>
             <div className="flex gap-2">
-              <button className="pp-btn" onClick={() => setYamlText(data.raw_yaml)} disabled={yamlText === data.raw_yaml}>
+              <button
+                className="pp-btn"
+                onClick={() => setYamlText(data.raw_yaml)}
+                disabled={saving || !yamlDirty}
+              >
                 撤销修改
               </button>
               <button className="pp-btn pp-btn-primary" onClick={saveYaml} disabled={saving}>
-                保存 YAML 草稿
+                {saving ? "保存中..." : "保存 YAML 草稿"}
               </button>
             </div>
           </div>
           <textarea
-            className="pp-input w-full mono text-xs leading-relaxed"
+            className="pp-input w-full mono text-xs leading-relaxed disabled:opacity-60"
             style={{ minHeight: "520px", resize: "vertical" }}
             value={yamlText}
-            onChange={(e) => setYamlText(e.target.value)}
+            disabled={saving}
+            onChange={(e) => {
+              if (!saving) setYamlText(e.target.value);
+            }}
             spellCheck={false}
           />
         </div>
@@ -3089,7 +3349,7 @@ export function RulesWorkbench({
                 {filteredRoutes.map(({ rule, index, kind, conflicts }) => {
                   const isConstraint = regionNames.has(rule.to);
                   const meta = data.route_meta[index];
-                  const canReorder = filterKind === "all" && !search.trim();
+                  const canReorder = filterKind === "all" && !search.trim() && !saving;
                   const isHighlighted = highlightedTarget === index;
                   return (
                     <tr
@@ -3099,12 +3359,14 @@ export function RulesWorkbench({
                         else rowRefs.current.delete(index);
                       }}
                       draggable={canReorder}
-                      onDragStart={() => setDragIdx(index)}
+                      onDragStart={() => {
+                        if (canReorder) setDragIdx(index);
+                      }}
                       onDragOver={(e) => {
                         if (canReorder) e.preventDefault();
                       }}
                       onDrop={() => {
-                        if (dragIdx !== null && dragIdx !== index) {
+                        if (!saving && dragIdx !== null && dragIdx !== index) {
                           moveRoute(dragIdx, index);
                         }
                         setDragIdx(null);
@@ -3211,6 +3473,7 @@ export function RulesWorkbench({
                             type="button"
                             className="pp-btn !p-1"
                             title="编辑"
+                            disabled={saving}
                             onClick={() => openEditModal(index)}
                           >
                             <Pencil size={13} />
@@ -3443,8 +3706,13 @@ export function RulesWorkbench({
               >
                 取消
               </button>
-              <button type="button" className="pp-btn pp-btn-primary" onClick={saveEditModal}>
-                保存修改
+              <button
+                type="button"
+                className="pp-btn pp-btn-primary"
+                disabled={saving}
+                onClick={saveEditModal}
+              >
+                {saving ? "保存中..." : "保存修改"}
               </button>
             </div>
           </div>

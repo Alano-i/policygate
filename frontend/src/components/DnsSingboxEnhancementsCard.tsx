@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -17,10 +17,13 @@ import type {
   PolicyDocument,
   PolicyResponse,
 } from "../types";
+import { DRAFT_STALE_BLOCK_MESSAGE, POLICY_BUSY_BLOCK_MESSAGE, type RunPolicyMutation } from "../utils/rulesetDownload";
 
 export interface DnsSingboxEnhancementsCardProps {
   policyData: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
+  policyBusy?: boolean;
+  runPolicyMutation?: RunPolicyMutation;
   aghConfigured?: boolean;
   aghTimeoutSeconds?: number | null;
   effectiveProvider?: EffectiveDnsProvider;
@@ -38,6 +41,8 @@ function isValidPositiveDuration(raw: string): boolean {
 export function DnsSingboxEnhancementsCard({
   policyData,
   onPolicyUpdated,
+  policyBusy = false,
+  runPolicyMutation,
   aghConfigured,
   aghTimeoutSeconds = null,
   effectiveProvider,
@@ -45,7 +50,8 @@ export function DnsSingboxEnhancementsCard({
   const { flash } = useToast();
   const [caps, setCaps] = useState<GatewayCapabilitiesResponse | null>(null);
   const [loadingCaps, setLoadingCaps] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [localSaving, setLocalSaving] = useState(false);
+  const saving = Boolean(policyBusy || localSaving);
   const [evalDetailsOpen, setEvalDetailsOpen] = useState(false);
   const [advancedOpenOverride, setAdvancedOpenOverride] = useState<boolean | null>(null);
 
@@ -57,6 +63,8 @@ export function DnsSingboxEnhancementsCard({
   }, [dns.servers]);
 
   const saved = useMemo(() => readDnsForm(policy?.dns || {}), [policy?.dns]);
+  const savedKey = useMemo(() => JSON.stringify(saved), [saved]);
+  const prevSavedKeyRef = useRef(savedKey);
   const [mode, setMode] = useState(saved.mode);
   const optEnabled = mode === "on";
   const [optTimeout, setOptTimeout] = useState(saved.optTimeout);
@@ -74,7 +82,11 @@ export function DnsSingboxEnhancementsCard({
     setEvalFallbackServer(saved.fallback);
   };
 
-  useEffect(handleReset, [saved]);
+  useEffect(() => {
+    if (prevSavedKeyRef.current === savedKey) return;
+    prevSavedKeyRef.current = savedKey;
+    handleReset();
+  }, [savedKey]);
 
   useEffect(() => {
     let active = true;
@@ -189,10 +201,24 @@ export function DnsSingboxEnhancementsCard({
       dns: nextDns,
     };
 
-    setSaving(true);
+    if (saving) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
+
+    setLocalSaving(true);
     try {
-      const res = await api.savePolicy(nextPolicy);
-      onPolicyUpdated?.(res);
+      const exec = runPolicyMutation
+        ? await runPolicyMutation(() => api.savePolicy(nextPolicy), (res) => onPolicyUpdated?.(res))
+        : { started: true as const, value: await api.savePolicy(nextPolicy), needsDeferredRefresh: false };
+      if (!exec.started) {
+        flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+        return;
+      }
+      const res = exec.value;
+      if (!runPolicyMutation) {
+        onPolicyUpdated?.(res);
+      }
       if (compileError(res)) {
         setAdvancedOpenOverride(null);
         flash("warn", draftWarning);
@@ -202,7 +228,7 @@ export function DnsSingboxEnhancementsCard({
     } catch (ex) {
       flash("error", `保存失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
-      setSaving(false);
+      setLocalSaving(false);
     }
   };
 

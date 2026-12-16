@@ -12,13 +12,27 @@ import type {
   PipelineResult,
   PipelineStep,
   PipelineTargetKernel,
+  PolicyResponse,
   StructuredDiff,
   SystemStatus,
 } from "../types";
+import {
+  DRAFT_STALE_BLOCK_MESSAGE,
+  POLICY_BUSY_BLOCK_MESSAGE,
+  canAuthorizePublish,
+  type RunPolicyMutation,
+  type RunRollbackMutation,
+} from "../utils/rulesetDownload";
 
 interface PublishHistoryProps {
   status: SystemStatus;
+  policyRevision?: number;
   onRefreshAll: () => Promise<void>;
+  policyBusy?: boolean;
+  draftStale?: boolean;
+  runPolicyMutation?: RunPolicyMutation;
+  runRollbackMutation?: RunRollbackMutation;
+  onPolicyUpdated?: (next: PolicyResponse) => void;
 }
 
 const INITIAL_STEPS: PipelineStep[] = [
@@ -68,7 +82,16 @@ function summarizeDiffMessage(diff: StructuredDiff | null): string {
   return parts.length > 0 ? parts.join("；") : "更新路由策略";
 }
 
-export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
+export function PublishHistory({
+  status,
+  policyRevision = 0,
+  onRefreshAll,
+  policyBusy = false,
+  draftStale = false,
+  runPolicyMutation,
+  runRollbackMutation,
+  onPolicyUpdated,
+}: PublishHistoryProps) {
   const [steps, setSteps] = useState<PipelineStep[]>(INITIAL_STEPS);
   const [logs, setLogs] = useState<PipelineLog[]>([]);
   const [running, setRunning] = useState(false);
@@ -92,6 +115,20 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
 
   const requestGeneration = useRef(0);
   const historyGeneration = useRef(0);
+  const previewEpochRef = useRef(0);
+
+  const invalidatePreview = (clearDiff = false) => {
+    previewEpochRef.current += 1;
+    setPreviewPassed(false);
+    if (clearDiff) {
+      requestGeneration.current += 1;
+      setDiff(null);
+      setSteps(INITIAL_STEPS);
+      setLogs([]);
+      setDegradations([]);
+    }
+  };
+
   const loadDiffAndHistory = async () => {
     const generation = ++requestGeneration.current;
     const historyRequest = ++historyGeneration.current;
@@ -106,10 +143,23 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   useEffect(() => {
+    previewEpochRef.current += 1;
     setPreviewPassed(false);
+    if (draftStale) {
+      requestGeneration.current += 1;
+      setDiff(null);
+      return () => { ++requestGeneration.current; ++historyGeneration.current; };
+    }
     void loadDiffAndHistory();
     return () => { ++requestGeneration.current; ++historyGeneration.current; };
-  }, [status.dirty, status.live?.commit_sha, status.gateway_out_of_sync, status.settings_generation]);
+  }, [
+    status.dirty,
+    status.live?.commit_sha,
+    status.gateway_out_of_sync,
+    status.settings_generation,
+    policyRevision,
+    draftStale,
+  ]);
 
   const autoSummary = useMemo(() => summarizeDiffMessage(diff), [diff]);
   const gatewayControlAvailable =
@@ -122,7 +172,13 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
     ? formatKernelSourceBadge(displayKernel.source, displayKernel.stale)
     : null;
   const hasChanges = diff ? diff.has_changes : status.dirty || !status.live;
-  const canPublish = previewPassed && hasChanges && !running;
+  const canPublish = canAuthorizePublish({
+    previewPassed,
+    hasChanges,
+    running,
+    policyBusy,
+    draftStale,
+  });
 
   const needsSync = gatewayControlAvailable && (diff?.gateway_out_of_sync ?? status.gateway_out_of_sync);
   const reapplyLive = async () => {
@@ -142,7 +198,16 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   const runPreview = async () => {
+    if (policyBusy || running) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
+    if (draftStale) {
+      flash("warn", DRAFT_STALE_BLOCK_MESSAGE);
+      return;
+    }
     ++requestGeneration.current;
+    const myPreviewEpoch = ++previewEpochRef.current;
     setRunning(true);
     setPreviewPassed(false);
     setLogs([]);
@@ -153,10 +218,16 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
         "/api/publish/preview",
         { check_remote: checkRemote, check_router: effectiveCheckRouter },
         {
-          onStep: (st) =>
-            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
-          onLog: (lg) => setLogs((prev) => [...prev, lg]),
+          onStep: (st) => {
+            if (myPreviewEpoch !== previewEpochRef.current) return;
+            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p)));
+          },
+          onLog: (lg) => {
+            if (myPreviewEpoch !== previewEpochRef.current) return;
+            setLogs((prev) => [...prev, lg]);
+          },
           onResult: (r) => {
+            if (myPreviewEpoch !== previewEpochRef.current) return;
             ++requestGeneration.current;
             if (r.diff) setDiff(r.diff);
             if (r.target_kernel) setLastTargetKernel(r.target_kernel);
@@ -165,6 +236,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
           },
         }
       );
+      if (myPreviewEpoch !== previewEpochRef.current) return;
       if (res?.passed && res.diff?.gateway_out_of_sync && !res.diff.has_changes) {
         flash("warn", "网关尚未同步，可重新下发线上版本。");
       } else if (res?.passed && res?.diff && !res.diff.has_changes) {
@@ -175,6 +247,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
         flash("error", `预演未通过：${res?.errors?.[0] || "请查看下方日志"}`);
       }
     } catch (ex) {
+      if (myPreviewEpoch !== previewEpochRef.current) return;
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setRunning(false);
@@ -182,6 +255,18 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   const runPublish = async () => {
+    if (policyBusy || running) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
+    if (draftStale) {
+      flash("warn", DRAFT_STALE_BLOCK_MESSAGE);
+      return;
+    }
+    if (!previewPassed) {
+      flash("warn", "请先运行预演校验通过后再发布");
+      return;
+    }
     ++requestGeneration.current;
     setRunning(true);
     setLogs([]);
@@ -231,10 +316,27 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   const handleResetDraft = async () => {
+    if (policyBusy) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
+    if (draftStale) {
+      flash("warn", DRAFT_STALE_BLOCK_MESSAGE);
+      return;
+    }
     if (!window.confirm("放弃当前所有未发布草稿改动，恢复为当前线上版本？")) return;
     try {
-      await api.resetDraft();
-      setPreviewPassed(false);
+      const exec = runPolicyMutation
+        ? await runPolicyMutation(() => api.resetDraft(), (res) => onPolicyUpdated?.(res))
+        : { started: true as const, value: await api.resetDraft(), needsDeferredRefresh: false };
+      if (!exec.started) {
+        flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+        return;
+      }
+      if (!runPolicyMutation) {
+        onPolicyUpdated?.(exec.value);
+      }
+      invalidatePreview(true);
       await onRefreshAll();
       await loadDiffAndHistory();
       flash("ok", "草稿已重置为当前线上版本");
@@ -253,12 +355,68 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
   };
 
   const handleRollback = async (sha: string, autoPublish: boolean) => {
+    if (policyBusy || running) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
     const promptText = autoPublish
       ? `确定将版本 ${sha.slice(0, 7)} 立即校验并回滚发布到线上吗？`
       : `将版本 ${sha.slice(0, 7)} 恢复到草稿区（不会立即改动线上）？`;
     if (!window.confirm(promptText)) return;
+    invalidatePreview(true);
     setRunning(true);
     try {
+      if (runRollbackMutation) {
+        const exec = await runRollbackMutation(() =>
+          api.rollbackHistory(sha, autoPublish, reloadMomo)
+        );
+        if (!exec.started) {
+          flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+          return;
+        }
+        invalidatePreview(!exec.synced);
+        if (exec.synced) {
+          await loadDiffAndHistory();
+          if (exec.rollbackError) {
+            const errMsg =
+              exec.rollbackError instanceof Error
+                ? exec.rollbackError.message
+                : String(exec.rollbackError);
+            flash("error", errMsg);
+          } else {
+            const res = exec.rollbackResult;
+            flash(
+              "ok",
+              res?.published
+                ? `已回滚并发布新提交 ${res.short_sha}`
+                : res?.message || `已将 ${sha.slice(0, 7)} 恢复到草稿区`
+            );
+          }
+          return;
+        }
+        if (exec.syncError) {
+          const rollbackHint = exec.rollbackError
+            ? `（${exec.rollbackError instanceof Error ? exec.rollbackError.message : String(exec.rollbackError)}）`
+            : "";
+          const syncMsg =
+            exec.syncError instanceof Error ? exec.syncError.message : String(exec.syncError);
+          flash(
+            "error",
+            `回滚请求已完成${rollbackHint}，但同步最新策略草稿失败（${syncMsg}），请先点击顶部「重新同步策略」再继续编辑`
+          );
+          return;
+        }
+        if (exec.rollbackError) {
+          flash(
+            "error",
+            exec.rollbackError instanceof Error
+              ? exec.rollbackError.message
+              : String(exec.rollbackError)
+          );
+        }
+        return;
+      }
+
       const res = await api.rollbackHistory(sha, autoPublish, reloadMomo);
       await onRefreshAll();
       await loadDiffAndHistory();
@@ -398,11 +556,11 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
               </button>
             )}
             {status.has_live && status.dirty && (
-              <button className="pp-btn" onClick={handleResetDraft} disabled={running}>
+              <button className="pp-btn" onClick={handleResetDraft} disabled={running || policyBusy || draftStale}>
                 <Undo2 size={14} /> 放弃草稿
               </button>
             )}
-            <button className="pp-btn" onClick={runPreview} disabled={running}>
+            <button className="pp-btn" onClick={runPreview} disabled={running || policyBusy || draftStale}>
               <Play size={14} /> {running ? "执行中..." : "1. 运行预演校验"}
             </button>
             <button
@@ -733,7 +891,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
                       </button>
                       <button
                         className="pp-btn !py-1 !px-2 text-xs"
-                        disabled={running}
+                        disabled={running || policyBusy}
                         onClick={() => handleRollback(c.sha, false)}
                       >
                         恢复草稿
@@ -741,7 +899,7 @@ export function PublishHistory({ status, onRefreshAll }: PublishHistoryProps) {
                       <button
                         className="pp-btn !py-1 !px-2 text-xs"
                         style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
-                        disabled={running || c.is_live}
+                        disabled={running || policyBusy || c.is_live}
                         onClick={() => handleRollback(c.sha, true)}
                       >
                         <RotateCcw size={12} /> 回滚发布

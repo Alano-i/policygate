@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -26,6 +27,67 @@ type job struct {
 
 func (j job) degrade(id, action, target, msg string) {
 	j.meta.push("degradations", newObj("capability_id", id, "action", action, "target", target, "message", msg))
+}
+
+// DownloadOptions contains only public tags. The direct aliases are handled
+// separately by policy clients and do not appear in either list.
+type DownloadOptions struct {
+	Groups []string `json:"groups"`
+	Nodes  []string `json:"nodes"`
+}
+
+// ResolveDownloadTargets uses the same eligible nodes and pruned group graph
+// as sing-box. The caller supplies a merged snapshot of enabled outbounds.
+func ResolveDownloadTargets(config map[string]any, proxies []map[string]any) DownloadOptions {
+	options := DownloadOptions{Groups: []string{}, Nodes: []string{}}
+	graphConfig := map[string]any{"regions": config["regions"], "groups": config["groups"]}
+	raw, err := json.Marshal(map[string]any{"config": graphConfig, "proxies": proxies})
+	if err != nil {
+		return options
+	}
+	value, err := decode(json.NewDecoder(bytes.NewReader(raw)), 0)
+	if err != nil {
+		return options
+	}
+	input := asObj(value)
+	j := job{target: "singbox", cfg: input.sub("config"), nodes: input.objects("proxies"), meta: newObj()}
+	j.resolveSingbox()
+	regions, groups, _ := j.groups()
+	ordered := []string{}
+	seen := names("", direct, "DIRECT", "REJECT", auto, manual, "GLOBAL", helper)
+	for _, g := range append(regions, groups...) {
+		if !seen[g.id] {
+			seen.add(g.id)
+			if g.id != primary {
+				ordered = append(ordered, g.id)
+			}
+		}
+	}
+	options.Groups = append(options.Groups, auto)
+	if seen[primary] {
+		options.Groups = append(options.Groups, primary)
+	}
+	options.Groups = append(options.Groups, manual)
+	options.Groups = append(options.Groups, ordered...)
+	options.Groups = append(options.Groups, "GLOBAL", helper)
+	for _, n := range j.nodes {
+		if tag := n.s("tag"); !seen[tag] {
+			options.Nodes = append(options.Nodes, tag)
+			seen.add(tag)
+		}
+	}
+	return options
+}
+
+// DownloadTarget validates a selection against this exact snapshot.
+func (o DownloadOptions) DownloadTarget(tag string) (valid, singleNode bool) {
+	singleNode = slices.Contains(o.Nodes, tag)
+	return singleNode || slices.Contains(o.Groups, tag), singleNode
+}
+
+// DownloadTarget checks a single tag without retaining the resolved options.
+func DownloadTarget(config map[string]any, proxies []map[string]any, tag string) (valid, singleNode bool) {
+	return ResolveDownloadTargets(config, proxies).DownloadTarget(tag)
 }
 
 func renderOne(input, options, meta obj) string {

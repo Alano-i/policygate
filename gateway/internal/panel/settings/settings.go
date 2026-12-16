@@ -91,9 +91,12 @@ func (s *Service) view() api.M {
 		raw = api.S(p, "gateway_driver")
 	}
 	proxy := v.SubFetchProxy
-	if u, e := url.Parse(proxy); e == nil && u.User != nil {
-		u.User = nil
-		proxy = u.String()
+	if u, e := url.Parse(proxy); e != nil || u.Hostname() == "" {
+		proxy = ""
+	} else {
+		// Only the endpoint is public. A malformed environment value or
+		// credential-bearing path must never reach the settings response.
+		proxy = (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 	}
 	view := api.M{
 		"deployment_mode":         v.DeploymentMode,

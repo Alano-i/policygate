@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -120,6 +120,7 @@ interface SetupWizardProps {
   reopenMode?: boolean;
   onCompleted: () => void | Promise<void>;
   onCancel?: () => void;
+  onInventoryChanged?: () => void;
   onLogout?: () => void;
 }
 
@@ -130,11 +131,18 @@ const STEP_ITEMS = [
   { num: 4, title: "初始节点与首次切管", icon: <Rocket size={14} /> },
 ] as const;
 
-export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogout }: SetupWizardProps) {
+export function SetupWizard({
+  reopenMode = false,
+  onCompleted,
+  onCancel,
+  onInventoryChanged,
+  onLogout,
+}: SetupWizardProps) {
   const { flash } = useToast();
   const [step, setStep] = useState<number>(1);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const subChangedRef = useRef(false);
 
   // Step 1: Mode & Base URL
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>("pbr_router");
@@ -968,6 +976,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
       });
       const sub = res.subscription;
       const syncOk = res.sync_result?.ok;
+      subChangedRef.current = true;
+      onInventoryChanged?.();
       if (syncOk && sub) {
         const msg = `已添加「${sub.name}」，解析并保留 ${sub.enabled_count} 个可用节点（已过滤 ${sub.filtered_out_count} 个提示节点）`;
         setAddedSubSummary(msg);
@@ -1002,7 +1012,11 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
   };
 
   const handleSkipWizard = async () => {
+    if (addingSub) return;
     if (reopenMode && onCancel) {
+      if (subChangedRef.current) {
+        onInventoryChanged?.();
+      }
       onCancel();
       return;
     }
@@ -1049,7 +1063,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
           <button
             type="button"
             className="pp-btn text-xs"
-            disabled={completing}
+            disabled={completing || addingSub}
             onClick={() => void handleSkipWizard()}
           >
             {reopenMode ? (
@@ -2445,7 +2459,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel, onLogou
                   <button
                     type="button"
                     className="pp-btn pp-btn-primary"
-                    disabled={completing}
+                    disabled={completing || addingSub}
                     onClick={() => void handleFinish()}
                   >
                     {completing ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={15} />}

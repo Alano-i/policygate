@@ -18,6 +18,7 @@ import (
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/internal/panel/remoteaccess"
+	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
 	"policygate/gateway/pkg/render"
@@ -50,6 +51,7 @@ type batch struct {
 	private                          api.M
 	raw, fp                          string
 	policy, compat, kernel, meta, wg api.M
+	nodes                            []api.M
 	result                           compiler.Result
 	rendered                         map[string]string
 }
@@ -60,13 +62,19 @@ func (s *Service) compile() *batch {
 	return s.compilePolicy(s.Policy())
 }
 func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
-	c := compiler.ForPublish(p)
+	nodes, err := nodeparser.Snapshot(s.State)
+	c := compiler.ForPublish(p, nodes)
+	if err != nil {
+		c.Errors = append(c.Errors, "节点读取失败")
+		c.OK = false
+	}
 	if e != nil {
 		c.Errors = append(c.Errors, "草稿读取失败")
 		c.OK = false
 	}
 	snapshot := s.Kernel.Resolve(false, false)
 	return &batch{
+		nodes:  nodes,
 		raw:    raw,
 		policy: p,
 		result: c,
@@ -87,11 +95,7 @@ func (s *Service) render(j *batch) error {
 	if e = store.ReadJSON(s.SecretsDir, "home-wg.json", &j.wg); e != nil {
 		return e
 	}
-	nodes, err := nodeparser.Snapshot(s.State)
-	if err != nil {
-		return err
-	}
-	j.fp = nodeparser.Fingerprint(nodes)
+	j.fp = nodeparser.Fingerprint(j.nodes)
 	jobs := []api.M{}
 	seen := map[string]bool{}
 	add := func(t, d string) {
@@ -103,7 +107,7 @@ func (s *Service) render(j *batch) error {
 			return
 		}
 		seen[k] = true
-		job := api.M{"target": t, "id": k, "config": j.result.Rules, "proxies": nodes, "overlay": overlay}
+		job := api.M{"target": t, "id": k, "config": j.result.Rules, "proxies": j.nodes, "overlay": overlay}
 		if t == "singbox" {
 			job["overlay"] = singboxOverlay
 			job["compat"] = j.compat
@@ -223,7 +227,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		log(1, "warn", w)
 	}
 	if j.result.OK && b["check_remote"] != false {
-		j.result.Errors = append(j.result.Errors, compiler.CheckRemote(ctx, j.policy)...)
+		j.result.Errors = append(j.result.Errors, compiler.CheckRemote(ctx, j.policy, rulesets.NewFetcher(s.State))...)
 	}
 	if len(j.result.Errors) > 0 {
 		for _, e := range j.result.Errors {

@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -157,7 +156,9 @@ func marshalPolicy(p api.M) ([]byte, error) {
 }
 
 func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChanged func() bool) {
-	api.Bind(m, "POST /api/policy/probe-ruleset", probe)
+	api.Bind(m, "POST /api/policy/probe-ruleset", func(r *http.Request, b api.M) (api.M, *api.Failure) {
+		return probe(r, b, rulesets.NewFetcher(s))
+	})
 	api.Bind(m, "POST /api/policy/test-domain", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		p, _, _ := s.Policy()
 		return simulate(p, api.S(b, "query"), nodeparser.All(s), idx.Index())
@@ -214,9 +215,13 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			}
 			res["policy"] = p
 			res["raw_yaml"] = raw
-			res["compile"] = Compile(p)
+			nodes := nodeparser.All(s)
+			compiled := Compile(p, nodes)
+			res["compile"] = compiled
+			res["download_detour_options"] = compiled.downloadOptions
 			res["has_live"] = err == nil
-			res["dirty"] = remoteChanged || raw != string(live) || nodeparser.Dirty(s, manifest)
+			fp := api.S(manifest, "nodes_fingerprint")
+			res["dirty"] = remoteChanged || raw != string(live) || fp != "" && fp != nodeparser.Fingerprint(nodes)
 			res["route_meta"], res["conflicts"] = analyze(p)
 			return res, nil
 		})
@@ -483,7 +488,7 @@ func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *ap
 	}, nil
 }
 
-func probe(r *http.Request, b api.M) (api.M, *api.Failure) {
+func probe(r *http.Request, b api.M, f rulesets.Fetcher) (api.M, *api.Failure) {
 	k, c := api.Or(api.S(b, "kind"), "geosite"), api.S(b, "category")
 	path := map[string]string{"geosite": "geo/geosite", "geoip": "geo/geoip", "geoip-lite": "geo-lite/geoip"}[k]
 	if path == "" || !rulesets.Safe.MatchString(c) || strings.Contains(c, "..") {
@@ -505,7 +510,6 @@ func probe(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		targets["surge"] = append(targets["surge"], rulesets.B7+"/"+n+"/"+n+".list")
 	}
-	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var wg sync.WaitGroup
 	results := api.M{}
 	for t, list := range targets {
@@ -515,13 +519,7 @@ func probe(r *http.Request, b api.M) (api.M, *api.Failure) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				req, _ := http.NewRequestWithContext(r.Context(), "HEAD", u, nil)
-				resp, e := client.Do(req)
-				code := 0
-				if e == nil {
-					code = resp.StatusCode
-					resp.Body.Close()
-				}
+				code := f.Head(r.Context(), u)
 				checks[j] = api.M{"ok": code == 200, "url": u, "status": code}
 			}()
 		}
@@ -539,8 +537,8 @@ func probe(r *http.Request, b api.M) (api.M, *api.Failure) {
 }
 
 // ForPublish promotes blocking conflicts while preserving draft diagnostics.
-func ForPublish(p api.M) Result {
-	c := Compile(p)
+func ForPublish(p api.M, nodes []api.M) Result {
+	c := Compile(p, nodes)
 	_, issues := analyze(p)
 	for _, m := range issues {
 		if m["severity"] == "error" {
@@ -554,7 +552,7 @@ func ForPublish(p api.M) Result {
 }
 
 // CheckRemote verifies only fixed repository paths, never user-provided URLs.
-func CheckRemote(ctx context.Context, p api.M) []string {
+func CheckRemote(ctx context.Context, p api.M, f rulesets.Fetcher) []string {
 	checks := map[string]bool{}
 	for _, v := range api.Arr(p["routes"]) {
 		r := api.Obj(v)
@@ -576,7 +574,6 @@ func CheckRemote(ctx context.Context, p api.M) []string {
 			checks[rulesets.B7+"/"+n+"/"+n+".list"] = true
 		}
 	}
-	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var wg sync.WaitGroup
 	limit := make(chan struct{}, 8)
 	failed := make(chan string, len(checks))
@@ -585,12 +582,7 @@ func CheckRemote(ctx context.Context, p api.M) []string {
 		wg.Add(1)
 		go func() {
 			defer func() { <-limit; wg.Done() }()
-			req, _ := http.NewRequestWithContext(ctx, "HEAD", u, nil)
-			resp, err := client.Do(req)
-			if err == nil {
-				resp.Body.Close()
-			}
-			if err != nil || resp.StatusCode != 200 {
+			if f.Head(ctx, u) != 200 {
 				failed <- "规则集检查失败 " + u
 			}
 		}()

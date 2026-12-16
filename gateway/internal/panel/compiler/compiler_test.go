@@ -10,6 +10,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/rulesets"
 )
 
 func TestValidation(t *testing.T) {
@@ -80,7 +81,7 @@ func TestEmptyListSuggestion(t *testing.T) {
 	http.DefaultTransport = successfulHEAD{}
 	defer func() { http.DefaultTransport = orig }()
 	for _, arg := range []any{"", []any{}, nil} {
-		res, err := probe(httptest.NewRequest("POST", "/", nil), api.M{"category": "example", "surge_list": arg})
+		res, err := probe(httptest.NewRequest("POST", "/", nil), api.M{"category": "example", "surge_list": arg}, rulesets.Fetcher{})
 		if err != nil || res["suggested_surge_list"] != "Example" {
 			t.Errorf("missing suggestion for %v", arg)
 		}

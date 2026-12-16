@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -25,6 +25,13 @@ import { ScenesRegions } from "./pages/ScenesRegions";
 import { SystemSettings } from "./pages/SystemSettings";
 import { TrafficDashboard } from "./pages/TrafficDashboard";
 import type { NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
+import {
+  createPolicyMutationCoordinator,
+  executeCoordinatedPolicyMutation,
+  executeCoordinatedRollback,
+  type RunPolicyMutation,
+  type RunRollbackMutation,
+} from "./utils/rulesetDownload";
 import {
   createBrowserRouter,
   parseRoute,
@@ -127,6 +134,14 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
+  const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
+  const hasPolicyDataRef = useRef(false);
+  const [policyRevision, setPolicyRevision] = useState(0);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [draftStale, setDraftStale] = useState(false);
+  const [detourOptionsStale, setDetourOptionsStale] = useState(false);
+  const [syncingPolicy, setSyncingPolicy] = useState(false);
+  const [policySyncError, setPolicySyncError] = useState<string | null>(null);
 
   const navigate = useCallback(
     (next: RouteState, options?: { replace?: boolean }) => {
@@ -156,7 +171,150 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
     localStorage.setItem("pp-theme", dark ? "dark" : "light");
   }, [dark]);
 
+  const syncCoordinatorFlags = useCallback(() => {
+    const coordinator = policyCoordinatorRef.current;
+    setPolicyBusy(coordinator.isBusy());
+    setSyncingPolicy(coordinator.isSyncingRead());
+    setDraftStale(coordinator.isDraftStale());
+    setDetourOptionsStale(coordinator.isOptionsStale());
+  }, []);
+
+  const applyPolicyResponse = useCallback((next: PolicyResponse, freshStatus?: SystemStatus | null) => {
+    hasPolicyDataRef.current = true;
+    setPolicyData(next);
+    setPolicyRevision((rev) => rev + 1);
+    setStatus((prev) => {
+      if (freshStatus) {
+        return { ...freshStatus, dirty: next.dirty, has_live: next.has_live };
+      }
+      return prev ? { ...prev, dirty: next.dirty, has_live: next.has_live } : prev;
+    });
+  }, []);
+
+  const refreshPolicyAndStatus = useCallback(
+    async (opts?: { includeNodes?: boolean }) => {
+      const coordinator = policyCoordinatorRef.current;
+      const readToken = coordinator.beginRead();
+      if (!readToken.eligible) {
+        // A policy write is currently in flight; beginRead queued one coalesced refresh
+        // that will run immediately after the write settles.
+        syncCoordinatorFlags();
+        return null;
+      }
+      setSyncingPolicy(coordinator.isSyncingRead());
+      try {
+        const [p, s, n] = await Promise.all([
+          api.getPolicy(),
+          api.getStatus().catch(() => null),
+          opts?.includeNodes ? api.listNodes().catch(() => null) : Promise.resolve(null),
+        ]);
+        const accepted = coordinator.acceptRead(readToken, () => {
+          applyPolicyResponse(p, s);
+          if (n) setNodesData(n);
+          setPolicySyncError(null);
+        });
+        return accepted ? p : null;
+      } catch (ex) {
+        if (coordinator.isLatestRead(readToken)) {
+          setPolicySyncError(ex instanceof Error ? ex.message : String(ex));
+        }
+        return null;
+      } finally {
+        coordinator.settleRead(readToken);
+        syncCoordinatorFlags();
+      }
+    },
+    [applyPolicyResponse, syncCoordinatorFlags]
+  );
+
+  const runPolicyMutation: RunPolicyMutation = useCallback(
+    async (fn, onSuccess) => {
+      const coordinator = policyCoordinatorRef.current;
+      if (coordinator.isBusy()) {
+        return { started: false, busy: true };
+      }
+      if (coordinator.isDraftStale()) {
+        return { started: false, draftStale: true };
+      }
+      setPolicyBusy(true);
+      try {
+        return await executeCoordinatedPolicyMutation(
+          coordinator,
+          fn,
+          (val) => {
+            setPolicySyncError(null);
+            onSuccess?.(val);
+          },
+          () => {
+            void refreshPolicyAndStatus();
+          }
+        );
+      } finally {
+        syncCoordinatorFlags();
+      }
+    },
+    [refreshPolicyAndStatus, syncCoordinatorFlags]
+  );
+
+  const runRollbackMutation: RunRollbackMutation = useCallback(
+    async (rollbackFn, opts) => {
+      const coordinator = policyCoordinatorRef.current;
+      if (coordinator.isBusy()) {
+        return { started: false, busy: true, synced: false };
+      }
+      setPolicyBusy(true);
+      try {
+        const res = await executeCoordinatedRollback(coordinator, {
+          rollbackFn,
+          syncPolicyFn: async () => {
+            const [p, s, n] = await Promise.all([
+              api.getPolicy(),
+              api.getStatus().catch(() => null),
+              api.listNodes().catch(() => null),
+            ]);
+            return { policy: p, status: s, nodes: n };
+          },
+          applyPolicy: ({ policy: p, status: s, nodes: n }) => {
+            applyPolicyResponse(p, s);
+            if (n) setNodesData(n);
+            setPolicySyncError(null);
+          },
+          onDeferredRefresh: () => {
+            void refreshPolicyAndStatus();
+          },
+        });
+        if (!res.synced && res.syncError) {
+          setPolicySyncError(
+            res.syncError instanceof Error ? res.syncError.message : String(res.syncError)
+          );
+        }
+        if (res.started && res.synced) {
+          opts?.onRollbackSynced?.(res.rollbackResult, res.rollbackError);
+        }
+        return res;
+      } finally {
+        syncCoordinatorFlags();
+      }
+    },
+    [applyPolicyResponse, refreshPolicyAndStatus, syncCoordinatorFlags]
+  );
+
   const refreshAll = useCallback(async () => {
+    const coordinator = policyCoordinatorRef.current;
+    const readToken = coordinator.beginRead();
+    if (!readToken.eligible) {
+      // Policy write is in flight; refresh non-policy metadata without clobbering policy/status.
+      syncCoordinatorFlags();
+      try {
+        const [n, setup] = await Promise.all([api.listNodes(), api.getSetupStatus()]);
+        setNodesData(n);
+        setSetupStatus(setup);
+      } catch {
+        // ignore background metadata failure during active write
+      }
+      return;
+    }
+    setSyncingPolicy(coordinator.isSyncingRead());
     try {
       const [p, n, s, setup] = await Promise.all([
         api.getPolicy(),
@@ -164,40 +322,76 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         api.getStatus(),
         api.getSetupStatus(),
       ]);
-      setPolicyData(p);
+      coordinator.acceptRead(readToken, () => {
+        applyPolicyResponse(p, s);
+        setPolicySyncError(null);
+      });
       setNodesData(n);
-      setStatus(s);
       setSetupStatus(setup);
       setLoadErr("");
     } catch (ex) {
-      setLoadErr(ex instanceof Error ? ex.message : String(ex));
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      if (coordinator.isLatestRead(readToken)) {
+        setPolicySyncError(msg);
+      }
+      setLoadErr((prev) => (hasPolicyDataRef.current ? prev : msg));
     } finally {
+      coordinator.settleRead(readToken);
       setLoading(false);
+      syncCoordinatorFlags();
     }
-  }, []);
+  }, [applyPolicyResponse, syncCoordinatorFlags]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
-  const refreshNodesOnly = useCallback(async () => {
-    const [n, s] = await Promise.all([api.listNodes(), api.getStatus()]);
+  const invalidateInventoryAndRefresh = useCallback(
+    async (opts?: { includeNodes?: boolean }) => {
+      const coordinator = policyCoordinatorRef.current;
+      coordinator.markOptionsStale();
+      setDetourOptionsStale(true);
+      setPolicySyncError(null);
+      await refreshPolicyAndStatus(opts);
+    },
+    [refreshPolicyAndStatus]
+  );
+
+  const refreshNodesPreviewOnly = useCallback(async () => {
+    const n = await api.listNodes();
     setNodesData(n);
-    setStatus(s);
   }, []);
 
-  const handlePolicyUpdated = (next: PolicyResponse) => {
-    setPolicyData(next);
-    setStatus((prev) => (prev ? { ...prev, dirty: next.dirty, has_live: next.has_live } : prev));
-  };
+  const refreshNodesOnly = useCallback(async () => {
+    const coordinator = policyCoordinatorRef.current;
+    coordinator.markOptionsStale();
+    setDetourOptionsStale(true);
+    setPolicySyncError(null);
+    const [n] = await Promise.all([
+      api.listNodes(),
+      refreshPolicyAndStatus(),
+    ]);
+    setNodesData(n);
+  }, [refreshPolicyAndStatus]);
 
-  const handleNodesUpdated = (next: NodesResponse) => {
-    setNodesData(next);
-    void api
-      .getStatus()
-      .then(setStatus)
-      .catch(() => {});
-  };
+  const handlePolicyUpdated = useCallback(
+    (next: PolicyResponse) => {
+      applyPolicyResponse(next);
+    },
+    [applyPolicyResponse]
+  );
+
+  const handleNodesUpdated = useCallback(
+    (next: NodesResponse) => {
+      setNodesData(next);
+      void invalidateInventoryAndRefresh();
+    },
+    [invalidateInventoryAndRefresh]
+  );
+
+  const handleWizardInventoryChanged = useCallback(() => {
+    void invalidateInventoryAndRefresh({ includeNodes: true });
+  }, [invalidateInventoryAndRefresh]);
 
   const jumpToRuleWithDomain = useCallback(
     (domain: string) => {
@@ -218,6 +412,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
       <SetupWizard
         onLogout={onLogout}
         reopenMode={showWizardManual && !setupStatus?.needs_setup}
+        onInventoryChanged={handleWizardInventoryChanged}
         onCompleted={async () => {
           setShowWizardManual(false);
           await refreshAll();
@@ -316,6 +511,29 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
               </div>
             ) : (
               <>
+                {draftStale && (
+                  <div
+                    className="mb-3 px-3.5 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs"
+                    style={{
+                      background: "var(--warning-soft)",
+                      border: "1px solid var(--warning)",
+                      color: "var(--warning-ink)",
+                    }}
+                  >
+                    <span className="font-medium">
+                      策略草稿同步状态已过期，已暂缓写入以避免覆盖最新草稿
+                      {policySyncError ? `（${policySyncError}）` : ""}，请重新同步后再继续编辑。
+                    </span>
+                    <button
+                      type="button"
+                      className="pp-btn !py-1 !px-2.5 text-xs shrink-0"
+                      disabled={syncingPolicy || policyBusy}
+                      onClick={() => void refreshPolicyAndStatus({ includeNodes: true })}
+                    >
+                      {syncingPolicy ? "同步中..." : "重新同步策略"}
+                    </button>
+                  </div>
+                )}
                 {tab === "overview" && (
                   <Overview
                     features={status?.features}
@@ -343,6 +561,8 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onAddRule={jumpToRuleWithDomain}
                     policyData={policyData}
                     onPolicyUpdated={handlePolicyUpdated}
+                    policyBusy={policyBusy || draftStale}
+                    runPolicyMutation={runPolicyMutation}
                     activeTab={route.dnsTab}
                     onTabChange={(nextDnsTab) =>
                       navigate({ tab: "dns", dnsTab: nextDnsTab === "querylog" ? undefined : nextDnsTab })
@@ -354,6 +574,13 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                   <RulesWorkbench
                     data={policyData}
                     onUpdated={handlePolicyUpdated}
+                    policyBusy={policyBusy}
+                    draftStale={draftStale}
+                    detourOptionsStale={detourOptionsStale}
+                    syncingPolicy={syncingPolicy}
+                    policySyncError={policySyncError}
+                    onRetryPolicySync={() => void refreshPolicyAndStatus({ includeNodes: true })}
+                    runPolicyMutation={runPolicyMutation}
                     initialDomain={route.domain}
                     viewMode={route.rulesView}
                     onViewModeChange={(nextView) =>
@@ -366,7 +593,9 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     policyData={policyData}
                     nodesData={nodesData}
                     onPolicyUpdated={handlePolicyUpdated}
-                    onRefreshNodes={refreshNodesOnly}
+                    onRefreshNodes={refreshNodesPreviewOnly}
+                    policyBusy={policyBusy || draftStale}
+                    runPolicyMutation={runPolicyMutation}
                   />
                 )}
                 {tab === "nodes" && nodesData && (
@@ -383,7 +612,16 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                   />
                 )}
                 {tab === "publish" && status && (
-                  <PublishHistory status={status} onRefreshAll={refreshAll} />
+                  <PublishHistory
+                    status={status}
+                    policyRevision={policyRevision}
+                    onRefreshAll={refreshAll}
+                    policyBusy={policyBusy}
+                    draftStale={draftStale}
+                    runPolicyMutation={runPolicyMutation}
+                    runRollbackMutation={runRollbackMutation}
+                    onPolicyUpdated={handlePolicyUpdated}
+                  />
                 )}
                 {tab === "settings" && (
                   <SystemSettings

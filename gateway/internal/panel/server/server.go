@@ -89,12 +89,12 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		})
 	}
 	state := &api.State{PolicyStore: st, Config: cfg, Settings: rt}
-	idx := rulesets.Register(m, state)
 	nodeparser.Register(m, state)
 	drivers := &gwdriver.Manager{State: state}
 	if len(core) > 0 {
 		drivers.Local = core[0]
 	}
+	idx := rulesets.Register(m, state, drivers)
 	kernel := kernelcaps.Register(m, state)
 	kernel.Drivers = drivers
 	live := &runtime.Service{Manager: drivers, Kernel: kernel}
@@ -135,6 +135,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Panel{cancel: cancel, collector: collector}
 	ra.Reconcile(ctx)
+	p.launch(func() { idx.Run(ctx) })
 	p.launch(func() { loop(ctx, 30*time.Second, time.Minute, func() { ra.BackgroundDNS(ctx) }) })
 	p.launch(func() { loop(ctx, time.Minute, time.Hour, func() { ra.BackgroundACME(ctx) }) })
 	if cfg.TrafficCollectorEnabled {

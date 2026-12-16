@@ -59,11 +59,12 @@ func ident(m api.M, i int) string {
 }
 
 type Result struct {
-	OK       bool     `json:"ok"`
-	Errors   []string `json:"errors"`
-	Warnings []string `json:"warnings"`
-	Stats    api.M    `json:"stats"`
-	Rules    api.M    `json:"-"`
+	downloadOptions render.DownloadOptions
+	OK              bool     `json:"ok"`
+	Errors          []string `json:"errors"`
+	Warnings        []string `json:"warnings"`
+	Stats           api.M    `json:"stats"`
+	Rules           api.M    `json:"-"`
 }
 
 func (c *Result) bad(s string, a ...any) { c.Errors = append(c.Errors, fmt.Sprintf(s, a...)) }
@@ -114,7 +115,9 @@ func (c *Result) probe(m api.M, t string) api.M {
 	return g
 }
 
-func Compile(p api.M) Result {
+// Compile accepts an optional snapshot of enabled outbounds. Policy-only
+// callers can validate group names without access to private node data.
+func Compile(p api.M, snapshot ...[]api.M) Result {
 	c := Result{Errors: []string{}, Warnings: []string{}}
 	devices := map[string]bool{}
 	for k, v := range c.object(p, "devices") {
@@ -270,19 +273,43 @@ func Compile(p api.M) Result {
 	clients := c.clients(p, known, used)
 	dns, route := c.object(p, "dns"), c.object(p, "route")
 	c.dns(dns, route, defs, register)
-	for _, g := range groups {
-		if n := api.S(g, "id"); !used[n] {
-			c.Warnings = append(c.Warnings, "场景 "+n+" 没有被任何规则或场景引用")
-		}
-	}
 	c.Rules = api.M{
-		"settings":      c.object(p, "settings"),
+		"settings":      maps.Clone(c.object(p, "settings")),
 		"dns":           dns,
 		"regions":       regions,
 		"groups":        groups,
 		"rules":         rules,
 		"client_routes": clients,
 		"final":         final,
+	}
+	settings := api.Obj(c.Rules["settings"])
+	const key = "ruleset_download_detour"
+	d := api.S(settings, key)
+	if raw, exists := settings[key]; exists {
+		if _, ok := raw.(string); !ok {
+			c.bad("settings.%s 必须是字符串", key)
+		}
+	}
+	settings[key] = d
+	if len(snapshot) > 0 {
+		c.downloadOptions = render.ResolveDownloadTargets(c.Rules, snapshot[0])
+	}
+	if d != "" && norm(d) != direct {
+		valid, single := known[d] || d == "GLOBAL" || d == "🍃 延迟辅助", false
+		if len(snapshot) > 0 {
+			valid, single = c.downloadOptions.DownloadTarget(d)
+		}
+		if !valid || d == "REJECT" {
+			c.bad("settings.%s 必须指向可用策略组或已启用节点，不能使用 REJECT、空组或不存在的出口", key)
+		} else if single {
+			c.Warnings = append(c.Warnings, "settings.ruleset_download_detour 指向单个节点，节点不可用时可能阻塞冷启动，建议选择 ♻️ 自动选择 或 🚀 默认代理")
+		}
+		used[d] = true
+	}
+	for _, g := range groups {
+		if n := api.S(g, "id"); !used[n] {
+			c.Warnings = append(c.Warnings, "场景 "+n+" 没有被任何规则或场景引用")
+		}
 	}
 	if len(route) > 0 {
 		c.Rules["route"] = api.Copy(route, "dhcp_lease_files", "default_domain_resolver", "rule_set", "rules")

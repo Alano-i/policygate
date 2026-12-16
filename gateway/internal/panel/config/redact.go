@@ -133,10 +133,15 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 		for _, secret := range values {
 			text = strings.ReplaceAll(text, secret, "***")
 		}
-		text = userInfo.ReplaceAllString(text, "${1}***@")
-		text = bearer.ReplaceAllString(text, "${1}***")
-		return inline.ReplaceAllString(text, "${1}***")
+		return RedactText(text)
 	}
+}
+
+// RedactText masks inline credentials without scanning the private store.
+func RedactText(text string) string {
+	text = userInfo.ReplaceAllString(text, "${1}***@")
+	text = bearer.ReplaceAllString(text, "${1}***")
+	return inline.ReplaceAllString(text, "${1}***")
 }
 
 // A log entry can contain only the body of a PEM key or a single line.

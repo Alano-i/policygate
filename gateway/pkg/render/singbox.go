@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func (j job) outbounds() []obj {
+func (j *job) resolveSingbox() {
 	var active []obj
 	for _, n := range j.nodes {
 		if n.truth("_tls_pin_sha256") && !n.sub("tls").yes("insecure") {
@@ -22,6 +22,10 @@ func (j job) outbounds() []obj {
 	}
 	j.nodes = active
 	j.resolve()
+}
+
+func (j job) outbounds() []obj {
+	j.resolveSingbox()
 	regions, groups, _ := j.groups()
 	var out []obj
 	aux := []string{direct}
@@ -86,6 +90,12 @@ func (j job) definitions() []obj {
 	}
 	for _, section := range []string{"route", "dns"} {
 		for _, r := range j.cfg.sub(section).objects("rule_set") {
+			if d := j.downloadDetour(); d != direct && r.s("type") == "remote" {
+				r.set("download_detour", d)
+				if r.truth("url") {
+					r.set("url", j.github(r.s("url"), d))
+				}
+			}
 			add(r)
 		}
 	}

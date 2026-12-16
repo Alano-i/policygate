@@ -89,9 +89,15 @@ export interface PolicyDnsConfig {
   [k: string]: unknown;
 }
 
+export interface PolicySettings {
+  gh_proxy?: string;
+  ruleset_download_detour?: string;
+  [k: string]: unknown;
+}
+
 export interface PolicyDocument {
   version?: number;
-  settings?: { gh_proxy?: string; [k: string]: unknown };
+  settings?: PolicySettings;
   regions: {
     probe_interval?: string;
     list: RegionConfig[];
@@ -120,6 +126,11 @@ export interface RouteMeta {
   surge_source: string;
 }
 
+export interface DownloadDetourOptions {
+  groups: string[];
+  nodes: string[];
+}
+
 export interface PolicyResponse {
   policy: PolicyDocument;
   raw_yaml: string;
@@ -137,6 +148,7 @@ export interface PolicyResponse {
       client_routes?: number;
     };
   };
+  download_detour_options?: DownloadDetourOptions;
   conflicts: ConflictFinding[];
   route_meta: RouteMeta[];
   quick_add?: Record<string, unknown>;
@@ -198,6 +210,23 @@ export interface DomainTestResponse {
   };
 }
 
+export interface RulesetEvent {
+  tag: string;
+  status: "success" | "error";
+  timestamp: string;
+  message: string;
+}
+
+export interface GatewayRulesetsStatus {
+  available: boolean;
+  source: "native_agent" | "legacy_ssh" | "unavailable";
+  total_remote_rulesets: number;
+  download_detour: string;
+  recent_updates: RulesetEvent[];
+  recent_errors: RulesetEvent[];
+  last_activity_at: string;
+}
+
 export interface RulesetIndexStatus {
   geosite_ready: boolean;
   surge_ready: boolean;
@@ -212,6 +241,9 @@ export interface RulesetIndexStatus {
   auto_refresh_time?: string;
   next_auto_refresh_at?: string | null;
   last_error: string | null;
+  fetch_proxy_configured?: boolean;
+  last_refresh_via_proxy?: boolean;
+  gateway_rulesets?: GatewayRulesetsStatus | null;
 }
 
 export interface RulesetSearchResponse {

@@ -50,11 +50,14 @@ import {
   sanitizeQuerylogFiltersForProvider,
   shouldShowAghFields,
 } from "../utils/dnsMode";
+import type { RunPolicyMutation } from "../utils/rulesetDownload";
 
 interface DnsManagerProps {
   onAddRule: (domain: string) => void;
   policyData?: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
+  policyBusy?: boolean;
+  runPolicyMutation?: RunPolicyMutation;
   activeTab?: DnsTab;
   onTabChange?: (tab: DnsTab) => void;
   onGoSettings?: () => void;
@@ -83,6 +86,8 @@ export function DnsManager({
   onAddRule,
   policyData = null,
   onPolicyUpdated,
+  policyBusy = false,
+  runPolicyMutation,
   activeTab: activeTabProp,
   onTabChange,
   onGoSettings,
@@ -742,6 +747,8 @@ export function DnsManager({
       <DnsSingboxEnhancementsCard
         policyData={policyData}
         onPolicyUpdated={onPolicyUpdated}
+        policyBusy={policyBusy}
+        runPolicyMutation={runPolicyMutation}
         aghConfigured={aghConfigured}
         aghTimeoutSeconds={dnsViewMode.isAdguard ? dnsConfig?.timeout_seconds ?? null : null}
         effectiveProvider={dnsViewMode.effectiveProvider}

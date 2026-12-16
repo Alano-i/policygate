@@ -69,6 +69,22 @@ func clash(raw, ip string) bool {
 			}
 		}
 	}
+	providers := api.Obj(m["rule-providers"])
+	if providers == nil && m["rule-providers"] != nil {
+		return false
+	}
+	for _, raw := range providers {
+		provider := api.Obj(raw)
+		if provider == nil {
+			return false
+		}
+		if v, ok := provider["proxy"]; ok {
+			name, ok := v.(string)
+			if !ok || !known[name] || (name != "DIRECT" && builtins()[name]) {
+				return false
+			}
+		}
+	}
 	for _, v := range api.Arr(m["rules"]) {
 		p := strings.Split(api.Str(v), ",")
 		for len(p) > 1 {
@@ -77,6 +93,9 @@ func clash(raw, ip string) bool {
 				break
 			}
 			p = p[:len(p)-1]
+		}
+		if len(p) > 0 && p[0] == "RULE-SET" && (len(p) < 3 || providers[strings.TrimSpace(p[1])] == nil) {
+			return false
 		}
 		if len(p) < 2 || !known[strings.TrimSpace(p[len(p)-1])] {
 			return false
@@ -198,6 +217,21 @@ func singbox(raw string, compat api.M) api.M {
 			tags := api.Strings(compat["tags"])
 			tls := api.Obj(o["tls"])
 			if (t == "tuic" || t == "hysteria2") && !slices.Contains(tags, "with_quic") || api.Obj(tls["utls"])["enabled"] == true && !slices.Contains(tags, "with_utls") {
+				return nil
+			}
+		}
+	}
+	sets := api.Obj(m["route"])["rule_set"]
+	if sets != nil && api.Arr(sets) == nil {
+		return nil
+	}
+	for _, raw := range api.Arr(sets) {
+		if api.Obj(raw) == nil {
+			return nil
+		}
+		if v, ok := api.Obj(raw)["download_detour"]; ok {
+			tag, ok := v.(string)
+			if !ok || !known[tag] || tag == "REJECT" {
 				return nil
 			}
 		}
