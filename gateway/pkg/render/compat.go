@@ -96,7 +96,9 @@ func (j job) adapt(doc obj, c compat) {
 		doc.sub("experimental").sub("cache_file").del("store_rdrc", "rdrc_timeout")
 	}
 	j.adaptDNSRules(dns, c)
-	if !c.modern {
+	if c.modern {
+		j.adaptRuleSetClients(doc)
+	} else {
 		r.del("find_neighbor")
 	}
 	if !c.initialPath {
@@ -123,6 +125,58 @@ func (j job) adapt(doc obj, c compat) {
 		if n > 0 {
 			j.degrade("tls_ktls", "omit_safely", "outbounds[].tls.kernel_tx", "目标环境不支持 Linux kTLS，已安全剥离 "+strconv.Itoa(n)+" 个节点的 kTLS 字段")
 		}
+	}
+}
+
+// Allocate one client per download path. User clients can carry unrelated
+// settings (headers, TLS, etc.), so only share clients we generate here.
+func (j job) adaptRuleSetClients(doc obj) {
+	route := doc.sub("route")
+	var clients []obj
+	for _, src := range []obj{j.cfg, j.overlay} {
+		route.optional("default_http_client", src.sub("route"), "default_http_client")
+		if src.has("http_clients") {
+			items := src.objects("http_clients")
+			if src.arr("http_clients") == nil || len(items) != len(src.arr("http_clients")) {
+				fail("http_clients 必须是对象列表")
+			}
+			clients = append(clients, items...)
+		}
+	}
+	used := names(tags(clients)...)
+	byDetour := map[string]string{}
+	const base = "pg-ruleset-http"
+	next := 2
+	for _, rs := range route.objects("rule_set") {
+		if rs.s("type") != "remote" || !rs.has("download_detour") {
+			continue
+		}
+		detour := rs.trim("download_detour")
+		if detour == "" {
+			fail("download_detour 缺少有效出站")
+		}
+		tag := byDetour[detour]
+		if tag == "" {
+			tag = base
+			for used[tag] {
+				tag = base + "-" + strconv.Itoa(next)
+				next++
+			}
+			used.add(tag)
+			byDetour[detour] = tag
+			client := newObj("tag", tag)
+			// sing-box 1.14 accepts an empty direct outbound in check but
+			// rejects detouring to it on the first fetch. Dial directly instead.
+			if detour != direct {
+				client.set("detour", detour)
+			}
+			clients = append(clients, client)
+		}
+		rs.del("download_detour")
+		rs.set("http_client", tag)
+	}
+	if len(clients) != 0 {
+		doc.set("http_clients", clients)
 	}
 }
 

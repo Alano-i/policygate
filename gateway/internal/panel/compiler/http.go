@@ -519,7 +519,7 @@ func probe(r *http.Request, b api.M, f rulesets.Fetcher) (api.M, *api.Failure) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				code := f.Head(r.Context(), u)
+				code, _ := f.Probe(r.Context(), u)
 				checks[j] = api.M{"ok": code == 200, "url": u, "status": code}
 			}()
 		}
@@ -552,7 +552,7 @@ func ForPublish(p api.M, nodes []api.M) Result {
 }
 
 // CheckRemote verifies only fixed repository paths, never user-provided URLs.
-func CheckRemote(ctx context.Context, p api.M, f rulesets.Fetcher) []string {
+func CheckRemote(ctx context.Context, p api.M, f rulesets.Fetcher) (failures []string, notice string) {
 	checks := map[string]bool{}
 	for _, v := range api.Arr(p["routes"]) {
 		r := api.Obj(v)
@@ -560,7 +560,7 @@ func CheckRemote(ctx context.Context, p api.M, f rulesets.Fetcher) []string {
 		if slices.Contains(geo, k) {
 			c := api.S(r, k)
 			if !rulesets.Safe.MatchString(c) || strings.Contains(c, "..") {
-				return []string{"分类名无效"}
+				return []string{"分类名无效"}, ""
 			}
 			path := map[string]string{"geosite": "geo/geosite", "geoip": "geo/geoip", "geoip-lite": "geo-lite/geoip"}[k]
 			const base = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
@@ -569,29 +569,44 @@ func CheckRemote(ctx context.Context, p api.M, f rulesets.Fetcher) []string {
 		}
 		for _, n := range api.Strings(api.Obj(r["surge"])["list"]) {
 			if !rulesets.Safe.MatchString(n) || strings.Contains(n, "..") {
-				return []string{"Surge 名称无效"}
+				return []string{"Surge 名称无效"}, ""
 			}
 			checks[rulesets.B7+"/"+n+"/"+n+".list"] = true
 		}
 	}
 	var wg sync.WaitGroup
 	limit := make(chan struct{}, 8)
-	failed := make(chan string, len(checks))
+	type result struct {
+		url   string
+		code  int
+		route rulesets.ProbeRoute
+	}
+	results := make(chan result, len(checks))
 	for u := range checks {
 		limit <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer func() { <-limit; wg.Done() }()
-			if f.Head(ctx, u) != 200 {
-				failed <- "规则集检查失败 " + u
-			}
+			code, route := f.Probe(ctx, u)
+			results <- result{u, code, route}
 		}()
 	}
 	wg.Wait()
-	close(failed)
-	out := []string{}
-	for msg := range failed {
-		out = append(out, msg)
+	close(results)
+	var routes rulesets.ProbeRoute
+	for r := range results {
+		routes |= r.route
+		if r.code == http.StatusOK {
+			continue
+		}
+		reason := "连接失败或超时"
+		if r.code != 0 {
+			reason = fmt.Sprintf("HTTP %d", r.code)
+		}
+		if r.route == rulesets.ProbeMirror {
+			reason = "gh_proxy 镜像" + reason
+		}
+		failures = append(failures, "规则集检查失败 "+r.url+"（"+reason+"）")
 	}
-	return out
+	return failures, f.ProbeNotice(routes)
 }

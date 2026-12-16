@@ -1,8 +1,10 @@
 # Renderer fixtures
 
-Each JSON file is a synthetic request. Its matching `.golden` file is the
-unmodified stdout of the reference bridge at commit
+Each JSON file is a synthetic request. Its matching `.golden` file is based
+on stdout of the reference bridge at commit
 `4e0ac9fb5f2a58c648aeec8867310c8563827961`, captured before its removal.
+Only the 1.14 results in `policy` and `compat` have been amended to use
+named HTTP clients for remote rule sets. The earlier versions are unchanged.
 The test compares the entire response as bytes, including metadata, key order,
 indentation, escaping and trailing newlines. Do not regenerate expected output
 from the implementation under test.

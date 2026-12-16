@@ -39,7 +39,8 @@ func (j job) downloadDetour() string {
 	return d
 }
 
-func githubURL(raw string) bool {
+// GitHubRuleSource reports whether a rule URL supports the policy's gh_proxy prefix.
+func GitHubRuleSource(raw string) bool {
 	return strings.HasPrefix(raw, "https://raw.githubusercontent.com/") || strings.HasPrefix(raw, "https://github.com/")
 }
 
@@ -47,13 +48,13 @@ func (j job) github(raw, detour string) string {
 	prefix := j.cfg.sub("settings").s("gh_proxy")
 	if detour != direct {
 		if upstream, ok := strings.CutPrefix(raw, prefix); ok && prefix != "" {
-			if upstream = strings.TrimPrefix(upstream, "/"); githubURL(upstream) {
+			if upstream = strings.TrimPrefix(upstream, "/"); GitHubRuleSource(upstream) {
 				return upstream
 			}
 		}
 		return raw
 	}
-	if !strings.HasPrefix(raw, prefix) && githubURL(raw) {
+	if !strings.HasPrefix(raw, prefix) && GitHubRuleSource(raw) {
 		return prefix + raw
 	}
 	return raw

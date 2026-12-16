@@ -227,7 +227,11 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		log(1, "warn", w)
 	}
 	if j.result.OK && b["check_remote"] != false {
-		j.result.Errors = append(j.result.Errors, compiler.CheckRemote(ctx, j.policy, rulesets.NewFetcher(s.State))...)
+		failures, notice := compiler.CheckRemote(ctx, j.policy, rulesets.ForPolicy(s.State, j.policy))
+		if notice != "" {
+			log(1, "info", notice)
+		}
+		j.result.Errors = append(j.result.Errors, failures...)
 	}
 	if len(j.result.Errors) > 0 {
 		for _, e := range j.result.Errors {

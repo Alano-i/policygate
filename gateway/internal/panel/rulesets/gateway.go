@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -20,11 +21,9 @@ import (
 
 const direct = "🎯 全球直连"
 
-// Only retain the count and outbound name from the published generation.
+// The caller holds Live.RLock. Verify the artifact before reading its settings.
 // Private generations have a separate digest index and no public artifact.
-func (s *Service) liveRulesets() (int, string) {
-	st := s.s
-	st.Live.RLock()
+func publishedSingbox(st *api.State) []byte {
 	manifest := st.Manifest()
 	raw := subdelivery.Verified(st, manifest, "singbox")
 	if gen := api.S(manifest, "private_generation"); manifest["artifact_storage"] == "private" && api.Device(gen) {
@@ -38,6 +37,13 @@ func (s *Service) liveRulesets() (int, string) {
 		}
 		st.Remote.RUnlock()
 	}
+	return raw
+}
+
+func (s *Service) liveRulesets() (int, string) {
+	st := s.s
+	st.Live.RLock()
+	raw := publishedSingbox(st)
 	var live struct {
 		Settings struct {
 			Detour string `json:"ruleset_download_detour"`
@@ -47,21 +53,33 @@ func (s *Service) liveRulesets() (int, string) {
 	st.Live.RUnlock()
 
 	var doc struct {
+		Clients []struct {
+			Tag, Detour string
+		} `json:"http_clients"`
 		Route struct {
-			Sets []struct {
+			DefaultClient string `json:"default_http_client"`
+			Sets          []struct {
 				Type   string
 				Detour string `json:"download_detour"`
+				Client string `json:"http_client"`
 			} `json:"rule_set"`
 		}
 	}
 	count, d := 0, live.Settings.Detour
 	if json.Unmarshal(raw, &doc) == nil {
+		clients := make(map[string]string, len(doc.Clients))
+		for _, client := range doc.Clients {
+			if client.Tag != "" {
+				clients[client.Tag] = api.Or(client.Detour, direct)
+			}
+		}
 		for _, set := range doc.Route.Sets {
 			if set.Type != "remote" {
 				continue
 			}
-			if count == 0 && set.Detour != "" {
-				d = set.Detour
+			if count == 0 {
+				client := api.Or(set.Client, doc.Route.DefaultClient)
+				d = api.Or(set.Detour, clients[client], d)
 			}
 			count++
 		}
@@ -72,14 +90,40 @@ func (s *Service) liveRulesets() (int, string) {
 	return count, d
 }
 
-var (
-	ruleTag   = regexp.MustCompile(`(?i)\brule[-_ ]set(?:\s*\[([^\]\r\n]+)\]|\s+["']?([^\s:"'\[\],]+))`)
-	activity  = regexp.MustCompile(`(?i)\b(?:init(?:ializ(?:e[ds]?|ing|ation))?|updat(?:e[ds]?|ing)|download(?:ed|ing)?|fetch(?:ed|ing)?)\b`)
-	failure   = regexp.MustCompile(`(?i)\b(?:warn(?:ing)?|error|fatal|fail(?:ed|ure)?|timeout|timed out|denied|refused|unreachable|deadline exceeded|no such host|connection reset|unexpected EOF|unexpected status|bad status|[45][0-9]{2}\s+(?:not found|forbidden|bad gateway))\b`)
-	ansi      = regexp.MustCompile("\x1b\\[[0-9;]*[a-zA-Z]")
-	basicAuth = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/=]+`)
-	logURL    = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://[^\s"']+`)
+const (
+	ruleActivity = `\b(?:init(?:ializ(?:e[ds]?|ing|ation))?|updat(?:e[ds]?|ing)|(?:down)?load(?:ed|ing)?|fetch(?:ed|ing)?)\b`
+	ruleTag      = `\brule[-_ ]set(?:\s*\[([^\]\r\n]+)\]|\s+["']?([a-z0-9_!@.+-]{1,128})["']?)`
 )
+
+var (
+	deprecation    = regexp.MustCompile(`(?i)\b(?:deprecat(?:ed|ion)|will be removed in sing-box|legacy .*rule[-_ ]set option)\b`)
+	initialFailure = regexp.MustCompile(`(?i)\binitialize rule-set\[\d+\]: initial rule-set: ([^:\r\n]+):`)
+	verbFirst      = regexp.MustCompile(`(?i)` + ruleActivity + `\s+(?:remote\s+)?` + ruleTag + `(?:$|[\s:,])`)
+	tagFirst       = regexp.MustCompile(`(?i)` + ruleTag + `[\s:]+(?:(?:was|is|failed to)\s+)?` + ruleActivity)
+	prose          = regexp.MustCompile(`(?i)^(?:option|is|was|for|in|with|from|to|at|on|has|failed|failure|error|cache|format|updated|update|download|load)$`)
+	failure        = regexp.MustCompile(`(?i)\b(?:warn(?:ing)?|error|fatal|fail(?:ed|ure)?|timeout|timed out|denied|refused|unreachable|deadline exceeded|no such host|connection reset|unexpected EOF|unexpected status|bad status|[45][0-9]{2}\s+(?:not found|forbidden|bad gateway))\b`)
+	ansi           = regexp.MustCompile("\x1b\\[[0-9;]*[a-zA-Z]")
+	basicAuth      = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/=]+`)
+	logURL         = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://[^\s"']+`)
+)
+
+func activityTag(msg string) string {
+	if deprecation.MatchString(msg) {
+		return ""
+	}
+	// Startup errors include a numeric array index before the actual tag.
+	if match := initialFailure.FindStringSubmatch(msg); match != nil {
+		return strings.TrimSpace(match[1])
+	}
+	match := verbFirst.FindStringSubmatch(msg)
+	if match == nil {
+		match = tagFirst.FindStringSubmatch(msg)
+	}
+	if match == nil || prose.MatchString(match[2]) {
+		return ""
+	}
+	return strings.TrimSpace(api.Or(match[1], match[2]))
+}
 
 func (s *Service) gatewayStatus(ctx context.Context, rt config.Runtime) api.M {
 	count, d := s.liveRulesets()
@@ -128,14 +172,11 @@ func parseLogs(out api.M, entries []any, clean func(string) string) {
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := api.Obj(entries[i])
 		msg := ansi.ReplaceAllString(api.S(entry, "message"), "")
-		match := ruleTag.FindStringSubmatch(msg)
-		if match == nil {
+		name := activityTag(msg)
+		if name == "" {
 			continue
 		}
 		failed := failure.MatchString(api.S(entry, "level")) || failure.MatchString(msg)
-		if !failed && !activity.MatchString(msg) {
-			continue
-		}
 		field, status := "recent_updates", "success"
 		if failed {
 			field, status = "recent_errors", "error"
@@ -151,7 +192,7 @@ func parseLogs(out api.M, entries []any, clean func(string) string) {
 		if len(list) >= 20 {
 			continue
 		}
-		tag := []rune(clean(api.Or(match[1], match[2])))
+		tag := []rune(clean(name))
 		text := []rune(clean(msg))
 		out[field] = append(list, api.M{"tag": string(tag[:min(len(tag), 128)]), "status": status, "timestamp": stamp, "message": string(text[:min(len(text), 512)])})
 	}

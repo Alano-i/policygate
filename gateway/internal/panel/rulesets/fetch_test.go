@@ -58,6 +58,10 @@ func TestRefreshThroughTunnel(t *testing.T) {
 			io.WriteString(w, `[{"type":"dir","name":"Sample"}]`)
 		case B7 + "/Missing/Missing.list":
 			w.WriteHeader(http.StatusNotFound)
+		case B7 + "/Gone/Gone.list":
+			w.WriteHeader(http.StatusGone)
+		case B7 + "/Unavailable/Unavailable.list":
+			w.WriteHeader(http.StatusServiceUnavailable)
 		case B7 + "/Sample/Sample.list":
 			io.WriteString(w, "DOMAIN,fixture.example")
 		default:
@@ -157,6 +161,106 @@ func TestRefreshThroughTunnel(t *testing.T) {
 		b, code, via := f.fetch(ctx, http.MethodGet, repoAPI+"/contents/rule/Surge", json.Valid)
 		if via || code != http.StatusOK || !json.Valid(b) || mirrored.Load() != 3 || calls.Load() != 7 {
 			t.Fatal("catalog did not retry the origin after mirror rejection")
+		}
+	})
+	t.Run("automatic gateway proxy", func(t *testing.T) {
+		fail.Store(false)
+		base, mirrors := calls.Load(), mirrored.Load()
+		local := fixture(t, config.Settings{Embedded: true})
+		port := proxy.Listener.Addr().(*net.TCPAddr).Port
+		if err := local.s.SaveOverlay(api.M{"inbounds": []any{api.M{
+			"type": "mixed", "listen": "0.0.0.0", "listen_port": port,
+			"users": []any{api.M{"username": "fixture-name", "password": "fixture-pass"}, api.M{"username": "unused", "password": "unused"}},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.s.WritePolicy([]byte("settings:\n  ruleset_download_detour: GLOBAL\n  gh_proxy: " + mirror.URL)); err != nil {
+			t.Fatal(err)
+		}
+		auto := NewFetcher(local.s)
+		if auto.local != proxy.Listener.Addr().String() || auto.proxy == nil {
+			t.Fatal("missing loopback proxy")
+		}
+		auto.proxy.TLSClientConfig = f.proxy.TLSClientConfig.Clone()
+		local.refresh(ctx, auto)
+		status := local.status(ctx)
+		raw, _ := json.Marshal(status)
+		if status["last_refresh_via_proxy"] != true || status["last_error"] != nil || status["fetch_proxy_configured"] != false || strings.Contains(string(raw)+auto.ProbeNotice(ProbeLocal), "fixture-") {
+			t.Fatal("unexpected automatic refresh status")
+		}
+		for name, want := range map[string]int{"Sample": 200, "Missing": 404, "Gone": 410, "Unavailable": 503} {
+			target := B7 + "/" + name + "/" + name + ".list"
+			if code, route := auto.Probe(ctx, target); code != want || route != ProbeLocal {
+				t.Errorf("probe %s: %d, route %v", name, code, route)
+			}
+			if _, code, _ := auto.fetch(ctx, http.MethodGet, target, nil); code != want {
+				t.Errorf("get %s: %d", name, code)
+			}
+		}
+		if calls.Load()-base != 10 || mirrored.Load() != mirrors {
+			t.Fatal("origin response was retried")
+		}
+		fail.Store(true)
+		if code, route := auto.Probe(ctx, "https://custom.example/path"); code != 0 || route != 0 || mirrored.Load() != mirrors {
+			t.Fatal("unrelated domain used a mirror")
+		}
+		if code, route := auto.Probe(ctx, geositeURL); code != 200 || route != ProbeMirror || mirrored.Load() != mirrors+1 {
+			t.Fatal("failed probe did not use policy mirror")
+		}
+		var prefixed, directCalls atomic.Int32
+		prefix := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/"+geositeURL || r.Header.Get("Proxy-Authorization") != "" {
+				t.Error("unexpected index mirror request")
+			}
+			prefixed.Add(1)
+			io.WriteString(w, data)
+		}))
+		defer prefix.Close()
+		previous := http.DefaultTransport
+		defer func() { http.DefaultTransport = previous }()
+		tr := origin.Client().Transport.(*http.Transport).Clone()
+		tr.TLSClientConfig.ServerName = "example.com"
+		tr.DisableKeepAlives = true // Count one dial for each direct request.
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case "github.com:443", "api.github.com:443":
+				directCalls.Add(1)
+				addr = origin.Listener.Addr().String()
+			case prefix.Listener.Addr().String():
+			default:
+				return nil, fmt.Errorf("unexpected direct request")
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		defer tr.CloseIdleConnections()
+		http.DefaultTransport = tr
+		body, code, via := auto.fetch(ctx, http.MethodGet, geositeURL, nil)
+		if via || code != 200 || string(body) != data || mirrored.Load() != mirrors+1 {
+			t.Fatal("index download did not retry the origin directly")
+		}
+		auto.prefix = prefix.URL
+		body, code, via = auto.fetch(ctx, http.MethodGet, geositeURL, nil)
+		if via || code != 200 || string(body) != data || prefixed.Load() != 1 || mirrored.Load() != mirrors+1 {
+			t.Fatal("index download bypassed the process mirror")
+		}
+		catalog := repoAPI + "/contents/rule/Surge"
+		if _, code, via := auto.fetch(ctx, http.MethodGet, catalog, nil); via || code != 200 || prefixed.Load() != 1 {
+			t.Fatal("catalog should bypass the process mirror")
+		}
+		if code, route := auto.Probe(ctx, catalog); code != 200 || route != ProbeDirectFallback {
+			t.Fatal("non-mirrorable repository probe did not retry directly")
+		}
+		auto.mirror = ""
+		if code, route := auto.Probe(ctx, geositeURL); code != 200 || route != ProbeDirectFallback || strings.Contains(auto.ProbeNotice(route), "自动复用") {
+			t.Fatal("missing direct retry or incorrect probe notice")
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if code, route := auto.Probe(cancelled, geositeURL); code != 0 || route != 0 {
+			t.Fatal("cancelled probe triggered a retry")
+		}
+		if directCalls.Load() != 4 || prefixed.Load() != 1 || mirrored.Load() != mirrors+1 {
+			t.Fatalf("unexpected fallback counts: direct=%d prefix=%d policy=%d", directCalls.Load(), prefixed.Load(), mirrored.Load()-mirrors)
 		}
 	})
 }

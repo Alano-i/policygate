@@ -221,25 +221,50 @@ func singbox(raw string, compat api.M) api.M {
 			}
 		}
 	}
-	sets := api.Obj(m["route"])["rule_set"]
-	if sets != nil && api.Arr(sets) == nil {
-		return nil
-	}
-	for _, raw := range api.Arr(sets) {
-		if api.Obj(raw) == nil {
-			return nil
-		}
-		if v, ok := api.Obj(raw)["download_detour"]; ok {
-			tag, ok := v.(string)
-			if !ok || !known[tag] || tag == "REJECT" {
-				return nil
-			}
-		}
-	}
-	if !validRefs(graph, known) {
+	if !validRuleSetRefs(m, known) || !validRefs(graph, known) {
 		return nil
 	}
 	return m
+}
+
+func validRuleSetRefs(doc api.M, outbounds map[string]bool) bool {
+	validDetour := func(m api.M, key string) bool {
+		v, present := m[key]
+		tag, ok := v.(string)
+		return !present || ok && outbounds[tag] && tag != "REJECT"
+	}
+	clients := map[string]bool{}
+	if v, present := doc["http_clients"]; present && api.Arr(v) == nil {
+		return false
+	}
+	for _, v := range api.Arr(doc["http_clients"]) {
+		client := api.Obj(v)
+		tag, _ := client["tag"].(string)
+		if strings.TrimSpace(tag) == "" || clients[tag] || !validDetour(client, "detour") {
+			return false
+		}
+		clients[tag] = true
+	}
+	validClient := func(m api.M, key string) bool {
+		v, present := m[key]
+		tag, _ := v.(string)
+		return !present || clients[tag]
+	}
+	route := api.Obj(doc["route"])
+	sets := route["rule_set"]
+	if !validClient(route, "default_http_client") || sets != nil && api.Arr(sets) == nil {
+		return false
+	}
+	for _, raw := range api.Arr(sets) {
+		set := api.Obj(raw)
+		if set == nil || !validDetour(set, "download_detour") || !validClient(set, "http_client") {
+			return false
+		}
+		if set["download_detour"] != nil && set["http_client"] != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) validate(ctx context.Context, target, raw, ip string, compat api.M, router bool) string {
