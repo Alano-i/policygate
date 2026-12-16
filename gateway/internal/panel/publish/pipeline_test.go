@@ -60,6 +60,54 @@ func TestStatic(t *testing.T) {
 	}
 }
 
+func TestValidationStep(t *testing.T) {
+	for _, tc := range []struct {
+		name, bin, status, detail, log string
+	}{
+		{"missing", "absent-cl", "ok", "静态校验全部通过（未启用可选 mihomo 内核复验）", "clash ok（静态校验）"},
+		{"complete", "true", "ok", "校验通过", "clash ok"},
+		{"warning", "absent-cl", "warn", "静态校验通过，存在兼容性警告（未启用可选 mihomo 内核复验）", "clash ok（静态校验）"},
+		{"invalid", "absent-cl", "error", "校验未通过", "clash error"},
+		{"rejected", "false", "error", "校验未通过", "clash error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture(t)
+			j := s.compile()
+			j.policy["devices"] = api.M{"mbp": api.M{"clients": []any{"clash"}}}
+			s.Config.SingBoxBin, s.Config.MihomoBin = "true", tc.bin
+			logs := map[string]any{}
+			send := func(event string, v api.M) {
+				if v["step"] != 3 {
+					return
+				}
+				if event == "step" && v["status"] == "running" {
+					switch tc.name {
+					case "invalid":
+						j.rendered["clash"] = "rules: []"
+					case "warning":
+						j.meta["degradations"] = []any{api.M{"action": "fallback", "message": "fallback"}}
+					}
+				}
+				if event == "log" {
+					logs[api.S(v, "message")] = v["level"]
+				}
+			}
+			r := s.runWith(context.Background(), api.M{"check_remote": false}, true, true, send, func() *batch { return j })
+			step := r["steps"].([]api.M)[2]
+			passed := tc.status != "error"
+			if step["status"] != tc.status || step["detail"] != tc.detail || logs[tc.log] != map[bool]string{true: "ok", false: "error"}[passed] {
+				t.Fatalf("step=%v logs=%v", step, logs)
+			}
+			if tc.name == "missing" && logs["device:mbp:clash ok（静态校验）"] != "ok" {
+				t.Fatalf("device log: %v", logs)
+			}
+			if r["passed"] != passed || r["applied"] != passed || (s.Manifest() != nil) != passed {
+				t.Fatalf("passed=%v applied=%v", r["passed"], r["applied"])
+			}
+		})
+	}
+}
+
 func TestIsolatedValidation(t *testing.T) {
 	s := fixture(t)
 	bin := filepath.Join(t.TempDir(), "validator")

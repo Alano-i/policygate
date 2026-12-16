@@ -280,8 +280,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	}
 	step(2, "ok", fmt.Sprintf("3 个基础目标 + %d 个设备变体", len(keys)-3))
 	step(3, "running", "正在校验配置")
-	level := "ok"
-	var failures []string
+	var failures, missing []string
 	for _, v := range api.Arr(j.meta["degradations"]) {
 		d := api.Obj(v)
 		msg := api.S(d, "message")
@@ -300,20 +299,28 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 			ip = api.S(api.Obj(api.Obj(j.wg["devices"])[p[1]]), "ip")
 		}
 		status := s.validate(ctx, target, j.rendered[k], ip, j.compat, j.plan != nil || b["check_router"] != false)
-		lvl := status
-		if status == "skipped" {
-			level = "warn"
-			lvl = "warn"
-		} else if status == "error" {
+		if status == "static-only" {
+			name := map[string]string{"singbox": "sing-box", "clash": "mihomo"}[target]
+			if !slices.Contains(missing, name) {
+				missing = append(missing, name)
+			}
+			log(3, "ok", k+" ok（静态校验）")
+			continue
+		}
+		if status == "error" {
 			failures = append(failures, k+" 校验失败")
 		}
-		log(3, lvl, k+" "+status)
+		log(3, status, k+" "+status)
 	}
 	if len(failures) > 0 {
 		res["errors"] = failures
 		step(3, "error", "校验未通过")
-	} else if level == "warn" {
-		step(3, "warn", "静态校验通过，部分外部校验器未安装")
+	} else if len(missing) > 0 {
+		level, detail := "ok", "静态校验全部通过"
+		if len(api.Arr(j.meta["degradations"])) > 0 {
+			level, detail = "warn", "静态校验通过，存在兼容性警告"
+		}
+		step(3, level, detail+"（未启用可选 "+strings.Join(missing, "、")+" 内核复验）")
 	} else {
 		step(3, "ok", "校验通过")
 	}

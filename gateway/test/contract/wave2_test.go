@@ -219,7 +219,11 @@ func TestCT04PublishHistoryDelivery(t *testing.T) {
 	p["devices"] = object{"phone": object{"clients": []string{"clash", "surge"}}}
 	api("PUT", "policy", object{"policy": p})
 	check(t, api("GET", "publish/diff", nil), "compile_ok", true)
-	check(t, stream(t, s, "preview"), "applied", false)
+	preview := stream(t, s, "preview")
+	check(t, preview, "applied", false)
+	validation := preview["steps"].([]any)[2].(object)
+	check(t, validation, "status", "ok")
+	check(t, validation, "detail", "静态校验全部通过（未启用可选 sing-box、mihomo 内核复验）")
 	s.expect(t, 503, "GET", "/sub?token=contract-sub", "")
 	first := stream(t, s, "apply")
 	check(t, first, "applied", true)

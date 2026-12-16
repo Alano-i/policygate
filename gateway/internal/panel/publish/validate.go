@@ -298,7 +298,7 @@ func (s *Service) validate(ctx context.Context, target, raw, ip string, compat a
 	}
 	path, e := exec.LookPath(bin)
 	if e != nil {
-		return "skipped"
+		return "static-only"
 	}
 	dir, e := os.MkdirTemp(filepath.Join(s.SecretsDir, "tmp"), "check-")
 	if e != nil {
