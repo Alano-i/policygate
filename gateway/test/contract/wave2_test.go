@@ -242,7 +242,19 @@ func TestCT04PublishHistoryDelivery(t *testing.T) {
 	s.expect(t, 404, "GET", sub+"&device=unknown", "")
 	for ua, tgt := range map[string]string{"Clash": "clash", "Mihomo": "clash", "Surge": "surge", "sing-box": "singbox"} {
 		r := s.expect(t, 200, "GET", "/sub", "", "Authorization", "Bearer contract-sub", "User-Agent", ua)
-		if r.header.Get("X-Policy-Target") != tgt || r.header.Get("X-Policy-Commit") != first["short_sha"] || r.header.Get("Cache-Control") != "no-store" || r.body == "" || r.body != s.expect(t, 200, "GET", sub+"&target="+tgt, "").body {
+		q := s.expect(t, 200, "GET", sub+"&target="+tgt, "")
+		if r.header.Get("X-Policy-Target") != tgt || r.header.Get("X-Policy-Commit") != first["short_sha"] || r.header.Get("Cache-Control") != "no-store" || r.body == "" {
+			t.Fatal("delivery mismatch")
+		}
+		if tgt == "surge" {
+			wantBearer := "#!MANAGED-CONFIG " + s.url + "/sub interval=86400 strict=false\n"
+			wantQuery := "#!MANAGED-CONFIG " + s.url + sub + "&target=surge interval=86400 strict=false\n"
+			rb, ok1 := strings.CutPrefix(r.body, wantBearer)
+			qb, ok2 := strings.CutPrefix(q.body, wantQuery)
+			if !ok1 || !ok2 || rb == "" || rb != qb {
+				t.Fatal("surge managed config mismatch")
+			}
+		} else if r.body != q.body {
 			t.Fatal("delivery mismatch")
 		}
 	}

@@ -2,14 +2,18 @@
 package subdelivery
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
@@ -89,7 +93,209 @@ func serve(s *api.State, w http.ResponseWriter, r *http.Request, prefix string) 
 			w.Header().Set("X-Remote-Access-Generation", snapshot.generation)
 		}
 	}
-	w.Write(snapshot.body)
+	body := snapshot.body
+	if snapshot.target == "surge" {
+		body = withSurgeManagedConfig(s, r, body)
+	}
+	w.Write(body)
+}
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+const surgeManagedConfigPrefix = "#!MANAGED-CONFIG"
+
+// withSurgeManagedConfig prepends Surge's #!MANAGED-CONFIG directive to the
+// HTTP response body without modifying on-disk artifacts or breaking Verified().
+func withSurgeManagedConfig(s *api.State, r *http.Request, body []byte) []byte {
+	if hasSurgeManagedConfig(body) {
+		return body
+	}
+	rawURL := buildManagedConfigURL(s, r)
+	if rawURL == "" {
+		return body
+	}
+	header := fmt.Sprintf("%s %s interval=86400 strict=false\n", surgeManagedConfigPrefix, rawURL)
+	out := make([]byte, 0, len(header)+len(body))
+	if bytes.HasPrefix(body, utf8BOM) {
+		out = append(out, utf8BOM...)
+		out = append(out, header...)
+		out = append(out, body[len(utf8BOM):]...)
+		return out
+	}
+	out = append(out, header...)
+	out = append(out, body...)
+	return out
+}
+
+func hasSurgeManagedConfig(body []byte) bool {
+	trimmed := bytes.TrimPrefix(body, utf8BOM)
+	trimmed = bytes.TrimLeft(trimmed, " \t\r\n")
+	return bytes.HasPrefix(trimmed, []byte(surgeManagedConfigPrefix))
+}
+
+// buildManagedConfigURL reconstructs the client-reachable subscription URL for
+// Surge's #!MANAGED-CONFIG header.
+//
+// Priority and safety notes:
+//   - Prefer the request's X-Forwarded-Host / Host (+ X-Forwarded-Proto / r.TLS)
+//     over Runtime().SubBaseURL so LAN clients (e.g. http://10.0.0.10:8080/sub?...)
+//     and reverse-proxy clients (e.g. https://sub.example.com/sub?...) each get a
+//     URL reachable from their network instead of an unreachable configured base.
+//   - Fall back to Runtime().SubBaseURL only when the request carries neither
+//     X-Forwarded-Host nor Host.
+//   - Preserve r.URL.RequestURI() verbatim; never copy Authorization: Bearer
+//     credentials into the generated URL.
+//   - Reject any malformed host, unsafe prefix, or whitespace/control character
+//     and return "" so the caller safely skips header injection.
+func buildManagedConfigURL(s *api.State, r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	uri := r.URL.RequestURI()
+	if !strings.HasPrefix(uri, "/") || hasUnsafeURLChar(uri) {
+		return ""
+	}
+
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if rawProto := r.Header.Get("X-Forwarded-Proto"); rawProto != "" && !hasControlChar(rawProto) {
+		first, _, _ := strings.Cut(rawProto, ",")
+		switch strings.ToLower(strings.Trim(first, " \t")) {
+		case "http":
+			scheme = "http"
+		case "https":
+			scheme = "https"
+		}
+	}
+
+	var host, basePrefix string
+	if rawHost := r.Header.Get("X-Forwarded-Host"); rawHost != "" {
+		if hasControlChar(rawHost) {
+			return ""
+		}
+		first, _, _ := strings.Cut(rawHost, ",")
+		host = strings.Trim(first, " \t")
+		if !validHost(host) {
+			return ""
+		}
+	} else if r.Host != "" {
+		host = r.Host
+		if !validHost(host) {
+			return ""
+		}
+	} else if base := runtimeSubBaseURL(s); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || !validHost(u.Host) {
+			return ""
+		}
+		scheme = u.Scheme
+		host = u.Host
+		basePrefix = u.Path
+	} else {
+		return ""
+	}
+
+	prefix := ""
+	if rawPrefix := r.Header.Get("X-Forwarded-Prefix"); rawPrefix != "" {
+		if hasControlChar(rawPrefix) {
+			return ""
+		}
+		first, _, _ := strings.Cut(rawPrefix, ",")
+		p, ok := cleanSafePrefix(strings.Trim(first, " \t"))
+		if !ok {
+			return ""
+		}
+		prefix = p
+	} else if basePrefix != "" {
+		if p, ok := cleanSafePrefix(basePrefix); ok {
+			prefix = p
+		}
+	}
+	if prefix != "" {
+		pathPart, _, _ := strings.Cut(uri, "?")
+		if pathPart != prefix && !strings.HasPrefix(pathPart, prefix+"/") {
+			uri = prefix + uri
+		}
+	}
+
+	rawURL := scheme + "://" + host + uri
+	if hasUnsafeURLChar(rawURL) {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host != host || u.Hostname() == "" || u.Fragment != "" {
+		return ""
+	}
+	return rawURL
+}
+
+func runtimeSubBaseURL(s *api.State) string {
+	if s == nil {
+		return ""
+	}
+	if s.Settings != nil {
+		return strings.TrimSpace(s.Runtime().SubBaseURL)
+	}
+	return strings.TrimSpace(s.Config.Runtime.SubBaseURL)
+}
+
+func cleanSafePrefix(raw string) (string, bool) {
+	if raw == "" || raw == "/" {
+		return "", true
+	}
+	if strings.HasPrefix(raw, "//") {
+		return "", false
+	}
+	p := strings.TrimRight(raw, "/")
+	if p == "" || !strings.HasPrefix(p, "/") || hasUnsafeURLChar(p) || strings.ContainsAny(p, "?#\\") {
+		return "", false
+	}
+	for _, seg := range strings.Split(p[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	return p, true
+}
+
+func validHost(h string) bool {
+	if h == "" || hasUnsafeURLChar(h) || strings.HasSuffix(h, ":") || strings.ContainsAny(h, "/\\?#@%") {
+		return false
+	}
+	u, err := url.Parse("http://" + h)
+	if err != nil || u.Host != h || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Hostname() == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafeURLChar(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 type artifact struct {
