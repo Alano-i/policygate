@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -354,7 +356,9 @@ type geoFileSpec struct {
 }
 
 var (
-	mihomoGeoFiles = []geoFileSpec{
+	mihomoGeoCacheMu  sync.Mutex
+	mihomoUserHomeDir = os.UserHomeDir
+	mihomoGeoFiles    = []geoFileSpec{
 		{name: "geoip.metadb"},
 		{name: "Country.mmdb"},
 		{name: "GeoIP.dat", aliases: []string{"geoip.dat"}},
@@ -380,11 +384,33 @@ var (
 )
 
 func mihomoGeoSearchDirs(dataDir string) []string {
-	dirs := make([]string, 0, 2+len(mihomoPresetGeoDirs))
-	if dataDir != "" {
-		dirs = append(dirs, filepath.Join(dataDir, "cache"), dataDir)
+	dirs := make([]string, 0, 3+len(mihomoPresetGeoDirs))
+	seen := make(map[string]bool, 3+len(mihomoPresetGeoDirs))
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		dir = filepath.Clean(dir)
+		if seen[dir] {
+			return
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
 	}
-	return append(dirs, mihomoPresetGeoDirs...)
+	if dataDir != "" {
+		add(filepath.Join(dataDir, "cache"))
+		add(dataDir)
+	}
+	if mihomoUserHomeDir != nil {
+		if home, err := mihomoUserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			add(filepath.Join(home, ".config", "mihomo"))
+		}
+	}
+	for _, dir := range mihomoPresetGeoDirs {
+		add(dir)
+	}
+	return dirs
 }
 
 func prepareMihomoGeoFiles(dataDir, dir string) map[string]bool {
@@ -429,7 +455,7 @@ func findGeoFile(searchDirs []string, spec geoFileSpec) string {
 }
 
 func mountReadOnlyFile(src, dst string) error {
-	in, err := os.Open(src)
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -490,12 +516,81 @@ func persistMihomoGeoCache(dataDir, dir string, mounted map[string]bool) {
 		if err != nil || len(data) == 0 {
 			continue
 		}
-		_ = store.AtomicWrite(dst, data)
+		_ = installGeoCacheFile(cacheDir, spec.name, data)
 	}
 }
 
+func installGeoCacheFile(cacheDir, name string, data []byte) error {
+	if len(data) == 0 || int64(len(data)) > maxMihomoGeoFileBytes {
+		return os.ErrInvalid
+	}
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+		return fs.ErrInvalid
+	}
+	parent, err := os.OpenFile(cacheDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+
+	tmp, err := os.CreateTemp(cacheDir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if err = tmp.Chmod(0600); err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+
+	mihomoGeoCacheMu.Lock()
+	defer mihomoGeoCacheMu.Unlock()
+
+	dst := filepath.Join(cacheDir, name)
+	err = os.Link(tmpPath, dst)
+	if errors.Is(err, fs.ErrExist) {
+		if !removeZeroByteRegularFile(dst) {
+			return err
+		}
+		err = os.Link(tmpPath, dst)
+	}
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(tmpPath)
+	return parent.Sync()
+}
+
+func removeZeroByteRegularFile(dst string) bool {
+	f, err := os.OpenFile(dst, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil || !fdInfo.Mode().IsRegular() || fdInfo.Size() != 0 {
+		return false
+	}
+	pathInfo, err := os.Lstat(dst)
+	if err != nil || !pathInfo.Mode().IsRegular() || pathInfo.Size() != 0 || !os.SameFile(fdInfo, pathInfo) {
+		return false
+	}
+	return os.Remove(dst) == nil
+}
+
 func readRegularBounded(path string, limit int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +600,7 @@ func readRegularBounded(path string, limit int64) ([]byte, error) {
 		return nil, os.ErrInvalid
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(data)) > limit {
+	if err != nil || len(data) == 0 || int64(len(data)) > limit {
 		return nil, os.ErrInvalid
 	}
 	return data, nil

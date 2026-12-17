@@ -690,6 +690,7 @@ export function ScenesRegions({
                     策略类型
                   </span>
                   <select
+                    aria-label="策略类型"
                     className="pp-input flex-1 text-xs"
                     disabled={saving}
                     value={regionType}
@@ -868,8 +869,10 @@ export function ScenesRegions({
             />
           </div>
           <div>
-            <label className="block mb-1 font-medium">策略类型 (type)</label>
+            <label htmlFor="new-region-type" className="block mb-1 font-medium">策略类型 (type)</label>
             <select
+              id="new-region-type"
+              aria-label="策略类型"
               className="pp-input w-full"
               disabled={saving}
               value={normalizeRegionType(newRegion.type)}

@@ -302,3 +302,80 @@ func TestRegionGroupTypesAndRender(t *testing.T) {
 		t.Errorf("surge sg-urltest unexpected: %q", surgeLines["sg-urltest"])
 	}
 }
+
+func TestSelectorRegionSkipsURLValidationAndCopy(t *testing.T) {
+	t.Run("selector_regions_ignore_invalid_and_legacy_urls", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"list": []any{
+					api.M{"name": "jp-invalid-url", "filter": "^JP", "type": "selector", "url": "not-a-url"},
+					api.M{"name": "us-legacy-url", "filter": "^US", "type": "select", "url": "https://www.gstatic.com/generate_204"},
+					api.M{"name": "hk-valid-fallback", "filter": "^HK", "type": "fallback", "url": "https://www.gstatic.com/generate_204"},
+					api.M{"name": "sg-valid-urltest", "filter": "^SG", "type": "urltest", "url": "http://cp.cloudflare.com/generate_204"},
+				},
+			},
+			"scenes": []any{},
+			"routes": []any{},
+			"final":  "DIRECT",
+		}
+
+		res := Compile(p)
+		if !res.OK {
+			t.Fatalf("expected compile OK, got errors: %v", res.Errors)
+		}
+		compiledRegions := map[string]api.M{}
+		for _, item := range res.Rules["regions"].([]api.M) {
+			compiledRegions[api.S(item, "id")] = item
+		}
+		for _, id := range []string{"jp-invalid-url", "us-legacy-url"} {
+			g, ok := compiledRegions[id]
+			if !ok {
+				t.Fatalf("missing compiled region %q", id)
+			}
+			if got := api.S(g, "type"); got != "selector" {
+				t.Errorf("region %q type = %q, want selector", id, got)
+			}
+			if _, hasURL := g["url"]; hasURL {
+				t.Errorf("selector region %q should not include url in compiled output: %v", id, g)
+			}
+		}
+		if got := api.S(compiledRegions["hk-valid-fallback"], "url"); got != "https://www.gstatic.com/generate_204" {
+			t.Errorf("fallback region url = %q, want https://www.gstatic.com/generate_204", got)
+		}
+		if got := api.S(compiledRegions["sg-valid-urltest"], "url"); got != "http://cp.cloudflare.com/generate_204" {
+			t.Errorf("urltest region url = %q, want http://cp.cloudflare.com/generate_204", got)
+		}
+	})
+
+	t.Run("non_selector_regions_reject_invalid_url", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			typ  string
+		}{
+			{name: "default-fallback", typ: ""},
+			{name: "explicit-fallback", typ: "fallback"},
+			{name: "urltest", typ: "urltest"},
+			{name: "url-test", typ: "url-test"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reg := api.M{"name": tc.name, "filter": "^HK", "url": "not-a-url"}
+				if tc.typ != "" {
+					reg["type"] = tc.typ
+				}
+				p := api.M{
+					"regions": api.M{"list": []any{reg}},
+					"scenes":  []any{},
+					"routes":  []any{},
+					"final":   "DIRECT",
+				}
+				res := Compile(p)
+				if res.OK {
+					t.Fatalf("expected compile error for %s with invalid url", tc.name)
+				}
+				if !strings.Contains(strings.Join(res.Errors, "\n"), "策略组 "+tc.name+" URL 无效") {
+					t.Fatalf("unexpected errors: %v", res.Errors)
+				}
+			})
+		}
+	})
+}

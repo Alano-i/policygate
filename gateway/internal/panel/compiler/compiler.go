@@ -110,7 +110,7 @@ func (c *Result) probe(m api.M, t string) api.M {
 		}
 	}
 	g := api.M{"id": api.S(m, "name"), "type": t}
-	if m["url"] != nil && m["url"] != "" {
+	if t != "selector" && m["url"] != nil && m["url"] != "" {
 		v, _ := m["url"].(string)
 		if !config.ValidDelayURL(v) {
 			c.bad("策略组 %s URL 无效", api.S(m, "name"))

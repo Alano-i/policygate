@@ -3,10 +3,13 @@ package publish
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,9 +35,14 @@ func writeStubScript(t *testing.T, name, body string) string {
 
 func isolateMihomoPresets(t *testing.T, dirs ...string) {
 	t.Helper()
-	prev := mihomoPresetGeoDirs
+	prevDirs := mihomoPresetGeoDirs
+	prevHome := mihomoUserHomeDir
 	mihomoPresetGeoDirs = dirs
-	t.Cleanup(func() { mihomoPresetGeoDirs = prev })
+	mihomoUserHomeDir = func() (string, error) { return "", os.ErrNotExist }
+	t.Cleanup(func() {
+		mihomoPresetGeoDirs = prevDirs
+		mihomoUserHomeDir = prevHome
+	})
 }
 
 func clearProxyEnv(t *testing.T) {
@@ -49,6 +57,19 @@ func assertNoTmpLeftovers(t *testing.T, secretsDir string) {
 	entries, err := os.ReadDir(filepath.Join(secretsDir, "tmp"))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("validation temp files survived: entries=%d err=%v", len(entries), err)
+	}
+}
+
+func assertNoCacheTmpLeftovers(t *testing.T, cacheDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("read cache dir %s: %v", cacheDir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tmp-") {
+			t.Fatalf("unexpected temp file left in cache dir: %s", entry.Name())
+		}
 	}
 }
 
@@ -235,26 +256,66 @@ fi
 }
 
 func TestMihomoValidationPersistFailureDoesNotFailValidation(t *testing.T) {
-	isolateMihomoPresets(t)
-	clearProxyEnv(t)
+	t.Run("cache_path_is_regular_file", func(t *testing.T) {
+		isolateMihomoPresets(t)
+		clearProxyEnv(t)
 
-	s := fixture(t)
-	cacheDir := filepath.Join(s.DataDir, "cache")
-	if err := os.Chmod(cacheDir, 0500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(cacheDir, 0700) })
+		s := fixture(t)
+		cachePath := filepath.Join(s.DataDir, "cache")
+		if err := os.RemoveAll(cachePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, []byte("blocked-file"), 0600); err != nil {
+			t.Fatal(err)
+		}
 
-	s.Config.MihomoBin = writeStubScript(t, "mihomo", `#!/bin/sh
+		s.Config.MihomoBin = writeStubScript(t, "mihomo", `#!/bin/sh
 set -eu
 dir="$3"
-printf '%s' "downloaded-geoip-readonly-cache" > "$dir/geoip.metadb"
+printf '%s' "downloaded-geoip-blocked-cache" > "$dir/geoip.metadb"
 `)
 
-	if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "ok" {
-		t.Fatalf("expected ok even when cache dir is read-only, got %q", got)
-	}
-	assertNoTmpLeftovers(t, s.SecretsDir)
+		if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "ok" {
+			t.Fatalf("expected ok even when cache path is a regular file, got %q", got)
+		}
+		info, err := os.Lstat(cachePath)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("cache path should remain a regular file: info=%v err=%v", info, err)
+		}
+		data, err := os.ReadFile(cachePath)
+		if err != nil || string(data) != "blocked-file" {
+			t.Fatalf("cache blocker file unexpectedly modified: data=%q err=%v", string(data), err)
+		}
+		assertNoTmpLeftovers(t, s.SecretsDir)
+	})
+
+	t.Run("target_path_is_directory", func(t *testing.T) {
+		isolateMihomoPresets(t)
+		clearProxyEnv(t)
+
+		s := fixture(t)
+		cacheDir := filepath.Join(s.DataDir, "cache")
+		blockingDir := filepath.Join(cacheDir, "geoip.metadb")
+		if err := os.MkdirAll(blockingDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		s.Config.MihomoBin = writeStubScript(t, "mihomo", `#!/bin/sh
+set -eu
+dir="$3"
+printf '%s' "downloaded-geoip-dir-collision" > "$dir/geoip.metadb"
+`)
+
+		if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "ok" {
+			t.Fatalf("expected ok even when target cache entry is a directory, got %q", got)
+		}
+		info, err := os.Lstat(blockingDir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("blocking directory should remain intact: info=%v err=%v", info, err)
+		}
+		assertNoCacheTmpLeftovers(t, cacheDir)
+		assertNoTmpLeftovers(t, s.SecretsDir)
+	})
 }
 
 func TestMihomoValidationReplacesZeroByteCacheFileWithoutTouchingSymlink(t *testing.T) {
@@ -444,5 +505,214 @@ exec sleep 10
 			t.Fatalf("expected error on timeout, got %q", got)
 		}
 		assertNoTmpLeftovers(t, s.SecretsDir)
+	})
+}
+
+func TestMihomoValidationUsesUserHomeConfigDir(t *testing.T) {
+	t.Run("reuses_non_root_home_mihomo_cache_readonly", func(t *testing.T) {
+		isolateMihomoPresets(t)
+		clearProxyEnv(t)
+
+		customHome := t.TempDir()
+		t.Setenv("HOME", customHome)
+		mihomoUserHomeDir = os.UserHomeDir
+
+		homeGeoDir := filepath.Join(customHome, ".config", "mihomo")
+		if err := os.MkdirAll(homeGeoDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		homeGeoFile := filepath.Join(homeGeoDir, "geoip.metadb")
+		if err := os.WriteFile(homeGeoFile, []byte("user-home-geoip-metadb"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		s := fixture(t)
+		s.Config.MihomoBin = writeStubScript(t, "mihomo", `#!/bin/sh
+set -eu
+dir="$3"
+test "$HOME" = "$dir"
+test "$(cat "$dir/geoip.metadb")" = "user-home-geoip-metadb"
+chmod 600 "$dir/geoip.metadb"
+printf '%s' "mutated-temp-copy" > "$dir/geoip.metadb"
+`)
+
+		if got := s.validate(context.Background(), "clash", testClashConfig, "", nil, true); got != "ok" {
+			t.Fatalf("expected ok, got %q", got)
+		}
+		data, err := os.ReadFile(homeGeoFile)
+		if err != nil || string(data) != "user-home-geoip-metadb" {
+			t.Fatalf("source home geoip.metadb should remain untouched: data=%q err=%v", string(data), err)
+		}
+		if _, err := os.Lstat(filepath.Join(s.DataDir, "cache", "geoip.metadb")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("mounted home geoip.metadb should not be needlessly re-persisted, err=%v", err)
+		}
+		assertNoTmpLeftovers(t, s.SecretsDir)
+	})
+
+	t.Run("deduplicates_root_home_with_preset_dirs", func(t *testing.T) {
+		prevHome := mihomoUserHomeDir
+		mihomoUserHomeDir = func() (string, error) { return "/root", nil }
+		t.Cleanup(func() { mihomoUserHomeDir = prevHome })
+
+		dirs := mihomoGeoSearchDirs("/var/lib/policygate")
+		count := 0
+		for _, d := range dirs {
+			if d == "/root/.config/mihomo" {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected /root/.config/mihomo once in %v, got %d", dirs, count)
+		}
+		if len(dirs) < 3 || dirs[0] != "/var/lib/policygate/cache" || dirs[1] != "/var/lib/policygate" {
+			t.Fatalf("expected DataDir/cache and DataDir first, got %v", dirs)
+		}
+	})
+}
+
+func TestMihomoGeoCacheConcurrentPersistence(t *testing.T) {
+	t.Run("concurrent_validate_first_persist", func(t *testing.T) {
+		isolateMihomoPresets(t)
+		clearProxyEnv(t)
+
+		s := fixture(t)
+		s.Config.MihomoBin = writeStubScript(t, "mihomo", `#!/bin/sh
+set -eu
+dir="$3"
+if [ -s "$dir/geoip.metadb" ]; then
+  test "$(cat "$dir/geoip.metadb")" = "concurrent-geoip-v1"
+else
+  printf '%s' "concurrent-geoip-v1" > "$dir/geoip.metadb"
+fi
+`)
+
+		const workers = 8
+		results := make([]string, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := range workers {
+			go func(idx int) {
+				defer wg.Done()
+				results[idx] = s.validate(context.Background(), "clash", testClashConfig, "", nil, true)
+			}(i)
+		}
+		wg.Wait()
+
+		for i, got := range results {
+			if got != "ok" {
+				t.Fatalf("worker %d: expected ok, got %q", i, got)
+			}
+		}
+		cacheDir := filepath.Join(s.DataDir, "cache")
+		cachedPath := filepath.Join(cacheDir, "geoip.metadb")
+		info, err := os.Lstat(cachedPath)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+			t.Fatalf("unexpected cached file info=%v err=%v", info, err)
+		}
+		data, err := os.ReadFile(cachedPath)
+		if err != nil || string(data) != "concurrent-geoip-v1" {
+			t.Fatalf("unexpected cached content=%q err=%v", string(data), err)
+		}
+		assertNoCacheTmpLeftovers(t, cacheDir)
+		assertNoTmpLeftovers(t, s.SecretsDir)
+	})
+
+	t.Run("concurrent_persist_preserves_existing_files_and_symlinks", func(t *testing.T) {
+		dataDir := t.TempDir()
+		cacheDir := filepath.Join(dataDir, "cache")
+		if err := os.MkdirAll(cacheDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		existingGeoIP := filepath.Join(cacheDir, "geoip.metadb")
+		if err := os.WriteFile(existingGeoIP, []byte("keep-existing-geoip"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		outsideTarget := filepath.Join(t.TempDir(), "outside-country.mmdb")
+		if err := os.WriteFile(outsideTarget, []byte("outside-country-target"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		symlinkCountry := filepath.Join(cacheDir, "Country.mmdb")
+		if err := os.Symlink(outsideTarget, symlinkCountry); err != nil {
+			t.Fatal(err)
+		}
+		zeroByteGeoIPDat := filepath.Join(cacheDir, "GeoIP.dat")
+		if err := os.WriteFile(zeroByteGeoIPDat, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		const workers = 12
+		validPayloads := make(map[string]bool, workers)
+		workDirs := make([]string, workers)
+		payloads := make([]string, workers)
+		for i := range workers {
+			payload := fmt.Sprintf("worker-%02d-geo-payload", i)
+			validPayloads[payload] = true
+			payloads[i] = payload
+			wdir := t.TempDir()
+			workDirs[i] = wdir
+			for _, name := range []string{"geoip.metadb", "Country.mmdb", "GeoIP.dat", "geosite.dat"} {
+				if err := os.WriteFile(filepath.Join(wdir, name), []byte(payload), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := range workers {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				persistMihomoGeoCache(dataDir, workDirs[idx], nil)
+				// Also invoke installGeoCacheFile directly to exercise os.Link EEXIST paths without fast-path Lstat.
+				if err := installGeoCacheFile(cacheDir, "geoip.metadb", []byte(payloads[idx])); !errors.Is(err, fs.ErrExist) {
+					t.Errorf("worker %d: expected ErrExist for existing non-empty file, got %v", idx, err)
+				}
+				if err := installGeoCacheFile(cacheDir, "Country.mmdb", []byte(payloads[idx])); !errors.Is(err, fs.ErrExist) {
+					t.Errorf("worker %d: expected ErrExist for symlink target, got %v", idx, err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if data, err := os.ReadFile(existingGeoIP); err != nil || string(data) != "keep-existing-geoip" {
+			t.Fatalf("existing non-empty file was overwritten: data=%q err=%v", string(data), err)
+		}
+		linkInfo, err := os.Lstat(symlinkCountry)
+		if err != nil || linkInfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink entry was overwritten: info=%v err=%v", linkInfo, err)
+		}
+		if data, err := os.ReadFile(outsideTarget); err != nil || string(data) != "outside-country-target" {
+			t.Fatalf("symlink target was modified: data=%q err=%v", string(data), err)
+		}
+		for _, name := range []string{"GeoIP.dat", "geosite.dat"} {
+			p := filepath.Join(cacheDir, name)
+			info, err := os.Lstat(p)
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+				t.Fatalf("%s unexpected file info=%v err=%v", name, info, err)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil || !validPayloads[string(data)] {
+				t.Fatalf("%s unexpected repaired/installed content=%q err=%v", name, string(data), err)
+			}
+		}
+		assertNoCacheTmpLeftovers(t, cacheDir)
+	})
+
+	t.Run("install_rejects_symlink_cache_dir", func(t *testing.T) {
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "cache-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := installGeoCacheFile(linkDir, "geoip.metadb", []byte("should-not-write")); err == nil {
+			t.Fatal("expected installGeoCacheFile to reject symlink cacheDir")
+		}
+		entries, err := os.ReadDir(realDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("symlink target directory should remain empty: entries=%d err=%v", len(entries), err)
+		}
 	})
 }
