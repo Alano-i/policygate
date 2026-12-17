@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Check,
   CheckCircle2,
   ClipboardPaste,
@@ -29,7 +31,8 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
-import { computeDragPreviewOrder, hasOrderChanged } from "../utils/uiHelpers";
+import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
+import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep } from "../utils/uiHelpers";
 import type {
   ExternalSubscription,
   FeatureFlags,
@@ -226,6 +229,8 @@ export function NodesManager({
     | null
   >(null);
   const { flash } = useToast();
+  const isTouchOrCompact = useTouchOrCompact();
+  const { triggerFlash, getFlashClass } = useMoveFlash();
 
   // External Subscriptions state
   const [subscriptions, setSubscriptions] = useState<ExternalSubscription[]>([]);
@@ -785,14 +790,27 @@ export function NodesManager({
     setNodeDrag(null);
   };
 
-  const handleCommitNodeOrder = async (ids: string[]) => {
+  const handleCommitNodeOrder = async (ids: string[]): Promise<boolean> => {
     setBusy(true);
     try {
       onUpdated(await api.reorderNodes(ids));
+      return true;
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
+      return false;
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStepNodeOrder = async (nodeId: string, index: number, delta: -1 | 1) => {
+    if (busy) return;
+    const ids = data.nodes.map((item) => item.id);
+    const { next, moved } = moveItemByStep(ids, index, delta);
+    if (!moved) return;
+    const ok = await handleCommitNodeOrder(next);
+    if (ok) {
+      triggerFlash(nodeId);
     }
   };
 
@@ -1158,7 +1176,7 @@ export function NodesManager({
               <table className="w-full min-w-[880px] text-left border-collapse text-[13px]">
                 <thead>
                   <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
-                    <th className="py-2.5 pl-2.5 pr-1 w-8 text-xs font-semibold whitespace-nowrap" aria-label="排序" />
+                    <th className="pg-desktop-only py-2.5 pl-2.5 pr-1 w-8 text-xs font-semibold whitespace-nowrap" aria-label="排序" />
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">节点名称</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">协议</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">服务器</th>
@@ -1180,18 +1198,15 @@ export function NodesManager({
                     commitNodeDragDrop();
                   }}
                 >
-                  {displayedManualNodes.map((n) => {
+                  {displayedManualNodes.map((n, nIdx) => {
                     const isPlaceholder = nodeDrag?.draggedId === n.id;
-                    const dashedLine = "2px dashed color-mix(in srgb, var(--accent) 70%, transparent)";
-                    const phCellStyle: React.CSSProperties | undefined = isPlaceholder
-                      ? { borderTop: dashedLine, borderBottom: dashedLine }
-                      : undefined;
+                    const moveFlashClass = getFlashClass(n.id);
                     return (
                     <tr
                       key={n.id}
-                      draggable={!busy}
+                      draggable={!busy && !isTouchOrCompact}
                       onDragStart={(e) => {
-                        if (busy) {
+                        if (busy || isTouchOrCompact) {
                           e.preventDefault();
                           return;
                         }
@@ -1254,31 +1269,26 @@ export function NodesManager({
                       onDragEnd={() => {
                         clearNodeDrag();
                       }}
-                      className="transition-colors duration-150"
+                      className={`transition-colors duration-150 motion-reduce:transition-none ${
+                        isPlaceholder ? "pg-drag-placeholder-row" : ""
+                      } ${moveFlashClass}`}
                       style={{
-                        borderBottom: isPlaceholder ? undefined : "1px solid var(--grid)",
-                        background: isPlaceholder
-                          ? "color-mix(in srgb, var(--accent) 10%, transparent)"
-                          : undefined,
+                        borderBottom: "1px solid var(--grid)",
                         opacity: isPlaceholder ? 1 : n.enabled ? 1 : 0.55,
                       }}
                     >
                       <td
-                        className={`py-2.5 pl-2.5 pr-1 align-middle ${
+                        className={`pg-desktop-only py-2.5 pl-2.5 pr-1 align-middle ${
                           busy ? "cursor-default" : "cursor-grab active:cursor-grabbing"
-                        }`}
+                        } ${isPlaceholder ? "opacity-55 select-none" : ""}`}
                         style={{
                           color: isPlaceholder ? "var(--accent)" : "var(--text-muted)",
-                          ...(isPlaceholder ? { ...phCellStyle, borderLeft: dashedLine } : {}),
                         }}
                         title="拖拽调整节点顺序"
                       >
                         <GripVertical size={14} className={isPlaceholder ? "opacity-80" : "opacity-55 hover:opacity-100"} />
                       </td>
-                      <td
-                        className={`py-2.5 px-3 ${isPlaceholder ? "opacity-45 select-none" : ""}`}
-                        style={phCellStyle}
-                      >
+                      <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium">{n.tag}</span>
                           {n.tier === "premium" && (
@@ -1343,10 +1353,10 @@ export function NodesManager({
                           );
                         })()}
                       </td>
-                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <span className="pp-chip mono text-[11px]">{n.proto_label}</span>
                       </td>
-                      <td className={`py-2.5 px-3 mono text-xs whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
+                      <td className={`py-2.5 px-3 mono text-xs whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div>
                           {n.server}:{n.server_port}
                         </div>
@@ -1356,7 +1366,7 @@ export function NodesManager({
                           </div>
                         )}
                       </td>
-                      <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
+                      <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         {n.matched_regions.length > 0 ? (
                           <div className="flex flex-wrap gap-1">
                             {n.matched_regions.map((r) => (
@@ -1371,16 +1381,16 @@ export function NodesManager({
                           </span>
                         )}
                       </td>
-                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-2">
                           <StatusBadge state={n.client_compat.singbox ? "ok" : "warn"} label="sing-box" />
                           <StatusBadge state={n.client_compat.clash ? "ok" : "warn"} label="Mihomo" />
                           <StatusBadge state={n.client_compat.surge ? "ok" : "warn"} label="Surge" />
                         </div>
                       </td>
-                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-35 select-none" : ""}`} style={phCellStyle}>
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <button
-                          className="pp-btn !py-1 !px-2.5 text-xs"
+                          className={`pp-btn !py-1 !px-2.5 text-xs ${isPlaceholder ? "pointer-events-none" : ""}`}
                           disabled={busy}
                           onClick={() => handleToggle(n)}
                           style={{
@@ -1391,29 +1401,42 @@ export function NodesManager({
                           {n.enabled ? "已启用" : "已停用"}
                         </button>
                       </td>
-                      <td
-                        className="py-2.5 px-3 whitespace-nowrap text-right"
-                        style={isPlaceholder ? { ...phCellStyle, borderRight: dashedLine } : undefined}
-                      >
-                        {isPlaceholder ? (
-                          <span className="text-[11px] font-medium" style={{ color: "var(--accent)" }}>
-                            松开放置到此处
-                          </span>
-                        ) : (
-                          <div className="inline-flex items-center gap-1">
-                            <button className="pp-btn !p-1" onClick={() => openEdit(n)} title="编辑">
-                              <Pencil size={13} />
+                      <td className={`py-2.5 px-3 whitespace-nowrap text-right ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
+                        <div className={`inline-flex items-center gap-1 ${isPlaceholder ? "pointer-events-none" : ""}`}>
+                          <span className="pg-touch-only items-center gap-1 mr-0.5">
+                            <button
+                              type="button"
+                              className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
+                              disabled={busy || nIdx === 0}
+                              onClick={() => void handleStepNodeOrder(n.id, nIdx, -1)}
+                              title="上移节点"
+                              aria-label={`上移节点 ${n.tag}`}
+                            >
+                              <ArrowUp size={13} />
                             </button>
                             <button
-                              className="pp-btn !p-1 pp-btn-danger"
-                              onClick={() => handleDelete(n)}
-                              disabled={busy}
-                              title="删除"
+                              type="button"
+                              className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
+                              disabled={busy || nIdx >= displayedManualNodes.length - 1}
+                              onClick={() => void handleStepNodeOrder(n.id, nIdx, 1)}
+                              title="下移节点"
+                              aria-label={`下移节点 ${n.tag}`}
                             >
-                              <Trash2 size={13} />
+                              <ArrowDown size={13} />
                             </button>
-                          </div>
-                        )}
+                          </span>
+                          <button className="pp-btn !p-1" onClick={() => openEdit(n)} title="编辑">
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            className="pp-btn !p-1 pp-btn-danger"
+                            onClick={() => handleDelete(n)}
+                            disabled={busy}
+                            title="删除"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                     );

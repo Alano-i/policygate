@@ -1,3 +1,5 @@
+import type { RouteRule } from "../types";
+
 export function reorderList<T>(items: readonly T[], fromIndex: number, toIndex: number): T[] {
   const next = [...items];
   if (
@@ -12,6 +14,122 @@ export function reorderList<T>(items: readonly T[], fromIndex: number, toIndex: 
   const [moved] = next.splice(fromIndex, 1);
   next.splice(toIndex, 0, moved);
   return next;
+}
+
+export const TOUCH_OR_COMPACT_MEDIA_QUERY =
+  "(hover: none), (pointer: coarse), (max-width: 767px)";
+
+export const FINE_HOVER_MEDIA_QUERY = "(hover: hover) and (pointer: fine)";
+
+export const REDUCED_MOTION_MEDIA_QUERY = "(prefers-reduced-motion: reduce)";
+
+export function moveItemByStep<T>(
+  items: readonly T[],
+  index: number,
+  delta: -1 | 1
+): { next: T[]; moved: boolean; targetIndex: number } {
+  const targetIndex = index + delta;
+  if (
+    index < 0 ||
+    index >= items.length ||
+    targetIndex < 0 ||
+    targetIndex >= items.length
+  ) {
+    return { next: [...items], moved: false, targetIndex: index };
+  }
+  return {
+    next: reorderList(items, index, targetIndex),
+    moved: true,
+    targetIndex,
+  };
+}
+
+export function computeSpotlightCoords(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number }
+): { x: number; y: number } | null {
+  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+    return null;
+  }
+  const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+  const y = Math.max(0, Math.min(rect.height, clientY - rect.top));
+  return { x, y };
+}
+
+function canonicalSerialize(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalSerialize).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalSerialize(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * Deterministic content fingerprint for a RouteRule (which has no persistent ID).
+ * Paired with buildStableItemKeys to disambiguate even duplicate rules cleanly.
+ */
+export function getRouteRuleFingerprint(rule: RouteRule): string {
+  return canonicalSerialize({
+    tag: rule.tag || "",
+    geosite: rule.geosite || "",
+    geoip: rule.geoip || "",
+    geoipLite: rule["geoip-lite"] || "",
+    domain: rule.domain || [],
+    domain_suffix: rule.domain_suffix || [],
+    domain_keyword: rule.domain_keyword || [],
+    custom: rule.custom || null,
+    surge: rule.surge || null,
+    to: rule.to || "",
+    why: rule.why || "",
+  });
+}
+
+/**
+ * Assigns a stable, strictly unique key to each item in a list by combining its
+ * content fingerprint with a per-fingerprint occurrence counter.
+ */
+export function buildStableItemKeys<T>(
+  items: readonly T[],
+  getFingerprint: (item: T) => string
+): string[] {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = getFingerprint(item);
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return `${base}#${count}`;
+  });
+}
+
+/**
+ * Reorders items according to a target key order without mutating the source array.
+ * Any items missing from orderedKeys are preserved in their original relative order.
+ */
+export function reorderItemsByKeyOrder<T>(
+  items: readonly T[],
+  itemKeys: readonly string[],
+  orderedKeys: readonly string[]
+): T[] {
+  const byKey = new Map<string, T>();
+  for (let i = 0; i < items.length; i += 1) {
+    byKey.set(itemKeys[i], items[i]);
+  }
+  const ordered: T[] = [];
+  for (const key of orderedKeys) {
+    const item = byKey.get(key);
+    if (item !== undefined) {
+      ordered.push(item);
+      byKey.delete(key);
+    }
+  }
+  for (const leftover of byKey.values()) {
+    ordered.push(leftover);
+  }
+  return ordered;
 }
 
 export function hasOrderChanged<T>(initial: readonly T[], current: readonly T[]): boolean {

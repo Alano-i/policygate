@@ -1,4 +1,5 @@
 import React from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
 interface ModalProps {
@@ -11,14 +12,13 @@ interface ModalProps {
 
 export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }: ModalProps) {
   if (!open) return null;
-  return (
+  const dialog = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: "rgba(0, 0, 0, 0.45)" }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 pg-modal-backdrop"
       onClick={onClose}
     >
       <div
-        className={`pp-card w-full ${maxWidth} max-h-[90vh] flex flex-col shadow-xl`}
+        className={`pp-card pg-modal-panel w-full ${maxWidth} max-h-[90vh] flex flex-col`}
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -34,4 +34,9 @@ export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }:
       </div>
     </div>
   );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(dialog, document.body);
+  }
+  return dialog;
 }

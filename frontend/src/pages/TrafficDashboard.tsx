@@ -21,6 +21,7 @@ import {
 import { api } from "../api/client";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
+import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import type {
   ConnAgentHealth,
   FeatureFlags,
@@ -182,7 +183,12 @@ function StackedTrendChart({
             <g
               key={p.ts}
               onMouseEnter={() => setHoverIdx(idx)}
-              className="cursor-pointer"
+              className="cursor-pointer pg-chart-col"
+              style={{
+                filter: isHover
+                  ? "drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 44%, transparent))"
+                  : undefined,
+              }}
             >
               {/* Full-slot invisible hit zone + subtle hover highlight */}
               <rect
@@ -191,8 +197,9 @@ function StackedTrendChart({
                 width={slotW}
                 height={plotH}
                 fill={isHover ? "var(--accent-soft)" : "transparent"}
-                opacity={isHover ? 0.55 : 0}
+                opacity={isHover ? 0.58 : 0}
                 rx={3}
+                className="pg-chart-slot"
               />
               {hMetered > 0.5 && (
                 <rect
@@ -203,6 +210,7 @@ function StackedTrendChart({
                   fill="var(--warning)"
                   opacity={isHover ? 1 : 0.9}
                   rx={1.5}
+                  className="pg-chart-bar"
                 />
               )}
               {hOther > 0.5 && (
@@ -214,6 +222,7 @@ function StackedTrendChart({
                   fill="var(--accent)"
                   opacity={isHover ? 1 : 0.85}
                   rx={1.5}
+                  className="pg-chart-bar"
                 />
               )}
               {hDirect > 0.5 && (
@@ -223,8 +232,9 @@ function StackedTrendChart({
                   width={barW}
                   height={hDirect}
                   fill="var(--good)"
-                  opacity={isHover ? 0.88 : 0.55}
+                  opacity={isHover ? 0.92 : 0.55}
                   rx={1.5}
+                  className="pg-chart-bar"
                 />
               )}
               {(idx % labelEvery === 0 || idx === points.length - 1) && (
@@ -249,11 +259,11 @@ function StackedTrendChart({
         className="mt-1.5 px-3 py-2 rounded-lg text-[11px] h-[58px] overflow-hidden flex flex-col justify-center gap-1 transition-colors"
         style={{
           background: "var(--surface-2)",
-          border: "1px solid var(--border)",
+          border: `1px solid ${hovered ? "color-mix(in srgb, var(--accent) 32%, var(--border))" : "var(--border)"}`,
         }}
       >
         {hovered && hoverIdx !== null ? (
-          <>
+          <div key={hovered.ts} className="pg-fade-swap flex flex-col justify-center gap-1 min-w-0">
             <div className="flex items-center justify-between gap-3 min-w-0 whitespace-nowrap overflow-hidden font-sans">
               <div className="flex items-center gap-2 min-w-0 truncate">
                 <span className="font-mono tabular-nums font-semibold">{formatFullTs(hovered.ts, bucketSec)}</span>
@@ -296,9 +306,9 @@ function StackedTrendChart({
                 <span>该时段无额外出口明细</span>
               )}
             </div>
-          </>
+          </div>
         ) : (
-          <div className="text-[11px] text-center" style={{ color: "var(--text-muted)" }}>
+          <div key="idle" className="pg-fade-swap text-[11px] text-center" style={{ color: "var(--text-muted)" }}>
             悬停柱状图查看各时段流量与 Top 出口明细
           </div>
         )}
@@ -488,7 +498,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               }
             >
               <span
-                className="w-1.5 h-1.5 rounded-full"
+                className={`w-1.5 h-1.5 rounded-full ${collector.connected ? "pg-sonar-dot" : ""}`}
                 style={{ background: collector.connected ? "var(--good)" : "var(--warning)" }}
               />
               {collector.connected
@@ -723,7 +733,11 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 font-sans">
         {/* KPI 1: Total Traffic */}
-        <div className="pp-card p-3.5 flex flex-col justify-between gap-1.5">
+        <div
+          {...spotlightCardHandlers}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-1.5"
+          style={{ "--stagger-idx": 0 } as React.CSSProperties}
+        >
           <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span>总流量（{RANGE_OPTIONS.find((r) => r.value === range)?.label}）</span>
             <span className="pp-chip !py-0 !px-1.5 text-[10px] tabular-nums shrink-0">
@@ -737,8 +751,14 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <span className="font-medium" style={{ color: "var(--accent)" }}>代理 {kpis?.proxy_ratio_pct ?? 0}%</span>
             </div>
             <div className="h-1.5 rounded-full overflow-hidden flex" style={{ background: "var(--surface-2)" }}>
-              <div style={{ width: `${Math.min(100, kpis?.proxy_ratio_pct ?? 0)}%`, background: "var(--accent)" }} />
-              <div style={{ width: `${Math.max(0, 100 - (kpis?.proxy_ratio_pct ?? 0))}%`, background: "var(--good)", opacity: 0.5 }} />
+              <div
+                className="transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                style={{ width: `${Math.min(100, kpis?.proxy_ratio_pct ?? 0)}%`, background: "var(--accent)" }}
+              />
+              <div
+                className="transition-[width] duration-300 ease-out motion-reduce:transition-none"
+                style={{ width: `${Math.max(0, 100 - (kpis?.proxy_ratio_pct ?? 0))}%`, background: "var(--good)", opacity: 0.5 }}
+              />
             </div>
           </div>
         </div>
@@ -746,11 +766,15 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         {/* KPI 2: Metered Nodes */}
         <button
           type="button"
+          {...spotlightCardHandlers}
           onClick={() => setScope(scope === "metered" ? "all" : "metered")}
-          className="pp-card p-3.5 flex flex-col justify-between gap-1.5 text-left cursor-pointer transition"
-          style={{
-            borderColor: scope === "metered" ? "var(--warning)" : "var(--border)",
-          }}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-1.5 text-left cursor-pointer"
+          style={
+            {
+              borderColor: scope === "metered" ? "var(--warning)" : "var(--border)",
+              "--stagger-idx": 1,
+            } as React.CSSProperties
+          }
         >
           <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span className="inline-flex items-center gap-1">
@@ -776,7 +800,9 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
 
         {/* KPI 3: Top Client / Container */}
         <div
-          className="pp-card p-3.5 flex flex-col justify-between gap-1.5 cursor-pointer transition"
+          {...spotlightCardHandlers}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-1.5 cursor-pointer"
+          style={{ "--stagger-idx": 2 } as React.CSSProperties}
           onClick={() => {
             if (kpis?.top_client) {
               setClientKey(kpis.top_client.client_key);
@@ -809,7 +835,11 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </div>
 
         {/* KPI 4: Top Domain */}
-        <div className="pp-card p-3.5 flex flex-col justify-between gap-1.5">
+        <div
+          {...spotlightCardHandlers}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-1.5"
+          style={{ "--stagger-idx": 3 } as React.CSSProperties}
+        >
           <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
             <span>最高流量域名</span>
             <Globe size={12} style={{ color: "var(--text-muted)" }} />
@@ -928,7 +958,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
 
                   <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
                     <div
-                      className="h-full rounded-full"
+                      className="h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none"
                       style={{
                         width: `${barPct}%`,
                         background: c.metered_bytes > c.total_bytes * 0.5 ? "var(--warning)" : "var(--accent)",
@@ -1008,7 +1038,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
 
                   <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
                     <div
-                      className="h-full rounded-full"
+                      className="h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none"
                       style={{
                         width: `${barPct}%`,
                         background: d.is_metered ? "var(--warning)" : "var(--accent)",
@@ -1100,7 +1130,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                   </div>
                   <div className="h-1 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
                     <div
-                      className="h-full rounded-full"
+                      className="h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none"
                       style={{
                         width: `${Math.max(2, ob.share_pct)}%`,
                         background: ob.is_metered
@@ -1152,7 +1182,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                   </div>
                   <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
                     <div
-                      className="h-full rounded-full"
+                      className="h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none"
                       style={{
                         width: `${Math.max(2, sc.share_pct)}%`,
                         background: sc.scene.includes("漏网") ? "var(--warning)" : "var(--accent)",
@@ -1346,11 +1376,13 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                   <div className="space-y-1">
                     <div className="h-2 rounded-full overflow-hidden flex" style={{ background: "var(--surface-1)" }}>
                       <div
+                        className="transition-[width] duration-300 ease-out motion-reduce:transition-none"
                         style={{ width: `${curW}%`, background: barColor }}
                         title={`当前已用 ${m.used_pct}%`}
                       />
                       {projExtraW > 0 && (
                         <div
+                          className="transition-[width] duration-300 ease-out motion-reduce:transition-none"
                           style={{
                             width: `${projExtraW}%`,
                             background: barColor,
@@ -1434,7 +1466,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     }
                   >
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
+                      className={`w-1.5 h-1.5 rounded-full ${ag.online ? "pg-sonar-dot" : ""}`}
                       style={{ background: ag.online ? "var(--good)" : "var(--critical)" }}
                     />
                     <span className="font-semibold">{ag.host_label}</span>

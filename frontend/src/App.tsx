@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -76,8 +76,8 @@ export function App() {
   );
 
   if (auth.auth_required && !auth.authenticated) return (
-    <main className="min-h-screen grid place-items-center p-6" style={{ background: "var(--bg)" }}>
-      <form className="pp-card p-8 space-y-5 w-full max-w-sm" onSubmit={async (event) => {
+    <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+      <form className="pp-card pg-page-enter p-8 space-y-5 w-full max-w-sm" onSubmit={async (event) => {
         event.preventDefault();
         const form = event.currentTarget;
         setBusy(true);
@@ -142,6 +142,23 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const [detourOptionsStale, setDetourOptionsStale] = useState(false);
   const [syncingPolicy, setSyncingPolicy] = useState(false);
   const [policySyncError, setPolicySyncError] = useState<string | null>(null);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const asideSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const tabRef = useRef<TabId>(tab);
+  tabRef.current = tab;
+  const navBtnRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const [navIndicator, setNavIndicator] = useState<{
+    top: number;
+    height: number;
+    ready: boolean;
+    animate: boolean;
+  }>({ top: 0, height: 0, ready: false, animate: false });
+  const [hoverIndicator, setHoverIndicator] = useState<{
+    top: number;
+    height: number;
+    visible: boolean;
+    animate: boolean;
+  }>({ top: 0, height: 0, visible: false, animate: false });
 
   const navigate = useCallback(
     (next: RouteState, options?: { replace?: boolean }) => {
@@ -406,6 +423,88 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
 
+  const measureNavIndicator = useCallback((allowAnimate: boolean) => {
+    const aside = asideRef.current;
+    const btn = navBtnRefs.current[tabRef.current];
+    if (!aside || !btn) return;
+    const asideRect = aside.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    if (asideRect.height === 0 || btnRect.height === 0) return;
+    const top = Math.round((btnRect.top - asideRect.top - aside.clientTop + aside.scrollTop) * 10) / 10;
+    const height = Math.round(btnRect.height * 10) / 10;
+    setNavIndicator((prev) => {
+      const nextAnimate = allowAnimate && prev.ready;
+      if (prev.ready && prev.top === top && prev.height === height && prev.animate === nextAnimate) {
+        return prev;
+      }
+      return {
+        top,
+        height,
+        ready: true,
+        animate: nextAnimate,
+      };
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (showWizard) {
+      asideSizeRef.current = null;
+      setNavIndicator((prev) => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
+      setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    measureNavIndicator(true);
+  }, [tab, showWizard, measureNavIndicator]);
+
+  useEffect(() => {
+    if (showWizard) return;
+    const aside = asideRef.current;
+    const onWindowResize = () => measureNavIndicator(false);
+    window.addEventListener("resize", onWindowResize);
+    let ro: ResizeObserver | null = null;
+    if (aside && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        const { width, height } = entry.contentRect;
+        const prev = asideSizeRef.current;
+        asideSizeRef.current = { width, height };
+        if (!prev) return;
+        if (prev.width === width && prev.height === height) return;
+        measureNavIndicator(false);
+      });
+      ro.observe(aside);
+    }
+    return () => {
+      window.removeEventListener("resize", onWindowResize);
+      ro?.disconnect();
+    };
+  }, [showWizard, measureNavIndicator]);
+
+  const handleNavPointerEnter = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType !== "mouse") return;
+    const aside = asideRef.current;
+    const btn = e.currentTarget;
+    if (!aside) return;
+    const asideRect = aside.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    if (asideRect.height === 0 || btnRect.height === 0) return;
+    const top = Math.round((btnRect.top - asideRect.top - aside.clientTop + aside.scrollTop) * 10) / 10;
+    const height = Math.round(btnRect.height * 10) / 10;
+    setHoverIndicator((prev) => ({
+      top,
+      height,
+      visible: true,
+      animate: prev.visible,
+    }));
+  }, []);
+
+  const handleAsidePointerLeave = useCallback(() => {
+    setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+  }, []);
+
+  const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
+
   return (
     <ToastProvider>
     {showWizard ? (
@@ -420,7 +519,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         onCancel={() => setShowWizardManual(false)}
       />
     ) : (
-    <div className="min-h-screen flex flex-col" style={{ background: "var(--bg)", color: "var(--text-primary)" }}>
+    <div className="min-h-screen flex flex-col pg-app-shell">
       <Topbar
         onLogout={onLogout}
         dirty={dirty}
@@ -437,23 +536,55 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
       <div className="flex flex-1 min-h-0">
         {/* Desktop Sidebar */}
         <aside
-          className="hidden md:flex flex-col w-56 shrink-0 p-3 gap-1 sticky top-14 h-[calc(100vh-3.5rem)] overflow-y-auto self-start"
-          style={{ background: "var(--surface-1)", borderRight: "1px solid var(--border)" }}
+          ref={asideRef}
+          onPointerLeave={handleAsidePointerLeave}
+          className="hidden md:flex flex-col w-56 shrink-0 p-3 gap-1 sticky top-14 h-[calc(100vh-3.5rem)] overflow-y-auto self-start pg-glass-bar"
+          style={{ borderRight: "1px solid var(--border)" }}
         >
+          {/* Magnetic hover glide highlight (desktop fine pointer only) */}
+          <div
+            aria-hidden="true"
+            className="pg-sidebar-hover-indicator"
+            data-animate={hoverIndicator.animate ? "true" : "false"}
+            style={{
+              transform: `translateY(${hoverIndicator.top}px)`,
+              height: `${hoverIndicator.height}px`,
+              opacity: hoverIndicator.visible ? 1 : 0,
+            }}
+          />
+
+          {/* Elastic sliding active highlight + glowing left accent indicator */}
+          <div
+            aria-hidden="true"
+            className="pg-sidebar-indicator"
+            data-animate={navIndicator.animate ? "true" : "false"}
+            style={{
+              transform: `translateY(${navIndicator.top}px)`,
+              height: `${navIndicator.height}px`,
+              opacity: navIndicator.ready ? 1 : 0,
+            }}
+          />
+
           {NAV_ITEMS.map((item) => {
             const active = tab === item.id;
             return (
               <button
                 key={item.id}
+                type="button"
+                ref={(el) => {
+                  navBtnRefs.current[item.id] = el;
+                }}
+                onPointerEnter={handleNavPointerEnter}
                 onClick={() => navigateTab(item.id)}
-                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
+                className="pg-sidebar-item relative z-10 flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left bg-transparent border-0"
                 style={{
-                  background: active ? "var(--accent-soft)" : "transparent",
                   color: active ? "var(--accent)" : "var(--text-secondary)",
                   fontWeight: active ? 600 : 400,
                 }}
               >
-                {item.icon}
+                <span className="pg-sidebar-icon inline-flex shrink-0" data-active={active ? "true" : "false"}>
+                  {item.icon}
+                </span>
                 <span className="flex-1">{item.label}</span>
                 {item.id === "rules" && conflictCount > 0 && (
                   <span
@@ -473,15 +604,20 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           <div className="mt-auto pt-3 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
             <button
               type="button"
+              ref={(el) => {
+                navBtnRefs.current.settings = el;
+              }}
+              onPointerEnter={handleNavPointerEnter}
               onClick={() => navigateTab("settings")}
-              className="flex items-center gap-2.5 w-full px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left transition"
+              className="pg-sidebar-item relative z-10 flex items-center gap-2.5 w-full px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left bg-transparent border-0"
               style={{
-                background: tab === "settings" ? "var(--accent-soft)" : "transparent",
                 color: tab === "settings" ? "var(--accent)" : "var(--text-secondary)",
                 fontWeight: tab === "settings" ? 600 : 400,
               }}
             >
-              <Settings size={16} />
+              <span className="pg-sidebar-icon inline-flex shrink-0" data-active={tab === "settings" ? "true" : "false"}>
+                <Settings size={16} />
+              </span>
               <span className="flex-1">系统设置</span>
             </button>
           </div>
@@ -534,6 +670,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     </button>
                   </div>
                 )}
+                <div key={tab} className="pg-page-enter">
                 {tab === "overview" && (
                   <Overview
                     features={status?.features}
@@ -631,6 +768,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     policyDevices={policyData?.policy?.devices}
                   />
                 )}
+                </div>
               </>
             )}
           </div>
@@ -640,11 +778,10 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
       {/* Sticky Dirty-Draft Banner (shown whenever draft has unpublished edits outside Publish page) */}
       {showDirtyBanner && (
         <div
-          className="fixed bottom-16 left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs"
+          className="fixed bottom-16 left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs pg-glass-bar pg-page-enter"
           style={{
-            background: "var(--surface-1)",
             border: "1px solid var(--warning)",
-            boxShadow: "0 8px 24px rgba(0,0,0,0.16)",
+            boxShadow: "0 10px 28px rgba(0,0,0,0.22), inset 0 1px 0 var(--glass-rim)",
           }}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -662,16 +799,33 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-8 h-14"
-        style={{ background: "var(--surface-1)", borderTop: "1px solid var(--border)" }}
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-8 h-14 pg-glass-bar"
+        style={{ borderTop: "1px solid var(--border)" }}
       >
+        {mobileNavIndex >= 0 && (
+          <div
+            aria-hidden="true"
+            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] w-[12.5%] pointer-events-none"
+            style={{
+              transform: `translateX(${mobileNavIndex * 100}%)`,
+            }}
+          >
+            <div
+              className="mx-auto w-7 h-full rounded-full"
+              style={{
+                background: "var(--accent)",
+                boxShadow: "0 0 8px color-mix(in srgb, var(--accent) 65%, transparent)",
+              }}
+            />
+          </div>
+        )}
         {NAV_ITEMS.map((item) => {
           const active = tab === item.id;
           return (
             <button
               key={item.id}
               onClick={() => navigateTab(item.id)}
-              className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative"
+              className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative transition-colors duration-150"
               style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
             >
               {item.icon}

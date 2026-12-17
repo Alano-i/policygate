@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Clock,
   Cloud,
@@ -28,6 +27,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { Modal } from "./Modal";
+import { SmoothCollapse } from "./SmoothCollapse";
 import { useToast } from "./ToastProvider";
 import type {
   DeviceConfig,
@@ -1475,7 +1475,10 @@ export function RemoteAccessCard({
               onClick={() => setExpanded((v) => !v)}
               data-testid="ra-toggle-expand"
             >
-              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <ChevronRight
+                size={13}
+                className={`transition-transform duration-200 ${expanded ? "rotate-90" : ""}`}
+              />
               {expanded ? "收起配置" : "展开配置"}
             </button>
           )}
@@ -1594,7 +1597,8 @@ export function RemoteAccessCard({
       )}
 
       {/* ==================== Expanded Configuration Body ==================== */}
-      {expanded && state && form && !failClosedLock && (
+      <SmoothCollapse open={Boolean(expanded && state && form && !failClosedLock)} lazy>
+      {state && form && !failClosedLock && (
         <div className="space-y-4 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
           {/* Independent Status Badges Strip */}
           <div
@@ -3627,7 +3631,10 @@ export function RemoteAccessCard({
                           onClick={() => setAdvancedOpenByIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))}
                           data-testid={`ra-ep-advanced-toggle-${idx}`}
                         >
-                          {advOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          <ChevronRight
+                            size={14}
+                            className={`transition-transform duration-200 ${advOpen ? "rotate-90" : ""}`}
+                          />
                           高级选项（网关绑定地址、内外端口分离、目标端口白名单与访问作用域）
                           {!ep.bind_address.trim() && (
                             <span
@@ -3639,7 +3646,7 @@ export function RemoteAccessCard({
                           )}
                         </button>
 
-                        {advOpen && (
+                        <SmoothCollapse open={advOpen} lazy>
                           <div className="mt-2.5 space-y-3 pt-2.5" style={{ borderTop: "1px solid var(--grid)" }}>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                               <div className="space-y-1">
@@ -3769,7 +3776,7 @@ export function RemoteAccessCard({
                               </div>
                             </div>
                           </div>
-                        )}
+                        </SmoothCollapse>
                       </div>
 
                       {epErrs.length > 0 && (
@@ -4582,6 +4589,7 @@ export function RemoteAccessCard({
           </div>
         </div>
       )}
+      </SmoothCollapse>
 
       {/* ==================== MODAL: Confirm Clear DNS Provider Credentials ==================== */}
       <Modal

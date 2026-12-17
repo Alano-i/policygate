@@ -51,8 +51,8 @@ export function Topbar({
 
   return (
     <header
-      className="sticky top-0 z-30 flex items-center justify-between gap-3 px-4 md:px-5 h-14"
-      style={{ background: "var(--surface-1)", borderBottom: "1px solid var(--border)" }}
+      className="sticky top-0 z-30 flex items-center justify-between gap-3 px-4 md:px-5 h-14 pg-glass-bar"
+      style={{ borderBottom: "1px solid var(--border)" }}
     >
       <div className="flex items-center gap-2 shrink-0">
         <Compass size={19} style={{ color: "var(--accent)" }} />
@@ -93,7 +93,7 @@ export function Topbar({
 
           {(result || err) && (
             <div
-              className="pp-card absolute left-0 right-0 top-11 p-3 shadow-lg z-40 text-xs"
+              className="pp-card pg-modal-panel absolute left-0 right-0 top-11 p-3 z-40 text-xs"
               style={{ borderColor: "var(--accent)" }}
             >
               {err ? (
@@ -159,7 +159,7 @@ export function Topbar({
           title="点击前往预演与发布"
         >
           <span
-            className="w-2 h-2 rounded-full inline-block"
+            className={`w-2 h-2 rounded-full inline-block ${hasLive && !dirty ? "pg-sonar-dot" : ""}`}
             style={{ background: !hasLive ? "var(--warning)" : dirty ? "var(--warning)" : "var(--good)" }}
           />
           <span className="hidden sm:inline">

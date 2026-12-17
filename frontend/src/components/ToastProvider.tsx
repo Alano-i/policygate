@@ -133,7 +133,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             <div
               key={item.id}
               role={meta.role}
-              className={`pointer-events-auto w-fit max-w-full rounded-xl px-3.5 py-2.5 backdrop-blur-md flex items-center gap-2.5 text-xs pp-toast pp-toast-enter ${meta.variantClass}`}
+              className={`pointer-events-auto w-fit max-w-full rounded-xl px-3.5 py-2.5 backdrop-blur-md backdrop-saturate-150 flex items-center gap-2.5 text-xs pp-toast pp-toast-enter ${meta.variantClass}`}
             >
               <span className="shrink-0 w-5 h-5 rounded-full inline-flex items-center justify-center pp-toast-badge">
                 {meta.icon}

@@ -6,7 +6,6 @@ import {
   ArrowRight,
   ArrowUp,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Cpu,
   Gauge,
@@ -29,7 +28,9 @@ import { api, recheckSession } from "../api/client";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
+import { SmoothCollapse } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
+import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import type {
   ClashMemoryFrame,
   ClashTrafficFrame,
@@ -578,15 +579,60 @@ export function Overview({
     const filteredMembers = memberQuery
       ? g.all.filter((m) => m.toLowerCase().includes(memberQuery))
       : g.all;
-    const { visible: displayedMembers } =
-      isExpanded || memberQuery
-        ? { visible: filteredMembers }
-        : sliceWithPinnedItem(filteredMembers, 6, (m) => m === g.now);
+    const { visible: pinnedPrimary } = sliceWithPinnedItem(g.all, 6, (m) => m === g.now);
+    const primarySet = new Set(pinnedPrimary);
+    const overflowMembers = g.all.filter((m) => !primarySet.has(m));
+
+    const renderMemberButton = (member: string) => {
+      const active = g.now === member;
+      const d = getMemberDelay(member);
+      const testable = isTestableMember(member);
+      return (
+        <button
+          key={member}
+          type="button"
+          disabled={!g.selectable || isSwitching}
+          onClick={() => void handleSelectMember(g, member)}
+          data-active={active ? "true" : "false"}
+          className="pg-member-btn inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px]"
+          style={{
+            background: active ? "var(--accent)" : "var(--surface-1)",
+            color: active ? "#ffffff" : "var(--text-primary)",
+            border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+            fontWeight: active ? 600 : 400,
+            cursor: g.selectable ? "pointer" : "default",
+            opacity: isSwitching && !active ? 0.65 : 1,
+          }}
+          title={g.selectable ? `临时切换至 ${member}` : `${g.type} 自动选择`}
+        >
+          <span className="truncate max-w-[140px]">{member}</span>
+          {isTesting && testable ? (
+            <span
+              className="inline-flex items-center justify-center min-w-[28px]"
+              style={{ color: "currentColor", opacity: active ? 0.9 : 0.72 }}
+              aria-label="测速中"
+            >
+              <Loader2 className="w-3 h-3 animate-spin" />
+            </span>
+          ) : (
+            d !== null && (
+              <span
+                className="mono text-[10px] inline-block text-right min-w-[28px] tabular-nums transition-colors duration-300"
+                style={{ color: active ? "rgba(255,255,255,0.88)" : delayColor(d) }}
+              >
+                {d}ms
+              </span>
+            )
+          )}
+        </button>
+      );
+    };
 
     return (
       <div
         key={g.name}
-        className="rounded-xl p-3 space-y-2.5 flex flex-col justify-between"
+        {...spotlightCardHandlers}
+        className="pg-spotlight-card rounded-xl p-3 space-y-2.5 flex flex-col justify-between transition-colors duration-150"
         style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
       >
         <div className="space-y-1.5">
@@ -610,7 +656,7 @@ export function Overview({
               ) : (
                 g.delay !== null && (
                   <span
-                    className="mono text-[11px] font-semibold inline-block text-right min-w-[36px] tabular-nums"
+                    className="mono text-[11px] font-semibold inline-block text-right min-w-[36px] tabular-nums transition-colors duration-300"
                     style={{ color: delayColor(g.delay) }}
                   >
                     {g.delay}ms
@@ -646,79 +692,54 @@ export function Overview({
         </div>
 
         <div className="space-y-2 pt-1.5" style={{ borderTop: "1px solid var(--grid)" }}>
-          {showMemberSearch && (
-            <div className="relative">
-              <Search
-                size={11}
-                className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
-                style={{ color: "var(--text-muted)" }}
-              />
-              <input
-                type="text"
-                className="pp-input w-full !py-1 !pl-6 !pr-2 text-[11px]"
-                placeholder={`筛选 ${g.all.length} 个候选项...`}
-                value={groupMemberQueries[g.name] || ""}
-                onChange={(e) =>
-                  setGroupMemberQueries((prev) => ({ ...prev, [g.name]: e.target.value }))
-                }
-              />
-            </div>
+          {g.all.length > 12 && (
+            <SmoothCollapse open={showMemberSearch} lazy>
+              <div className="relative pb-0.5">
+                <Search
+                  size={11}
+                  className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <input
+                  type="text"
+                  className="pp-input w-full !py-1 !pl-6 !pr-2 text-[11px]"
+                  placeholder={`筛选 ${g.all.length} 个候选项...`}
+                  value={groupMemberQueries[g.name] || ""}
+                  onChange={(e) =>
+                    setGroupMemberQueries((prev) => ({ ...prev, [g.name]: e.target.value }))
+                  }
+                />
+              </div>
+            </SmoothCollapse>
           )}
 
-          <div
-            className={`flex flex-wrap gap-1.5 ${
-              isExpanded && g.all.length > 12 ? "max-h-56 overflow-y-auto pr-0.5" : ""
-            }`}
-          >
-            {displayedMembers.map((member) => {
-              const active = g.now === member;
-              const d = getMemberDelay(member);
-              const testable = isTestableMember(member);
-              return (
-                <button
-                  key={member}
-                  type="button"
-                  disabled={!g.selectable || isSwitching}
-                  onClick={() => void handleSelectMember(g, member)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition"
-                  style={{
-                    background: active ? "var(--accent)" : "var(--surface-1)",
-                    color: active ? "#ffffff" : "var(--text-primary)",
-                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                    fontWeight: active ? 600 : 400,
-                    cursor: g.selectable ? "pointer" : "default",
-                    opacity: isSwitching && !active ? 0.65 : 1,
-                  }}
-                  title={g.selectable ? `临时切换至 ${member}` : `${g.type} 自动选择`}
-                >
-                  <span className="truncate max-w-[140px]">{member}</span>
-                  {isTesting && testable ? (
-                    <span
-                      className="inline-flex items-center justify-center min-w-[28px]"
-                      style={{ color: "currentColor", opacity: active ? 0.9 : 0.72 }}
-                      aria-label="测速中"
-                    >
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    </span>
-                  ) : (
-                    d !== null && (
-                      <span
-                        className="mono text-[10px] inline-block text-right min-w-[28px] tabular-nums"
-                        style={{ color: active ? "rgba(255,255,255,0.88)" : delayColor(d) }}
-                      >
-                        {d}ms
-                      </span>
-                    )
-                  )}
-                </button>
-              );
-            })}
-            {memberQuery && displayedMembers.length === 0 && (
-              <span className="text-[11px] py-1" style={{ color: "var(--text-muted)" }}>
-                无匹配候选项
-              </span>
-            )}
-          </div>
+          {memberQuery ? (
+            <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+              {filteredMembers.map(renderMemberButton)}
+              {filteredMembers.length === 0 && (
+                <span className="text-[11px] py-1" style={{ color: "var(--text-muted)" }}>
+                  无匹配候选项
+                </span>
+              )}
+            </div>
+          ) : (
+            <div>
+              <div className="flex flex-wrap gap-1.5">
+                {pinnedPrimary.map(renderMemberButton)}
+              </div>
+              {overflowMembers.length > 0 && (
+                <SmoothCollapse open={isExpanded} lazy>
+                  <div
+                    className={`flex flex-wrap gap-1.5 pt-1.5 ${
+                      g.all.length > 12 ? "max-h-48 overflow-y-auto pr-0.5" : ""
+                    }`}
+                  >
+                    {overflowMembers.map(renderMemberButton)}
+                  </div>
+                </SmoothCollapse>
+              )}
+            </div>
+          )}
 
           {g.all.length > 6 && (
             <button
@@ -740,7 +761,10 @@ export function Overview({
                 });
               }}
             >
-              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <ChevronRight
+                size={12}
+                className={`transition-transform duration-200 ${isExpanded ? "rotate-90" : ""}`}
+              />
               <span>
                 {isExpanded ? "收起" : `展开全部 (${g.all.length})`}
               </span>
@@ -815,13 +839,17 @@ export function Overview({
       {/* Top 4 Status Tiles */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* Tile 1: Proxy Core Status */}
-        <div className="pp-card p-3.5 flex flex-col justify-between gap-2">
+        <div
+          {...spotlightCardHandlers}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-2"
+          style={{ "--stagger-idx": 0 } as React.CSSProperties}
+        >
           <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
             <span className="inline-flex items-center gap-1.5 font-medium">
               <Cpu size={14} style={{ color: "var(--accent)" }} /> 代理内核状态
             </span>
             <span
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold"
               style={{
                 background: isClientOnly
                   ? "var(--accent-soft)"
@@ -840,7 +868,9 @@ export function Overview({
               }}
             >
               <span
-                className="w-1.5 h-1.5 rounded-full"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  !isClientOnly && gatewayConfigured && overview?.online ? "pg-sonar-dot" : ""
+                }`}
                 style={{
                   background: isClientOnly
                     ? "var(--accent)"
@@ -911,13 +941,27 @@ export function Overview({
         </div>
 
         {/* Tile 2: Live Throughput + Sparkline */}
-        <div className="pp-card p-3.5 flex flex-col justify-between gap-1.5">
+        <div
+          {...spotlightCardHandlers}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-1.5"
+          style={{ "--stagger-idx": 1 } as React.CSSProperties}
+        >
           <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
             <span className="inline-flex items-center gap-1.5 font-medium">
               <Activity size={14} style={{ color: "var(--good)" }} /> 实时速率
             </span>
-            <span className="text-[10px] mono" style={{ color: wsLive ? "var(--good-ink)" : "var(--text-muted)" }}>
-              {wsLive ? "● LIVE" : "○ 连接中"}
+            <span
+              className="inline-flex items-center gap-1.5 text-[10px] mono font-medium"
+              style={{ color: wsLive ? "var(--good-ink)" : "var(--text-muted)" }}
+            >
+              {wsLive ? (
+                <>
+                  <span className="w-1.5 h-1.5 rounded-full pg-sonar-dot" style={{ background: "var(--good)" }} />
+                  LIVE
+                </>
+              ) : (
+                "○ 连接中"
+              )}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 text-xs mono">
@@ -933,7 +977,9 @@ export function Overview({
 
         {/* Tile 3: Active Connections & Session Traffic */}
         <div
-          className="pp-card p-3.5 flex flex-col justify-between gap-2 cursor-pointer transition hover:opacity-95"
+          {...spotlightCardHandlers}
+          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-2 cursor-pointer"
+          style={{ "--stagger-idx": 2 } as React.CSSProperties}
           onClick={onGoConnections}
           role="button"
           tabIndex={0}
@@ -962,9 +1008,11 @@ export function Overview({
 
         {/* Tile 4: VPS Quota Summary */}
         <div
-          className={`pp-card p-3.5 flex flex-col justify-between gap-2 ${
-            vpsSummary ? "cursor-pointer transition hover:opacity-95" : ""
+          {...spotlightCardHandlers}
+          className={`pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-2 ${
+            vpsSummary ? "cursor-pointer" : ""
           }`}
+          style={{ "--stagger-idx": 3 } as React.CSSProperties}
           onClick={vpsSummary ? scrollToVpsBoard : undefined}
           role={vpsSummary ? "button" : undefined}
           tabIndex={vpsSummary ? 0 : undefined}
@@ -1035,7 +1083,7 @@ export function Overview({
                     <>
                       <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--surface-2)" }}>
                         <div
-                          className="h-full rounded-full transition-all"
+                          className="h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none"
                           style={{
                             width: `${Math.min(100, u.used_pct)}%`,
                             background: quotaColor(u.used_pct, feat.warn_threshold_pct, u.suspended),
@@ -1343,7 +1391,7 @@ export function Overview({
         </div>
 
         {visibleScenes.length > 0 && (
-          <div className="space-y-2">
+          <div>
             <button
               type="button"
               className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider cursor-pointer bg-transparent border-0 p-0"
@@ -1351,19 +1399,22 @@ export function Overview({
               aria-expanded={sceneSectionOpen}
               onClick={() => setSceneSectionOpen((v) => !v)}
             >
-              {sceneSectionOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <ChevronRight
+                size={12}
+                className={`transition-transform duration-200 ${sceneSectionOpen ? "rotate-90" : ""}`}
+              />
               <span>场景策略组 ({visibleScenes.length})</span>
             </button>
-            {sceneSectionOpen && (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            <SmoothCollapse open={sceneSectionOpen}>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2">
                 {visibleScenes.map(renderGroupCard)}
               </div>
-            )}
+            </SmoothCollapse>
           </div>
         )}
 
         {visibleRegions.length > 0 && (
-          <div className="space-y-2 pt-1">
+          <div className="pt-1">
             <button
               type="button"
               className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider cursor-pointer bg-transparent border-0 p-0"
@@ -1371,26 +1422,31 @@ export function Overview({
               aria-expanded={regionSectionOpen}
               onClick={() => setRegionSectionOpen((v) => !v)}
             >
-              {regionSectionOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <ChevronRight
+                size={12}
+                className={`transition-transform duration-200 ${regionSectionOpen ? "rotate-90" : ""}`}
+              />
               <span>地区节点组 ({visibleRegions.length})</span>
             </button>
-            {regionSectionOpen && (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            <SmoothCollapse open={regionSectionOpen}>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2">
                 {visibleRegions.map(renderGroupCard)}
               </div>
-            )}
+            </SmoothCollapse>
           </div>
         )}
 
-        {showUtilityGroups && visibleUtilities.length > 0 && (
-          <div className="space-y-2 pt-1">
-            <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-              手动与自动选择组 ({visibleUtilities.length})
+        {visibleUtilities.length > 0 && (
+          <SmoothCollapse open={showUtilityGroups} lazy>
+            <div className="space-y-2 pt-1">
+              <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+                手动与自动选择组 ({visibleUtilities.length})
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {visibleUtilities.map(renderGroupCard)}
+              </div>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {visibleUtilities.map(renderGroupCard)}
-            </div>
-          </div>
+          </SmoothCollapse>
         )}
 
         {gq && visibleScenes.length === 0 && visibleRegions.length === 0 && (!showUtilityGroups || visibleUtilities.length === 0) && (
@@ -1522,7 +1578,7 @@ export function Overview({
                       <>
                         <div className="h-2 rounded-full overflow-hidden" style={{ background: "var(--surface-1)" }}>
                           <div
-                            className="h-full rounded-full transition-all"
+                            className="h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none"
                             style={{ width: `${Math.min(100, u.used_pct)}%`, background: barColor }}
                           />
                         </div>

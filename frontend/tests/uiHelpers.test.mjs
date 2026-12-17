@@ -1,15 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildStableItemKeys,
   computeDragPreviewOrder,
+  computeSpotlightCoords,
+  FINE_HOVER_MEDIA_QUERY,
   formatArtifactBytes,
   formatArtifactDeltaBytes,
   formatGatewayLogDisplay,
   formatRenderTargetName,
+  getRouteRuleFingerprint,
   hasOrderChanged,
   isGatewayWarnOrError,
+  moveItemByStep,
+  REDUCED_MOTION_MEDIA_QUERY,
+  reorderItemsByKeyOrder,
   reorderList,
   sliceWithPinnedItem,
+  TOUCH_OR_COMPACT_MEDIA_QUERY,
 } from "../src/utils/uiHelpers.ts";
 
 test("reorderList moves items without mutating the source array", () => {
@@ -95,4 +103,92 @@ test("gateway log display deduplicates embedded timestamps and detects warn/erro
   assert.equal(warn.isWarnOrError, true);
   assert.equal(isGatewayWarnOrError("normal line", "down"), true);
   assert.equal(isGatewayWarnOrError("normal line", "info"), false);
+});
+
+test("moveItemByStep swaps adjacent items safely for touch arrow sorting without mutating source", () => {
+  const source = ["HK", "JP", "SG", "US"];
+
+  const moveRight = moveItemByStep(source, 0, 1);
+  assert.equal(moveRight.moved, true);
+  assert.equal(moveRight.targetIndex, 1);
+  assert.deepEqual(moveRight.next, ["JP", "HK", "SG", "US"]);
+
+  const moveLeft = moveItemByStep(source, 3, -1);
+  assert.equal(moveLeft.moved, true);
+  assert.equal(moveLeft.targetIndex, 2);
+  assert.deepEqual(moveLeft.next, ["HK", "JP", "US", "SG"]);
+
+  // Boundary guards: first item cannot move left/up, last item cannot move right/down
+  const atStart = moveItemByStep(source, 0, -1);
+  assert.equal(atStart.moved, false);
+  assert.equal(atStart.targetIndex, 0);
+  assert.deepEqual(atStart.next, source);
+
+  const atEnd = moveItemByStep(source, 3, 1);
+  assert.equal(atEnd.moved, false);
+  assert.equal(atEnd.targetIndex, 3);
+  assert.deepEqual(atEnd.next, source);
+
+  // Out-of-bounds and empty list safety
+  assert.equal(moveItemByStep(source, -1, 1).moved, false);
+  assert.equal(moveItemByStep(source, 9, -1).moved, false);
+  assert.equal(moveItemByStep([], 0, 1).moved, false);
+
+  // Source array remains untouched
+  assert.deepEqual(source, ["HK", "JP", "SG", "US"]);
+});
+
+test("computeSpotlightCoords clamps local coordinates and rejects invalid rects", () => {
+  const rect = { left: 100, top: 50, width: 240, height: 120 };
+  assert.deepEqual(computeSpotlightCoords(160, 80, rect), { x: 60, y: 30 });
+  assert.deepEqual(computeSpotlightCoords(50, 10, rect), { x: 0, y: 0 });
+  assert.deepEqual(computeSpotlightCoords(500, 300, rect), { x: 240, y: 120 });
+  assert.equal(computeSpotlightCoords(120, 60, { left: 0, top: 0, width: 0, height: 100 }), null);
+  assert.equal(computeSpotlightCoords(120, 60, { left: 0, top: 0, width: 100, height: -5 }), null);
+});
+
+test("responsive and motion media query contracts stay aligned with CSS rules", () => {
+  assert.equal(
+    TOUCH_OR_COMPACT_MEDIA_QUERY,
+    "(hover: none), (pointer: coarse), (max-width: 767px)"
+  );
+  assert.equal(FINE_HOVER_MEDIA_QUERY, "(hover: hover) and (pointer: fine)");
+  assert.equal(REDUCED_MOTION_MEDIA_QUERY, "(prefers-reduced-motion: reduce)");
+});
+
+test("buildStableItemKeys and reorderItemsByKeyOrder preserve exact route order including duplicates", () => {
+  const routes = [
+    { geosite: "cn", to: "DIRECT" },
+    { tag: "custom-a", domain_suffix: ["example.com"], to: "🚀 默认代理" },
+    { geosite: "cn", to: "DIRECT" }, // identical duplicate
+    { geoip: "private", to: "DIRECT", why: "LAN" },
+  ];
+
+  const keys = buildStableItemKeys(routes, getRouteRuleFingerprint);
+  assert.equal(new Set(keys).size, routes.length);
+  assert.notEqual(keys[0], keys[2]);
+
+  // Simulate live drag preview moving rule 3 above rule 1
+  const preview = computeDragPreviewOrder(keys, keys[3], keys[1], 100, 140);
+  assert.equal(hasOrderChanged(keys, preview), true);
+
+  const reordered = reorderItemsByKeyOrder(routes, keys, preview);
+  assert.deepEqual(reordered, [routes[0], routes[3], routes[1], routes[2]]);
+  // Source array remains unmutated
+  assert.deepEqual(routes.map((r) => r.to), ["DIRECT", "🚀 默认代理", "DIRECT", "DIRECT"]);
+
+  // Nested object key order invariance
+  const fpA = getRouteRuleFingerprint({
+    to: "DIRECT",
+    surge: { list: "a", note: "same" },
+  });
+  const fpB = getRouteRuleFingerprint({
+    to: "DIRECT",
+    surge: { note: "same", list: "a" },
+  });
+  assert.equal(fpA, fpB);
+
+  // Leftover items not in orderedKeys are safely preserved
+  const partial = reorderItemsByKeyOrder(routes, keys, [keys[2], keys[0]]);
+  assert.deepEqual(partial, [routes[2], routes[0], routes[1], routes[3]]);
 });

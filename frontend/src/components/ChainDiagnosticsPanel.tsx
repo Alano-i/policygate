@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Copy,
   KeyRound,
@@ -13,12 +12,40 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { SmoothCollapse } from "./SmoothCollapse";
 import type {
   DiagnosticCheckItem,
   DiagnosticCheckStatus,
   DiagnosticsRemoteAccessSummary,
   DiagnosticsRunResponse,
 } from "../types";
+
+function formatDriverLabel(driver?: string): string {
+  if (driver === "native_agent") return "原生网关";
+  if (driver === "legacy_ssh") return "传统 SSH";
+  return driver || "未知";
+}
+
+function formatCertStatusLabel(certStatus: string): string {
+  switch (certStatus) {
+    case "ok":
+      return "证书有效";
+    case "renew_soon":
+      return "证书临近续期";
+    case "expiring":
+      return "证书即将过期";
+    case "expired":
+      return "证书已过期";
+    case "invalid":
+      return "证书异常";
+    case "missing":
+      return "证书缺失";
+    case "unknown":
+      return "证书状态未知";
+    default:
+      return `证书状态：${certStatus}`;
+  }
+}
 
 interface ChainDiagnosticsPanelProps {
   result: DiagnosticsRunResponse | null;
@@ -87,7 +114,7 @@ function formatReportText(res: DiagnosticsRunResponse): string {
     `- 总体结论：${statusMap[res.status] || res.status}`,
     `- 体检时间：${res.checked_at}`,
     `- 总耗时：${res.total_latency_ms} ms`,
-    `- 网关驱动：${res.driver}`,
+    `- 网关驱动：${formatDriverLabel(res.driver)}`,
     ``,
   ];
   for (const item of res.checks) {
@@ -149,7 +176,7 @@ function RemoteAccessCachedSummaryRow({ summary }: { summary: DiagnosticsRemoteA
     }
   } else if (certStatus) {
     certChip = {
-      label: `证书状态：${certStatus}`,
+      label: formatCertStatusLabel(certStatus),
       bg: certStatus === "ok" ? "var(--good-soft)" : "var(--warning-soft)",
       fg: certStatus === "ok" ? "var(--good-ink)" : "var(--warning-ink)",
     };
@@ -213,7 +240,7 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
 
   return (
     <div
-      className="rounded-xl p-3 space-y-2"
+      className="rounded-xl p-3"
       style={{
         background: "var(--surface-2)",
         border: `1px solid ${item.status === "ok" || item.status === "skipped" ? "var(--border)" : meta.border}`,
@@ -244,25 +271,33 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
           <button
             type="button"
             className="pp-btn !py-1 !px-2 text-[11px] shrink-0"
+            aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            <ChevronRight
+              size={12}
+              className={`transition-transform duration-200 ${expanded ? "rotate-90" : ""}`}
+            />
             详情
           </button>
         )}
       </div>
 
-      {expanded && hasDetails && (
-        <pre
-          className="m-0 p-2.5 rounded-lg mono text-[11px] overflow-x-auto leading-relaxed"
-          style={{
-            background: "var(--surface-1)",
-            border: "1px solid var(--grid)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          {JSON.stringify(item.details, null, 2)}
-        </pre>
+      {hasDetails && (
+        <SmoothCollapse open={expanded} lazy>
+          <div className="pt-2">
+            <pre
+              className="m-0 p-2.5 rounded-lg mono text-[11px] overflow-x-auto leading-relaxed"
+              style={{
+                background: "var(--surface-1)",
+                border: "1px solid var(--grid)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {JSON.stringify(item.details, null, 2)}
+            </pre>
+          </div>
+        </SmoothCollapse>
       )}
     </div>
   );
@@ -315,7 +350,7 @@ export function ChainDiagnosticsPanel({
                 {ov.label}
               </span>
               <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                总耗时 {result.total_latency_ms} ms · 驱动 {result.driver}
+                总耗时 {result.total_latency_ms} ms · {formatDriverLabel(result.driver)}
               </span>
             </>
           )}

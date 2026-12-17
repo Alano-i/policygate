@@ -32,6 +32,23 @@ function formatProxyEngine(engine?: string | null): string {
   return engine || "未知";
 }
 
+function formatHealthStatus(status?: string | null): string {
+  switch ((status || "").toLowerCase()) {
+    case "ready":
+    case "ok":
+    case "healthy":
+      return "运行就绪";
+    case "degraded":
+      return "降级运行";
+    case "starting":
+      return "启动中";
+    case "stopped":
+      return "已停止";
+    default:
+      return status || "未知";
+  }
+}
+
 export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSnapshot }) {
   if (!snapshot.ok) {
     return (
@@ -80,7 +97,7 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
               className="px-1.5 py-0.5 rounded font-medium"
               style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
             >
-              状态：{healthStatus}
+              状态：{formatHealthStatus(healthStatus)}
               {sbRunning && sbPid ? ` · PID ${sbPid}` : ""}
             </span>
           )}

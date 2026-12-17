@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
 import { api, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
+import { SmoothCollapse } from "../components/SmoothCollapse";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import {
@@ -460,7 +461,7 @@ export function PublishHistory({
           return (
             <div
               key={st.step}
-              className="pp-card p-3 space-y-1"
+              className={`pp-card p-3 space-y-1 ${st.status === "running" ? "pg-step-running" : ""}`}
               style={{
                 borderColor:
                   st.status === "running"
@@ -476,9 +477,14 @@ export function PublishHistory({
                 <span className="font-semibold text-xs">
                   {st.step}. {st.title}
                 </span>
-                {b && <StatusBadge state={b} />}
+                {b && (
+                  <span key={`${st.step}-${st.status}`} className={b === "ok" ? "pg-pop-in inline-flex" : "inline-flex"}>
+                    <StatusBadge state={b} />
+                  </span>
+                )}
                 {st.status === "running" && (
-                  <span className="text-[11px] font-medium" style={{ color: "var(--accent)" }}>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium" style={{ color: "var(--accent)" }}>
+                    <span className="w-1.5 h-1.5 rounded-full pg-sonar-dot" style={{ background: "var(--accent)" }} />
                     运行中...
                   </span>
                 )}
@@ -619,15 +625,19 @@ export function PublishHistory({
         </div>
 
         {/* Subtle Collapsible Advanced Validation Footer */}
-        <div className="pt-2.5 text-xs space-y-2" style={{ borderTop: "1px solid var(--grid)" }}>
+        <div className="pt-2.5 text-xs" style={{ borderTop: "1px solid var(--grid)" }}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               className="inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
               style={{ color: "var(--text-secondary)" }}
+              aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
             >
-              {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <ChevronRight
+                size={13}
+                className={`transition-transform duration-200 ${showAdvanced ? "rotate-90" : ""}`}
+              />
               <span>高级校验选项</span>
             </button>
             {!showAdvanced && (
@@ -637,46 +647,48 @@ export function PublishHistory({
             )}
           </div>
 
-          {showAdvanced && (
-            <div
-              className="rounded-lg px-3 py-2.5 flex flex-wrap items-center gap-5 text-xs"
-              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-            >
-              <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={checkRemote}
-                  onChange={(e) => setCheckRemote(e.target.checked)}
-                />
-                <span>联网检查远端规则集 URL (HTTP 200)</span>
-              </label>
-              <label
-                className="inline-flex items-center gap-1.5 cursor-pointer"
-                style={{
-                  color: gatewayControlAvailable
-                    ? "var(--text-primary)"
-                    : "var(--text-muted)",
-                }}
+          <SmoothCollapse open={showAdvanced}>
+            <div className="pt-2">
+              <div
+                className="rounded-lg px-3 py-2.5 flex flex-wrap items-center gap-5 text-xs"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
               >
-                <input
-                  type="checkbox"
-                  checked={effectiveCheckRouter}
-                  disabled={!gatewayControlAvailable}
-                  onChange={(e) => setCheckRouter(e.target.checked)}
-                />
-                <span>
-                  {isNativeAgent
-                    ? "原生网关真机复验 sing-box（UDS/API /v1/validate）"
-                    : "路由器真机 SSH 复验 sing-box（含真实证书路径）"}
-                </span>
-              </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={checkRemote}
+                    onChange={(e) => setCheckRemote(e.target.checked)}
+                  />
+                  <span>联网检查远端规则集 URL (HTTP 200)</span>
+                </label>
+                <label
+                  className="inline-flex items-center gap-1.5 cursor-pointer"
+                  style={{
+                    color: gatewayControlAvailable
+                      ? "var(--text-primary)"
+                      : "var(--text-muted)",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={effectiveCheckRouter}
+                    disabled={!gatewayControlAvailable}
+                    onChange={(e) => setCheckRouter(e.target.checked)}
+                  />
+                  <span>
+                    {isNativeAgent
+                      ? "原生网关真机复验 sing-box（UDS/API /v1/validate）"
+                      : "路由器真机 SSH 复验 sing-box（含真实证书路径）"}
+                  </span>
+                </label>
+              </div>
             </div>
-          )}
+          </SmoothCollapse>
         </div>
 
         {degradations.length > 0 && (
           <div
-            className="rounded-lg p-3 space-y-2 text-xs"
+            className="rounded-lg p-3 text-xs"
             style={{
               background: "var(--warning-soft)",
               color: "var(--warning-ink)",
@@ -695,12 +707,15 @@ export function PublishHistory({
                 版本能力降级提示（{degradations.length} 项 · 源配置完整保留）
               </span>
               <span className="inline-flex items-center gap-1 text-[11px]">
-                {showDegradations ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <ChevronRight
+                  size={13}
+                  className={`transition-transform duration-200 ${showDegradations ? "rotate-90" : ""}`}
+                />
                 {showDegradations ? "收起详情" : "查看详情"}
               </span>
             </button>
-            {showDegradations && (
-              <div className="space-y-1.5 pt-1.5" style={{ borderTop: "1px solid var(--warning)" }}>
+            <SmoothCollapse open={showDegradations}>
+              <div className="space-y-1.5 pt-2 mt-2" style={{ borderTop: "1px solid var(--warning)" }}>
                 {degradations.map((deg, idx) => (
                   <div
                     key={`${deg.capability_id}-${idx}`}
@@ -727,7 +742,7 @@ export function PublishHistory({
                   </div>
                 ))}
               </div>
-            )}
+            </SmoothCollapse>
           </div>
         )}
 

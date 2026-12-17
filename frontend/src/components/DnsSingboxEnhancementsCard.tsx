@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
   ChevronRight,
   Cpu,
   Loader2,
@@ -18,6 +17,7 @@ import {
   type OptimisticMode,
 } from "../utils/policyForms";
 import { api } from "../api/client";
+import { SmoothCollapse } from "./SmoothCollapse";
 import { useToast } from "./ToastProvider";
 import type {
   EffectiveDnsProvider,
@@ -258,8 +258,8 @@ export function DnsSingboxEnhancementsCard({
   };
 
   return (
-    <div className="pp-card p-4 sm:p-5 space-y-3.5 text-xs">
-      {errors && <p role="alert" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
+    <div className="pp-card p-4 sm:p-5 text-xs">
+      {errors && <p role="alert" className="mb-3" style={{ color: "var(--critical-ink)" }}>{errors}</p>}
       {/* Section Header */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <button
@@ -268,11 +268,11 @@ export function DnsSingboxEnhancementsCard({
           aria-expanded={cardOpen}
           onClick={() => setCardOpenOverride(!cardOpen)}
         >
-          {cardOpen ? (
-            <ChevronDown size={14} style={{ color: "var(--text-muted)" }} />
-          ) : (
-            <ChevronRight size={14} style={{ color: "var(--text-muted)" }} />
-          )}
+          <ChevronRight
+            size={14}
+            className={`transition-transform duration-200 ${cardOpen ? "rotate-90" : ""}`}
+            style={{ color: "var(--text-muted)" }}
+          />
           <SlidersHorizontal size={15} style={{ color: "var(--accent)" }} />
           <h3 className="text-sm font-semibold m-0">sing-box 1.14+ 高级 DNS 增强</h3>
           <span
@@ -320,8 +320,8 @@ export function DnsSingboxEnhancementsCard({
         )}
       </div>
 
-      {cardOpen && (
-      <>
+      <SmoothCollapse open={cardOpen}>
+      <div className="pt-3.5 space-y-3.5">
       <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
         用于 sing-box 1.14+ 网关上游分流解析，不影响 Clash / Surge，低版本发布时自动回退。
       </p>
@@ -407,15 +407,19 @@ export function DnsSingboxEnhancementsCard({
                 type="button"
                 className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
                 style={{ color: "var(--text-secondary)" }}
+                aria-expanded={evalDetailsOpen}
                 onClick={() => setEvalDetailsOpen((v) => !v)}
               >
-                {evalDetailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                <ChevronRight
+                  size={12}
+                  className={`transition-transform duration-200 ${evalDetailsOpen ? "rotate-90" : ""}`}
+                />
                 <span>
                   评估与回退服务器（当前评估服务器：{evalServer || "未配置"}）
                 </span>
               </button>
 
-              {evalDetailsOpen && (
+              <SmoothCollapse open={evalDetailsOpen} lazy>
                 <div
                   className="rounded-lg p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]"
                   style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
@@ -458,7 +462,7 @@ export function DnsSingboxEnhancementsCard({
                     </select>
                   </div>
                 </div>
-              )}
+              </SmoothCollapse>
             </div>
           )}
         </div>
@@ -480,7 +484,10 @@ export function DnsSingboxEnhancementsCard({
               className="inline-flex items-center gap-1.5 font-medium text-xs"
               style={{ color: "var(--text-primary)" }}
             >
-              {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <ChevronRight
+                size={13}
+                className={`transition-transform duration-200 ${advancedOpen ? "rotate-90" : ""}`}
+              />
               <span>高级解析调优：乐观缓存与查询超时</span>
             </span>
 
@@ -491,7 +498,7 @@ export function DnsSingboxEnhancementsCard({
             )}
           </button>
 
-          {advancedOpen && (
+          <SmoothCollapse open={advancedOpen} lazy>
             <div className="pt-2 space-y-2.5">
               {/* 2a. DNS Optimistic Cache */}
               <div
@@ -735,11 +742,11 @@ export function DnsSingboxEnhancementsCard({
                 )}
               </div>
             </div>
-          )}
+          </SmoothCollapse>
         </div>
       </div>
-      </>
-      )}
+      </div>
+      </SmoothCollapse>
     </div>
   );
 }

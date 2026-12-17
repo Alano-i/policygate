@@ -30,12 +30,21 @@ import { Modal } from "../components/Modal";
 import { RulesetStatusCard } from "../components/RulesetStatusCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import {
   formatMatchScopePreview,
   getDomainHierarchyCandidates,
   isDomainAncestorOrEqual,
   normalizeDomainCandidateInput,
 } from "../utils/domainHierarchy";
+import {
+  buildStableItemKeys,
+  computeDragPreviewOrder,
+  getRouteRuleFingerprint,
+  hasOrderChanged,
+  moveItemByStep,
+  reorderItemsByKeyOrder,
+} from "../utils/uiHelpers";
 import {
   DRAFT_STALE_BLOCK_MESSAGE,
   POLICY_BUSY_BLOCK_MESSAGE,
@@ -372,7 +381,18 @@ export function RulesWorkbench({
   // Filter, search, reorder & jump highlight for rules table
   const [search, setSearch] = useState("");
   const [filterKind, setFilterKind] = useState<"all" | "inline" | "geosite" | "geoip" | "constraint" | "conflict">("all");
-  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const isTouchOrCompact = useTouchOrCompact();
+  const { triggerFlash, getFlashClass } = useMoveFlash();
+  const [routeDrag, setRouteDrag] = useState<{
+    draggedKey: string;
+    previewOrder: string[];
+  } | null>(null);
+  const routeDragRef = useRef<{
+    draggedKey: string;
+    initialOrder: string[];
+    previewOrder: string[];
+    rafId: number | null;
+  } | null>(null);
   const [highlightedTarget, setHighlightedTarget] = useState<number | "final" | null>(null);
   const [deleteRouteTarget, setDeleteRouteTarget] = useState<{ idx: number; label: string; target: string } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
@@ -582,6 +602,9 @@ export function RulesWorkbench({
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
+      if (routeDragRef.current?.rafId != null) {
+        window.cancelAnimationFrame(routeDragRef.current.rafId);
+      }
     };
   }, []);
 
@@ -712,21 +735,53 @@ export function RulesWorkbench({
     return map;
   }, [data.conflicts]);
 
+  const routeEntries = useMemo(() => {
+    const routes = policy.routes || [];
+    const keys = buildStableItemKeys(routes, getRouteRuleFingerprint);
+    return routes.map((rule, index) => ({
+      key: keys[index],
+      rule,
+      index,
+      meta: data.route_meta[index],
+      kind: getRuleKind(rule),
+      conflicts: conflictsByRule.get(index) || [],
+    }));
+  }, [policy.routes, data.route_meta, conflictsByRule]);
+
+  const isFiltered = filterKind !== "all" || Boolean(search.trim());
+  const canDesktopDrag = !isFiltered && !saving && !isTouchOrCompact;
+
+  const clearRouteDrag = useCallback(() => {
+    if (routeDragRef.current?.rafId != null) {
+      window.cancelAnimationFrame(routeDragRef.current.rafId);
+    }
+    routeDragRef.current = null;
+    setRouteDrag(null);
+  }, []);
+
+  useEffect(() => {
+    clearRouteDrag();
+  }, [canDesktopDrag, policy.routes, clearRouteDrag]);
+
   const filteredRoutes = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return (policy.routes || [])
-      .map((rule, index) => ({ rule, index, kind: getRuleKind(rule), conflicts: conflictsByRule.get(index) || [] }))
-      .filter(({ rule, kind, conflicts }) => {
-        if (filterKind === "inline" && kind !== "inline") return false;
-        if (filterKind === "geosite" && kind !== "geosite") return false;
-        if (filterKind === "geoip" && kind !== "geoip" && kind !== "geoip-lite" && kind !== "custom") return false;
-        if (filterKind === "constraint" && !regionNames.has(rule.to)) return false;
-        if (filterKind === "conflict" && conflicts.length === 0) return false;
-        if (!q) return true;
-        const hay = `${getRuleLabel(rule)} ${getRuleDetail(rule)} ${rule.to} ${rule.why || ""}`.toLowerCase();
-        return hay.includes(q);
-      });
-  }, [policy.routes, search, filterKind, conflictsByRule, regionNames]);
+    return routeEntries.filter(({ rule, kind, conflicts }) => {
+      if (filterKind === "inline" && kind !== "inline") return false;
+      if (filterKind === "geosite" && kind !== "geosite") return false;
+      if (filterKind === "geoip" && kind !== "geoip" && kind !== "geoip-lite" && kind !== "custom") return false;
+      if (filterKind === "constraint" && !regionNames.has(rule.to)) return false;
+      if (filterKind === "conflict" && conflicts.length === 0) return false;
+      if (!q) return true;
+      const hay = `${getRuleLabel(rule)} ${getRuleDetail(rule)} ${rule.to} ${rule.why || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [routeEntries, search, filterKind, regionNames]);
+
+  const displayedRoutes = useMemo(() => {
+    if (!routeDrag || isFiltered) return filteredRoutes;
+    const keys = routeEntries.map((item) => item.key);
+    return reorderItemsByKeyOrder(routeEntries, keys, routeDrag.previewOrder);
+  }, [routeDrag, isFiltered, filteredRoutes, routeEntries]);
 
   const jumpToRuleRow = (target: number | "final") => {
     setViewMode("visual");
@@ -1285,21 +1340,36 @@ export function RulesWorkbench({
   };
 
   // --- Rules table mutations ---
-  const commitRoutes = async (nextRoutes: RouteRule[]) => {
+  const commitRoutes = async (nextRoutes: RouteRule[]): Promise<boolean> => {
     try {
       const nextPolicy: PolicyDocument = { ...policy, routes: nextRoutes };
-      await executePolicyWrite(() => api.savePolicy(nextPolicy));
+      const res = await executePolicyWrite(() => api.savePolicy(nextPolicy));
+      return Boolean(res);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
+      return false;
     }
   };
 
-  const moveRoute = (from: number, to: number) => {
-    if (saving || to < 0 || to >= policy.routes.length || from === to) return;
-    const arr = [...policy.routes];
-    const [item] = arr.splice(from, 1);
-    arr.splice(to, 0, item);
-    void commitRoutes(arr);
+  const commitRouteDragDrop = () => {
+    const active = routeDragRef.current;
+    clearRouteDrag();
+    if (!active || saving || isFiltered) return;
+    if (!hasOrderChanged(active.initialOrder, active.previewOrder)) return;
+    const currentKeys = routeEntries.map((item) => item.key);
+    const nextRoutes = reorderItemsByKeyOrder(policy.routes, currentKeys, active.previewOrder);
+    void commitRoutes(nextRoutes);
+  };
+
+  const stepRoute = async (fromIndex: number, delta: -1 | 1) => {
+    if (saving || isFiltered) return;
+    const { next, moved, targetIndex } = moveItemByStep(policy.routes, fromIndex, delta);
+    if (!moved) return;
+    const targetKey = buildStableItemKeys(next, getRouteRuleFingerprint)[targetIndex];
+    const ok = await commitRoutes(next);
+    if (ok && targetKey) {
+      triggerFlash(targetKey);
+    }
   };
 
   const deleteRoute = (idx: number) => {
@@ -3361,52 +3431,148 @@ export function RulesWorkbench({
                   <th className="py-2.5 px-3 text-xs font-semibold w-36 text-right">操作</th>
                 </tr>
               </thead>
-              <tbody>
-                {filteredRoutes.map(({ rule, index, kind, conflicts }) => {
+              <tbody
+                onDragOver={(e) => {
+                  if (!routeDragRef.current) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                }}
+                onDrop={(e) => {
+                  if (!routeDragRef.current) return;
+                  e.preventDefault();
+                  commitRouteDragDrop();
+                }}
+              >
+                {displayedRoutes.map((entry, displayIdx) => {
+                  const { key: rowKey, rule, index, meta, kind, conflicts } = entry;
                   const isConstraint = regionNames.has(rule.to);
-                  const meta = data.route_meta[index];
-                  const canReorder = filterKind === "all" && !search.trim() && !saving;
                   const isHighlighted = highlightedTarget === index;
+                  const isPlaceholder = routeDrag?.draggedKey === rowKey;
+                  const moveFlashClass = getFlashClass(rowKey);
+                  const dragDisabledTitle = isFiltered
+                    ? "清空筛选后可拖拽调整优先级"
+                    : saving
+                    ? "正在保存或草稿待同步，暂不可拖拽排序"
+                    : "拖拽调整规则优先级";
+
                   return (
                     <tr
-                      key={`${index}-${getRuleLabel(rule)}`}
+                      key={rowKey}
                       ref={(el) => {
                         if (el) rowRefs.current.set(index, el);
                         else rowRefs.current.delete(index);
                       }}
-                      draggable={canReorder}
-                      onDragStart={() => {
-                        if (canReorder) setDragIdx(index);
+                      draggable={canDesktopDrag}
+                      onDragStart={(e) => {
+                        if (!canDesktopDrag) {
+                          e.preventDefault();
+                          return;
+                        }
+                        const targetEl = e.target as HTMLElement | null;
+                        if (targetEl && targetEl.closest("button, a, input, select, textarea")) {
+                          e.preventDefault();
+                          return;
+                        }
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("text/plain", rowKey);
+                        const initialOrder = routeEntries.map((item) => item.key);
+                        const rafId = window.requestAnimationFrame(() => {
+                          const cur = routeDragRef.current;
+                          if (!cur || cur.draggedKey !== rowKey) return;
+                          cur.rafId = null;
+                          setRouteDrag({
+                            draggedKey: rowKey,
+                            previewOrder: [...cur.previewOrder],
+                          });
+                        });
+                        routeDragRef.current = {
+                          draggedKey: rowKey,
+                          initialOrder,
+                          previewOrder: [...initialOrder],
+                          rafId,
+                        };
                       }}
                       onDragOver={(e) => {
-                        if (canReorder) e.preventDefault();
-                      }}
-                      onDrop={() => {
-                        if (!saving && dragIdx !== null && dragIdx !== index) {
-                          moveRoute(dragIdx, index);
+                        const cur = routeDragRef.current;
+                        if (!cur) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (cur.draggedKey === rowKey) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const nextPreview = computeDragPreviewOrder(
+                          cur.previewOrder,
+                          cur.draggedKey,
+                          rowKey,
+                          e.clientY,
+                          rect.top + rect.height / 2
+                        );
+                        if (nextPreview !== cur.previewOrder) {
+                          if (cur.rafId != null) {
+                            window.cancelAnimationFrame(cur.rafId);
+                            cur.rafId = null;
+                          }
+                          cur.previewOrder = nextPreview;
+                          setRouteDrag({
+                            draggedKey: cur.draggedKey,
+                            previewOrder: nextPreview,
+                          });
                         }
-                        setDragIdx(null);
                       }}
-                      className="transition-colors duration-300"
+                      onDrop={(e) => {
+                        if (!routeDragRef.current) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        commitRouteDragDrop();
+                      }}
+                      onDragEnd={() => {
+                        clearRouteDrag();
+                      }}
+                      className={`group/row transition-colors duration-150 motion-reduce:transition-none ${
+                        isPlaceholder ? "pg-drag-placeholder-row" : ""
+                      } ${moveFlashClass}`}
                       style={{
                         borderBottom: "1px solid var(--grid)",
-                        background: isHighlighted
+                        background: isPlaceholder
+                          ? undefined
+                          : isHighlighted
                           ? "var(--accent-soft)"
                           : conflicts.some((c) => c.severity === "error")
                           ? "var(--critical-soft)"
                           : conflicts.length > 0
                           ? "var(--warning-soft)"
                           : undefined,
-                        boxShadow: isHighlighted ? "inset 3px 0 0 var(--accent)" : undefined,
+                        boxShadow: !isPlaceholder && isHighlighted ? "inset 3px 0 0 var(--accent)" : undefined,
                       }}
                     >
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1 text-xs" style={{ color: "var(--text-muted)" }}>
-                          {canReorder && <GripVertical size={13} className="cursor-grab" />}
-                          <span className="mono">{index + 1}</span>
+                      <td
+                        className={`py-2.5 px-3 whitespace-nowrap ${
+                          canDesktopDrag ? "cursor-grab active:cursor-grabbing" : ""
+                        } ${isPlaceholder ? "opacity-55 select-none" : ""}`}
+                        style={{
+                          color: isPlaceholder ? "var(--accent)" : "var(--text-muted)",
+                        }}
+                        title={!isTouchOrCompact ? dragDisabledTitle : undefined}
+                      >
+                        <div className="flex items-center gap-1 text-xs">
+                          <span
+                            className={`pg-desktop-only inline-flex items-center ${
+                              canDesktopDrag
+                                ? isPlaceholder
+                                  ? "opacity-80 cursor-grabbing"
+                                  : "opacity-50 group-hover/row:opacity-100 cursor-grab"
+                                : "opacity-25 cursor-not-allowed"
+                            }`}
+                            aria-disabled={!canDesktopDrag}
+                            title={dragDisabledTitle}
+                          >
+                            <GripVertical size={13} />
+                          </span>
+                          <span className="mono tabular-nums inline-block min-w-[2ch]">
+                            {routeDrag ? displayIdx + 1 : index + 1}
+                          </span>
                         </div>
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium mono text-xs">{getRuleLabel(rule)}</span>
                           {rule.why && (
@@ -3434,10 +3600,10 @@ export function RulesWorkbench({
                           </div>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <span className="pp-chip mono text-[11px]">{kind}</span>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <span
                           className={`pp-chip ${isConstraint ? "pp-chip-region" : "pp-chip-scene"}`}
                           style={
@@ -3449,14 +3615,14 @@ export function RulesWorkbench({
                           {rule.to === "REJECT" ? "🚫 REJECT" : rule.to}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <StatusBadge
                           state={meta?.surge_ok ? "ok" : "error"}
                           label={meta?.surge_ok ? "已覆盖" : "缺失"}
                         />
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap text-right">
-                        <div className="inline-flex items-center gap-1">
+                      <td className={`py-2.5 px-3 whitespace-nowrap text-right ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
+                        <div className={`inline-flex items-center gap-1 ${isPlaceholder ? "pointer-events-none" : ""}`}>
                           {kind === "geosite" && rule.geosite && indexStatus?.geosite_ready && (
                             <button
                               type="button"
@@ -3467,24 +3633,28 @@ export function RulesWorkbench({
                               <Eye size={13} />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            className="pp-btn !p-1"
-                            title="上移"
-                            disabled={index === 0 || saving}
-                            onClick={() => moveRoute(index, index - 1)}
-                          >
-                            <ArrowUp size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="pp-btn !p-1"
-                            title="下移"
-                            disabled={index === policy.routes.length - 1 || saving}
-                            onClick={() => moveRoute(index, index + 1)}
-                          >
-                            <ArrowDown size={13} />
-                          </button>
+                          <span className="pg-touch-only items-center gap-1 mr-0.5">
+                            <button
+                              type="button"
+                              className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
+                              title={isFiltered ? "清空筛选后可调整顺序" : "上移规则"}
+                              aria-label={`上移规则 ${getRuleLabel(rule)}`}
+                              disabled={index === 0 || saving || isFiltered}
+                              onClick={() => void stepRoute(index, -1)}
+                            >
+                              <ArrowUp size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
+                              title={isFiltered ? "清空筛选后可调整顺序" : "下移规则"}
+                              aria-label={`下移规则 ${getRuleLabel(rule)}`}
+                              disabled={index >= policy.routes.length - 1 || saving || isFiltered}
+                              onClick={() => void stepRoute(index, 1)}
+                            >
+                              <ArrowDown size={13} />
+                            </button>
+                          </span>
                           <button
                             type="button"
                             className="pp-btn !p-1"
@@ -3508,7 +3678,7 @@ export function RulesWorkbench({
                     </tr>
                   );
                 })}
-                {filteredRoutes.length === 0 && (
+                {displayedRoutes.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-xs" style={{ color: "var(--text-muted)" }}>
                       没有匹配的路由规则

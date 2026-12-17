@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, Loader2, X } from "lucide-react";
 
 export interface ConfirmDialogProps {
@@ -38,10 +39,9 @@ export function ConfirmDialog({
 
   if (!open) return null;
 
-  return (
+  const dialog = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: "rgba(0, 0, 0, 0.42)" }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 pg-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
@@ -50,7 +50,7 @@ export function ConfirmDialog({
       }}
     >
       <div
-        className="pp-card w-full max-w-md flex flex-col shadow-xl overflow-hidden"
+        className="pp-card pg-modal-panel w-full max-w-md flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -118,4 +118,9 @@ export function ConfirmDialog({
       </div>
     </div>
   );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(dialog, document.body);
+  }
+  return dialog;
 }

@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
-  ChevronUp,
   Database,
   Globe,
   Info,
@@ -10,6 +9,7 @@ import {
   RefreshCw,
   Route,
 } from "lucide-react";
+import { SmoothCollapse } from "./SmoothCollapse";
 import type {
   DownloadDetourOptions,
   PolicyDocument,
@@ -198,7 +198,7 @@ export function RulesetStatusCard({
 
   return (
     <div
-      className="pp-card px-3.5 py-2.5 sm:px-4 sm:py-3 space-y-3"
+      className="pp-card px-3.5 py-2.5 sm:px-4 sm:py-3"
       style={hasAnyWarning ? { borderColor: "var(--warning)" } : undefined}
     >
       {/* Compact Single-Line Summary Header Strip */}
@@ -320,7 +320,10 @@ export function RulesetStatusCard({
               aria-expanded={detailsOpen}
             >
               <span>{detailsOpen ? "收起日志" : "网关日志"}</span>
-              {detailsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              <ChevronDown
+                size={13}
+                className={`transition-transform duration-200 ${detailsOpen ? "rotate-180" : ""}`}
+              />
             </button>
           )}
           <button
@@ -330,14 +333,17 @@ export function RulesetStatusCard({
             aria-expanded={panelOpen}
           >
             <span>{panelOpen ? "收起" : "展开设置"}</span>
-            {panelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            <ChevronDown
+              size={13}
+              className={`transition-transform duration-200 ${panelOpen ? "rotate-180" : ""}`}
+            />
           </button>
         </div>
       </div>
 
       {/* Compact 3-Column Overview Strip (shown when expanded) */}
-      {panelOpen && (
-      <>
+      <SmoothCollapse open={panelOpen}>
+      <div className="pt-3 space-y-3">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
         {/* a) Panel Ruleset Index */}
         <div
@@ -547,7 +553,10 @@ export function RulesetStatusCard({
                 style={{ color: "var(--accent)" }}
               >
                 <span>{detailsOpen ? "收起详情" : "查看详情"}</span>
-                {detailsOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                <ChevronDown
+                  size={11}
+                  className={`transition-transform duration-200 ${detailsOpen ? "rotate-180" : ""}`}
+                />
               </button>
             </div>
           )}
@@ -721,7 +730,7 @@ export function RulesetStatusCard({
       )}
 
       {/* Expandable Gateway .srs Update & Error Log Panel (Progressive Disclosure) */}
-      {detailsOpen && (
+      <SmoothCollapse open={detailsOpen} lazy>
         <div
           className="rounded-xl overflow-hidden text-xs"
           style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
@@ -869,9 +878,9 @@ export function RulesetStatusCard({
             </div>
           )}
         </div>
-      )}
-      </>
-      )}
+      </SmoothCollapse>
+      </div>
+      </SmoothCollapse>
     </div>
   );
 }

@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Copy,
   Database,
@@ -28,7 +27,9 @@ import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DnsSingboxEnhancementsCard } from "../components/DnsSingboxEnhancementsCard";
 import { Modal } from "../components/Modal";
+import { SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
+import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import { copyToClipboard } from "../utils/settingsMeta";
 import type {
   DnsConfigResponse,
@@ -657,14 +658,14 @@ export function DnsManager({
             <h2 className="text-lg sm:text-xl font-semibold m-0">DNS 管理</h2>
             {!loadingStatus && dnsViewMode.isBuiltin && (
               <span
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold"
                 style={{
                   background: isReachable && status?.running ? "var(--good-soft)" : "var(--warning-soft)",
                   color: isReachable && status?.running ? "var(--good-ink)" : "var(--warning-ink)",
                 }}
               >
                 <span
-                  className="w-1.5 h-1.5 rounded-full"
+                  className={`w-1.5 h-1.5 rounded-full ${isReachable && status?.running ? "pg-sonar-dot" : ""}`}
                   style={{ background: isReachable && status?.running ? "var(--good)" : "var(--warning)" }}
                 />
                 {isReachable && status?.running ? "内置 DNS 服务 · 运行中" : "内置 DNS 服务 · 未开启"}
@@ -672,14 +673,14 @@ export function DnsManager({
             )}
             {!loadingStatus && dnsViewMode.isAdguard && status?.configured && (
               <span
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold"
                 style={{
                   background: isReachable && status.running ? "var(--good-soft)" : "var(--critical-soft)",
                   color: isReachable && status.running ? "var(--good-ink)" : "var(--critical-ink)",
                 }}
               >
                 <span
-                  className="w-1.5 h-1.5 rounded-full"
+                  className={`w-1.5 h-1.5 rounded-full ${isReachable && status.running ? "pg-sonar-dot" : ""}`}
                   style={{ background: isReachable && status.running ? "var(--good)" : "var(--critical)" }}
                 />
                 {isReachable
@@ -1019,7 +1020,11 @@ export function DnsManager({
         <>
           {dnsViewMode.isBuiltin ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 0 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   DNS 查询总量
                 </div>
@@ -1030,7 +1035,11 @@ export function DnsManager({
                 </div>
               </div>
 
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 1 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   命中重写次数
                 </div>
@@ -1040,7 +1049,11 @@ export function DnsManager({
                 </div>
               </div>
 
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 2 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   平均解析耗时
                 </div>
@@ -1050,7 +1063,11 @@ export function DnsManager({
                 </div>
               </div>
 
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 3 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   监听与上游地址
                 </div>
@@ -1070,7 +1087,11 @@ export function DnsManager({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 0 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   DNS 查询总量
                 </div>
@@ -1080,7 +1101,11 @@ export function DnsManager({
                 </div>
               </div>
 
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 1 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   平均解析耗时
                 </div>
@@ -1092,7 +1117,11 @@ export function DnsManager({
                 </div>
               </div>
 
-              <div className="pp-card p-3.5 space-y-1.5">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1.5"
+                style={{ "--stagger-idx": 2 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   缓存与过滤状态
                 </div>
@@ -1121,7 +1150,11 @@ export function DnsManager({
                 </div>
               </div>
 
-              <div className="pp-card p-3.5 space-y-1">
+              <div
+                {...spotlightCardHandlers}
+                className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
+                style={{ "--stagger-idx": 3 } as React.CSSProperties}
+              >
                 <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   上游与备用 DNS
                 </div>
@@ -1439,7 +1472,10 @@ export function DnsManager({
                                   </span>
                                 )}
                                 <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
-                                  {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                  <ChevronRight
+                                    size={12}
+                                    className={`transition-transform duration-200 ${isExpanded ? "rotate-90" : ""}`}
+                                  />
                                 </span>
                               </div>
                             </td>
@@ -1473,9 +1509,12 @@ export function DnsManager({
                               </div>
                             </td>
                           </tr>
-                          {isExpanded && (
-                            <tr style={{ borderBottom: "1px solid var(--grid)", background: "var(--surface-2)" }}>
-                              <td colSpan={6} className="px-3.5 pb-3 pt-1">
+                          <SmoothCollapseRow
+                            open={isExpanded}
+                            colSpan={6}
+                            rowStyle={{ borderBottom: "1px solid var(--grid)", background: "var(--surface-2)" }}
+                          >
+                            <div className="px-3.5 pb-3 pt-1">
                                 <div
                                   className="rounded-xl p-3 space-y-2.5 text-[11px]"
                                   style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
@@ -1537,9 +1576,8 @@ export function DnsManager({
                                     )}
                                   </div>
                                 </div>
-                              </td>
-                            </tr>
-                          )}
+                            </div>
+                          </SmoothCollapseRow>
                           </React.Fragment>
                         );
                       })

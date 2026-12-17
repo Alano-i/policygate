@@ -258,7 +258,10 @@ export function RuntimeLogsPanel() {
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold"
             style={{ background: statusMeta.bg, color: statusMeta.fg }}
           >
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: statusMeta.dot }} />
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${wsState === "connected" ? "pg-sonar-dot" : ""}`}
+              style={{ background: statusMeta.dot }}
+            />
             {statusMeta.label}
           </span>
           <span className="text-[11px] mono" style={{ color: "var(--text-muted)" }}>

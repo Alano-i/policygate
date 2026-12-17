@@ -1,9 +1,10 @@
 import { useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
+import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
 import { applyRegionPatch, buildRegionConfig, normalizeRegionType } from "../utils/policyForms";
 import {
@@ -12,7 +13,7 @@ import {
   runSaveWithSecondaryReload,
   type RunPolicyMutation,
 } from "../utils/rulesetDownload";
-import { computeDragPreviewOrder, hasOrderChanged } from "../utils/uiHelpers";
+import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep } from "../utils/uiHelpers";
 
 interface ScenesRegionsProps {
   policyData: PolicyResponse;
@@ -45,6 +46,8 @@ export function ScenesRegions({
   const [nodesReloadError, setNodesReloadError] = useState<string | null>(null);
   const saving = Boolean(policyBusy || localSaving);
   const { flash } = useToast();
+  const isTouchOrCompact = useTouchOrCompact();
+  const { triggerFlash, getFlashClass } = useMoveFlash();
   const [editingNoteIdx, setEditingNoteIdx] = useState<number | null>(null);
   const [editingNoteVal, setEditingNoteVal] = useState("");
   const [showAddScene, setShowAddScene] = useState(false);
@@ -160,9 +163,19 @@ export function ScenesRegions({
     setSceneDrag(null);
   };
 
-  const commitSceneOptionsOrder = (sceneIdx: number, nextOpts: string[]) => {
+  const commitSceneOptionsOrder = (sceneIdx: number, nextOpts: string[]): Promise<boolean> => {
     const scenes = policy.scenes.map((sc, i) => (i === sceneIdx ? { ...sc, options: nextOpts } : sc));
-    void savePolicy({ ...policy, scenes });
+    return savePolicy({ ...policy, scenes });
+  };
+
+  const stepSceneOption = async (sceneIdx: number, optIdx: number, delta: -1 | 1, opt: string) => {
+    const current = policy.scenes[sceneIdx]?.options || [];
+    const { next, moved } = moveItemByStep(current, optIdx, delta);
+    if (!moved) return;
+    const ok = await commitSceneOptionsOrder(sceneIdx, next);
+    if (ok) {
+      triggerFlash(`${sceneIdx}::${opt}`);
+    }
   };
 
   const commitSceneDragDrop = (sceneIdx: number) => {
@@ -170,7 +183,7 @@ export function ScenesRegions({
     clearSceneDrag();
     if (!active || active.sceneIdx !== sceneIdx) return;
     if (hasOrderChanged(active.initialOptions, active.previewOptions)) {
-      commitSceneOptionsOrder(sceneIdx, active.previewOptions);
+      void commitSceneOptionsOrder(sceneIdx, active.previewOptions);
     }
   };
 
@@ -464,8 +477,11 @@ export function ScenesRegions({
                     <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                       候选顺序
                     </span>
-                    <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    <span className="pg-desktop-only text-[10px]" style={{ color: "var(--text-muted)" }}>
                       拖拽排序，首位为默认
+                    </span>
+                    <span className="pg-touch-only text-[10px]" style={{ color: "var(--text-muted)" }}>
+                      点击箭头调整顺序，首位为默认
                     </span>
                   </div>
                   <div
@@ -485,6 +501,7 @@ export function ScenesRegions({
                       const isPlaceholder =
                         isDraggingScene && sceneDrag?.draggedOpt === opt;
                       const pillKey = `${sIdx}::${opt}`;
+                      const moveFlashClass = getFlashClass(pillKey);
                       return (
                         <span
                           key={opt}
@@ -492,9 +509,9 @@ export function ScenesRegions({
                             if (el) pillRefs.current.set(pillKey, el);
                             else pillRefs.current.delete(pillKey);
                           }}
-                          draggable={!saving}
+                          draggable={!saving && !isTouchOrCompact}
                           onDragStart={(e) => {
-                            if (saving) {
+                            if (saving || isTouchOrCompact) {
                               e.preventDefault();
                               return;
                             }
@@ -562,37 +579,76 @@ export function ScenesRegions({
                             clearSceneDrag();
                           }}
                           className={`group/pill pp-chip ${
-                            !isPlaceholder && oIdx === 0 ? "pp-chip-scene" : ""
-                          } select-none transition-all duration-150 ${
-                            saving ? "cursor-default" : "cursor-grab active:cursor-grabbing"
+                            oIdx === 0 ? "pp-chip-scene" : ""
+                          } ${moveFlashClass} select-none transition-colors duration-150 motion-reduce:transition-none ${
+                            saving || isTouchOrCompact ? "cursor-default" : "cursor-grab active:cursor-grabbing"
                           }`}
                           style={
                             isPlaceholder
                               ? {
-                                  border: "2px dashed color-mix(in srgb, var(--accent) 70%, transparent)",
+                                  border: "1px dashed color-mix(in srgb, var(--accent) 72%, transparent)",
                                   background: "color-mix(in srgb, var(--accent) 10%, transparent)",
-                                  color: "color-mix(in srgb, var(--accent) 78%, transparent)",
-                                  paddingTop: "0px",
-                                  paddingBottom: "0px",
+                                  color: "color-mix(in srgb, var(--accent) 72%, transparent)",
                                 }
-                              : undefined
+                              : {
+                                  border: "1px solid transparent",
+                                }
                           }
-                          title="拖拽调整候选顺序，拖至第 1 位即设为默认出口"
+                          title={
+                            isTouchOrCompact
+                              ? "点击左右箭头调整顺序，首位为默认出口"
+                              : "拖拽调整候选顺序，拖至第 1 位即设为默认出口"
+                          }
                         >
                           <GripVertical
                             size={11}
-                            className={`shrink-0 -ml-0.5 ${
-                              isPlaceholder ? "opacity-60" : "opacity-40 group-hover/pill:opacity-80"
+                            className={`pg-desktop-only shrink-0 -ml-0.5 ${
+                              isPlaceholder ? "opacity-55" : "opacity-40 group-hover/pill:opacity-80"
                             }`}
                           />
-                          <span>{opt}</span>
+                          <span className={isPlaceholder ? "opacity-55" : undefined}>{opt}</span>
+                          {scene.options.length > 1 && (
+                            <span
+                              className={`pg-touch-only items-center gap-0.5 ml-1 ${
+                                isPlaceholder ? "opacity-0 pointer-events-none" : ""
+                              }`}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className="pg-touch-step-btn"
+                                disabled={saving || oIdx === 0}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void stepSceneOption(sIdx, oIdx, -1, opt);
+                                }}
+                                title="左移一位"
+                                aria-label={`将 ${opt} 左移`}
+                              >
+                                <ArrowLeft size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="pg-touch-step-btn"
+                                disabled={saving || oIdx >= scene.options.length - 1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void stepSceneOption(sIdx, oIdx, 1, opt);
+                                }}
+                                title="右移一位"
+                                aria-label={`将 ${opt} 右移`}
+                              >
+                                <ArrowRight size={11} />
+                              </button>
+                            </span>
+                          )}
                           {scene.options.length > 1 && (
                             <button
                               type="button"
                               className={`${
                                 isPlaceholder
                                   ? "opacity-0 pointer-events-none"
-                                  : "opacity-0 group-hover/pill:opacity-70 hover:!opacity-100 focus:opacity-100"
+                                  : "pg-touch-reveal opacity-0 group-hover/pill:opacity-70 hover:!opacity-100 focus:opacity-100"
                               } transition-opacity cursor-pointer ml-0.5 bg-transparent border-0 p-0 text-inherit leading-none`}
                               disabled={saving || isPlaceholder}
                               onClick={(e) => {
@@ -872,7 +928,6 @@ export function ScenesRegions({
             <label htmlFor="new-region-type" className="block mb-1 font-medium">策略类型 (type)</label>
             <select
               id="new-region-type"
-              aria-label="策略类型"
               className="pp-input w-full"
               disabled={saving}
               value={normalizeRegionType(newRegion.type)}

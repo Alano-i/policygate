@@ -492,7 +492,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             }}
           >
             <span
-              className="w-1.5 h-1.5 rounded-full"
+              className={`w-1.5 h-1.5 rounded-full ${!paused && wsConnected ? "pg-sonar-dot" : ""}`}
               style={{
                 background: paused ? "var(--warning)" : wsConnected ? "var(--good)" : "var(--text-muted)",
               }}
