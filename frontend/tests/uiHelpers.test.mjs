@@ -10,12 +10,15 @@ import {
   formatGatewayLogDisplay,
   formatRenderTargetName,
   getRouteRuleFingerprint,
+  hasAnyTrendTraffic,
   hasOrderChanged,
+  hasTrendPointTraffic,
   isGatewayWarnOrError,
   moveItemByStep,
   REDUCED_MOTION_MEDIA_QUERY,
   reorderItemsByKeyOrder,
   reorderList,
+  resolveTrendHoverIndex,
   sliceWithPinnedItem,
   TOUCH_OR_COMPACT_MEDIA_QUERY,
 } from "../src/utils/uiHelpers.ts";
@@ -191,4 +194,38 @@ test("buildStableItemKeys and reorderItemsByKeyOrder preserve exact route order 
   // Leftover items not in orderedKeys are safely preserved
   const partial = reorderItemsByKeyOrder(routes, keys, [keys[2], keys[0]]);
   assert.deepEqual(partial, [routes[2], routes[0], routes[1], routes[3]]);
+});
+
+test("trend chart hover helpers suppress hover on empty buckets and all-zero datasets", () => {
+  const allZero = [
+    { total_bytes: 0, metered_bytes: 0, other_proxy_bytes: 0, direct_bytes: 0 },
+    { total_bytes: 0, metered_bytes: 0, other_proxy_bytes: 0, direct_bytes: 0 },
+  ];
+  assert.equal(hasAnyTrendTraffic(allZero), false);
+  assert.equal(resolveTrendHoverIndex(allZero, 0), null);
+  assert.equal(resolveTrendHoverIndex(allZero, 1), null);
+  assert.equal(resolveTrendHoverIndex(allZero, null), null);
+
+  const mixed = [
+    { total_bytes: 0, metered_bytes: 0, other_proxy_bytes: 0, direct_bytes: 0 },
+    { total_bytes: 2048, metered_bytes: 512, other_proxy_bytes: 1024, direct_bytes: 512 },
+    { total_bytes: -10, metered_bytes: 0, other_proxy_bytes: 0, direct_bytes: 0 },
+    { total_bytes: 0, metered_bytes: 0, other_proxy_bytes: 0, direct_bytes: 128 },
+  ];
+  assert.equal(hasAnyTrendTraffic(mixed), true);
+  assert.equal(hasTrendPointTraffic(mixed[0]), false);
+  assert.equal(hasTrendPointTraffic(mixed[1]), true);
+  assert.equal(hasTrendPointTraffic(mixed[2]), false);
+  assert.equal(hasTrendPointTraffic(mixed[3]), true);
+  assert.equal(hasTrendPointTraffic(null), false);
+  assert.equal(hasTrendPointTraffic({ total_bytes: Number.NaN }), false);
+
+  assert.equal(resolveTrendHoverIndex(mixed, 0), null);
+  assert.equal(resolveTrendHoverIndex(mixed, 1), 1);
+  assert.equal(resolveTrendHoverIndex(mixed, 2), null);
+  assert.equal(resolveTrendHoverIndex(mixed, 3), 3);
+  assert.equal(resolveTrendHoverIndex(mixed, -1), null);
+  assert.equal(resolveTrendHoverIndex(mixed, 99), null);
+  assert.equal(resolveTrendHoverIndex(mixed, 1.5), null);
+  assert.equal(resolveTrendHoverIndex([], 0), null);
 });

@@ -685,7 +685,7 @@ samp {
   animation: pg-fade-swap 150ms ease-out both;
 }
 
-.pg-chart-col {
+.pg-chart-bars {
   transition: filter 160ms ease;
 }
 
@@ -857,7 +857,7 @@ samp {
   .pg-mobile-nav-indicator,
   .pg-collapse,
   .pg-member-btn,
-  .pg-chart-col,
+  .pg-chart-bars,
   .pg-chart-slot,
   .pg-chart-bar,
   .pp-card,

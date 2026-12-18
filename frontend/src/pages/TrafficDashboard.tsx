@@ -35,6 +35,7 @@ import type {
   TrafficTrendPoint,
 } from "../types";
 import { formatBytes, formatGB } from "../utils/format";
+import { hasAnyTrendTraffic, hasTrendPointTraffic, resolveTrendHoverIndex } from "../utils/uiHelpers";
 
 interface TrafficDashboardProps {
   features?: FeatureFlags;
@@ -101,6 +102,8 @@ function StackedTrendChart({
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
+  const hasAnyData = useMemo(() => hasAnyTrendTraffic(points), [points]);
+
   const maxTotal = useMemo(() => {
     const mx = Math.max(0, ...points.map((p) => p.total_bytes));
     return mx > 0 ? mx * 1.12 : 1024;
@@ -129,7 +132,8 @@ function StackedTrendChart({
   const slotW = plotW / points.length;
   const barW = Math.max(4, Math.min(26, slotW * 0.68));
   const labelEvery = Math.max(1, Math.ceil(points.length / 8));
-  const hovered = hoverIdx !== null ? points[hoverIdx] : null;
+  const activeHoverIdx = resolveTrendHoverIndex(points, hoverIdx);
+  const hovered = activeHoverIdx !== null ? points[activeHoverIdx] : null;
 
   return (
     <div className="relative">
@@ -169,7 +173,8 @@ function StackedTrendChart({
         {points.map((p, idx) => {
           const cx = padL + idx * slotW + slotW / 2;
           const x = cx - barW / 2;
-          const isHover = hoverIdx === idx;
+          const hasData = hasAnyData && hasTrendPointTraffic(p);
+          const isHover = hasData && activeHoverIdx === idx;
 
           const hMetered = (p.metered_bytes / maxTotal) * plotH;
           const hOther = (p.other_proxy_bytes / maxTotal) * plotH;
@@ -182,60 +187,69 @@ function StackedTrendChart({
           return (
             <g
               key={p.ts}
-              onMouseEnter={() => setHoverIdx(idx)}
-              className="cursor-pointer pg-chart-col"
-              style={{
-                filter: isHover
-                  ? "drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 44%, transparent))"
-                  : undefined,
-              }}
+              onMouseEnter={() => setHoverIdx(hasData ? idx : null)}
+              onMouseLeave={hasData ? () => setHoverIdx((cur) => (cur === idx ? null : cur)) : undefined}
+              className={hasData ? "cursor-pointer pg-chart-col" : "pg-chart-col"}
             >
-              {/* Full-slot invisible hit zone + subtle hover highlight */}
-              <rect
-                x={padL + idx * slotW}
-                y={padT}
-                width={slotW}
-                height={plotH}
-                fill={isHover ? "var(--accent-soft)" : "transparent"}
-                opacity={isHover ? 0.58 : 0}
-                rx={3}
-                className="pg-chart-slot"
-              />
-              {hMetered > 0.5 && (
+              {/* Full-slot hit zone + crisp subtle hover highlight (only for buckets with traffic) */}
+              {hasData && (
                 <rect
-                  x={x}
-                  y={yMetered}
-                  width={barW}
-                  height={hMetered}
-                  fill="var(--warning)"
-                  opacity={isHover ? 1 : 0.9}
-                  rx={1.5}
-                  className="pg-chart-bar"
+                  x={padL + idx * slotW}
+                  y={padT}
+                  width={slotW}
+                  height={plotH}
+                  fill="var(--accent-soft)"
+                  opacity={isHover ? 0.42 : 0}
+                  rx={3}
+                  className="pg-chart-slot"
                 />
               )}
-              {hOther > 0.5 && (
-                <rect
-                  x={x}
-                  y={yOther}
-                  width={barW}
-                  height={hOther}
-                  fill="var(--accent)"
-                  opacity={isHover ? 1 : 0.85}
-                  rx={1.5}
-                  className="pg-chart-bar"
-                />
-              )}
-              {hDirect > 0.5 && (
-                <rect
-                  x={x}
-                  y={yDirect}
-                  width={barW}
-                  height={hDirect}
-                  fill="var(--good)"
-                  opacity={isHover ? 0.92 : 0.55}
-                  rx={1.5}
-                  className="pg-chart-bar"
-                />
+              {hasData && (
+                <g
+                  className="pg-chart-bars"
+                  style={{
+                    filter: isHover
+                      ? "drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 42%, transparent))"
+                      : undefined,
+                  }}
+                >
+                  {hMetered > 0.5 && (
+                    <rect
+                      x={x}
+                      y={yMetered}
+                      width={barW}
+                      height={hMetered}
+                      fill="var(--warning)"
+                      opacity={isHover ? 1 : 0.9}
+                      rx={1.5}
+                      className="pg-chart-bar"
+                    />
+                  )}
+                  {hOther > 0.5 && (
+                    <rect
+                      x={x}
+                      y={yOther}
+                      width={barW}
+                      height={hOther}
+                      fill="var(--accent)"
+                      opacity={isHover ? 1 : 0.85}
+                      rx={1.5}
+                      className="pg-chart-bar"
+                    />
+                  )}
+                  {hDirect > 0.5 && (
+                    <rect
+                      x={x}
+                      y={yDirect}
+                      width={barW}
+                      height={hDirect}
+                      fill="var(--good)"
+                      opacity={isHover ? 0.92 : 0.55}
+                      rx={1.5}
+                      className="pg-chart-bar"
+                    />
+                  )}
+                </g>
               )}
               {(idx % labelEvery === 0 || idx === points.length - 1) && (
                 <text
@@ -262,7 +276,7 @@ function StackedTrendChart({
           border: `1px solid ${hovered ? "color-mix(in srgb, var(--accent) 32%, var(--border))" : "var(--border)"}`,
         }}
       >
-        {hovered && hoverIdx !== null ? (
+        {hovered && activeHoverIdx !== null ? (
           <div key={hovered.ts} className="pg-fade-swap flex flex-col justify-center gap-1 min-w-0">
             <div className="flex items-center justify-between gap-3 min-w-0 whitespace-nowrap overflow-hidden font-sans">
               <div className="flex items-center gap-2 min-w-0 truncate">
@@ -309,7 +323,7 @@ function StackedTrendChart({
           </div>
         ) : (
           <div key="idle" className="pg-fade-swap text-[11px] text-center" style={{ color: "var(--text-muted)" }}>
-            悬停柱状图查看各时段流量与 Top 出口明细
+            {hasAnyData ? "悬停柱状图查看各时段流量与 Top 出口明细" : "当前筛选范围内各时段暂无流量数据"}
           </div>
         )}
       </div>

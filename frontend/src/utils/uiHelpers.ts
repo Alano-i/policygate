@@ -264,3 +264,54 @@ export function formatGatewayLogDisplay(
     isWarnOrError: isGatewayWarnOrError(message),
   };
 }
+
+export interface TrendBucketLike {
+  total_bytes?: number;
+  metered_bytes?: number;
+  other_proxy_bytes?: number;
+  direct_bytes?: number;
+}
+
+/**
+ * Returns true when a traffic trend bucket contains any non-zero traffic.
+ * Used to suppress ghost hover columns/glows on empty (0 B) buckets.
+ */
+export function hasTrendPointTraffic(point: TrendBucketLike | null | undefined): boolean {
+  if (!point) return false;
+  const total = Number(point.total_bytes);
+  if (Number.isFinite(total) && total > 0) return true;
+  const metered = Number(point.metered_bytes);
+  const otherProxy = Number(point.other_proxy_bytes);
+  const direct = Number(point.direct_bytes);
+  const breakdownSum =
+    (Number.isFinite(metered) && metered > 0 ? metered : 0) +
+    (Number.isFinite(otherProxy) && otherProxy > 0 ? otherProxy : 0) +
+    (Number.isFinite(direct) && direct > 0 ? direct : 0);
+  return breakdownSum > 0;
+}
+
+export function hasAnyTrendTraffic(points: readonly TrendBucketLike[]): boolean {
+  return points.some((point) => hasTrendPointTraffic(point));
+}
+
+/**
+ * Resolves the effective hovered bucket index for the stacked traffic trend chart.
+ * Always returns null when the chart has zero traffic overall or the candidate bucket is empty.
+ */
+export function resolveTrendHoverIndex(
+  points: readonly TrendBucketLike[],
+  candidateIdx: number | null
+): number | null {
+  if (
+    candidateIdx === null ||
+    !Number.isInteger(candidateIdx) ||
+    candidateIdx < 0 ||
+    candidateIdx >= points.length
+  ) {
+    return null;
+  }
+  if (!hasAnyTrendTraffic(points)) {
+    return null;
+  }
+  return hasTrendPointTraffic(points[candidateIdx]) ? candidateIdx : null;
+}
