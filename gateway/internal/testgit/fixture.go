@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func Run(t *testing.T, dir, input string, args ...string) string {
@@ -43,4 +44,24 @@ func Seed(t *testing.T, dir string, count int) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// History returns Git log rows using the store's RFC3339 spelling of UTC.
+// Git versions differ on whether %aI emits +00:00 or Z.
+func History(t *testing.T, dir string) []string {
+	t.Helper()
+	rows := strings.Split(strings.TrimSpace(Run(t, dir, "", "log", "--format=%H %h %aI %s")), "\n")
+	for i, row := range rows {
+		fields := strings.SplitN(row, " ", 4)
+		if len(fields) != 4 {
+			t.Fatalf("unexpected git log row %q", row)
+		}
+		stamp, err := time.Parse(time.RFC3339, fields[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields[2] = stamp.Format(time.RFC3339)
+		rows[i] = strings.Join(fields, " ")
+	}
+	return rows
 }

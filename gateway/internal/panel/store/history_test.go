@@ -78,7 +78,7 @@ func TestGitImport(t *testing.T) {
 					t.Fatal("missing requested delta type")
 				}
 			}
-			log := strings.Split(strings.TrimSpace(git("log", "--format=%H %h %aI %s")), "\n")
+			log := testgit.History(t, root)
 			live := log[3][:40]
 			if err := os.Mkdir(filepath.Join(root, "live"), 0755); err != nil {
 				t.Fatal(err)

@@ -159,7 +159,7 @@ func TestCT02Migration(t *testing.T) {
 			if packed {
 				testgit.Run(t, v.data, "", "gc", "--prune=now")
 			}
-			log := strings.Split(strings.TrimSpace(testgit.Run(t, v.data, "", "log", "--format=%H %h %aI %s")), "\n")
+			log := testgit.History(t, v.data)
 			s := start(t, v)
 			var rows []store.Commit
 			must(t, store.ReadJSON(s.data, "history/index.json", &rows))
@@ -168,8 +168,8 @@ func TestCT02Migration(t *testing.T) {
 				t.Fatal("missing revisions")
 			}
 			for i, row := range rows {
-				if strings.Join([]string{row.SHA, row.ShortSHA, row.Timestamp, row.Message}, " ") != log[i] {
-					t.Fatalf("revision %d mismatch", i)
+				if got := strings.Join([]string{row.SHA, row.ShortSHA, row.Timestamp, row.Message}, " "); got != log[i] {
+					t.Fatalf("revision %d mismatch: got %q, want %q", i, got, log[i])
 				}
 				expected := testgit.Run(t, v.data, "", "show", row.SHA+":policy.yaml")
 				raw, e := os.ReadFile(filepath.Join(v.data, "history/blobs", row.Blob+".yaml"))
