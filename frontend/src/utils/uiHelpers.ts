@@ -1,5 +1,18 @@
 import type { RouteRule } from "../types";
 
+export function classifyLatencyBucket(delay: number | null) {
+  if (delay === null || delay <= 0) return "untested";
+  if (delay < 150) return "good";
+  if (delay < 350) return "warn";
+  return "bad";
+}
+
+export function summarizeLatencyBuckets(delays: readonly (number | null)[]) {
+  const counts = { good: 0, warn: 0, bad: 0, untested: 0 };
+  for (const delay of delays) counts[classifyLatencyBucket(delay)]++;
+  return counts;
+}
+
 export function reorderList<T>(items: readonly T[], fromIndex: number, toIndex: number): T[] {
   const next = [...items];
   if (

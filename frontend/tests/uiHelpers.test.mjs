@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildStableItemKeys,
+  classifyLatencyBucket,
   computeDragPreviewOrder,
   computeSpotlightCoords,
   FINE_HOVER_MEDIA_QUERY,
@@ -20,8 +21,24 @@ import {
   reorderList,
   resolveTrendHoverIndex,
   sliceWithPinnedItem,
+  summarizeLatencyBuckets,
   TOUCH_OR_COMPACT_MEDIA_QUERY,
 } from "../src/utils/uiHelpers.ts";
+
+test("latency buckets follow delay color thresholds", () => {
+  assert.deepEqual(
+    [null, -1, 0, 149, 150, 349, 350].map(classifyLatencyBucket),
+    ["untested", "untested", "untested", "good", "warn", "warn", "bad"]
+  );
+});
+
+test("latency bar weights preserve member proportions including untested members", () => {
+  const delays = [10, 70, 149, 150, 349, 350, null, 0];
+  const counts = summarizeLatencyBuckets(delays);
+  assert.deepEqual(counts, { good: 3, warn: 2, bad: 1, untested: 2 });
+  assert.deepEqual(Object.values(counts).map((n) => n / delays.length), [0.375, 0.25, 0.125, 0.25]);
+  assert.deepEqual(summarizeLatencyBuckets([]), { good: 0, warn: 0, bad: 0, untested: 0 });
+});
 
 test("reorderList moves items without mutating the source array", () => {
   const source = ["HK", "JP", "SG", "US"];

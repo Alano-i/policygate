@@ -13,7 +13,7 @@ interface SmoothCollapseProps {
   lazy?: boolean;
 }
 
-const EXIT_UNMOUNT_MS = 240;
+const EXIT_UNMOUNT_MS = 300;
 
 function useLazyCollapseState(open: boolean, lazy: boolean) {
   const [mounted, setMounted] = useState<boolean>(() => (!lazy ? true : open));

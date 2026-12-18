@@ -52,9 +52,10 @@ import {
   quotaColor,
 } from "../utils/format";
 import {
+  classifyLatencyBucket,
   formatGatewayLogDisplay,
   isGatewayWarnOrError,
-  sliceWithPinnedItem,
+  summarizeLatencyBuckets,
 } from "../utils/uiHelpers";
 
 interface OverviewProps {
@@ -68,8 +69,35 @@ interface OverviewProps {
 }
 
 const HISTORY_POINTS = 48;
-const NON_TESTABLE_MEMBER_NAMES = new Set(["DIRECT", "REJECT", "🎯 全球直连"]);
-const NON_TESTABLE_PROXY_TYPES = new Set(["direct", "reject", "block"]);
+const NON_TESTABLE_MEMBER_NAMES = new Set(["REJECT"]);
+const NON_TESTABLE_PROXY_TYPES = new Set(["reject", "rejectdrop", "block"]);
+
+const LATENCY_COLORS = {
+  good: "var(--good)",
+  warn: "var(--warning)",
+  bad: "var(--critical)",
+  untested: "color-mix(in srgb, var(--text-muted) 42%, transparent)",
+};
+
+function LatencyBar({ delays }: { delays: (number | null)[] }) {
+  const counts = summarizeLatencyBuckets(delays);
+  const summary = `低延迟 ${counts.good} · 中等 ${counts.warn} · 较慢 ${counts.bad} · 未测 ${counts.untested}`;
+  return (
+    <div
+      className="h-2 w-full rounded-full overflow-hidden flex"
+      style={{ background: "var(--chip)" }}
+      role="img"
+      aria-label={summary}
+      title={summary}
+    >
+      {(["good", "warn", "bad", "untested"] as const).map((bucket) =>
+        counts[bucket] > 0 && (
+          <span key={bucket} style={{ flex: counts[bucket], background: LATENCY_COLORS[bucket] }} />
+        )
+      )}
+    </div>
+  );
+}
 
 function TrafficSparkline({ samples }: { samples: ClashTrafficFrame[] }) {
   const width = 220;
@@ -161,6 +189,7 @@ export function Overview({
   const [testingAll, setTestingAll] = useState(false);
   const [showUtilityGroups, setShowUtilityGroups] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [searchExpansion, setSearchExpansion] = useState<Record<string, boolean>>({});
   const [groupMemberQueries, setGroupMemberQueries] = useState<Record<string, string>>({});
   const [globalGroupQuery, setGlobalGroupQuery] = useState("");
   const [sceneSectionOpen, setSceneSectionOpen] = useState(true);
@@ -457,18 +486,12 @@ export function Overview({
     }
   };
 
-  // Helper to resolve display delay for any member (could be a leaf node or nested group)
-  const getMemberDelay = useCallback(
-    (memberName: string): number | null => {
-      if (!overview) return null;
-      const leaf = overview.proxies[memberName];
-      if (leaf && leaf.delay !== null) return leaf.delay;
-      const grp = overview.groups.find((g) => g.name === memberName);
-      if (grp && grp.delay !== null) return grp.delay;
-      return null;
-    },
+  const groupsByName = useMemo(
+    () => new Map(overview?.groups.map((group) => [group.name, group])),
     [overview]
   );
+  const getMember = (name: string) => overview?.proxies[name] ?? groupsByName.get(name);
+  const getMemberDelay = (name: string) => getMember(name)?.delay ?? null;
 
   const sceneGroups = useMemo(
     () => (overview?.groups || []).filter((g) => g.category === "scene"),
@@ -569,19 +592,74 @@ export function Overview({
     vpsBoardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
+  const gq = globalGroupQuery.trim().toLowerCase();
+  const matchesMember = (name: string) => name.toLowerCase().includes(gq);
+  const isGroupExpanded = (g: RuntimeGroup) =>
+    gq
+      ? searchExpansion[g.name] ?? (expandedGroups[g.name] || g.all.some(matchesMember))
+      : !!expandedGroups[g.name];
+
+  const changeExpansion = (groups: RuntimeGroup[], open: boolean) => {
+    const update = gq ? setSearchExpansion : setExpandedGroups;
+    update((prev) => ({ ...prev, ...Object.fromEntries(groups.map((g) => [g.name, open])) }));
+    // Keep the filtered list height stable until the closing animation finishes.
+    if (open) {
+      setGroupMemberQueries((prev) => {
+        const next = { ...prev };
+        for (const g of groups) delete next[g.name];
+        return next;
+      });
+    }
+  };
+
   const renderGroupCard = (g: RuntimeGroup) => {
     const hasTestableMembers = g.all.some(isTestableMember);
     const isTesting = Boolean(testingDelays[g.name]) || (testingAll && hasTestableMembers);
     const isSwitching = switchingGroup === g.name;
-    const isExpanded = Boolean(expandedGroups[g.name]);
-    const memberQuery = (groupMemberQueries[g.name] || "").trim().toLowerCase();
-    const showMemberSearch = isExpanded && g.all.length > 12;
+    const effectiveExpanded = isGroupExpanded(g);
+    const aliveCount = g.all.filter((name) => {
+      const member = getMember(name);
+      return isTestableMember(name) && member && (member.delay !== null || member.alive);
+    }).length;
+    const showMemberSearch = g.all.length > 12;
+    const memberQuery = showMemberSearch && groupMemberQueries[g.name]?.trim().toLowerCase();
     const filteredMembers = memberQuery
       ? g.all.filter((m) => m.toLowerCase().includes(memberQuery))
       : g.all;
-    const { visible: pinnedPrimary } = sliceWithPinnedItem(g.all, 6, (m) => m === g.now);
-    const primarySet = new Set(pinnedPrimary);
-    const overflowMembers = g.all.filter((m) => !primarySet.has(m));
+
+    // Keep global matches in view even when the member list scrolls.
+    const displayedMembers = gq && effectiveExpanded && !memberQuery
+      ? [...g.all.filter(matchesMember), ...g.all.filter((m) => !matchesMember(m))]
+      : filteredMembers;
+
+    const renderDot = (member: string) => {
+      const delay = getMemberDelay(member);
+      const active = member === g.now;
+      const title = member + (delay !== null ? ` · ${delay}ms` : "");
+      const style = { background: LATENCY_COLORS[classifyLatencyBucket(delay)] };
+      const dot = "w-3 h-3 rounded-full inline-flex items-center justify-center";
+      const center = active && <span className="w-[5px] h-[5px] rounded-full bg-white" />;
+      if (!g.selectable || isSwitching) {
+        return <span key={member} title={title} className={dot} style={style}>{center}</span>;
+      }
+      return (
+        <button
+          key={member}
+          type="button"
+          className={`${dot} cursor-pointer motion-safe:transition-transform duration-150 motion-safe:hover:scale-125`}
+          style={style}
+          title={`${title}（点击切换）`}
+          aria-label={title}
+          aria-pressed={active}
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleSelectMember(g, member);
+          }}
+        >
+          {center}
+        </button>
+      );
+    };
 
     const renderMemberButton = (member: string) => {
       const active = g.now === member;
@@ -592,7 +670,10 @@ export function Overview({
           key={member}
           type="button"
           disabled={!g.selectable || isSwitching}
-          onClick={() => void handleSelectMember(g, member)}
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleSelectMember(g, member);
+          }}
           data-active={active ? "true" : "false"}
           className="pg-member-btn inline-flex items-center gap-1 px-2 h-[28px] rounded-lg font-sans text-[11px] leading-none"
           style={{
@@ -632,15 +713,23 @@ export function Overview({
       <div
         key={g.name}
         {...spotlightCardHandlers}
-        className="pg-spotlight-card rounded-xl p-3 space-y-2.5 flex flex-col justify-between transition-colors duration-150"
+        className="pg-spotlight-card min-w-0 rounded-xl p-3 transition-colors duration-150"
         style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
       >
-        <div className="space-y-1.5">
+        <div className="relative space-y-1.5 select-none">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="font-semibold text-[13px] leading-none truncate">{g.name}</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded mono" style={{ background: "var(--chip)", color: "var(--text-muted)" }}>
-                {g.type}
+              <button
+                type="button"
+                aria-expanded={effectiveExpanded}
+                title={g.name}
+                onClick={() => changeExpansion([g], !effectiveExpanded)}
+                className="font-semibold text-[13px] leading-none truncate cursor-pointer after:absolute after:inset-0"
+              >
+                {g.name}
+              </button>
+              <span className="shrink-0 text-[10px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+                {g.type} · {aliveCount}/{g.all.length}
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -656,8 +745,8 @@ export function Overview({
               ) : (
                 g.delay !== null && (
                   <span
-                    className="font-sans text-[11px] font-semibold inline-flex items-center justify-end leading-none min-w-[36px] tabular-nums transition-colors duration-300"
-                    style={{ color: delayColor(g.delay) }}
+                    className="font-sans text-[11px] font-semibold leading-none tabular-nums px-1.5 py-0.5 rounded-md transition-colors duration-300"
+                    style={{ color: delayColor(g.delay), background: "var(--surface-1)" }}
                   >
                     {g.delay}ms
                   </span>
@@ -665,19 +754,27 @@ export function Overview({
               )}
               <button
                 type="button"
-                className="pp-btn !p-1"
-                disabled={isTesting || !overview?.online}
-                onClick={() => void handleTestGroupDelays(g)}
+                className="pp-btn relative !p-1"
+                disabled={isTesting || !hasTestableMembers || !overview?.online}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleTestGroupDelays(g);
+                }}
                 title={isTesting ? `正在测速 ${g.name}...` : `测速 ${g.name}`}
               >
                 <Zap size={12} className={isTesting ? "animate-pulse" : ""} />
               </button>
+              <ChevronRight
+                size={13}
+                className={`motion-safe:transition-transform duration-200 ${effectiveExpanded ? "rotate-90" : ""}`}
+                style={{ color: "var(--text-muted)" }}
+              />
             </div>
           </div>
 
-          <div className="flex items-center gap-1 text-[11px] flex-wrap" style={{ color: "var(--text-secondary)" }}>
-            <span>当前：</span>
-            <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+          <div className="flex items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <ArrowRight size={11} className="shrink-0" />
+            <span className="font-medium truncate" style={{ color: "var(--text-primary)" }}>
               {g.now || "-"}
             </span>
             {g.resolved_node && g.resolved_node !== g.now && (
@@ -691,86 +788,51 @@ export function Overview({
           </div>
         </div>
 
-        <div className="space-y-2 pt-1.5" style={{ borderTop: "1px solid var(--grid)" }}>
-          {g.all.length > 12 && (
-            <SmoothCollapse open={showMemberSearch} lazy>
-              <div className="relative pb-0.5">
-                <Search
-                  size={11}
-                  className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
-                  style={{ color: "var(--text-muted)" }}
-                />
-                <input
-                  type="text"
-                  className="pp-input w-full !py-1 !pl-6 !pr-2 text-[11px]"
-                  placeholder={`筛选 ${g.all.length} 个候选项...`}
-                  value={groupMemberQueries[g.name] || ""}
-                  onChange={(e) =>
-                    setGroupMemberQueries((prev) => ({ ...prev, [g.name]: e.target.value }))
-                  }
-                />
-              </div>
-            </SmoothCollapse>
-          )}
-
-          {memberQuery ? (
-            <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto pr-0.5">
-              {filteredMembers.map(renderMemberButton)}
-              {filteredMembers.length === 0 && (
-                <span className="text-[11px] py-1" style={{ color: "var(--text-muted)" }}>
-                  无匹配候选项
-                </span>
+        <SmoothCollapse open={!effectiveExpanded} className="pg-group-preview">
+          <div className="pt-2">
+            {g.all.length <= 16 ? (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">{g.all.map(renderDot)}</div>
+            ) : (
+              <LatencyBar delays={g.all.map(getMemberDelay)} />
+            )}
+          </div>
+        </SmoothCollapse>
+        <SmoothCollapse open={effectiveExpanded} lazy={g.all.length > 24}>
+          <div className="pt-2">
+            <div className="space-y-2 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
+              {showMemberSearch && (
+                <div className="relative">
+                  <Search
+                    size={11}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                    style={{ color: "var(--text-muted)" }}
+                  />
+                  <input
+                    type="text"
+                    className="pp-input w-full !py-1 !pl-6 !pr-2 text-[11px]"
+                    placeholder={`筛选 ${g.all.length} 个候选项...`}
+                    value={groupMemberQueries[g.name] || ""}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setGroupMemberQueries((prev) => ({ ...prev, [g.name]: e.target.value }))
+                    }
+                  />
+                </div>
               )}
-            </div>
-          ) : (
-            <div>
-              <div className="flex flex-wrap gap-1.5">
-                {pinnedPrimary.map(renderMemberButton)}
+              <div
+                key={gq}
+                className={`flex flex-wrap gap-1.5 ${showMemberSearch ? "max-h-56 overflow-y-auto pr-0.5" : ""}`}
+              >
+                {displayedMembers.map(renderMemberButton)}
+                {displayedMembers.length === 0 && (
+                  <span className="text-[11px] py-1" style={{ color: "var(--text-muted)" }}>
+                    无匹配候选项
+                  </span>
+                )}
               </div>
-              {overflowMembers.length > 0 && (
-                <SmoothCollapse open={isExpanded} lazy>
-                  <div
-                    className={`flex flex-wrap gap-1.5 pt-1.5 ${
-                      g.all.length > 12 ? "max-h-48 overflow-y-auto pr-0.5" : ""
-                    }`}
-                  >
-                    {overflowMembers.map(renderMemberButton)}
-                  </div>
-                </SmoothCollapse>
-              )}
             </div>
-          )}
-
-          {g.all.length > 6 && (
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0 transition hover:opacity-80"
-              style={{ color: "var(--accent)" }}
-              onClick={() => {
-                setExpandedGroups((prev) => {
-                  const nextOpen = !prev[g.name];
-                  if (!nextOpen) {
-                    setGroupMemberQueries((q) => {
-                      if (!q[g.name]) return q;
-                      const copy = { ...q };
-                      delete copy[g.name];
-                      return copy;
-                    });
-                  }
-                  return { ...prev, [g.name]: nextOpen };
-                });
-              }}
-            >
-              <ChevronRight
-                size={12}
-                className={`transition-transform duration-200 ${isExpanded ? "rotate-90" : ""}`}
-              />
-              <span>
-                {isExpanded ? "收起" : `展开全部 (${g.all.length})`}
-              </span>
-            </button>
-          )}
-        </div>
+          </div>
+        </SmoothCollapse>
       </div>
     );
   };
@@ -1325,15 +1387,20 @@ export function Overview({
       {/* Scene & Region Quick Switch Section */}
       {(() => {
         const totalGroupCount = sceneGroups.length + regionGroups.length + utilityGroups.length;
-        const gq = globalGroupQuery.trim().toLowerCase();
         const matchesGroup = (g: RuntimeGroup) =>
           !gq ||
           g.name.toLowerCase().includes(gq) ||
           g.now.toLowerCase().includes(gq) ||
-          g.all.some((m) => m.toLowerCase().includes(gq));
+          g.all.some(matchesMember);
         const visibleScenes = sceneGroups.filter(matchesGroup);
         const visibleRegions = regionGroups.filter(matchesGroup);
         const visibleUtilities = utilityGroups.filter(matchesGroup);
+        const visibleGroups = [
+          ...(sceneSectionOpen ? visibleScenes : []),
+          ...(regionSectionOpen ? visibleRegions : []),
+          ...(showUtilityGroups ? visibleUtilities : []),
+        ];
+        const anyExpanded = visibleGroups.some(isGroupExpanded);
         return (
       <div className="pp-card p-3.5 sm:p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1365,7 +1432,11 @@ export function Overview({
                   className="pp-input !py-1 !pl-7 !pr-2.5 text-xs w-44"
                   placeholder="筛选策略组 / 节点..."
                   value={globalGroupQuery}
-                  onChange={(e) => setGlobalGroupQuery(e.target.value)}
+                  onChange={(e) => {
+                    setGlobalGroupQuery(e.target.value);
+                    setSearchExpansion({});
+                    setGroupMemberQueries({});
+                  }}
                 />
               </div>
             )}
@@ -1378,6 +1449,14 @@ export function Overview({
                 {showUtilityGroups ? "隐藏手动/自动组" : `展开工具组 (${utilityGroups.length})`}
               </button>
             )}
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              disabled={!visibleGroups.length}
+              onClick={() => changeExpansion(visibleGroups, !anyExpanded)}
+            >
+              {anyExpanded ? "全部折叠" : "全部展开"}
+            </button>
             <button
               type="button"
               className="pp-btn pp-btn-primary text-xs"
@@ -1406,7 +1485,7 @@ export function Overview({
               <span>场景策略组 ({visibleScenes.length})</span>
             </button>
             <SmoothCollapse open={sceneSectionOpen}>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 items-start gap-2.5 pt-2">
                 {visibleScenes.map(renderGroupCard)}
               </div>
             </SmoothCollapse>
@@ -1429,7 +1508,7 @@ export function Overview({
               <span>地区节点组 ({visibleRegions.length})</span>
             </button>
             <SmoothCollapse open={regionSectionOpen}>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 items-start gap-2.5 pt-2">
                 {visibleRegions.map(renderGroupCard)}
               </div>
             </SmoothCollapse>
@@ -1442,7 +1521,7 @@ export function Overview({
               <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
                 手动与自动选择组 ({visibleUtilities.length})
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 items-start gap-2.5">
                 {visibleUtilities.map(renderGroupCard)}
               </div>
             </div>
