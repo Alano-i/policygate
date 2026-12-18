@@ -15,6 +15,8 @@
   --text-secondary: #666666;
   --text-muted: #8a8a85;
   --accent: #257de0;
+  --accent-hover: #3389e6;
+  --accent-active: #1d6ec9;
   --accent-soft: #e5f0fc;
   --good: #0aac23;
   --good-ink: #006c10;
@@ -81,6 +83,8 @@
   --text-secondary: #9c9c9c;
   --text-muted: #777777;
   --accent: #338ced;
+  --accent-hover: #4699f2;
+  --accent-active: #267cd9;
   --accent-soft: #1b2a3b;
   --good: #2ec247;
   --good-ink: #4cc75f;
@@ -329,20 +333,19 @@ body {
   border-color: var(--accent);
   color: #ffffff;
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(0, 0, 0, 0.16), 0 4px 12px -4px color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.22), 0 2px 6px -2px rgba(0, 0, 0, 0.18);
 }
 
 .pp-btn-primary:hover:not(:disabled) {
-  background: var(--accent);
-  border-color: var(--accent);
-  filter: brightness(1.06);
-  transform: translateY(-0.5px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 16px -4px color-mix(in srgb, var(--accent) 64%, transparent);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 2px 4px rgba(0, 0, 0, 0.24), 0 4px 10px -3px rgba(0, 0, 0, 0.22);
 }
 
 .pp-btn-primary:active:not(:disabled) {
-  filter: brightness(0.98);
-  transform: translateY(0) scale(0.98);
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
 }
 
 .pp-btn-primary:disabled {
@@ -352,7 +355,6 @@ body {
   font-weight: 500;
   opacity: 0.9;
   box-shadow: none;
-  filter: none;
   transform: none;
 }
 
@@ -640,7 +642,7 @@ samp {
 }
 
 .pg-member-btn[data-active="true"] {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent), 0 4px 12px -4px color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.24), 0 2px 6px -2px rgba(0, 0, 0, 0.2);
 }
 
 @media (hover: hover) and (pointer: fine) {

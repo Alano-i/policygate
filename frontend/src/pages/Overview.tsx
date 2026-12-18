@@ -594,7 +594,7 @@ export function Overview({
           disabled={!g.selectable || isSwitching}
           onClick={() => void handleSelectMember(g, member)}
           data-active={active ? "true" : "false"}
-          className="pg-member-btn inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px]"
+          className="pg-member-btn inline-flex items-center gap-1 px-2 h-[28px] rounded-lg font-sans text-[11px] leading-none"
           style={{
             background: active ? "var(--accent)" : "var(--surface-1)",
             color: active ? "#ffffff" : "var(--text-primary)",
@@ -605,7 +605,7 @@ export function Overview({
           }}
           title={g.selectable ? `临时切换至 ${member}` : `${g.type} 自动选择`}
         >
-          <span className="truncate max-w-[140px]">{member}</span>
+          <span className="inline-block truncate max-w-[140px] leading-none">{member}</span>
           {isTesting && testable ? (
             <span
               className="inline-flex items-center justify-center min-w-[28px]"
@@ -617,7 +617,7 @@ export function Overview({
           ) : (
             d !== null && (
               <span
-                className="mono text-[10px] inline-block text-right min-w-[28px] tabular-nums transition-colors duration-300"
+                className="inline-flex items-center justify-end leading-none min-w-[28px] tabular-nums transition-colors duration-300"
                 style={{ color: active ? "rgba(255,255,255,0.88)" : delayColor(d) }}
               >
                 {d}ms
@@ -638,7 +638,7 @@ export function Overview({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="font-semibold text-[13px] truncate">{g.name}</span>
+              <span className="font-semibold text-[13px] leading-none truncate">{g.name}</span>
               <span className="text-[10px] px-1.5 py-0.5 rounded mono" style={{ background: "var(--chip)", color: "var(--text-muted)" }}>
                 {g.type}
               </span>
@@ -656,7 +656,7 @@ export function Overview({
               ) : (
                 g.delay !== null && (
                   <span
-                    className="mono text-[11px] font-semibold inline-block text-right min-w-[36px] tabular-nums transition-colors duration-300"
+                    className="font-sans text-[11px] font-semibold inline-flex items-center justify-end leading-none min-w-[36px] tabular-nums transition-colors duration-300"
                     style={{ color: delayColor(g.delay) }}
                   >
                     {g.delay}ms
