@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -33,7 +34,7 @@ func TestSyncAndWAN(t *testing.T) {
 		case "user":
 			fmt.Fprint(w, `{"data":[{"mac":"AA","name":"known","last_ip":"192.0.2.5"}]}`)
 		case "device":
-			fmt.Fprint(w, `{"data":[{"type":"uxg","name":"unifi%2Ffixture",
+			io.WriteString(w, `{"data":[{"type":"uxg","name":"unifi%2Ffixture",
 				" WAN2 ":{"ip":"100.64.0.8"},"WAN1":{"ip":"100.64.0.9"},
 				"wan1":{"ip":"192.0.2.1","ipv6":["2001:db8::1","2606:4700:4700::1111"],"up":"yes"}}]}`)
 		case "health":
