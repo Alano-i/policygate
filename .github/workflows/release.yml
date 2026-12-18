@@ -1,0 +1,185 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  build-push:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aio
+            image: policygate
+          - target: panel
+            image: policygate-panel
+          - target: gateway
+            image: policygate-gateway
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: ref
+        shell: bash
+        run: |
+          # Require a canonical version that is also a valid Docker tag.
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ steps.ref.outputs.image }}
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+      - name: Verify exact and floating tags before publishing
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE: ${{ steps.ref.outputs.image }}
+          VERSION: ${{ steps.ref.outputs.version }}
+        run: |
+          grep -Fxq "$IMAGE:$VERSION" <<< "$TAGS"
+          if [[ "$VERSION" == *-* ]]; then
+            stable=${VERSION%%-*}
+            if grep -Fxq -e "$IMAGE:latest" -e "$IMAGE:${stable%.*}" -e "$IMAGE:$stable" <<< "$TAGS"; then
+              exit 1
+            fi
+          else
+            grep -Fxq "$IMAGE:latest" <<< "$TAGS"
+            grep -Fxq "$IMAGE:${VERSION%.*}" <<< "$TAGS"
+          fi
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            POLICYGATE_VERSION=${{ steps.ref.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          cache-from: type=gha,scope=policygate-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=policygate-${{ matrix.target }}
+          provenance: mode=max
+          sbom: true
+      - run: echo "${{ steps.build.outputs.digest }}" > "${{ matrix.image }}.digest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.target }}
+          path: ${{ matrix.image }}.digest
+          overwrite: true
+
+  smoke-test:
+    needs: build-push
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+      - name: Exercise native entrypoints and validate bootstrap configs
+        shell: bash
+        run: |
+          test "$(uname -m)" = "${{ matrix.machine }}"
+          version=${GITHUB_REF_NAME#v}
+          for name in policygate policygate-panel policygate-gateway; do
+            repo=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$name
+            image=$repo:$version
+            docker pull "$image"
+            docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" |
+              grep -Fx "$repo@$(cat "$name.digest")"
+            test "$(docker run --rm --entrypoint uname "$image" -m)" = "${{ matrix.machine }}"
+            docker run --rm "$image" --version | grep -F " $version (linux/${{ matrix.arch }})"
+            if [[ "$name" != policygate-panel ]]; then
+              docker run --rm --entrypoint sing-box "$image" version
+              docker run --rm --entrypoint sing-box "$image" check -c /etc/policygate-gateway/bootstrap-config.json
+            fi
+          done
+
+  release:
+    needs: [build-push, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+      - name: Verify published indexes and prepare pull commands
+        shell: bash
+        run: |
+          echo '## Container images' > notes.md
+          for name in policygate policygate-panel policygate-gateway; do
+            image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$name:${GITHUB_REF_NAME#v}
+            digest=$(cat "$name.digest")
+            docker buildx imagetools inspect "$image" | awk '/^Digest:/ {print $2}' | grep -Fx "$digest"
+            docker buildx imagetools inspect "$image" --raw | jq -e '
+              [.manifests[].platform | select(.os == "linux") | .architecture]
+              | contains(["amd64", "arm64"])'
+            printf '\n`docker pull %s`\n\nIndex digest: `%s`\n' "$image" "$digest" >> notes.md
+          done
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        shell: bash
+        run: |
+          args=()
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --notes-file notes.md "${args[@]}"

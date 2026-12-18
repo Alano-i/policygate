@@ -1,0 +1,92 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - name: Check approved direct and indirect modules
+        shell: bash
+        run: |
+          go mod edit -json | jq -r '.Require[].Path' | LC_ALL=C sort | diff -u ../.github/go-modules.txt -
+      - run: go vet ./...
+      - run: GOOS=linux GOARCH=amd64 go vet ./...
+      - run: GOOS=linux GOARCH=arm64 go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: CGO_ENABLED=0 go test -count=1 ./...
+
+  frontend-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: node --test tests/*.test.mjs
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker compose -f docker-compose.aio.yml config -q
+          docker compose --env-file .env.aio.example -f docker-compose.aio.yml config -q
+          docker compose -f docker-compose.stack.yml config -q
+          docker compose -f docker-compose.yml config -q
+      - name: Check shell syntax by shebang
+        run: |
+          find gateway scripts -type f -name '*.sh' -exec sh -ec '
+            for file do
+              case "$(head -n 1 "$file")" in
+                *bash*) bash -n "$file" ;;
+                *) sh -n "$file" ;;
+              esac
+            done
+          ' sh {} +
+      - run: python3 .github/hygiene.py
+
+  docker-build-smoke:
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aio, panel, gateway]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: false
+          cache-from: type=gha,scope=policygate-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=policygate-${{ matrix.target }}

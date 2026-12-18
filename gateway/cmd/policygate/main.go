@@ -26,7 +26,11 @@ import (
 	"policygate/gateway/pkg/render"
 )
 
-var version = "dev"
+var (
+	version   = "dev"
+	commit    = "unknown"
+	buildTime = "unknown"
+)
 
 func main() { os.Exit(run(filepath.Base(os.Args[0]), os.Args[1:])) }
 
@@ -94,7 +98,7 @@ func run(name string, args []string) int {
 		return 2
 	}
 	if showVersion || command == "version" {
-		fmt.Printf("policygate %s (%s/%s) role=%s\n", version, runtime.GOOS, runtime.GOARCH, role)
+		fmt.Printf("policygate %s (%s/%s) role=%s commit=%s built=%s\n", version, runtime.GOOS, runtime.GOARCH, role, commit, buildTime)
 		return 0
 	}
 	if command != "" && command != "healthcheck" {

@@ -12,6 +12,8 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 | [分离栈](docker-compose.stack.yml) | `--role=panel`（约 24 MB）与 `--role=gateway` 权限分离，通过 Unix 套接字和令牌通信。另有 AdGuard Home 和可选的 `conn-agent`。 | 要求面板升级期间转发和 DNS 不中断。支持 `pbr_return` 和 `side_router`。 |
 | [独立面板](docker-compose.yml) | 仅 `--role=panel`。通过纯 Go SSH 驱动 `legacy_ssh` 对接 OpenWrt / Linux，也可只供客户端订阅。 | 已有外部网关，或仅管理客户端配置。 |
 
+发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.0` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。下文的 Compose 命令仍从源码构建。
+
 默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。前端在构建阶段编译。需要本地 Mihomo 校验时，在对应环境文件中设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。AIO 与独立网关默认使用经 SHA256 校验的官方 sing-box 1.14.9 静态 musl 构建。
 
 ## 启动 AIO

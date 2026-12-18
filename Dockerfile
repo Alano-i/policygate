@@ -14,24 +14,27 @@ RUN go mod download
 COPY gateway/cmd/policygate ./cmd/policygate
 COPY gateway/internal ./internal
 COPY gateway/pkg ./pkg
+ARG TARGETOS
 ARG TARGETARCH
 ARG AGENT_VERSION=2.0.0
 ARG POLICYGATE_VERSION=${AGENT_VERSION}
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath \
-    -ldflags="-s -w -X main.version=${POLICYGATE_VERSION}" -o /out/policygate ./cmd/policygate
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath \
+    -ldflags="-s -w -X main.version=${POLICYGATE_VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}" -o /out/policygate ./cmd/policygate
 
 FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS singbox-fetcher
 ARG TARGETARCH
 COPY gateway/singbox-checksums.txt gateway/scripts/fetch-singbox.sh /tmp/
 
-FROM singbox-fetcher AS gateway-kernel
+FROM --platform=$BUILDPLATFORM singbox-fetcher AS gateway-kernel
 ARG SINGBOX_VERSION=1.14.9
 ARG SINGBOX_SHA256
 RUN sh /tmp/fetch-singbox.sh
 
 # AIO accepts repository pins only. Stack builds also accept custom digests.
-FROM singbox-fetcher AS aio-kernel
+FROM --platform=$BUILDPLATFORM singbox-fetcher AS aio-kernel
 ARG SINGBOX_VERSION=1.14.9
 RUN sh /tmp/fetch-singbox.sh
 
@@ -73,14 +76,12 @@ EXPOSE 1053/udp 1053/tcp 7890 7895 9095
 
 FROM gateway-base AS gateway
 COPY --from=gateway-kernel /out-sing-box /usr/local/bin/sing-box
-RUN sing-box check -c /etc/policygate-gateway/bootstrap-config.json
 HEALTHCHECK --interval=15s --timeout=4s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/gateway-ctl", "-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/gateway-ctl"]
 
 FROM gateway-base AS aio
 COPY --from=aio-kernel /out-sing-box /usr/local/bin/sing-box
-RUN sing-box check -c /etc/policygate-gateway/bootstrap-config.json
 COPY --from=mihomo-optional /out/ /usr/local/bin/
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 ENV POLICYGATE_ROLE=aio FRONTEND_DIST_DIR=/app/frontend/dist DATA_DIR=/data SECRETS_DIR=/secrets \
