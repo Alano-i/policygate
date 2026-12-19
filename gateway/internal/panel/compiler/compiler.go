@@ -51,6 +51,9 @@ func kind(m api.M) string {
 			return k
 		}
 	}
+	if conditional(m) {
+		return "advanced"
+	}
 	return "unknown"
 }
 
@@ -229,6 +232,10 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 		switch k {
 		case "custom":
 			maps.Copy(r, c.object(m, k))
+			// Only validated route-level fields may constrain a remote rule set.
+			for _, key := range conditions {
+				delete(r, key)
+			}
 			r["tag"] = tag
 			r["type"] = k
 			if api.S(api.Obj(r["urls"]), "singbox") == "" {
@@ -245,6 +252,8 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 					r[f] = a
 				}
 			}
+		case "advanced":
+			// Native conditions need no rule set.
 		case "unknown":
 			c.bad("routes[%d] 无法识别", i)
 			continue
@@ -266,7 +275,10 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 			}
 			def = api.M{"type": k, "tag": tag, "rules": []any{payload}}
 		}
-		register(tag, def)
+		if k != "advanced" {
+			register(tag, def)
+		}
+		c.conditions(m, r, i)
 		r["outbound"] = t
 		if m["surge"] != nil {
 			r["surge"] = c.object(m, "surge")
@@ -291,6 +303,13 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 		"final":         final,
 	}
 	settings := api.Obj(c.Rules["settings"])
+	for _, key := range []string{"bittorrent_direct", "block_quic"} {
+		if value, exists := settings[key]; exists {
+			if _, ok := value.(bool); !ok {
+				c.bad("settings.%s 必须是布尔值", key)
+			}
+		}
+	}
 	const key = "ruleset_download_detour"
 	d := api.S(settings, key)
 	if raw, exists := settings[key]; exists {

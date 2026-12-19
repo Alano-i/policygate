@@ -22,6 +22,7 @@ import type {
   DnsRewritesResponse,
   DnsStatusResponse,
   DomainTestResponse,
+  DomainDiagnostics,
   EnrichConnectionsResponse,
   FeatureFlags,
   GatewayCapabilitiesResponse,
@@ -276,6 +277,12 @@ export const api = {
       body: JSON.stringify({ raw_yaml }),
     }),
   resetDraft: () => req<PolicyResponse>("/api/policy/reset-draft", { method: "POST" }),
+  diagnoseDomain: (domain: string, signal: AbortSignal, port: 443 | 80 = 443) =>
+    req<DomainDiagnostics>("/api/diagnostics/domain", {
+      method: "POST",
+      body: JSON.stringify({ domain, port }),
+      signal,
+    }),
   testDomain: (query: string) =>
     req<DomainTestResponse>("/api/policy/test-domain", {
       method: "POST",

@@ -55,6 +55,9 @@ func gatewayInbounds(st *api.State) []any {
 	}
 	st.Live.RUnlock()
 	if live != nil {
+		if live.Inbounds == nil {
+			return []any{}
+		}
 		return live.Inbounds
 	}
 	if overlay, err := st.LoadOverlay(); err == nil && api.Arr(overlay["inbounds"]) != nil {
@@ -65,6 +68,61 @@ func gatewayInbounds(st *api.State) []any {
 		return nil
 	}
 	return fallback.Inbounds
+}
+
+// GatewayListenHost maps a gateway wildcard listener into the panel's
+// network namespace. A shared control socket need not imply shared loopback.
+func GatewayListenHost(embedded bool, rt config.Runtime, listen string) string {
+	switch listen {
+	case "", "0.0.0.0", "::":
+		if embedded {
+			return "127.0.0.1"
+		}
+		if gwdriver.ValidURL(rt.GatewayAPIURL) {
+			u, _ := url.Parse(rt.GatewayAPIURL)
+			return u.Hostname()
+		}
+	case "127.0.0.1", "localhost", "::1":
+		if embedded {
+			return listen
+		}
+	}
+	return ""
+}
+
+// LocalInbounds exposes only gateway listeners reachable from the panel.
+// The proxy URL may include credentials and must never enter a response.
+func LocalInbounds(st *api.State, rt config.Runtime) (local bool, mixed *url.URL, dns string) {
+	if !localGateway(st.Config.Embedded, rt) {
+		return false, nil, ""
+	}
+	list := gatewayInbounds(st)
+	if list == nil && st.Config.Embedded {
+		return true, &url.URL{Scheme: "http", Host: "127.0.0.1:7890"}, ""
+	}
+	for _, raw := range list {
+		in := api.Obj(raw)
+		listen := api.S(in, "listen")
+		if listen == "" {
+			listen = "127.0.0.1"
+		}
+		host := GatewayListenHost(st.Config.Embedded, rt, listen)
+		if host == "" {
+			continue
+		}
+		switch {
+		case in["type"] == "mixed" && mixed == nil:
+			if proxy := loopbackProxy([]any{in}); proxy != nil {
+				proxy.Host = net.JoinHostPort(host, proxy.Port())
+				mixed = proxy
+			}
+		case in["tag"] == "dns-in" && in["type"] == "direct":
+			if port := api.Int(in["listen_port"]); port > 0 && port <= 65535 {
+				dns = net.JoinHostPort(host, strconv.Itoa(port))
+			}
+		}
+	}
+	return true, mixed, dns
 }
 
 // Only the transport receives the URL. Keep diagnostics limited to Host.

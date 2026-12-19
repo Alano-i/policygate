@@ -93,7 +93,9 @@ func (j job) definitions() []obj {
 		out = append(out, r)
 	}
 	for _, r := range j.cfg.objects("rules") {
-		add(j.ruleSet(r))
+		if r.s("type") != "advanced" {
+			add(j.ruleSet(r))
+		}
 	}
 	for _, section := range []string{"route", "dns"} {
 		for _, r := range j.cfg.sub(section).objects("rule_set") {
@@ -118,6 +120,34 @@ func checkReferences(rules []obj, defined set) {
 		}
 		checkReferences(r.objects("rules"), defined)
 	}
+}
+
+// The standard overlay restricts sniff to HTTP, TLS and QUIC. Extend an
+// explicit allowlist only when a policy actually requests another protocol.
+func (j job) ensureSniff(rules []obj) []obj {
+	var protocols []string
+	if j.cfg.sub("settings").yes("bittorrent_direct") {
+		protocols = append(protocols, "bittorrent")
+	}
+	if j.cfg.sub("settings").yes("block_quic") {
+		protocols = append(protocols, "quic")
+	}
+	for _, r := range j.cfg.objects("rules") {
+		protocols = append(protocols, r.list("protocol")...)
+	}
+	if len(protocols) == 0 {
+		return rules
+	}
+	for _, r := range rules {
+		if r.s("action") != "sniff" {
+			continue
+		}
+		if list := r.oneOrMany("sniffer"); len(list) > 0 {
+			r.set("sniffer", unique(append(list, protocols...)...))
+		}
+		return rules
+	}
+	return append(rules, newObj("action", "sniff"))
 }
 
 func (j job) singbox(version any, ra obj) obj {
@@ -162,20 +192,39 @@ func (j job) singbox(version any, ra obj) obj {
 			policy = append(policy, r)
 		}
 	}
+	rules = j.ensureSniff(rules)
 	rules = append(rules,
 		newObj("ip_is_private", true, "outbound", direct),
 		newObj("clash_mode", "direct", "outbound", direct),
 		newObj("clash_mode", "global", "outbound", "GLOBAL"),
 	)
+	if j.cfg.sub("settings").yes("bittorrent_direct") {
+		rules = append(rules, newObj("protocol", "bittorrent", "outbound", direct))
+	}
+	if j.cfg.sub("settings").yes("block_quic") {
+		rules = append(rules, newObj("protocol", "quic", "action", "reject"))
+	}
 	rules = append(rules, policy...)
 	clients, neighbor := j.clientRoutes(c, valid)
 	rules = append(rules, clients...)
 	for _, r := range j.cfg.objects("rules") {
 		out := r.s("outbound")
+		match := newObj()
+		if r.s("type") != "advanced" {
+			match.set("rule_set", ruleTag(r))
+		}
+		for _, key := range []string{"ip_cidr", "port", "port_range", "protocol", "network"} {
+			if r.has(key) {
+				match.set(key, r.get(key))
+			}
+		}
+		if len(match.keys) == 0 {
+			fail("路由缺少有效匹配条件")
+		}
 		if out == "REJECT" {
-			rules = append(rules, newObj("rule_set", ruleTag(r), "action", "reject"))
+			rules = append(rules, match.set("action", "reject"))
 		} else if valid[out] {
-			rules = append(rules, newObj("rule_set", ruleTag(r), "outbound", out))
+			rules = append(rules, match.set("outbound", out))
 		}
 	}
 	defined := names(tags(sets)...)

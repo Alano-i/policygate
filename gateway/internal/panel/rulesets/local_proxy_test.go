@@ -183,6 +183,30 @@ func TestLoopbackProxyDiscovery(t *testing.T) {
 	check("")
 }
 
+func TestDiagnosticStackListeners(t *testing.T) {
+	rt := config.Runtime{GatewayDriver: "native_agent", GatewayAPIURL: "http://host.docker.internal:9095", GatewayCtlSocket: "/run/gateway.sock"}
+	s := fixture(t, config.Settings{Runtime: rt}).s
+	for _, listen := range []string{"0.0.0.0", "::", "127.0.0.1", "::1"} {
+		if err := s.SaveOverlay(api.M{"inbounds": []any{
+			api.M{"type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": 7890},
+			api.M{"type": "direct", "tag": "dns-in", "listen": listen, "listen_port": 1053},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		local, mixed, dns := LocalInbounds(s, rt)
+		if !local {
+			t.Fatal("socket was not recognized")
+		}
+		if listen == "127.0.0.1" || listen == "::1" {
+			if mixed != nil || dns != "" {
+				t.Fatal("attempted cross-container loopback")
+			}
+		} else if mixed == nil || mixed.Host != "host.docker.internal:7890" || dns != "host.docker.internal:1053" {
+			t.Fatal(mixed, dns)
+		}
+	}
+}
+
 func TestGatewayInboundPriority(t *testing.T) {
 	s := fixture(t, config.Settings{Embedded: true}).s
 	doc := func(port int) string {

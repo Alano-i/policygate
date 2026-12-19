@@ -68,6 +68,21 @@ func latest(p api.M) (any, any) {
 	return nil, last["time"]
 }
 
+// LiveExit follows the current selector chain in a single Clash snapshot.
+func LiveExit(proxies api.M, target string) (now, node string, delay any) {
+	group := api.Obj(proxies[target])
+	if group == nil {
+		return "", "", nil
+	}
+	now = api.S(group, "now")
+	node = resolveProxy(proxies, target)
+	delay, _ = latest(api.Obj(proxies[node]))
+	if delay == nil {
+		delay, _ = latest(group)
+	}
+	return
+}
+
 func Topology(proxies, policy api.M) ([]api.M, api.M) {
 	groups := []api.M{}
 	leaf := api.M{}

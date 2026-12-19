@@ -128,6 +128,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	pub.Remote = ra
 	compiler.Register(m, state, idx, ra.DraftChanged)
 	diagnostics.Register(m, resolver, ra.CachedDiagnostics)
+	diagnostics.RegisterDomain(m, drivers, idx, collector)
 	ra.Register(m)
 	pub.Register(m)
 	subscriptions.Register(m, state, pub.Auto)

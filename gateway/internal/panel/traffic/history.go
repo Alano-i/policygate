@@ -110,6 +110,43 @@ func (c *TrafficCollector) ConnectionsClosed(id string) {
 	c.recordClosed(closed, gen, now)
 }
 
+// RecentRoute returns only routing evidence, never client/device metadata.
+// Look at connection start times so closing a long-lived connection cannot
+// make an unrelated old route appear to be the diagnostic request.
+func (c *TrafficCollector) RecentRoute(host, portNumber string, now time.Time) (rule string, chains []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	newest := now.Add(-5 * time.Second)
+	consider := func(name, portValue string, item M) {
+		if !strings.EqualFold(strings.TrimSuffix(name, "."), host) || portValue != "" && portValue != portNumber {
+			return
+		}
+		start, err := time.Parse(time.RFC3339Nano, api.S(item, "start"))
+		if err != nil || !start.After(newest) || start.After(now) {
+			return
+		}
+		newest = start
+		rule = api.S(item, "rule")
+		payload := api.Or(api.S(item, "rulePayload"), api.S(item, "rule_payload"))
+		if payload != "" && !strings.Contains(rule, payload) {
+			rule += ":" + payload
+		}
+		chains = api.Strings(item["chains"])
+	}
+	for _, tr := range c.active {
+		m := api.Obj(tr.last["metadata"])
+		if !tr.closed {
+			consider(api.S(m, "host"), port(m["destinationPort"]), tr.last)
+		}
+	}
+	h := &c.history
+	for i := 0; i < h.count; i++ {
+		row := h.rows[(h.next-1-i+historyCapacity)%historyCapacity]
+		consider(api.S(row, "host"), api.S(row, "destination_port"), row)
+	}
+	return
+}
+
 func (c *TrafficCollector) closedConnections(r *http.Request, _ M) (M, *api.Failure) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

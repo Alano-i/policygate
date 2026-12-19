@@ -24,6 +24,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { DomainDiagnosticsCard } from "../components/DomainDiagnosticsCard";
+import { ProtocolShortcuts, RouteConditions } from "../components/RouteConditions";
+import { applyConditions, conditionDraft, conditionLabels } from "../utils/routeConditions";
 import { ClientRoutesPanel } from "../components/ClientRoutesPanel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
@@ -109,6 +112,7 @@ function getRuleKind(r: RouteRule): string {
   if (r.geosite) return "geosite";
   if (r.geoip) return "geoip";
   if (r["geoip-lite"]) return "geoip-lite";
+  if (conditionLabels(r).length) return "advanced";
   return "unknown";
 }
 
@@ -117,6 +121,7 @@ function getRuleLabel(r: RouteRule): string {
   if (r.geosite) return `geosite:${r.geosite}`;
   if (r.geoip) return `geoip:${r.geoip}`;
   if (r["geoip-lite"]) return `geoip-lite:${r["geoip-lite"]}`;
+  if (conditionLabels(r).length) return "高级匹配";
   return "未命名规则";
 }
 
@@ -125,6 +130,10 @@ function getRuleDetail(r: RouteRule): string {
   if (r.domain_suffix?.length) parts.push(`suffix: ${r.domain_suffix.join(", ")}`);
   if (r.domain?.length) parts.push(`domain: ${r.domain.join(", ")}`);
   if (r.domain_keyword?.length) parts.push(`kw: ${r.domain_keyword.join(", ")}`);
+  if (conditionLabels(r).length) {
+    const draft = conditionDraft(r);
+    parts.push(...[draft.addresses, draft.ports, draft.protocols.join(", "), draft.network.toUpperCase()].filter(Boolean));
+  }
   if (r.custom?.urls) parts.push("custom remote ruleset");
   if (r.surge?.list) {
     const l = Array.isArray(r.surge.list) ? r.surge.list.join(",") : r.surge.list;
@@ -192,7 +201,7 @@ function findInlineGroupWithIndex(
   for (let i = 0; i < routes.length; i++) {
     if (excludeIndex !== undefined && excludeIndex !== null && i === excludeIndex) continue;
     const r = routes[i];
-    if (getRuleKind(r) === "inline" && r.tag && r.to === targetExit) {
+    if (getRuleKind(r) === "inline" && !conditionLabels(r).length && r.tag && r.to === targetExit) {
       return { index: i, rule: r };
     }
   }
@@ -316,6 +325,7 @@ export function RulesWorkbench({
   // Route Diagnostics state
   const [domainInput, setDomainInput] = useState("");
   const [testing, setTesting] = useState(false);
+  const domainTestSeqRef = useRef(0);
   const [testResult, setTestResult] = useState<DomainTestResponse | null>(null);
   const [showBroadMatches, setShowBroadMatches] = useState(false);
 
@@ -340,6 +350,11 @@ export function RulesWorkbench({
 
   // Standalone "+ 新增规则" panel state
   const [standaloneOpen, setStandaloneOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedTo, setAdvancedTo] = useState("DIRECT");
+  const [advancedWhy, setAdvancedWhy] = useState("");
+  const [newConditions, setNewConditions] = useState(conditionDraft());
+  const [editConditions, setEditConditions] = useState(conditionDraft());
   const [saMode, setSaMode] = useState<"geosite" | "domain">("geosite");
   const [saGeosite, setSaGeosite] = useState("");
   const [saSurgeList, setSaSurgeList] = useState("");
@@ -380,7 +395,7 @@ export function RulesWorkbench({
 
   // Filter, search, reorder & jump highlight for rules table
   const [search, setSearch] = useState("");
-  const [filterKind, setFilterKind] = useState<"all" | "inline" | "geosite" | "geoip" | "constraint" | "conflict">("all");
+  const [filterKind, setFilterKind] = useState<"all" | "inline" | "geosite" | "geoip" | "advanced" | "constraint" | "conflict">("all");
   const isTouchOrCompact = useTouchOrCompact();
   const { triggerFlash, getFlashClass } = useMoveFlash();
   const [routeDrag, setRouteDrag] = useState<{
@@ -699,16 +714,18 @@ export function RulesWorkbench({
   const runDomainTest = async (raw: string, fromPrefill = false, routesOverride?: RouteRule[]) => {
     const first = firstDomainToken(raw);
     if (!first) return;
+    const seq = ++domainTestSeqRef.current;
     setTesting(true);
     setShowBroadMatches(false);
     try {
       const res = await api.testDomain(first);
+      if (seq !== domainTestSeqRef.current) return;
       setTestResult(res);
       initOverrideStateFromResult(res, routesOverride || policy.routes || [], fromPrefill);
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (seq === domainTestSeqRef.current) flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
-      setTesting(false);
+      if (seq === domainTestSeqRef.current) setTesting(false);
     }
   };
 
@@ -769,6 +786,7 @@ export function RulesWorkbench({
       if (filterKind === "inline" && kind !== "inline") return false;
       if (filterKind === "geosite" && kind !== "geosite") return false;
       if (filterKind === "geoip" && kind !== "geoip" && kind !== "geoip-lite" && kind !== "custom") return false;
+      if (filterKind === "advanced" && !conditionLabels(rule).length) return false;
       if (filterKind === "constraint" && !regionNames.has(rule.to)) return false;
       if (filterKind === "conflict" && conflicts.length === 0) return false;
       if (!q) return true;
@@ -1392,10 +1410,39 @@ export function RulesWorkbench({
     setDeleteRouteTarget(null);
   };
 
+  const toggleShortcut = async (key: "bittorrent_direct" | "block_quic") => {
+    if (saving || yamlDirty) return;
+    const settings = { ...policy.settings, [key]: !policy.settings?.[key] };
+    try {
+      await executePolicyWrite(() => api.savePolicy({ ...policy, settings }), () => {
+        flash("ok", "协议开关已保存到草稿，发布后生效");
+      });
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const addAdvanced = async () => {
+    if (saving || yamlDirty) return;
+    try {
+      const rule = applyConditions({ to: advancedTo, why: advancedWhy.trim() || undefined }, newConditions);
+      if (await commitRoutes([rule, ...policy.routes])) {
+        setNewConditions(conditionDraft());
+        setAdvancedWhy("");
+        setAdvancedOpen(false);
+        setStandaloneOpen(false);
+        flash("ok", "高级规则已添加到草稿首位，可调整顺序");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
   const openEditModal = (idx: number) => {
     const r = policy.routes[idx];
     const sList = r.surge?.list;
     setEditIdx(idx);
+    setEditConditions(conditionDraft(r));
     setEditDraft({
       to: r.to,
       why: r.why || "",
@@ -1407,7 +1454,7 @@ export function RulesWorkbench({
     });
   };
 
-  const saveEditModal = () => {
+  const saveEditModal = async () => {
     if (saving || editIdx === null || !editDraft) return;
     const orig = policy.routes[editIdx];
     const kind = getRuleKind(orig);
@@ -1439,10 +1486,16 @@ export function RulesWorkbench({
       }
     }
 
-    const nextRoutes = policy.routes.map((r, i) => (i === editIdx ? updated : r));
-    setEditIdx(null);
-    setEditDraft(null);
-    void commitRoutes(nextRoutes);
+    try {
+      const rule = applyConditions(updated, editConditions);
+      const nextRoutes = policy.routes.map((r, i) => (i === editIdx ? rule : r));
+      if (await commitRoutes(nextRoutes)) {
+        setEditIdx(null);
+        setEditDraft(null);
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
   };
 
   const saveYaml = async () => {
@@ -1664,7 +1717,7 @@ export function RulesWorkbench({
               }}
             >
               <Laptop size={13} />
-              <span>设备分流（仅网关）</span>
+              <span>设备分流<span className="hidden sm:inline">（仅网关）</span></span>
               {(policy.client_routes?.length || 0) > 0 && (
                 <span
                   className="px-1.5 py-0 rounded-full text-[10px] font-semibold"
@@ -1687,7 +1740,7 @@ export function RulesWorkbench({
               }}
               onClick={() => setViewMode("yaml")}
             >
-              <Code2 size={13} /> policy.yaml 原文
+              <Code2 size={13} /> <span className="sm:hidden">YAML</span><span className="hidden sm:inline">policy.yaml 原文</span>
             </button>
           </div>
         </div>
@@ -1705,6 +1758,10 @@ export function RulesWorkbench({
         </div>
       )}
 
+      {viewMode === "visual" && (
+        <ProtocolShortcuts settings={policy.settings} disabled={saving || yamlDirty} onToggle={toggleShortcut} />
+      )}
+
       {/* Standalone "+ 新增规则" Panel */}
       {standaloneOpen && (
         <div
@@ -1714,7 +1771,7 @@ export function RulesWorkbench({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-semibold m-0">新增分流规则</h3>
-              <div className="inline-flex items-center gap-1">
+              <div className="inline-flex flex-wrap items-center gap-1">
                 <button
                   type="button"
                   onClick={() => setSaMode("geosite")}
@@ -1738,6 +1795,10 @@ export function RulesWorkbench({
                   }}
                 >
                   按域名添加
+                </button>
+                <button type="button" className="pp-btn !py-1 !px-2.5 text-xs" disabled={yamlDirty || saving}
+                  onClick={() => setAdvancedOpen(true)}>
+                  <SlidersHorizontal size={13} /> 高级匹配
                 </button>
               </div>
             </div>
@@ -2294,7 +2355,7 @@ export function RulesWorkbench({
           }}
           className="flex gap-2 items-stretch"
         >
-          <div className="relative flex-1 flex items-center">
+          <div className="relative flex-1 min-w-0 flex items-center">
             <Search
               size={15}
               className="absolute left-3 pointer-events-none"
@@ -2330,7 +2391,7 @@ export function RulesWorkbench({
             <div className="p-3.5 pb-3 flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 space-y-1.5">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="mono font-semibold text-[15px]" style={{ color: "var(--text-primary)" }}>
+                  <span className="mono font-semibold text-[15px] [overflow-wrap:anywhere]" style={{ color: "var(--text-primary)" }}>
                     {testResult.domain}
                   </span>
 
@@ -2687,6 +2748,8 @@ export function RulesWorkbench({
             )}
           </div>
         )}
+
+        {testResult && <DomainDiagnosticsCard key={testResult.domain} result={testResult} />}
 
         {/* Progressive Smart "调整分流" Panel */}
         {testResult && diagMeta && overrideOpen && (
@@ -3398,6 +3461,7 @@ export function RulesWorkbench({
                   ["inline", "自定义域名"],
                   ["geosite", "Geosite"],
                   ["geoip", "IP / Custom"],
+                  ["advanced", "高级匹配"],
                   ["constraint", "固定地区"],
                   ["conflict", `冲突/告警 (${data.conflicts.length})`],
                 ] as const
@@ -3575,6 +3639,12 @@ export function RulesWorkbench({
                       <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium mono text-xs">{getRuleLabel(rule)}</span>
+                          {conditionLabels(rule).map((label) => (
+                            <span key={label} className="pp-chip mono !text-[10px]">{label}</span>
+                          ))}
+                          {(meta?.singbox_only || !!rule.protocol?.length) && (
+                            <span className="pp-chip pp-chip-scene !text-[10px]">仅 sing-box</span>
+                          )}
                           {rule.why && (
                             <span className="text-xs" style={{ color: "var(--text-muted)" }}>
                               · {rule.why}
@@ -3582,7 +3652,7 @@ export function RulesWorkbench({
                           )}
                         </div>
                         {getRuleDetail(rule) && (
-                          <div className="text-[11px] mono mt-0.5 truncate max-w-md" style={{ color: "var(--text-secondary)" }}>
+                          <div className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md" title={getRuleDetail(rule)} style={{ color: "var(--text-secondary)" }}>
                             {getRuleDetail(rule)}
                           </div>
                         )}
@@ -3601,7 +3671,7 @@ export function RulesWorkbench({
                         )}
                       </td>
                       <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
-                        <span className="pp-chip mono text-[11px]">{kind}</span>
+                        <span className="pp-chip mono text-[11px]">{kind === "advanced" ? "高级匹配" : kind}</span>
                       </td>
                       <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <span
@@ -3616,10 +3686,11 @@ export function RulesWorkbench({
                         </span>
                       </td>
                       <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
-                        <StatusBadge
-                          state={meta?.surge_ok ? "ok" : "error"}
-                          label={meta?.surge_ok ? "已覆盖" : "缺失"}
-                        />
+                        {meta?.singbox_only || rule.protocol?.length ? (
+                          <span className="text-xs" style={{ color: "var(--text-muted)" }}>不适用</span>
+                        ) : (
+                          <StatusBadge state={meta?.surge_ok ? "ok" : "error"} label={meta?.surge_ok ? "已覆盖" : "缺失"} />
+                        )}
                       </td>
                       <td className={`py-2.5 px-3 whitespace-nowrap text-right ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className={`inline-flex items-center gap-1 ${isPlaceholder ? "pointer-events-none" : ""}`}>
@@ -3800,6 +3871,26 @@ export function RulesWorkbench({
       </Modal>
 
       {/* Inline Edit Rule Modal */}
+      <Modal open={advancedOpen} title="新增路由规则 · 高级匹配" onClose={() => setAdvancedOpen(false)}>
+        <div className="space-y-3 text-xs">
+          <RouteConditions value={newConditions} onChange={setNewConditions} />
+          <label className="grid gap-1">
+            出口目标
+            <select className="pp-input w-full" value={advancedTo} onChange={(e) => setAdvancedTo(e.target.value)}>
+              {allTargets.map((t) => <option key={t} value={t}>{formatExitLabel(t)}</option>)}
+            </select>
+          </label>
+          <label className="grid gap-1">
+            备注
+            <input className="pp-input w-full" value={advancedWhy} onChange={(e) => setAdvancedWhy(e.target.value)} />
+          </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <button className="pp-btn" onClick={() => setAdvancedOpen(false)}>取消</button>
+            <button className="pp-btn pp-btn-primary" disabled={saving || yamlDirty} onClick={addAdvanced}>添加到草稿首位</button>
+          </div>
+        </div>
+      </Modal>
+
       <Modal
         open={editIdx !== null && editDraft !== null}
         title={editIdx !== null ? `编辑规则 #${editIdx + 1} · ${getRuleLabel(policy.routes[editIdx])}` : ""}
@@ -3869,17 +3960,22 @@ export function RulesWorkbench({
                   />
                 </div>
               </>
-            ) : (
+            ) : getRuleKind(policy.routes[editIdx]) === "advanced" ? null : (
               <div>
                 <label className="block mb-1 font-medium">Surge blackmatrix7 列表名（逗号分隔，留空使用默认映射）</label>
                 <input
                   className="pp-input w-full mono"
-                  placeholder="例如 Gemini 或 Binance"
+                  placeholder="例如 Steam"
                   value={editDraft.surge_list}
                   onChange={(e) => setEditDraft({ ...editDraft, surge_list: e.target.value })}
                 />
               </div>
             )}
+
+            <details open={conditionLabels(policy.routes[editIdx]).length > 0}>
+              <summary className="cursor-pointer mb-2 font-medium" style={{ color: "var(--accent)" }}>高级匹配</summary>
+              <RouteConditions value={editConditions} onChange={setEditConditions} />
+            </details>
 
             <div className="flex justify-end gap-2 pt-2">
               <button

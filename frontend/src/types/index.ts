@@ -30,7 +30,14 @@ export interface CustomRuleConfig {
   };
 }
 
+export type SniffProtocol = "bittorrent" | "quic" | "tls" | "http" | "dns" | "ssh" | "stun" | "dtls" | "rdp";
+
 export interface RouteRule {
+  ip_cidr?: string[];
+  port?: number[];
+  port_range?: string[];
+  protocol?: SniffProtocol[];
+  network?: "tcp" | "udp";
   tag?: string;
   geosite?: string;
   geoip?: string;
@@ -93,6 +100,8 @@ export interface PolicyDnsConfig {
 }
 
 export interface PolicySettings {
+  bittorrent_direct?: boolean;
+  block_quic?: boolean;
   gh_proxy?: string;
   ruleset_download_detour?: string;
   [k: string]: unknown;
@@ -124,6 +133,7 @@ export interface ConflictFinding {
 }
 
 export interface RouteMeta {
+  singbox_only?: boolean;
   index: number;
   surge_ok: boolean;
   surge_source: string;
@@ -177,6 +187,40 @@ export interface MatchingRulesetItem {
   surge_list: string | null;
   surge_builtin: boolean;
   needs_explicit_surge: boolean;
+}
+
+interface DiagnosticStep {
+  available: boolean;
+  latency_ms: number;
+  error?: string;
+  skipped_reason?: string;
+}
+
+export interface DomainDiagnostics {
+  domain: string;
+  port: number;
+  policy: Partial<DomainTestResponse> & {
+    error?: string;
+    live_group_now?: string;
+    live_exit_node?: string;
+    live_exit_delay_ms?: number | null;
+  };
+  dns: DiagnosticStep & {
+    resolver: string;
+    rcode: string;
+    ips_v4: string[] | null;
+    ips_v6: string[] | null;
+    rewrite_matched: boolean;
+    is_fakeip: boolean;
+  };
+  probe: DiagnosticStep & {
+    ok: boolean;
+    status_code: number;
+    tls_ok: boolean;
+    observed_rule: string;
+    observed_chains: string[] | null;
+  };
+  verdict: { status: "ok" | "warn" | "error"; summary: string };
 }
 
 export interface DomainTestResponse {

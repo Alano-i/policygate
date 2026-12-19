@@ -13,6 +13,28 @@ import (
 	"policygate/gateway/internal/panel/devices"
 )
 
+func TestRecentRoute(t *testing.T) {
+	c := fixture(t)
+	defer c.Close()
+	now := time.Now()
+	item := M{"id": "probe", "start": now.Format(time.RFC3339Nano), "metadata": M{"host": "Example.TEST.", "destinationPort": 443}, "rule": "domain", "rulePayload": "example.test", "chains": []any{"edge"}}
+	c.process(context.Background(), []any{item}, now)
+	for _, closed := range []bool{false, true} {
+		if closed {
+			c.process(context.Background(), nil, now.Add(time.Second))
+		}
+		if rule, chain := c.RecentRoute("example.test", "443", now.Add(2*time.Second)); rule != "domain:example.test" || len(chain) != 1 {
+			t.Fatal(rule, chain)
+		}
+		if rule, _ := c.RecentRoute("example.test", "80", now.Add(2*time.Second)); rule != "" {
+			t.Fatal("wrong port")
+		}
+		if rule, _ := c.RecentRoute("example.test", "443", now.Add(6*time.Second)); rule != "" {
+			t.Fatal("old record")
+		}
+	}
+}
+
 func TestClosedConnections(t *testing.T) {
 	c := fixture(t)
 	defer c.Close()

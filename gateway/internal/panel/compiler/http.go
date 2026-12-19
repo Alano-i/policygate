@@ -26,7 +26,7 @@ func coverage(r api.M) (bool, string) {
 	}
 	k := kind(r)
 	switch k {
-	case "inline":
+	case "inline", "advanced":
 		return true, k
 	case "custom":
 		u := api.Obj(api.Obj(r["custom"])["urls"])
@@ -77,7 +77,14 @@ func analyze(p api.M) ([]api.M, []api.M) {
 	for i, x := range api.Arr(p["routes"]) {
 		r := api.Obj(x)
 		ok, source := coverage(r)
-		meta = append(meta, api.M{"index": i, "surge_ok": ok, "surge_source": source})
+		entry := api.M{"index": i, "surge_ok": ok, "surge_source": source}
+		only := len(api.Arr(r["protocol"])) > 0
+		if only {
+			entry["singbox_only"] = true
+			entry["surge_ok"] = false
+			entry["surge_source"] = "嗅探协议仅适用于 sing-box"
+		}
+		meta = append(meta, entry)
 		add := func(code string, j any, msg string) {
 			level := "warning"
 			if code == "duplicate_tag" || code == "missing_surge_source" {
@@ -95,8 +102,11 @@ func analyze(p api.M) ([]api.M, []api.M) {
 		if t := api.S(r, "tag"); t != "" {
 			dup("tag:"+t, "duplicate_tag")
 		}
-		if !ok {
+		if !ok && !only {
 			add("missing_surge_source", nil, source)
+		}
+		if conditional(r) {
+			continue
 		}
 		k := kind(r)
 		c := api.S(r, k)
@@ -160,8 +170,7 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 		return probe(r, b, rulesets.NewFetcher(s))
 	})
 	api.Bind(m, "POST /api/policy/test-domain", func(r *http.Request, b api.M) (api.M, *api.Failure) {
-		p, _, _ := s.Policy()
-		return simulate(p, api.S(b, "query"), nodeparser.All(s), idx.Index())
+		return TestDomain(s, idx, api.S(b, "query"))
 	})
 	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add"} {
 		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
@@ -253,7 +262,7 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 		tag := api.S(b, "group_tag")
 		for i, x := range routes {
 			r := api.Obj(x)
-			if tag != "" && api.S(r, "tag") == tag {
+			if tag != "" && api.S(r, "tag") == tag && !conditional(r) {
 				old := api.Strings(r[f])
 				added, skip := []string{}, []string{}
 				for _, d := range ds {
@@ -389,6 +398,12 @@ func resolve(p api.M, t string, nodes []api.M, client string) api.M {
 	return res
 }
 
+// TestDomain is shared by the quick test and runtime diagnostics.
+func TestDomain(s *api.State, idx *rulesets.Service, query string) (api.M, *api.Failure) {
+	p, _, _ := s.Policy()
+	return simulate(p, query, nodeparser.All(s), idx.Index())
+}
+
 func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *api.Failure) {
 	h := rulesets.Host(q)
 	if h == "" {
@@ -402,6 +417,10 @@ func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *ap
 	hit, fallback := -1, -1
 	for i, x := range routes {
 		r := api.Obj(x)
+		// Domain-only tests cannot establish transport or destination constraints.
+		if conditional(r) {
+			continue
+		}
 		k := kind(r)
 		if k == "inline" && api.S(r, "tag") != "" {
 			n := 0
@@ -565,7 +584,12 @@ func CheckRemote(ctx context.Context, p api.M, f rulesets.Fetcher) (failures []s
 			path := map[string]string{"geosite": "geo/geosite", "geoip": "geo/geoip", "geoip-lite": "geo-lite/geoip"}[k]
 			const base = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
 			checks[base+"sing/"+path+"/"+c+".srs"] = true
-			checks[base+"meta/"+path+"/"+c+".yaml"] = true
+			if len(api.Arr(r["protocol"])) == 0 {
+				checks[base+"meta/"+path+"/"+c+".yaml"] = true
+			}
+		}
+		if len(api.Arr(r["protocol"])) > 0 {
+			continue
 		}
 		for _, n := range api.Strings(api.Obj(r["surge"])["list"]) {
 			if !rulesets.Safe.MatchString(n) || strings.Contains(n, "..") {

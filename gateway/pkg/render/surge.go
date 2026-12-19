@@ -261,7 +261,9 @@ func cleanSurge(lines []string) {
 			}
 			parts := strings.Split(line, ",")
 			idx := 2
-			if parts[0] == "FINAL" {
+			if parts[0] == "AND" || parts[0] == "OR" {
+				idx = len(parts) - 1
+			} else if parts[0] == "FINAL" {
 				idx = 1
 			}
 			if len(parts) > idx {

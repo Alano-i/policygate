@@ -46,6 +46,46 @@ func runtimePanel(t *testing.T, upstream http.HandlerFunc) func(int, string, str
 	}
 }
 
+func TestDomainDiagnosticBoundary(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, AdminToken: "test-admin", Runtime: config.Runtime{DNSProvider: "auto", DeploymentMode: "client_only"}}
+	panel := testPanel(t, cfg, st, config.NewRuntimeSettingsStore(cfg, st))
+	const valid = `{"domain":"https://www.example.test/path"}`
+	for _, tc := range []struct {
+		body, origin string
+		code         int
+	}{
+		{valid, "", 401},
+		{valid, "https://other.example.test", 403},
+		{`{"domain":"127.0.0.1"}`, "", 400},
+		{`{"domain":"www.example.test","port":81}`, "", 400},
+		{valid, "", 200},
+	} {
+		r := httptest.NewRequest("POST", "/api/diagnostics/domain", strings.NewReader(tc.body))
+		if tc.code != 401 {
+			r.Header.Set("X-Admin-Token", cfg.AdminToken)
+		}
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
+		w := httptest.NewRecorder()
+		panel.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Fatalf("expected %d, got %d: %s", tc.code, w.Code, w.Body)
+		}
+		if tc.code == 200 {
+			var result api.M
+			if json.Unmarshal(w.Body.Bytes(), &result) != nil || result["domain"] != "www.example.test" || api.Int(result["port"]) != 443 ||
+				api.Obj(result["probe"])["available"] != false || api.Obj(result["dns"])["available"] != false || w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatal(w.Body)
+			}
+		}
+	}
+}
+
 func TestRuntimeMode(t *testing.T) {
 	var current atomic.Value
 	current.Store("Rule")

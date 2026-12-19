@@ -190,6 +190,15 @@ func (j job) clientRules(known set) ([]string, obj) {
 	if !clash {
 		rules = append(rules, extra.list("process_rules")...)
 	}
+	blockQUIC := j.cfg.sub("settings").yes("block_quic")
+	addQUIC := func() {
+		if clash {
+			add("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+		} else {
+			add("AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP")
+		}
+		blockQUIC = false
+	}
 	// Choose the provider proxy before rewriting its URL. A target pruned
 	// for Clash must keep the direct download mirror.
 	detour := j.downloadDetour()
@@ -199,19 +208,29 @@ func (j job) clientRules(known set) ([]string, obj) {
 	providers := newObj()
 	for _, r := range j.cfg.objects("rules") {
 		out, tag, t := r.s("outbound"), ruleTag(r), r.s("type")
-		if clash && !known[out] {
+		if len(r.arr("protocol")) > 0 || clash && !known[out] {
+			continue
+		}
+		if blockQUIC && !privateDirect(r) {
+			addQUIC()
+		}
+		addMatch := func(base string, noResolve bool) {
+			rules = append(rules, clientMatches(r, clash, base, out, noResolve)...)
+		}
+		if t == "advanced" {
+			addMatch("", false)
 			continue
 		}
 		inline, urls := j.source(r)
 		if inline != nil {
 			for _, key := range domains {
 				for _, v := range inline.list(key) {
-					rules = append(rules, strings.ToUpper(strings.ReplaceAll(key, "_", "-"))+","+v+","+out)
+					addMatch(strings.ToUpper(strings.ReplaceAll(key, "_", "-"))+","+v, false)
 				}
 			}
 		} else if !clash {
 			for _, url := range urls {
-				rules = append(rules, "RULE-SET,"+j.github(url, detour)+","+out)
+				addMatch("RULE-SET,"+j.github(url, detour), t == "geoip" || t == "geoip-lite" || r.s("behavior") == "ipcidr")
 			}
 			if len(urls) == 0 {
 				rules = append(rules, "# [no surge source] "+r.or("category", r.or("tag", "?"))+" -> "+out)
@@ -233,11 +252,11 @@ func (j job) clientRules(known set) ([]string, obj) {
 			}
 			p.optional("format", r, "format")
 			providers.set(tag, p)
-			if ip || r.s("behavior") == "ipcidr" {
-				out += ",no-resolve"
-			}
-			rules = append(rules, "RULE-SET,"+tag+","+out)
+			addMatch("RULE-SET,"+tag, ip || r.s("behavior") == "ipcidr")
 		}
+	}
+	if blockQUIC {
+		addQUIC()
 	}
 	if clash {
 		rules = append(rules, "GEOIP,CN,DIRECT,no-resolve", "MATCH,"+j.final(known, "DIRECT"))

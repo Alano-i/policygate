@@ -11,6 +11,22 @@ import (
 	"testing"
 )
 
+func TestDisabledProtocolSettings(t *testing.T) {
+	for _, target := range []string{"singbox", "clash", "surge"} {
+		input := func(settings string) []byte {
+			request := `{"target":"` + target + `","config":{"settings":` + settings + `,"rules":[{"type":"inline","tag":"docs","domain":["example.test"],"outbound":"REJECT"}]}}`
+			content, err := Render([]byte(request))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return content
+		}
+		if !bytes.Equal(input("{}"), input(`{"block_quic":false,"bittorrent_direct":false}`)) {
+			t.Errorf("%s changed with disabled settings", target)
+		}
+	}
+}
+
 func TestGolden(t *testing.T) {
 	fixtures, err := filepath.Glob("testdata/*.json")
 	if err != nil || len(fixtures) == 0 {
@@ -187,6 +203,32 @@ func TestRegionSelectorOmitsProbeFields(t *testing.T) {
 	surge := renderContent("surge")
 	if !strings.Contains(surge, "\njp-manual = select, JP-A, JP-B\n") {
 		t.Fatalf("surge selector region mismatch:\n%s", surge)
+	}
+}
+
+func TestProtocolSettingsPreserveFullSniff(t *testing.T) {
+	for _, version := range []string{"1.12.25", "1.13.6", "1.14.9"} {
+		for _, key := range []string{"block_quic", "bittorrent_direct"} {
+			t.Run(version+"/"+key, func(t *testing.T) {
+				request := `{"compat":"` + version + `","overlay":{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":7890,"sniff":true}]},"config":{"settings":{"` + key + `":true}}}`
+				raw, err := Render([]byte(request))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out struct{ Content string }
+				if err = json.Unmarshal(raw, &out); err != nil {
+					t.Fatal(err)
+				}
+				value, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rules := asObj(value).sub("route").objects("rules")
+				if len(rules) < 1 || rules[0].s("action") != "sniff" || len(rules[0].keys) != 1 || find(rules[1:], "action", "sniff") != nil {
+					t.Fatal(out.Content)
+				}
+			})
+		}
 	}
 }
 

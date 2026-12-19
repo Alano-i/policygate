@@ -282,7 +282,7 @@ func (d *builtinDNS) recordPrimaryResult(hasFallbacks, ok, isProbe bool, breaker
 	}
 }
 
-func (d *builtinDNS) exchange(ctx context.Context, upstream, network string, pkt []byte) ([]byte, error) {
+func exchangeDNS(ctx context.Context, upstream, network string, pkt []byte) ([]byte, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, network, upstream)
 	if err != nil {
 		return nil, err
@@ -309,9 +309,13 @@ func (d *builtinDNS) exchange(ctx context.Context, upstream, network string, pkt
 func (d *builtinDNS) forwardTo(upstream, network string, pkt []byte, q dnsMessage) ([]byte, dnsMessage, error) {
 	ctx, cancel := context.WithTimeout(d.ctx, d.cfg.Timeout)
 	defer cancel()
+	return queryDNS(ctx, upstream, network, pkt, q)
+}
+
+func queryDNS(ctx context.Context, upstream, network string, pkt []byte, q dnsMessage) ([]byte, dnsMessage, error) {
 	netw := network
 	for {
-		out, err := d.exchange(ctx, upstream, netw, pkt)
+		out, err := exchangeDNS(ctx, upstream, netw, pkt)
 		if err != nil {
 			return nil, dnsMessage{}, err
 		}
