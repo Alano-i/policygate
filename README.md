@@ -39,6 +39,14 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 2. 更新源码后，外部网关沿用 `docker-compose.yml` 并执行 `docker compose up -d --build`。自定义 Compose 的 `build` 下必须显式指定 `target: panel`，省略目标会构建 AIO。分离栈只更新面板的命令见[升级步骤](docs/INSTALL-MANUAL.md#原地升级)。
 3. 首次启动自动从 `/data/.git` 导入 `/data/history/`，原提交 SHA 可查阅和回滚。已有 `/secrets/singbox-momo-overlay.json` 继续使用，无需改名。先检查版本、统计和原订阅，不必重新发布。
 
+## 主动异常通知与 VPS 配额护航
+
+在「系统设置 → 主动异常通知」中启用 Telegram、飞书、Bark 或通用 Webhook，保存后发送测试通知。Telegram 和通用 Webhook 可复用订阅代理。相同对象的同类异常默认冷却 30 分钟，近期推送记录最多保留 100 条，面板重启后清空。凭据单独存放在 `SECRETS_DIR/notifications.json`。编辑时留空保留原值，清空必填密钥会停用该渠道。
+
+在「节点与订阅 → 自建节点」添加 VPS 监控，再为可手动选择的策略组创建护航规则。默认在用量达到 80% 时预警，达到 90% 时降级，回落至 20% 或以下时恢复。巡检间隔为 5 分钟，试运行只读取缓存和网关状态。用量过期时先刷新监控。手动恢复后若用量仍高，下次巡检会再次降级。若要停止护航并保留原出口，请先停用规则再恢复。
+
+请同时持久化 `DATA_DIR/quota_guard.json` 和 `DATA_DIR/quota_guard_state.json`。后者保存各策略组切换前的出口，面板重启后仍可恢复。删除规则会丢弃该记录，当前出口保持不变。
+
 ## 文档与组件
 
 - [3+1 原生 `sing-box` 网关栈指南](docs/NATIVE-GATEWAY-STACK.md)：原生栈部署、双模式、内核升级、从 `momo` 迁移与 LXC 旁挂验收 Runbook。

@@ -27,6 +27,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { QuotaGuardCard } from "../components/QuotaGuardCard";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
@@ -1631,6 +1632,7 @@ export function NodesManager({
               </div>
             )}
           </div>
+          <QuotaGuardCard monitors={vpsMonitors} />
         </div>
       )}
 

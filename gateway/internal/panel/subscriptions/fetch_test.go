@@ -17,17 +17,17 @@ import (
 func TestAddressPolicy(t *testing.T) {
 	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		ip := netip.MustParsePrefix(cidr).Addr().Next()
-		if allowed(ip, nil) || allowed(netip.AddrFrom16(ip.As16()), nil) {
+		if fetchproxy.Allowed(ip, nil) || fetchproxy.Allowed(netip.AddrFrom16(ip.As16()), nil) {
 			t.Error("accepted private host", cidr)
 		}
 	}
 	for _, x := range strings.Fields("127.0.0.1 0.0.0.0 :: ::1 ::ffff:127.0.0.1 169.254.10.4 100.64.0.1 198.18.2.1 224.0.0.1 fc00::1 fe80::2 2001:db8::1 64:ff9b::1 240.0.0.2") {
-		if allowed(netip.MustParseAddr(x), nil) {
+		if fetchproxy.Allowed(netip.MustParseAddr(x), nil) {
 			t.Errorf("accepted %s", x)
 		}
 	}
 	for _, x := range strings.Fields("8.8.8.8 2606:4700:4700::1111") {
-		if !allowed(netip.MustParseAddr(x), nil) {
+		if !fetchproxy.Allowed(netip.MustParseAddr(x), nil) {
 			t.Error("rejected public address")
 		}
 	}

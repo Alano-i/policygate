@@ -130,3 +130,36 @@ func TestUnpublishedRemoteAccessWithAdmin(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomationRoutesRequireAdmin(t *testing.T) {
+	cfg := config.Settings{DataDir: t.TempDir(), SecretsDir: t.TempDir(), AdminToken: "fixture-admin", Runtime: config.Runtime{DNSProvider: "auto"}}
+	st, err := store.New(cfg.DataDir, cfg.SecretsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := testPanel(t, cfg, st, config.NewRuntimeSettingsStore(cfg, st))
+	for _, path := range []string{"/api/notifications/config", "/api/notifications/history", "/api/quota-guard/rules"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 401 {
+			t.Fatal(path, w.Code)
+		}
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("X-Admin-Token", cfg.AdminToken)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(path, w.Code)
+		}
+	}
+	for _, path := range []string{"/api/notifications/test", "/api/quota-guard/rules"} {
+		r := httptest.NewRequest("POST", path, nil)
+		r.Header.Set("X-Admin-Token", cfg.AdminToken)
+		r.Header.Set("Origin", "https://192.0.2.1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 403 {
+			t.Fatal(path, w.Code)
+		}
+	}
+}

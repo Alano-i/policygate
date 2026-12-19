@@ -92,7 +92,12 @@ func kiwi(data []byte, m M) (M, error) {
 	if mult <= 0 {
 		mult = 1
 	}
-	raw := int64(number(v["data_counter"]))
+	// Missing counters must not look like a billing reset.
+	counter, err := strconv.ParseFloat(fmt.Sprint(v["data_counter"]), 64)
+	if err != nil || math.IsNaN(counter) || counter < 0 || counter*mult >= math.MaxInt64 {
+		return nil, errors.New("KiwiVM 用量数据无效")
+	}
+	raw := int64(counter)
 	u := usage("kiwivm", int64(number(v["plan_monthly_data"])), int64(math.RoundToEven(float64(raw)*mult)))
 	u["raw_used_bytes"] = raw
 	u["multiplier"] = mult

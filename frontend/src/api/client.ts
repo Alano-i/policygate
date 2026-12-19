@@ -1,3 +1,4 @@
+import type { Channel, Delivery, Evaluation, GuardForm, GuardSnapshot, HistoryItem, NotificationConfig } from "../utils/automation";
 import type {
   ExternalSubscriptionsResponse,
   ClashConnectionsSnapshot,
@@ -402,6 +403,26 @@ export const api = {
     req<void>(`/api/clash/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   closeAllClashConnections: () =>
     req<void>("/api/clash/connections", { method: "DELETE" }),
+
+  notificationConfig: () => req<NotificationConfig>("/api/notifications/config"),
+  saveNotifications: (payload: Record<string, unknown>) =>
+    req<NotificationConfig>("/api/notifications/config", { method: "PUT", body: JSON.stringify(payload) }),
+  testNotifications: (channel: Channel | "all") =>
+    req<{ results: Delivery[] }>("/api/notifications/test", { method: "POST", body: JSON.stringify({ channel }) }),
+  notificationHistory: () => req<{ history: HistoryItem[] }>("/api/notifications/history?limit=50"),
+
+  quotaGuard: () => req<GuardSnapshot>("/api/quota-guard/rules"),
+  saveGuard: ({ id, ...rule }: GuardForm) =>
+    req("/api/quota-guard/rules" + (id ? "/" + encodeURIComponent(id) : ""), {
+      method: id ? "PUT" : "POST", body: JSON.stringify(rule),
+    }),
+  deleteGuard: (id: string) => req("/api/quota-guard/rules/" + encodeURIComponent(id), { method: "DELETE" }),
+  evaluateGuard: (id: string, dry_run: boolean) =>
+    req<Evaluation>(`/api/quota-guard/rules/${encodeURIComponent(id)}/evaluate`, {
+      method: "POST", body: JSON.stringify({ dry_run }),
+    }),
+  restoreGuard: (id: string) =>
+    req<Evaluation>(`/api/quota-guard/rules/${encodeURIComponent(id)}/restore`, { method: "POST" }),
 
   // VPS Traffic Quota Monitor (KiwiVM / SolusVM)
   listVpsMonitors: () => req<VPSMonitorsResponse>("/api/vps/monitors"),

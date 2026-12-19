@@ -298,6 +298,11 @@ func (a *Service) acmeStatus(fq string, gateway ...M) M {
 		}
 		out[env] = x
 		if env == "production" {
+			if fq != "" && a.CertAlert != nil && m != nil && due(m) {
+				if active, src := a.target(); src == "active" && active["fqdn"] == fq {
+					a.CertAlert(fq, false)
+				}
+			}
 			out["production_ready_for_fqdn"] = valid && a.production(str(m, "fqdn")) != nil
 			if len(gateway) > 0 && gateway[0]["ok"] == true && m != nil {
 				active := obj(a.load("active")["config"])
@@ -394,7 +399,13 @@ func (a *Service) production(fq string) M {
 }
 
 func (a *Service) BackgroundACME(ctx context.Context) {
-	if !a.Config.ACMEAutoRenew || a.AdminLocked() || a.load("active")["emergency_disabled"] != false {
+	if a.AdminLocked() || a.load("active")["emergency_disabled"] != false {
+		return
+	}
+	if !a.Config.ACMEAutoRenew {
+		if active, src := a.target(); src == "active" {
+			a.acmeStatus(str(active, "fqdn"))
+		}
 		return
 	}
 	a.cleanup(ctx)
@@ -424,6 +435,11 @@ func (a *Service) acme(ctx context.Context, b M, renew, auto bool) (result M, fa
 		if c["mode"] != "managed" || !domain(fq) {
 			return failure(400, "RA_VALIDATION_FAILED")
 		}
+		defer func() {
+			if a.CertAlert != nil && ctx.Err() == nil && (fail != nil || result["ok"] == false) {
+				a.CertAlert(fq, true)
+			}
+		}()
 	}
 	if !one(env, "production", "staging") || email != "" && (!emailRE.MatchString(email) || len(email) > 128) {
 		return invalid()

@@ -311,3 +311,35 @@ func TestForbiddenBindAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedCertificateAlerts(t *testing.T) {
+	a := service(t)
+	const fq = "service.example.org"
+	if err := a.mkdir("acme/production"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.save("active", M{"emergency_disabled": false, "config": M{"enabled": true, "mode": "managed", "fqdn": fq}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.save("acme/production/current", M{"environment": "production", "fqdn": fq, "not_after": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "not_before": time.Now().Add(-60 * 24 * time.Hour).Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	var warning, failure bool
+	a.CertAlert = func(name string, failed bool) {
+		if name != fq {
+			t.Error("wrong target")
+		}
+		if failed {
+			failure = true
+		} else {
+			warning = true
+		}
+	}
+	a.BackgroundACME(context.Background())
+	if !warning {
+		t.Fatal("missing expiry notification")
+	}
+	if _, err := a.acme(context.Background(), M{}, true, false); err == nil || !failure {
+		t.Fatal("missing renewal failure notification")
+	}
+}

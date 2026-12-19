@@ -437,6 +437,14 @@ func (s *Service) edit(id string, b M, create, test, remove bool) (M, *api.Failu
 	if msg := validate(m); msg != "" {
 		return api.Bad(msg)
 	}
+	// A previous account's fresh cache must not drive a new account's guard.
+	// Invalidate before saving the replacement so a crash also fails closed.
+	if cache[id] != nil && (create || changed || m["veid"] != old["veid"] || m["api_key"] != old["api_key"] || m["api_hash"] != old["api_hash"]) {
+		delete(cache, id)
+		if store.WriteJSON(filepath.Join(s.DataDir, cacheFile), cache) != nil {
+			return api.Fail(500, "用量缓存清理失败")
+		}
+	}
 	if create {
 		rows = append(rows, m)
 	} else {

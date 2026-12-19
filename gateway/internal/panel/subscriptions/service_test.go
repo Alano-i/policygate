@@ -94,12 +94,14 @@ func TestSyncAutoPublishDetourError(t *testing.T) {
 	s := &service{State: fixture(t), publish: func(context.Context, string) api.M {
 		return api.M{"passed": false, "errors": []string{first, "another error"}}
 	}}
+	var notified bool
+	s.NotifyFailure = func(id string, publish bool) { notified = id == "feed" && publish }
 	sub := api.M{"id": "feed", "url": server.URL, "auto_publish": true}
 	if err := store.WriteJSON(filepath.Join(s.SecretsDir, "subscriptions.json"), []api.M{sub}); err != nil {
 		t.Fatal(err)
 	}
 	result := s.sync(context.Background(), sub)
-	if result["ok"] != true || result["auto_published"] != false || result["auto_publish_error"] != first {
+	if !notified || result["ok"] != true || result["auto_published"] != false || result["auto_publish_error"] != first {
 		t.Fatal("sync must expose the first validation error", result)
 	}
 }
@@ -209,5 +211,26 @@ func TestModifiedDuringFetch(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.SecretsDir, nodeparser.Cache("removed"))); !os.IsNotExist(err) {
 		t.Fatal("deleted cache resurrected")
+	}
+}
+
+func TestScheduledFailuresRespectRefreshInterval(t *testing.T) {
+	s := &service{State: fixture(t)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(502) }))
+	defer server.Close()
+	rows := []api.M{
+		{"id": "due", "url": server.URL, "refresh_interval_hours": 1},
+		{"id": "manual", "url": server.URL, "refresh_interval_hours": 0},
+		{"id": "disabled", "url": server.URL, "enabled": false, "refresh_interval_hours": 2},
+	}
+	if err := store.WriteJSON(filepath.Join(s.SecretsDir, "subscriptions.json"), rows); err != nil {
+		t.Fatal(err)
+	}
+	var failures []string
+	s.NotifyFailure = func(id string, publish bool) { failures = append(failures, id) }
+	s.RefreshDue(context.Background())
+	s.RefreshDue(context.Background())
+	if len(failures) != 1 || failures[0] != "due" {
+		t.Fatal(failures)
 	}
 }

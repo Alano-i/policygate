@@ -39,6 +39,7 @@ var refRE = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 type Service struct {
 	*api.State
 	Drivers                       *gwdriver.Manager
+	CertAlert                     func(fq string, failed bool)
 	Install                       func(M, M, M) (M, error)
 	SaveSync                      func(M) error
 	Nodes                         func(*api.State) ([]api.M, error)

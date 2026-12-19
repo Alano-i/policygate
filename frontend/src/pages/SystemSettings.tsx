@@ -23,6 +23,7 @@ import { api } from "../api/client";
 import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
+import { NotificationsCard } from "../components/NotificationsCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -2232,6 +2233,8 @@ export function SystemSettings({
           </div>
         </div>
       </section>
+
+      <NotificationsCard />
     </div>
   );
 }

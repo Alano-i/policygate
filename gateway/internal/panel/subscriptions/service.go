@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -27,8 +28,9 @@ const exclude = "(剩余|流量|到期|过期|官网|群组|频道|通知|重置
 type Publish func(context.Context, string) api.M
 type service struct {
 	*api.State
-	publish  Publish
-	inflight sync.Map // subscription ID -> completion channel
+	publish       Publish
+	NotifyFailure func(id string, publish bool)
+	inflight      sync.Map // subscription ID -> completion channel
 }
 
 func userinfo(header string) api.M {
@@ -260,7 +262,37 @@ func (s *service) sync(ctx context.Context, sub api.M) api.M {
 			}
 		}
 	}
+	if s.NotifyFailure != nil && ctx.Err() == nil && (result["ok"] != true || result["auto_publish_error"] != nil) {
+		s.NotifyFailure(id, result["auto_publish_error"] != nil)
+	}
 	return result
+}
+
+// RefreshDue uses the same sync path as a manual refresh, including validation
+// and failure notifications. Zero hours means manual only.
+func (s *service) RefreshDue(ctx context.Context) {
+	if s.AdminLocked() {
+		return
+	}
+	s.Subs.RLock()
+	subs, metas, err := s.load()
+	s.Subs.RUnlock()
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		if ctx.Err() != nil {
+			return
+		}
+		id, hours := api.S(sub, "id"), api.Int(sub["refresh_interval_hours"])
+		if sub["enabled"] == false || hours <= 0 || hours > 720 {
+			continue
+		}
+		last, _ := time.Parse(time.RFC3339, api.Or(api.S(api.Obj(metas[id]), "last_sync_at"), api.S(sub, "created_at")))
+		if _, busy := s.inflight.Load(id); !busy && time.Since(last) >= time.Duration(hours)*time.Hour {
+			s.sync(ctx, sub)
+		}
+	}
 }
 
 func (s *service) fetchAndSave(ctx context.Context, sub api.M) api.M {
@@ -326,7 +358,7 @@ func (s *service) fetchAndSave(ctx context.Context, sub api.M) api.M {
 	return result
 }
 
-func Register(m *http.ServeMux, state *api.State, fn Publish) {
+func Register(m *http.ServeMux, state *api.State, fn Publish) *service {
 	s := &service{State: state, publish: fn}
 	for _, route := range []string{
 		"GET /api/subscriptions",
@@ -339,6 +371,7 @@ func Register(m *http.ServeMux, state *api.State, fn Publish) {
 	} {
 		api.Bind(m, route, s.handle)
 	}
+	return s
 }
 
 type syncPlan struct {
