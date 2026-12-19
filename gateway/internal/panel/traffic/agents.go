@@ -190,7 +190,7 @@ func (c *TrafficCollector) resolve(ctx context.Context, items map[string]M, live
 	return resolved
 }
 
-func (c *TrafficCollector) enrich(ctx context.Context, items map[string]M) M {
+func (c *TrafficCollector) Enrich(ctx context.Context, items map[string]M) M {
 	resolved := c.resolve(ctx, items, true)
 	devices := c.devices.Snapshot()
 	out := M{}

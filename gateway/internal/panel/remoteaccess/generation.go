@@ -12,6 +12,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 func generation() string {
@@ -101,6 +102,20 @@ func (a *Service) artifact(gen, key string, idx M) []byte {
 		return nil
 	}
 	return b
+}
+
+// DeviceTargets exposes only published group names, never private artifacts.
+// The caller holds Live for the manifest snapshot.
+func DeviceTargets(s *api.State, m M) []string {
+	s.Remote.RLock()
+	defer s.Remote.RUnlock()
+	a := &Service{State: s}
+	gen := str(m, "private_generation")
+	if !genRE.MatchString(gen) || pending(a.load("intent")) {
+		return []string{}
+	}
+	idx := a.load("generations/" + gen + "/index")
+	return render.DeviceTargets(a.artifact(gen, "singbox", idx))
 }
 
 func safeScope(c, rev, idx M, dev string) bool {

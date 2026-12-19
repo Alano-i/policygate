@@ -2,6 +2,7 @@ export type TabId =
   | "overview"
   | "traffic"
   | "connections"
+  | "devices"
   | "dns"
   | "rules"
   | "scenes"
@@ -16,6 +17,7 @@ export type NodesSubTab = "subscriptions" | "manual";
 export interface RouteState {
   tab: TabId;
   domain?: string;
+  q?: string;
   rulesView?: RulesViewMode;
   dnsTab?: DnsSubTab;
   nodesTab?: NodesSubTab;
@@ -54,6 +56,7 @@ export const TAB_PATHS: Record<TabId, string> = {
   overview: "/",
   traffic: "/traffic",
   connections: "/connections",
+  devices: "/devices",
   dns: "/dns",
   rules: "/rules",
   scenes: "/scenes",
@@ -66,6 +69,7 @@ export const TAB_TITLES: Record<TabId, string> = {
   overview: "实时总览",
   traffic: "流量大盘",
   connections: "实时连接",
+  devices: "设备中心",
   dns: "DNS 管理",
   rules: "路由规则工作台",
   scenes: "场景与地区",
@@ -79,6 +83,7 @@ const PATH_TO_TAB: Record<string, { tab: TabId; alias?: boolean }> = {
   "/overview": { tab: "overview", alias: true },
   "/traffic": { tab: "traffic" },
   "/connections": { tab: "connections" },
+  "/devices": { tab: "devices" },
   "/dns": { tab: "dns" },
   "/rules": { tab: "rules" },
   "/scenes": { tab: "scenes" },
@@ -98,7 +103,9 @@ function normalizePathname(rawPathname: string): string {
 
 export function normalizeRouteState(route: RouteState): RouteState {
   const normalized: RouteState = { tab: route.tab };
-  if (route.tab === "rules") {
+  if (route.tab === "connections" && route.q?.trim()) {
+    normalized.q = route.q.trim();
+  } else if (route.tab === "rules") {
     if (route.rulesView === "devices" || route.rulesView === "yaml") {
       normalized.rulesView = route.rulesView;
     } else if (typeof route.domain === "string" && route.domain.trim()) {
@@ -121,7 +128,9 @@ export function buildRouteUrl(route: RouteState): string {
   const path = TAB_PATHS[normalized.tab];
   const params = new URLSearchParams();
 
-  if (normalized.tab === "rules") {
+  if (normalized.tab === "connections" && normalized.q) {
+    params.set("q", normalized.q);
+  } else if (normalized.tab === "rules") {
     if (normalized.rulesView) {
       params.set("view", normalized.rulesView);
     } else if (normalized.domain) {
@@ -156,7 +165,9 @@ export function parseRoute(pathname: string, search = ""): ParsedRouteResult {
   const draft: RouteState = { tab };
 
   if (!isUnknownPath) {
-    if (tab === "rules") {
+    if (tab === "connections") {
+      draft.q = params.get("q") || undefined;
+    } else if (tab === "rules") {
       const view = params.get("view")?.trim().toLowerCase();
       const domain = params.get("domain")?.trim();
       if (view === "devices" || view === "yaml") {

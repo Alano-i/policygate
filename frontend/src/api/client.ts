@@ -1,3 +1,4 @@
+import type { BoostRequest, DeviceBoost, DeviceOverview } from "../utils/deviceCenter";
 import type { Channel, Delivery, Evaluation, GuardForm, GuardSnapshot, HistoryItem, NotificationConfig } from "../utils/automation";
 import type {
   ExternalSubscriptionsResponse,
@@ -408,6 +409,14 @@ export const api = {
   getClashConnections: () => req<ClashConnectionsSnapshot>("/api/clash/connections"),
   getClosedConnections: () => req<ClosedConnectionsResponse>("/api/runtime/connections/closed?limit=500"),
   clearClosedConnections: () => req<{ ok: boolean }>("/api/runtime/connections/closed", { method: "DELETE" }),
+  deviceOverview: () => req<DeviceOverview>("/api/devices/overview"),
+  boostDevice: (payload: BoostRequest) =>
+    req<{ boost: DeviceBoost; closed_connections: number }>("/api/devices/boosts", { method: "POST", body: JSON.stringify(payload) }),
+  updateBoost: (id: string, payload: Partial<Pick<BoostRequest, "note" | "target_outbound" | "close_connections">> & { extend_minutes?: number }) =>
+    req<{ boost: DeviceBoost; closed_connections: number }>(`/api/devices/boosts/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  revertBoost: (id: string) =>
+    req<{ closed_connections: number }>(`/api/devices/boosts/${encodeURIComponent(id)}?close_connections=1`, { method: "DELETE" }),
+
   closeClashConnection: (id: string) =>
     req<void>(`/api/clash/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   closeAllClashConnections: () =>

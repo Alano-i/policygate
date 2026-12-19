@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowRight,
   Globe2,
+  MonitorSmartphone,
   Network,
   Rocket,
   Route,
@@ -17,6 +18,7 @@ import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
 import { useRuntimeMode } from "./components/ModeSwitch";
 import { Topbar } from "./components/Topbar";
+import { DevicesCenter } from "./pages/DevicesCenter";
 import { Connections } from "./pages/Connections";
 import { DnsManager } from "./pages/DnsManager";
 import { NodesManager } from "./pages/NodesManager";
@@ -45,6 +47,7 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
   { id: "overview", label: "实时总览", shortLabel: "总览", icon: <Activity size={16} /> },
   { id: "traffic", label: "流量大盘", shortLabel: "流量", icon: <TrendingUp size={16} /> },
   { id: "connections", label: "实时连接", shortLabel: "连接", icon: <Network size={16} /> },
+  { id: "devices", label: "设备中心", shortLabel: "设备", icon: <MonitorSmartphone size={16} /> },
   { id: "dns", label: "DNS 管理", shortLabel: "DNS", icon: <Shield size={16} /> },
   { id: "rules", label: "路由规则工作台", shortLabel: "规则", icon: <Route size={16} /> },
   { id: "scenes", label: "场景与地区", shortLabel: "场景", icon: <Globe2 size={16} /> },
@@ -738,7 +741,12 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onGoOverview={() => navigateTab("overview")}
                   />
                 )}
-                {tab === "connections" && <Connections onAddRule={jumpToRuleWithDomain} />}
+                {tab === "connections" && <Connections key={route.q} initialSearch={route.q} onAddRule={jumpToRuleWithDomain} />}
+                {tab === "devices" && (onLogout ? (
+                  <DevicesCenter onConnections={(ip) => navigate({ tab: "connections", q: ip })} />
+                ) : (
+                  <div className="pp-card p-5 text-sm">请先配置管理员令牌并登录，再使用设备中心。</div>
+                ))}
                 {tab === "dns" && (
                   <DnsManager
                     onAddRule={jumpToRuleWithDomain}
@@ -849,14 +857,15 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-8 h-14 pg-glass-bar"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"
         style={{ borderTop: "1px solid var(--border)" }}
       >
         {mobileNavIndex >= 0 && (
           <div
             aria-hidden="true"
-            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] w-[12.5%] pointer-events-none"
+            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
             style={{
+              width: `${100 / NAV_ITEMS.length}%`,
               transform: `translateX(${mobileNavIndex * 100}%)`,
             }}
           >

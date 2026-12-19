@@ -17,6 +17,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/store"
 )
@@ -403,6 +404,13 @@ func resolve(s *api.State, r *http.Request, prefix string) (artifact, int, strin
 	b := Verified(s, m, key)
 	if b == nil {
 		return artifact{}, 503, "已发布订阅制品缺失或摘要不符"
+	}
+	// The SSH driver reloads by pulling the gateway subscription.
+	if target == "singbox" && dev == "" && s.Settings != nil && s.Runtime().GatewayDriver == "legacy_ssh" {
+		b, e = devices.Overlay(s, b)
+		if e != nil {
+			return artifact{}, 503, "临时加速配置无效"
+		}
 	}
 	return artifact{target, api.S(m, "short_sha"), "", b}, http.StatusOK, ""
 }

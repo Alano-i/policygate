@@ -108,7 +108,7 @@ func (a Auth) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {
-				if !a.authenticated(r) {
+				if !a.authenticated(r) || strings.HasPrefix(path, "/api/devices/") && a.Config.AdminToken == "" {
 					a.WriteAPIError(w, 401, "", "Admin authentication required")
 					return
 				}

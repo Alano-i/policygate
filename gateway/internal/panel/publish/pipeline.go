@@ -14,6 +14,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/compiler"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
@@ -298,7 +299,15 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 			target = p[2]
 			ip = api.S(api.Obj(api.Obj(j.wg["devices"])[p[1]]), "ip")
 		}
-		status := s.validate(ctx, target, j.rendered[k], ip, j.compat, j.plan != nil || b["check_router"] != false)
+		raw := j.rendered[k]
+		if target == "singbox" {
+			effective, err := devices.Overlay(s.State, []byte(raw))
+			if err != nil {
+				return fail(3, "临时加速出口不可用，请先恢复对应设备或检查加速记录")
+			}
+			raw = string(effective)
+		}
+		status := s.validate(ctx, target, raw, ip, j.compat, j.plan != nil || b["check_router"] != false)
 		if status == "static-only" {
 			name := map[string]string{"singbox": "sing-box", "clash": "mihomo"}[target]
 			if !slices.Contains(missing, name) {
@@ -403,8 +412,9 @@ func (s *Service) reload(ctx context.Context, m api.M) api.M {
 	}
 	s.Live.RUnlock()
 
+	data, err := devices.Overlay(s.State, data)
 	valid := func() bool { return s.Drivers == nil || s.generation == s.Settings.Generation() }
-	ok := data != nil && s.Controller != nil && valid() && s.Controller.Apply(ctx, sha, data) == nil
+	ok := err == nil && data != nil && s.Controller != nil && valid() && s.Controller.Apply(ctx, sha, data) == nil
 	sync := api.M{"driver": api.Or(s.driver, s.Runtime().GatewayDriver), "endpoint": s.target, "sha": sha, "ok": ok, "applied_at": nil, "error": nil}
 	if ok {
 		sync["applied_at"] = api.Now()

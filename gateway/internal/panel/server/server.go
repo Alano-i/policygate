@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"path"
 	"strings"
@@ -133,6 +134,10 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	diagnostics.RegisterDomain(m, drivers, idx, collector)
 	ra.Register(m)
 	pub.Register(m)
+	center := pub.DeviceCenter(registry)
+	center.Enrich = collector.Enrich
+	center.Closed = collector.ConnectionsClosed
+	center.Register(m)
 	alerts := notify.New(state)
 	alerts.Register(m)
 	guard := vps.NewGuard(monitors, alerts)
@@ -157,6 +162,16 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Panel{cancel: cancel, collector: collector}
 	ra.Reconcile(ctx)
+	p.launch(func() {
+		failed := false
+		loop(ctx, time.Second, 30*time.Second, func() {
+			err := center.Expire(ctx)
+			if err != nil && !failed && ctx.Err() == nil {
+				log.Print("设备临时加速恢复失败，将在下一次检查重试")
+			}
+			failed = err != nil
+		})
+	})
 	p.launch(func() { alerts.Run(ctx) })
 	p.launch(func() { loop(ctx, 15*time.Second, 5*time.Minute, func() { guard.Check(ctx) }) })
 	p.launch(func() { loop(ctx, time.Minute, 5*time.Minute, func() { alerts.CheckGateway(ctx) }) })
@@ -168,8 +183,8 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	p.launch(func() { loop(ctx, time.Minute, time.Hour, func() { ra.BackgroundACME(ctx) }) })
 	if cfg.TrafficCollectorEnabled {
 		p.launch(func() { collector.Run(ctx) })
-		p.launch(func() { loop(ctx, 3*time.Second, 10*time.Minute, func() { registry.Sync(ctx, false) }) })
 	}
+	p.launch(func() { loop(ctx, 3*time.Second, 10*time.Minute, func() { registry.Sync(ctx, false) }) })
 	if cfg.VPSAutoRefresh {
 		p.launch(func() { loop(ctx, 5*time.Second, 30*time.Minute, func() { monitors.Refresh(ctx, "", false) }) })
 	}

@@ -1,0 +1,51 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { countdown, routeBadge, validDeviceIP, visibleDevices } from "../src/utils/deviceCenter.ts";
+import { buildRouteUrl, parseRoute } from "../src/utils/router.ts";
+
+test("route URLs retain device filters through history", () => {
+  assert.deepEqual(parseRoute("/devices").route, { tab: "devices" });
+  for (const q of ["192.168.1.50", "2001:db8::1"]) {
+    const route = { tab: "connections", q };
+    const url = new URL(buildRouteUrl(route), "https://example.test");
+    assert.deepEqual(parseRoute(url.pathname, url.search).route, route);
+  }
+});
+
+test("IP validation rejects wildcard and malformed CIDRs", () => {
+  for (const ip of ["192.168.1.8", "10.0.0.1/32", "10.0.0.0/16", "::1", "2001:db8::1/128", "2001:db8::/64"]) {
+    assert.equal(validDeviceIP(ip), true, ip);
+  }
+  for (const ip of ["", "0.0.0.0/0", "::/0", "::ffff:192.168.1.5/96", "10.0.0.1/33", "1.2.3.400", "10.0.0.01",
+    "10.0.0.1/1/1", "2001:db8::/129", "2001::db8::", "10.0.0.1/", "name.test", "10.0.0.1/00"]) {
+    assert.equal(validDeviceIP(ip), false, ip);
+  }
+});
+
+test("countdown handles last seconds and expiry", () => {
+  assert.equal(countdown(6120), "剩余 1h 42m");
+  assert.equal(countdown(600), "剩余 10m");
+  assert.equal(countdown(9), "剩余 9s");
+  assert.equal(countdown(-1), "已到期");
+});
+
+test("boost takes precedence while fixed policy stays searchable", () => {
+  const idle = { name: "A", ip: "192.168.1.50", connections: 0, upload: 0, download: 0 };
+  const container = { name: "C", kind: "container", connections: 4, online: true, upload: 5, download: 4 };
+  const boosted = { name: "B", online: true, connections: 2, mac: "aa:bb", vendor: "Example", download: 12, upload: 0,
+    permanent_outbound: "fixed", boost: { target_outbound: "video" } };
+  const all = [idle, container, boosted];
+  assert.equal(routeBadge(idle).kind, "default");
+  assert.equal(routeBadge(boosted).label, "临时 → video");
+  assert.equal(routeBadge({ ...boosted, boost: undefined }).kind, "fixed");
+  assert.deepEqual(visibleDevices(all, "all", "default", ""), [boosted, container, idle]);
+  assert.deepEqual(visibleDevices(all, "container", "name", ""), [container]);
+  assert.deepEqual(visibleDevices(all, "active", "connections", ""), [container, boosted]);
+  assert.deepEqual(visibleDevices(all, "active", "traffic", ""), [boosted, container]);
+  assert.deepEqual(visibleDevices(all, "all", "name", ""), [idle, boosted, container]);
+  for (const q of ["AA:bb", "example", "VIDEO", "fixed"]) {
+    assert.deepEqual(visibleDevices(all, "fixed", "default", q), [boosted]);
+  }
+  assert.deepEqual(visibleDevices(all, "boost", "default", "192.168"), []);
+  assert.deepEqual(all, [idle, container, boosted]);
+});

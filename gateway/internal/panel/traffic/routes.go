@@ -69,7 +69,7 @@ func (c *TrafficCollector) handle(r *http.Request, b M) (M, *api.Failure) {
 		if len(invalid) > 0 {
 			return api.Fail(422, invalid)
 		}
-		return c.enrich(r.Context(), items), nil
+		return c.Enrich(r.Context(), items), nil
 	case "/api/traffic/devices/sync-unifi":
 		if r.Method == "POST" {
 			return c.devices.Sync(r.Context(), true), nil

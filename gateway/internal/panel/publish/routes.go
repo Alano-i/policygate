@@ -17,6 +17,7 @@ import (
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
 	"policygate/gateway/internal/panel/compiler"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/internal/panel/store"
@@ -139,22 +140,13 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(409, "线上版本已变更或网关不可用")
 		}
 		if s.PrivateIsolation() {
-			if s.Remote == nil {
-				return api.Fail(409, "RA_PUBLISH_UNCERTAIN_LOCKED")
-			}
-			s.Live.RLock()
-			live, err := store.ReadFile(s.DataDir, "live/policy.yaml")
-			s.Live.RUnlock()
-			var policy api.M
-			if err != nil || yaml.Unmarshal(live, &policy) != nil {
-				return api.Fail(409, "RA_PUBLISH_UNCERTAIN_LOCKED")
-			}
-			return s.Remote.Reapply(r.Context(), m, policy)
+			return s.reapplyPrivate(r.Context(), m)
 		}
 		s.Live.RLock()
 		data := subdelivery.Verified(s.State, m, "singbox")
 		s.Live.RUnlock()
-		if data == nil || s.Validator != nil && s.Validator.Validate(r.Context(), data) != nil || s.Drivers != nil && s.generation != s.Settings.Generation() {
+		data, err := devices.Overlay(s.State, data)
+		if err != nil || data == nil || s.Validator != nil && s.Validator.Validate(r.Context(), data) != nil || s.Drivers != nil && s.generation != s.Settings.Generation() {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
 		return api.Obj(s.reload(r.Context(), m)["gateway_sync"]), nil

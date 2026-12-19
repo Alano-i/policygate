@@ -93,10 +93,10 @@ func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 		for _, raw := range rows {
 			v := api.Obj(raw)
 			name, host := u.text(api.S(v, "name")), u.text(api.S(v, "hostname"))
-			if name == "" && host == "" {
+			mac := strings.ToLower(u.text(api.Or(api.S(v, "macAddress"), api.S(v, "mac"))))
+			if name == "" && host == "" && mac == "" {
 				continue
 			}
-			mac := strings.ToLower(u.text(api.Or(api.S(v, "macAddress"), api.S(v, "mac"))))
 			for _, k := range fields {
 				ip := clean(u.text(api.S(v, k)))
 				if ip == "" {
@@ -110,6 +110,21 @@ func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 				c["name"] = api.Or(api.S(c, "name"), name)
 				c["hostname"] = api.Or(api.S(c, "hostname"), host)
 				c["mac"] = api.Or(api.S(c, "mac"), mac)
+				c["vendor"] = api.Or(api.S(c, "vendor"), u.text(api.Or(api.S(v, "oui"), api.S(v, "vendor"), api.S(v, "manufacturer"))))
+				c["network"] = api.Or(api.S(c, "network"), u.text(api.Or(api.S(v, "network"), api.S(v, "network_name"), api.S(v, "networkName"), api.S(api.Obj(v["network"]), "name"))))
+				if c["vlan"] == nil {
+					if n := api.Int(api.Default(v["vlan"], v["vlanId"])); n > 0 {
+						c["vlan"] = n
+					}
+				}
+				c["online"] = c["online"] == true || source != "unifi-user" && v["online"] != false
+				if c["wired"] == nil {
+					if wired, ok := v["is_wired"]; ok {
+						c["wired"] = flag(wired)
+					} else if t := strings.ToLower(api.S(v, "type")); t == "wired" || t == "wireless" {
+						c["wired"] = t == "wired"
+					}
+				}
 				if source == "unifi-integration" {
 					break
 				}

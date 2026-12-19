@@ -20,6 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { validDeviceIP } from "../utils/deviceCenter";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ConnectionInspectorDrawer } from "../components/ConnectionInspectorDrawer";
@@ -88,6 +89,7 @@ import { copyToClipboard } from "../utils/settingsMeta";
 import { sliceWithPinnedItem } from "../utils/uiHelpers";
 
 interface ConnectionsProps {
+  initialSearch?: string;
   onAddRule: (domainOrIp: string) => void;
 }
 
@@ -509,7 +511,7 @@ function ConnectionDetailPanel({
   );
 }
 
-export function Connections({ onAddRule }: ConnectionsProps) {
+export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps) {
   const [snapshot, setSnapshot] = useState<ClashConnectionsSnapshot | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<HistoryConnection[]>([]);
@@ -520,7 +522,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
   const observed = useRef<ClashConnectionItem[]>([]);
   const [paused, setPaused] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [trafficType, setTrafficType] = useState<TrafficTypeFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("ALL");
   const [showAllSources, setShowAllSources] = useState(false);
@@ -919,8 +921,13 @@ export function Connections({ onAddRule }: ConnectionsProps) {
   }, [displayEnriched, sourceFilter]);
 
   const filtered = useMemo(
-    () => sortConnections(filterConnections(displayEnriched, search, sourceFilter, trafficType), sort),
-    [displayEnriched, search, sourceFilter, trafficType, sort]
+    () => {
+      const scoped = initialSearch && search === initialSearch && validDeviceIP(search) && !search.includes("/")
+        ? displayEnriched.filter((c) => c.metadata?.sourceIP === search)
+        : displayEnriched;
+      return sortConnections(filterConnections(scoped, search, sourceFilter, trafficType), sort);
+    },
+    [displayEnriched, search, sourceFilter, trafficType, sort, initialSearch]
   );
 
   const activeExpandedId = useMemo(
