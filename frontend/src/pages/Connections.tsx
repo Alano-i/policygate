@@ -2,21 +2,26 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   Box,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Copy,
   Loader2,
+  Lock,
+  PanelRight,
   Pause,
   Play,
   Plus,
+  Rows3,
   Search,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ConnectionInspectorDrawer } from "../components/ConnectionInspectorDrawer";
 import { SmoothCollapse, SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -25,6 +30,7 @@ import type {
   ConnectionEnrichmentItem,
 } from "../types";
 import {
+  DEFAULT_CONNECTION_SORT,
   DEVICES_REFRESH_MS,
   ENRICH_BATCH_LIMIT,
   ENRICH_DEBOUNCE_MS,
@@ -33,22 +39,39 @@ import {
   aggregateSourcePills,
   classifyProtocol,
   computeAggregateSpeeds,
+  encodeSortOption,
   findUnenrichedConnectionIds,
   formatDeviceSourceLabel,
   formatExactTimestamp,
   formatFiveTuple,
   formatRuleDisplay,
+  getColumnAriaSort,
   learnIpDevicesFromEnrichment,
+  loadDetailModePreference,
   matchesTrafficTypeFilter,
   parseRuleDisplay,
+  parseSortOption,
   pruneAndMergeEnrichment,
+  reconcileDrawerSelection,
   reconcileIpDeviceMapFromDevices,
   resolveConnectionSource,
+  resolveRenderedConnections,
+  saveDetailModePreference,
+  shouldAutoFreezeInline,
+  sortConnections,
   splitConnectionChain,
+  toggleConnectionSort,
+  toggleTrafficColumnSort,
+  transitionInlineFreezeState,
+  type ConnectionDetailMode,
+  type ConnectionSortState,
+  type DrawerSelectionState,
+  type EnrichedConn,
   type ExitKind,
+  type InlineFreezeState,
   type IpDeviceMap,
   type ParsedRule,
-  type ProtocolBadge,
+  type SortDirection,
   type SplitChain,
   type TrafficTypeFilter,
 } from "../utils/connectionHelpers";
@@ -65,27 +88,43 @@ interface ConnectionsProps {
   onAddRule: (domainOrIp: string) => void;
 }
 
-type SortKey = "newest" | "download" | "upload" | "speed";
+const EMPTY_DRAWER_STATE: DrawerSelectionState<EnrichedConn> = {
+  selectedId: null,
+  snapshot: null,
+  closedAt: null,
+  isLive: false,
+};
 
-interface EnrichedConn extends ClashConnectionItem {
-  targetHost: string;
-  downSpeed: number;
-  upSpeed: number;
-  totalSpeed: number;
-  protocol: ProtocolBadge;
-  chainSplit: SplitChain;
-  ruleDisplay: string;
-  parsedRule: ParsedRule;
-  rawRuleTitle: string;
-  sourceIp: string;
-  sourceKey: string;
-  sourceLabel: string;
-  isContainer: boolean;
-  containerHost: string;
-  containerName: string;
-  containerMode: string;
-  deviceName: string;
-  deviceSource: string;
+const EMPTY_INLINE_FREEZE_STATE: InlineFreezeState<EnrichedConn> = {
+  expandedId: null,
+  frozenRows: null,
+};
+
+function readInitialDetailMode(): ConnectionDetailMode {
+  if (typeof window === "undefined") return "drawer";
+  return loadDetailModePreference(window.localStorage);
+}
+
+function SortIndicator({
+  active,
+  dir,
+}: {
+  active: boolean;
+  dir: SortDirection;
+}) {
+  return (
+    <span className="pg-conn-sort-icon" aria-hidden="true">
+      {active ? (
+        dir === "asc" ? (
+          <ArrowUp size={11} />
+        ) : (
+          <ArrowDown size={11} />
+        )
+      ) : (
+        <ArrowUpDown size={11} />
+      )}
+    </span>
+  );
 }
 
 function exitPillStyle(kind: ExitKind): React.CSSProperties {
@@ -230,12 +269,14 @@ function ChainCell({ split, compact = false }: { split: SplitChain; compact?: bo
 function ConnectionDetailPanel({
   conn,
   closing,
+  closedInBackground = false,
   onCopy,
   onAddRule,
   onCloseOne,
 }: {
   conn: EnrichedConn;
   closing: boolean;
+  closedInBackground?: boolean;
   onCopy: (text: string, label: string) => void;
   onAddRule: (target: string) => void;
   onCloseOne: (id: string) => void;
@@ -276,6 +317,22 @@ function ConnectionDetailPanel({
                   :{conn.metadata.destinationPort}
                 </span>
               )}
+              {closedInBackground && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0 rounded-full text-[10px] font-medium"
+                  style={{
+                    background: "var(--surface-2)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{ background: "var(--text-muted)" }}
+                  />
+                  后台已断开
+                </span>
+              )}
             </div>
             <div className="mono text-[11px] tabular-nums break-all" style={{ color: "var(--text-secondary)" }}>
               {fiveTuple}
@@ -301,15 +358,21 @@ function ConnectionDetailPanel({
                 <Plus size={11} /> 加入分流规则
               </button>
             )}
-            <button
-              type="button"
-              className="pp-btn pp-btn-danger !py-1 !px-2 text-[11px]"
-              disabled={closing}
-              onClick={() => onCloseOne(conn.id)}
+            <span
+              className="inline-flex"
+              title={closedInBackground ? "连接已在后台断开" : "断开此连接"}
             >
-              {closing ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
-              断开连接
-            </button>
+              <button
+                type="button"
+                className="pp-btn pp-btn-danger !py-1 !px-2 text-[11px]"
+                disabled={closing || closedInBackground}
+                title={closedInBackground ? "连接已在后台断开" : "断开此连接"}
+                onClick={() => onCloseOne(conn.id)}
+              >
+                {closing ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
+                断开连接
+              </button>
+            </span>
           </div>
         </div>
 
@@ -451,8 +514,12 @@ export function Connections({ onAddRule }: ConnectionsProps) {
   const [trafficType, setTrafficType] = useState<TrafficTypeFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("ALL");
   const [showAllSources, setShowAllSources] = useState(false);
-  const [sortBy, setSortBy] = useState<SortKey>("newest");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [sort, setSort] = useState<ConnectionSortState>(DEFAULT_CONNECTION_SORT);
+  const [detailMode, setDetailMode] = useState<ConnectionDetailMode>(readInitialDetailMode);
+  const [drawerState, setDrawerState] =
+    useState<DrawerSelectionState<EnrichedConn>>(EMPTY_DRAWER_STATE);
+  const [inlineState, setInlineState] =
+    useState<InlineFreezeState<EnrichedConn>>(EMPTY_INLINE_FREEZE_STATE);
   const [closingId, setClosingId] = useState<string | null>(null);
   const [confirmCloseAll, setConfirmCloseAll] = useState(false);
   const [closingAll, setClosingAll] = useState(false);
@@ -738,8 +805,42 @@ export function Connections({ onAddRule }: ConnectionsProps) {
 
   const aggSpeed = useMemo(() => computeAggregateSpeeds(speeds.values()), [speeds]);
 
-  // Stable source chips aggregated via resolved instant device/container labels
-  const sourcePills = useMemo(() => aggregateSourcePills(enriched), [enriched]);
+  // Reconcile right-side drawer selection against live enriched connections so active
+  // connections update at 1Hz and disconnected ones stay open as frozen snapshots
+  useEffect(() => {
+    if (detailMode !== "drawer") return;
+    setDrawerState((prev) => {
+      if (!prev.selectedId) return prev;
+      const next = reconcileDrawerSelection(
+        prev.selectedId,
+        prev.snapshot,
+        prev.closedAt,
+        enriched,
+        Date.now()
+      );
+      if (
+        next.selectedId === prev.selectedId &&
+        next.snapshot === prev.snapshot &&
+        next.closedAt === prev.closedAt &&
+        next.isLive === prev.isLive
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [detailMode, enriched]);
+
+  const isInlineAutoFrozen = shouldAutoFreezeInline(detailMode, inlineState.expandedId);
+
+  const displayEnriched = useMemo(
+    () => resolveRenderedConnections(detailMode, inlineState, enriched),
+    [detailMode, inlineState, enriched]
+  );
+
+  const liveConnIds = useMemo(() => new Set(enriched.map((c) => c.id)), [enriched]);
+
+  // Stable source chips aggregated via rendered device/container labels (stays motionless while inline detail is frozen)
+  const sourcePills = useMemo(() => aggregateSourcePills(displayEnriched), [displayEnriched]);
 
   const sourceSlice = useMemo(
     () =>
@@ -758,18 +859,18 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     let all = 0;
     let proxy = 0;
     let direct = 0;
-    for (const c of enriched) {
+    for (const c of displayEnriched) {
       if (sourceFilter !== "ALL" && c.sourceKey !== sourceFilter) continue;
       all += 1;
       if (c.chainSplit.exitKind === "proxy") proxy += 1;
       else if (c.chainSplit.exitKind === "direct") direct += 1;
     }
     return { all, proxy, direct };
-  }, [enriched, sourceFilter]);
+  }, [displayEnriched, sourceFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = enriched.filter((c) => {
+    const list = displayEnriched.filter((c) => {
       if (sourceFilter !== "ALL" && c.sourceKey !== sourceFilter) {
         return false;
       }
@@ -800,35 +901,73 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       return hay.includes(q);
     });
 
-    const sorted = [...list];
-    if (sortBy === "newest") {
-      sorted.sort((a, b) => Date.parse(b.start || "") - Date.parse(a.start || ""));
-    } else if (sortBy === "download") {
-      sorted.sort((a, b) => b.download - a.download);
-    } else if (sortBy === "upload") {
-      sorted.sort((a, b) => b.upload - a.upload);
-    } else if (sortBy === "speed") {
-      sorted.sort((a, b) => b.totalSpeed - a.totalSpeed || b.download - a.download);
-    }
-    return sorted;
-  }, [enriched, search, sourceFilter, trafficType, sortBy]);
+    return sortConnections(list, sort);
+  }, [displayEnriched, search, sourceFilter, trafficType, sort]);
 
   const activeExpandedId = useMemo(
-    () => (expandedId && filtered.some((c) => c.id === expandedId) ? expandedId : null),
-    [expandedId, filtered]
+    () =>
+      detailMode === "inline-freeze" &&
+      inlineState.expandedId &&
+      filtered.some((c) => c.id === inlineState.expandedId)
+        ? inlineState.expandedId
+        : null,
+    [detailMode, inlineState.expandedId, filtered]
   );
 
-  // Close expanded row detail cleanly with Escape
+  // If the user explicitly changes filters in inline mode so the expanded row is hidden, collapse & unfreeze
   useEffect(() => {
-    if (!activeExpandedId || confirmCloseAll) return;
+    if (!isInlineAutoFrozen || !inlineState.expandedId) return;
+    if (!filtered.some((c) => c.id === inlineState.expandedId)) {
+      setInlineState((prev) => transitionInlineFreezeState(prev, { type: "collapse" }));
+    }
+  }, [isInlineAutoFrozen, inlineState.expandedId, filtered]);
+
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerState(EMPTY_DRAWER_STATE);
+  }, []);
+
+  const handleCollapseInline = useCallback(() => {
+    setInlineState((prev) => transitionInlineFreezeState(prev, { type: "collapse" }));
+  }, []);
+
+  const handleSwitchDetailMode = useCallback((nextMode: ConnectionDetailMode) => {
+    setDetailMode((prev) => {
+      if (prev === nextMode) return prev;
+      if (typeof window !== "undefined") {
+        saveDetailModePreference(window.localStorage, nextMode);
+      }
+      return nextMode;
+    });
+    setDrawerState(EMPTY_DRAWER_STATE);
+    setInlineState((prev) =>
+      transitionInlineFreezeState(prev, { type: "mode-change", mode: nextMode })
+    );
+  }, []);
+
+  const hasOpenDetail =
+    (detailMode === "drawer" && Boolean(drawerState.selectedId)) ||
+    (detailMode === "inline-freeze" && Boolean(activeExpandedId));
+
+  // Close open drawer or inline detail cleanly with Escape when no modal is open
+  useEffect(() => {
+    if (!hasOpenDetail || confirmCloseAll) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setExpandedId(null);
+      if (e.key !== "Escape") return;
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[role="dialog"], [aria-modal="true"]')
+      ) {
+        return;
+      }
+      if (detailMode === "drawer") {
+        setDrawerState(EMPTY_DRAWER_STATE);
+      } else {
+        setInlineState((prev) => transitionInlineFreezeState(prev, { type: "collapse" }));
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeExpandedId, confirmCloseAll]);
+  }, [hasOpenDetail, confirmCloseAll, detailMode]);
 
   const handleCopyText = useCallback(
     (text: string, label: string) => {
@@ -844,7 +983,18 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       setClosingId(id);
       try {
         await api.closeClashConnection(id);
-        setExpandedId((prev) => (prev === id ? null : prev));
+        latestConnsRef.current = latestConnsRef.current.filter((c) => c.id !== id);
+        setSnapshot((prev) =>
+          prev && Array.isArray(prev.connections)
+            ? {
+                ...prev,
+                connections: prev.connections.filter((c) => c.id !== id),
+              }
+            : prev
+        );
+        setInlineState((prev) =>
+          transitionInlineFreezeState(prev, { type: "disconnect", id })
+        );
         flash("ok", "已断开该连接");
       } catch (ex) {
         flash("error", `断开失败：${ex instanceof Error ? ex.message : String(ex)}`);
@@ -860,7 +1010,9 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     try {
       await api.closeAllClashConnections();
       setConfirmCloseAll(false);
-      setExpandedId(null);
+      latestConnsRef.current = [];
+      setSnapshot((prev) => (prev ? { ...prev, connections: [] } : prev));
+      setInlineState((prev) => transitionInlineFreezeState(prev, { type: "collapse" }));
       flash("ok", "已请求断开全部连接");
     } catch (ex) {
       flash("error", `操作失败：${ex instanceof Error ? ex.message : String(ex)}`);
@@ -869,10 +1021,33 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     }
   }, [flash]);
 
-  const handleToggleRow = useCallback((id: string) => {
-    if (typeof window !== "undefined" && window.getSelection()?.toString()) return;
-    setExpandedId((prev) => (prev === id ? null : id));
-  }, []);
+  const handleToggleRow = useCallback(
+    (conn: EnrichedConn) => {
+      if (typeof window !== "undefined" && window.getSelection()?.toString()) return;
+      if (detailMode === "drawer") {
+        setDrawerState((prev) => {
+          if (prev.selectedId === conn.id) {
+            return EMPTY_DRAWER_STATE;
+          }
+          return {
+            selectedId: conn.id,
+            snapshot: conn,
+            closedAt: null,
+            isLive: true,
+          };
+        });
+        return;
+      }
+      setInlineState((prev) =>
+        transitionInlineFreezeState(prev, {
+          type: "toggle",
+          id: conn.id,
+          currentLiveRows: enriched,
+        })
+      );
+    },
+    [detailMode, enriched]
+  );
 
   const hasActiveFilters =
     search.trim() !== "" || sourceFilter !== "ALL" || trafficType !== "all";
@@ -913,7 +1088,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                 {enriched.length}
               </span>{" "}
               条
-              {filtered.length !== enriched.length && (
+              {filtered.length !== displayEnriched.length && (
                 <span>
                   （筛选{" "}
                   <span className="mono font-semibold" style={{ color: "var(--accent)" }}>
@@ -956,7 +1131,52 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Detail View Mode Preference */}
+          <div
+            role="group"
+            aria-label="详情视图模式"
+            className="inline-flex items-center rounded-lg p-0.5 shrink-0"
+            style={{
+              background: "var(--surface-2)",
+              border: "1px solid color-mix(in srgb, var(--border) 72%, transparent)",
+            }}
+          >
+            <button
+              type="button"
+              aria-pressed={detailMode === "drawer"}
+              onClick={() => handleSwitchDetailMode("drawer")}
+              title="右侧抽屉：点击行在右侧抽屉查看实时详情与断开快照"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] cursor-pointer transition border-0 whitespace-nowrap"
+              style={{
+                background: detailMode === "drawer" ? "var(--surface-1)" : "transparent",
+                color: detailMode === "drawer" ? "var(--accent)" : "var(--text-secondary)",
+                fontWeight: detailMode === "drawer" ? 600 : 400,
+                boxShadow: detailMode === "drawer" ? "0 1px 2px rgba(0, 0, 0, 0.09)" : "none",
+              }}
+            >
+              <PanelRight size={12} />
+              <span>右侧抽屉</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={detailMode === "inline-freeze"}
+              onClick={() => handleSwitchDetailMode("inline-freeze")}
+              title="行内展开：展开行内详情并自动暂停列表刷新以固定位置"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] cursor-pointer transition border-0 whitespace-nowrap"
+              style={{
+                background: detailMode === "inline-freeze" ? "var(--surface-1)" : "transparent",
+                color: detailMode === "inline-freeze" ? "var(--accent)" : "var(--text-secondary)",
+                fontWeight: detailMode === "inline-freeze" ? 600 : 400,
+                boxShadow:
+                  detailMode === "inline-freeze" ? "0 1px 2px rgba(0, 0, 0, 0.09)" : "none",
+              }}
+            >
+              <Rows3 size={12} />
+              <span>行内展开</span>
+            </button>
+          </div>
+
           <span
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium"
             style={{
@@ -1066,15 +1286,33 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             </div>
 
             <select
-              className="pp-input text-xs sm:w-36 shrink-0"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as SortKey)}
+              className="pp-input text-xs sm:w-44 shrink-0"
+              value={encodeSortOption(sort)}
+              onChange={(e) => setSort(parseSortOption(e.target.value))}
               aria-label="排序方式"
             >
-              <option value="newest">按最新排序</option>
-              <option value="speed">按实时速率</option>
-              <option value="download">按下载量</option>
-              <option value="upload">按上传量</option>
+              <optgroup label="时间与流量">
+                <option value="duration:asc">按最新连接（默认）</option>
+                <option value="duration:desc">按连接时长（最长）</option>
+                <option value="speed:desc">按实时速率（高 → 低）</option>
+                <option value="speed:asc">按实时速率（低 → 高）</option>
+                <option value="traffic:desc">按累计流量（高 → 低）</option>
+                <option value="traffic:asc">按累计流量（低 → 高）</option>
+                <option value="download:desc">按下载量（高 → 低）</option>
+                <option value="download:asc">按下载量（低 → 高）</option>
+                <option value="upload:desc">按上传量（高 → 低）</option>
+                <option value="upload:asc">按上传量（低 → 高）</option>
+              </optgroup>
+              <optgroup label="按列排序">
+                <option value="host:asc">目标域名（A → Z）</option>
+                <option value="host:desc">目标域名（Z → A）</option>
+                <option value="source:asc">源设备（A → Z）</option>
+                <option value="source:desc">源设备（Z → A）</option>
+                <option value="rule:asc">命中规则（A → Z）</option>
+                <option value="rule:desc">命中规则（Z → A）</option>
+                <option value="exit:asc">代理链路（A → Z）</option>
+                <option value="exit:desc">代理链路（Z → A）</option>
+              </optgroup>
             </select>
           </div>
         </div>
@@ -1092,7 +1330,9 @@ export function Connections({ onAddRule }: ConnectionsProps) {
               onClick={() => setSourceFilter("ALL")}
             >
               <span>全部</span>
-              <span className="mono tabular-nums text-[10px] opacity-80">{enriched.length}</span>
+              <span className="mono tabular-nums text-[10px] opacity-80">
+                {displayEnriched.length}
+              </span>
             </button>
 
             {visibleSourcePills.map((p) => {
@@ -1165,6 +1405,54 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         )}
       </div>
 
+      {/* Inline Detail Auto-Freeze Slim Banner */}
+      {isInlineAutoFrozen && (
+        <div
+          role="status"
+          className="pg-conn-freeze-banner sticky top-[60px] z-20 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <span
+              className="inline-flex items-center justify-center w-5 h-5 rounded-md shrink-0"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              <Lock size={12} />
+            </span>
+            <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+              查看详情中 · 已自动暂停列表刷新以固定位置
+            </span>
+            <span
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] mono tabular-nums"
+              style={{
+                background: "var(--surface-1)",
+                border: "1px solid var(--border)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${!paused && wsConnected ? "pg-sonar-dot" : ""}`}
+                style={{
+                  background: paused
+                    ? "var(--warning)"
+                    : wsConnected
+                    ? "var(--good)"
+                    : "var(--text-muted)",
+                }}
+              />
+              {paused ? `手动已暂停 · ${enriched.length} 条` : `后台实时 ${enriched.length} 条`}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            className="pp-btn pp-btn-primary !py-1 !px-2.5 text-[11px] shrink-0"
+            onClick={handleCollapseInline}
+          >
+            收起并恢复
+          </button>
+        </div>
+      )}
+
       {/* Desktop Table (lg+ >= 1024px): fixed pixel widths for compact columns so actions never clip */}
       <div className="hidden lg:block pp-card overflow-clip">
         <table
@@ -1182,23 +1470,132 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           </colgroup>
           <thead>
             <tr style={{ color: "var(--text-secondary)" }}>
-              <th className="pg-conn-thead-cell py-2.5 pl-3 pr-2 font-semibold whitespace-nowrap">
-                目标域名 / 地址
+              <th
+                className="pg-conn-thead-cell py-2.5 pl-3 pr-2 font-semibold whitespace-nowrap"
+                aria-sort={getColumnAriaSort(sort, "host")}
+              >
+                <button
+                  type="button"
+                  className="pg-conn-sort-btn"
+                  data-active={sort.key === "host" ? "true" : "false"}
+                  onClick={() => setSort((prev) => toggleConnectionSort(prev, "host"))}
+                  title="按目标域名 / 地址排序"
+                >
+                  <span className="truncate">目标域名 / 地址</span>
+                  <SortIndicator active={sort.key === "host"} dir={sort.dir} />
+                </button>
               </th>
-              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap">
-                源设备 / 容器
+              <th
+                className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap"
+                aria-sort={getColumnAriaSort(sort, "source")}
+              >
+                <button
+                  type="button"
+                  className="pg-conn-sort-btn"
+                  data-active={sort.key === "source" ? "true" : "false"}
+                  onClick={() => setSort((prev) => toggleConnectionSort(prev, "source"))}
+                  title="按源设备 / 容器排序"
+                >
+                  <span className="truncate">源设备/容器</span>
+                  <SortIndicator active={sort.key === "source"} dir={sort.dir} />
+                </button>
               </th>
-              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap">
-                命中规则
+              <th
+                className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap"
+                aria-sort={getColumnAriaSort(sort, "rule")}
+              >
+                <button
+                  type="button"
+                  className="pg-conn-sort-btn"
+                  data-active={sort.key === "rule" ? "true" : "false"}
+                  onClick={() => setSort((prev) => toggleConnectionSort(prev, "rule"))}
+                  title="按命中规则排序"
+                >
+                  <span className="truncate">命中规则</span>
+                  <SortIndicator active={sort.key === "rule"} dir={sort.dir} />
+                </button>
               </th>
-              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap">
-                代理链路
+              <th
+                className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap"
+                aria-sort={getColumnAriaSort(sort, "exit")}
+              >
+                <button
+                  type="button"
+                  className="pg-conn-sort-btn"
+                  data-active={sort.key === "exit" ? "true" : "false"}
+                  onClick={() => setSort((prev) => toggleConnectionSort(prev, "exit"))}
+                  title="按代理链路出口节点排序"
+                >
+                  <span className="truncate">代理链路</span>
+                  <SortIndicator active={sort.key === "exit"} dir={sort.dir} />
+                </button>
               </th>
-              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap">
-                流量 / 速率
+              <th
+                className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap"
+                aria-sort={getColumnAriaSort(sort, ["traffic", "speed", "download", "upload"])}
+              >
+                {(() => {
+                  const isTrafficActive =
+                    sort.key === "traffic" ||
+                    sort.key === "download" ||
+                    sort.key === "upload";
+                  const isSpeedActive = sort.key === "speed";
+                  return (
+                    <div className="inline-flex items-center justify-end gap-0.5 max-w-full">
+                      <button
+                        type="button"
+                        className="pg-conn-sort-btn"
+                        data-active={isTrafficActive ? "true" : "false"}
+                        onClick={() => setSort((prev) => toggleTrafficColumnSort(prev))}
+                        title={
+                          sort.key === "download"
+                            ? "当前按下载量排序，点击切换升降序"
+                            : sort.key === "upload"
+                            ? "当前按上传量排序，点击切换升降序"
+                            : "按累计总流量排序"
+                        }
+                      >
+                        <span>流量</span>
+                        {isTrafficActive && <SortIndicator active dir={sort.dir} />}
+                      </button>
+                      <span
+                        className="text-[11px] opacity-40 select-none px-0.5"
+                        aria-hidden="true"
+                      >
+                        /
+                      </span>
+                      <button
+                        type="button"
+                        className="pg-conn-sort-btn"
+                        data-active={isSpeedActive ? "true" : "false"}
+                        onClick={() => setSort((prev) => toggleConnectionSort(prev, "speed"))}
+                        title="按实时速率排序"
+                      >
+                        <span>速率</span>
+                        {(isSpeedActive || !isTrafficActive) && (
+                          <SortIndicator active={isSpeedActive} dir={sort.dir} />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })()}
               </th>
-              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap">
-                时长
+              <th
+                className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap"
+                aria-sort={getColumnAriaSort(sort, "duration")}
+              >
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    className="pg-conn-sort-btn"
+                    data-active={sort.key === "duration" ? "true" : "false"}
+                    onClick={() => setSort((prev) => toggleConnectionSort(prev, "duration"))}
+                    title="按连接时长排序（升序：最新优先 / 降序：最长优先）"
+                  >
+                    <span>时长</span>
+                    <SortIndicator active={sort.key === "duration"} dir={sort.dir} />
+                  </button>
+                </div>
               </th>
               <th className="pg-conn-thead-cell py-2.5 pl-2 pr-3 font-semibold text-right whitespace-nowrap">
                 操作
@@ -1209,19 +1606,28 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             {filtered.map((c) => {
               const addTarget = (c.metadata?.host || c.metadata?.destinationIP || "").trim();
               const isExpanded = activeExpandedId === c.id;
+              const isDrawerSelected =
+                detailMode === "drawer" &&
+                drawerState.isLive &&
+                drawerState.selectedId === c.id;
               const isActiveRate = c.totalSpeed > 0;
+              const isClosedInBg =
+                isInlineAutoFrozen && !paused && wsConnected && !liveConnIds.has(c.id);
               return (
                 <React.Fragment key={c.id}>
                   <tr
+                    data-conn-row="true"
                     className="pg-conn-row"
                     data-expanded={isExpanded ? "true" : "false"}
-                    aria-expanded={isExpanded}
+                    data-selected={isDrawerSelected ? "true" : "false"}
+                    aria-expanded={detailMode === "inline-freeze" ? isExpanded : undefined}
+                    aria-selected={detailMode === "drawer" ? isDrawerSelected : undefined}
                     tabIndex={0}
-                    onClick={() => handleToggleRow(c.id)}
+                    onClick={() => handleToggleRow(c)}
                     onKeyDown={(e) => {
                       if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                         e.preventDefault();
-                        handleToggleRow(c.id);
+                        handleToggleRow(c);
                       }
                     }}
                   >
@@ -1231,9 +1637,18 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                         <ChevronRight
                           size={11}
                           className={`shrink-0 transition-transform duration-150 ${
-                            isExpanded ? "rotate-90" : ""
+                            isExpanded
+                              ? "rotate-90"
+                              : isDrawerSelected
+                              ? "translate-x-0.5"
+                              : ""
                           }`}
-                          style={{ color: isExpanded ? "var(--accent)" : "var(--text-muted)" }}
+                          style={{
+                            color:
+                              isExpanded || isDrawerSelected
+                                ? "var(--accent)"
+                                : "var(--text-muted)",
+                          }}
                           aria-hidden="true"
                         />
                         <span className={`pg-proto-badge pg-proto-${c.protocol.kind}`}>
@@ -1438,22 +1853,25 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                     </td>
                   </tr>
 
-                  <SmoothCollapseRow
-                    open={isExpanded}
-                    colSpan={7}
-                    rowStyle={{
-                      borderBottom: "1px solid var(--grid)",
-                      background: "var(--surface-2)",
-                    }}
-                  >
-                    <ConnectionDetailPanel
-                      conn={c}
-                      closing={closingId === c.id}
-                      onCopy={handleCopyText}
-                      onAddRule={onAddRule}
-                      onCloseOne={(id) => void handleCloseOne(id)}
-                    />
-                  </SmoothCollapseRow>
+                  {detailMode === "inline-freeze" && (
+                    <SmoothCollapseRow
+                      open={isExpanded}
+                      colSpan={7}
+                      rowStyle={{
+                        borderBottom: "1px solid var(--grid)",
+                        background: "var(--surface-2)",
+                      }}
+                    >
+                      <ConnectionDetailPanel
+                        conn={c}
+                        closing={closingId === c.id}
+                        closedInBackground={isClosedInBg}
+                        onCopy={handleCopyText}
+                        onAddRule={onAddRule}
+                        onCloseOne={(id) => void handleCloseOne(id)}
+                      />
+                    </SmoothCollapseRow>
+                  )}
                 </React.Fragment>
               );
             })}
@@ -1466,9 +1884,11 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                 >
                   <div className="space-y-2">
                     <div>
-                      {enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
+                      {displayEnriched.length === 0
+                        ? "当前没有活跃连接"
+                        : "没有符合筛选条件的连接"}
                     </div>
-                    {enriched.length > 0 && hasActiveFilters && (
+                    {displayEnriched.length > 0 && hasActiveFilters && (
                       <button
                         type="button"
                         className="pp-btn !py-1 !px-2.5 text-xs"
@@ -1490,24 +1910,32 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         {filtered.map((c) => {
           const addTarget = (c.metadata?.host || c.metadata?.destinationIP || "").trim();
           const isExpanded = activeExpandedId === c.id;
+          const isDrawerSelected =
+            detailMode === "drawer" &&
+            drawerState.isLive &&
+            drawerState.selectedId === c.id;
+          const isClosedInBg =
+            isInlineAutoFrozen && !paused && wsConnected && !liveConnIds.has(c.id);
           return (
             <div
               key={c.id}
+              data-conn-row="true"
               className="pp-card overflow-hidden text-xs"
               style={{
-                borderColor: isExpanded ? "var(--accent)" : undefined,
+                borderColor: isExpanded || isDrawerSelected ? "var(--accent)" : undefined,
               }}
             >
               <div
                 className="p-3 space-y-2 cursor-pointer"
-                onClick={() => handleToggleRow(c.id)}
+                onClick={() => handleToggleRow(c)}
                 role="button"
                 tabIndex={0}
-                aria-expanded={isExpanded}
+                aria-expanded={detailMode === "inline-freeze" ? isExpanded : undefined}
+                aria-pressed={detailMode === "drawer" ? isDrawerSelected : undefined}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    handleToggleRow(c.id);
+                    handleToggleRow(c);
                   }
                 }}
               >
@@ -1632,25 +2060,30 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                 </div>
               </div>
 
-              <SmoothCollapse open={isExpanded} lazy>
-                <div style={{ background: "var(--surface-2)", borderTop: "1px solid var(--grid)" }}>
-                  <ConnectionDetailPanel
-                    conn={c}
-                    closing={closingId === c.id}
-                    onCopy={handleCopyText}
-                    onAddRule={onAddRule}
-                    onCloseOne={(id) => void handleCloseOne(id)}
-                  />
-                </div>
-              </SmoothCollapse>
+              {detailMode === "inline-freeze" && (
+                <SmoothCollapse open={isExpanded} lazy>
+                  <div style={{ background: "var(--surface-2)", borderTop: "1px solid var(--grid)" }}>
+                    <ConnectionDetailPanel
+                      conn={c}
+                      closing={closingId === c.id}
+                      closedInBackground={isClosedInBg}
+                      onCopy={handleCopyText}
+                      onAddRule={onAddRule}
+                      onCloseOne={(id) => void handleCloseOne(id)}
+                    />
+                  </div>
+                </SmoothCollapse>
+              )}
             </div>
           );
         })}
 
         {filtered.length === 0 && (
           <div className="pp-card p-8 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
-            <div>{enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}</div>
-            {enriched.length > 0 && hasActiveFilters && (
+            <div>
+              {displayEnriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
+            </div>
+            {displayEnriched.length > 0 && hasActiveFilters && (
               <button
                 type="button"
                 className="pp-btn !py-1 !px-2.5 text-xs"
@@ -1662,6 +2095,22 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           </div>
         )}
       </div>
+
+      {/* Right-Side Inspector Drawer */}
+      {detailMode === "drawer" && (
+        <ConnectionInspectorDrawer
+          conn={drawerState.snapshot}
+          isLive={drawerState.isLive}
+          closedAt={drawerState.closedAt}
+          streamPaused={paused}
+          closing={Boolean(drawerState.selectedId && closingId === drawerState.selectedId)}
+          modalOpen={confirmCloseAll}
+          onClose={handleCloseDrawer}
+          onCopy={handleCopyText}
+          onAddRule={onAddRule}
+          onDisconnect={(id) => void handleCloseOne(id)}
+        />
+      )}
 
       {/* Disconnect All Confirm Dialog */}
       <ConfirmDialog

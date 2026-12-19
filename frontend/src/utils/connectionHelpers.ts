@@ -1,4 +1,5 @@
 import type {
+  ClashConnectionItem,
   ClashConnectionMetadata,
   ConnectionEnrichmentItem,
   TrafficDeviceItem,
@@ -9,6 +10,76 @@ export const ENRICH_DEBOUNCE_MS = 250;
 export const ENRICH_POLL_MS = 3000;
 export const DEVICES_REFRESH_MS = 60_000;
 export const MAX_VISIBLE_SOURCE_CHIPS = 8;
+export const CONNECTIONS_DETAIL_MODE_KEY = "pg_connections_detail_mode";
+export const LEGACY_CONNECTIONS_DETAIL_MODE_KEY = "pg_connections_detail_preview_mode";
+
+export type ConnectionDetailMode = "drawer" | "inline-freeze";
+
+export type ConnectionSortKey =
+  | "duration"
+  | "host"
+  | "source"
+  | "rule"
+  | "exit"
+  | "traffic"
+  | "speed"
+  | "download"
+  | "upload";
+
+export type SortDirection = "asc" | "desc";
+
+export interface ConnectionSortState {
+  key: ConnectionSortKey;
+  dir: SortDirection;
+}
+
+export const DEFAULT_CONNECTION_SORT: ConnectionSortState = {
+  key: "duration",
+  dir: "asc",
+};
+
+export interface StorageLike {
+  getItem: (key: string) => string | null;
+  setItem?: (key: string, value: string) => void;
+  removeItem?: (key: string) => void;
+}
+
+export const DRAWER_ELEMENT_SELECTOR = '[data-pg-conn-drawer="true"]';
+export const CONN_ROW_SELECTOR = '[data-conn-row="true"]';
+export const MODAL_SURFACE_SELECTOR =
+  '[role="dialog"], [aria-modal="true"], .pg-modal-panel, .pg-modal-backdrop:not([data-pg-drawer-backdrop="true"])';
+
+export interface ClosestCapable {
+  closest: (selector: string) => unknown;
+}
+
+export interface DrawerOutsideClickContext {
+  isInsideDrawer: boolean;
+  isInsideModal: boolean;
+  isInsideConnRow: boolean;
+  isModalOpen: boolean;
+  isPrimaryButton?: boolean;
+}
+
+export interface SortableConnectionLike {
+  id: string;
+  start?: string;
+  targetHost: string;
+  sourceLabel: string;
+  sourceIp?: string;
+  ruleDisplay: string;
+  rawRuleTitle?: string;
+  chainSplit: {
+    exitNode: string;
+    fullPath?: readonly string[];
+  };
+  download: number;
+  upload: number;
+  totalSpeed: number;
+  metadata?: {
+    destinationPort?: string;
+  };
+}
 
 export interface CachedIpDevice {
   displayName: string;
@@ -55,6 +126,52 @@ export interface SourcePillItem {
   isContainer: boolean;
   count: number;
 }
+
+export interface EnrichedConn extends ClashConnectionItem {
+  targetHost: string;
+  downSpeed: number;
+  upSpeed: number;
+  totalSpeed: number;
+  protocol: ProtocolBadge;
+  chainSplit: SplitChain;
+  ruleDisplay: string;
+  parsedRule: ParsedRule;
+  rawRuleTitle: string;
+  sourceIp: string;
+  sourceKey: string;
+  sourceLabel: string;
+  isContainer: boolean;
+  containerHost: string;
+  containerName: string;
+  containerMode: string;
+  deviceName: string;
+  deviceSource: string;
+}
+
+export interface DrawerSnapshotLike {
+  id: string;
+  downSpeed: number;
+  upSpeed: number;
+  totalSpeed: number;
+}
+
+export interface DrawerSelectionState<T extends DrawerSnapshotLike> {
+  selectedId: string | null;
+  snapshot: T | null;
+  closedAt: number | null;
+  isLive: boolean;
+}
+
+export interface InlineFreezeState<T> {
+  expandedId: string | null;
+  frozenRows: readonly T[] | null;
+}
+
+export type InlineFreezeAction<T> =
+  | { type: "toggle"; id: string; currentLiveRows: readonly T[] }
+  | { type: "collapse" }
+  | { type: "mode-change"; mode: ConnectionDetailMode }
+  | { type: "disconnect"; id: string };
 
 /**
  * Strips whitespace and any trailing CIDR prefix (matches backend clean(ip)).
@@ -459,4 +576,489 @@ export function aggregateSourcePills(
   return [...map.values()].sort(
     (a, b) => b.count - a.count || a.label.localeCompare(b.label)
   );
+}
+
+/**
+ * Parses a persisted detail mode preference value, safely falling back to
+ * "drawer" (right-side inspector drawer) on null, empty, or unknown input.
+ */
+export function parseDetailMode(
+  raw: string | null | undefined
+): ConnectionDetailMode {
+  return raw === "inline-freeze" ? "inline-freeze" : "drawer";
+}
+
+/**
+ * Loads the persisted connection detail view preference from storage,
+ * gracefully migrating the legacy key (`pg_connections_detail_preview_mode`)
+ * to `pg_connections_detail_mode` when present.
+ */
+export function loadDetailModePreference(
+  storage: StorageLike | null | undefined
+): ConnectionDetailMode {
+  if (!storage) return "drawer";
+  try {
+    const primary = storage.getItem(CONNECTIONS_DETAIL_MODE_KEY);
+    if (primary === "drawer" || primary === "inline-freeze") {
+      return primary;
+    }
+    const legacy = storage.getItem(LEGACY_CONNECTIONS_DETAIL_MODE_KEY);
+    if (legacy === "drawer" || legacy === "inline-freeze") {
+      storage.setItem?.(CONNECTIONS_DETAIL_MODE_KEY, legacy);
+      storage.removeItem?.(LEGACY_CONNECTIONS_DETAIL_MODE_KEY);
+      return legacy;
+    }
+    return "drawer";
+  } catch {
+    return "drawer";
+  }
+}
+
+/**
+ * Persists the connection detail view preference under `pg_connections_detail_mode`
+ * and cleans up any legacy key.
+ */
+export function saveDetailModePreference(
+  storage: StorageLike | null | undefined,
+  mode: ConnectionDetailMode
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem?.(CONNECTIONS_DETAIL_MODE_KEY, mode);
+    storage.removeItem?.(LEGACY_CONNECTIONS_DETAIL_MODE_KEY);
+  } catch {
+    // ignore storage write failures in restricted environments
+  }
+}
+
+/**
+ * Reconciles right-side inspector drawer state against the latest live
+ * connection list:
+ * - While `selectedId` exists in `liveList`, refreshes `snapshot` live and clears
+ *   `closedAt` (also resumes live updates if a matching ID reappears or switches
+ *   cleanly to a different row).
+ * - When `selectedId` leaves `liveList`, keeps the drawer open with the last known
+ *   snapshot frozen at zero speed and records `closedAt` once.
+ */
+export function reconcileDrawerSelection<T extends DrawerSnapshotLike>(
+  selectedId: string | null | undefined,
+  prevSnapshot: T | null | undefined,
+  prevClosedAt: number | null | undefined,
+  liveList: readonly T[] | null | undefined,
+  now: number
+): DrawerSelectionState<T> {
+  const cleanId = (selectedId || "").trim();
+  if (!cleanId) {
+    return {
+      selectedId: null,
+      snapshot: null,
+      closedAt: null,
+      isLive: false,
+    };
+  }
+
+  const liveMatch = Array.isArray(liveList)
+    ? liveList.find((item) => item.id === cleanId)
+    : undefined;
+  if (liveMatch) {
+    return {
+      selectedId: cleanId,
+      snapshot: liveMatch,
+      closedAt: null,
+      isLive: true,
+    };
+  }
+
+  if (prevSnapshot && prevSnapshot.id === cleanId) {
+    const alreadyZeroed =
+      prevSnapshot.downSpeed === 0 &&
+      prevSnapshot.upSpeed === 0 &&
+      prevSnapshot.totalSpeed === 0;
+    const frozenSnapshot: T = alreadyZeroed
+      ? prevSnapshot
+      : {
+          ...prevSnapshot,
+          downSpeed: 0,
+          upSpeed: 0,
+          totalSpeed: 0,
+        };
+    return {
+      selectedId: cleanId,
+      snapshot: frozenSnapshot,
+      closedAt:
+        typeof prevClosedAt === "number" && Number.isFinite(prevClosedAt)
+          ? prevClosedAt
+          : now,
+      isLive: false,
+    };
+  }
+
+  return {
+    selectedId: null,
+    snapshot: null,
+    closedAt: null,
+    isLive: false,
+  };
+}
+
+/**
+ * Pure decision helper for right-side inspector drawer click-outside-to-close.
+ * Returns true only when an outside interaction should close the drawer, and
+ * false for interactions inside the drawer, inside an open modal/ConfirmDialog,
+ * or on another connection row/card (which switches or toggles directly).
+ */
+export function shouldCloseDrawerOnOutsideInteraction(
+  ctx: DrawerOutsideClickContext
+): boolean {
+  if (ctx.isPrimaryButton === false) return false;
+  if (ctx.isModalOpen || ctx.isInsideModal) return false;
+  if (ctx.isInsideDrawer) return false;
+  if (ctx.isInsideConnRow) return false;
+  return true;
+}
+
+/**
+ * Classifies a DOM-like event target to decide whether clicking it should close
+ * an open right-side inspector drawer.
+ */
+export function classifyDrawerOutsideTarget(
+  target: ClosestCapable | null | undefined,
+  options: {
+    insideDrawerRef?: boolean;
+    modalOpen?: boolean;
+    primaryButton?: boolean;
+  } = {}
+): boolean {
+  const isInsideDrawer =
+    Boolean(options.insideDrawerRef) ||
+    Boolean(target?.closest?.(DRAWER_ELEMENT_SELECTOR));
+  const isInsideModal = Boolean(target?.closest?.(MODAL_SURFACE_SELECTOR));
+  const isInsideConnRow = Boolean(target?.closest?.(CONN_ROW_SELECTOR));
+  return shouldCloseDrawerOnOutsideInteraction({
+    isInsideDrawer,
+    isInsideModal,
+    isInsideConnRow,
+    isModalOpen: Boolean(options.modalOpen),
+    isPrimaryButton: options.primaryButton,
+  });
+}
+
+/**
+ * Returns true when inline detail mode ("inline-freeze") currently has an
+ * expanded row and must lock the rendered table snapshot.
+ */
+export function shouldAutoFreezeInline(
+  mode: ConnectionDetailMode,
+  expandedId: string | null | undefined
+): boolean {
+  return mode === "inline-freeze" && Boolean((expandedId || "").trim());
+}
+
+/**
+ * Pure state reducer for inline detail row expansion and table snapshot freeze
+ * lifecycle. Never alters the user's manual Pause toggle.
+ */
+export function transitionInlineFreezeState<T extends { id: string }>(
+  prev: InlineFreezeState<T>,
+  action: InlineFreezeAction<T>
+): InlineFreezeState<T> {
+  if (action.type === "collapse" || action.type === "mode-change") {
+    if (prev.expandedId === null && prev.frozenRows === null) return prev;
+    return { expandedId: null, frozenRows: null };
+  }
+
+  if (action.type === "disconnect") {
+    if (prev.expandedId === action.id) {
+      return { expandedId: null, frozenRows: null };
+    }
+    if (prev.frozenRows) {
+      const remaining = prev.frozenRows.filter((row) => row.id !== action.id);
+      if (remaining.length !== prev.frozenRows.length) {
+        return { expandedId: prev.expandedId, frozenRows: remaining };
+      }
+    }
+    return prev;
+  }
+
+  const cleanId = (action.id || "").trim();
+  if (!cleanId) {
+    if (prev.expandedId === null && prev.frozenRows === null) return prev;
+    return { expandedId: null, frozenRows: null };
+  }
+
+  if (prev.expandedId === cleanId) {
+    return { expandedId: null, frozenRows: null };
+  }
+
+  // Keep existing frozen list intact when switching directly to another row while frozen
+  const lockedRows = prev.frozenRows ?? [...action.currentLiveRows];
+  return {
+    expandedId: cleanId,
+    frozenRows: lockedRows,
+  };
+}
+
+/**
+ * Chooses the active row list to render: frozen snapshot while inline detail
+ * mode is inspecting an expanded row, otherwise the live (or manually paused) rows.
+ */
+export function resolveRenderedConnections<T>(
+  mode: ConnectionDetailMode,
+  inlineState: InlineFreezeState<T>,
+  liveRows: readonly T[]
+): readonly T[] {
+  if (shouldAutoFreezeInline(mode, inlineState.expandedId) && inlineState.frozenRows) {
+    return inlineState.frozenRows;
+  }
+  return liveRows;
+}
+
+/**
+ * Default sort direction for each connection column/key:
+ * - Numeric throughput/volume keys (`traffic`, `speed`, `download`, `upload`) start `desc`.
+ * - Text keys (`host`, `source`, `rule`, `exit`) and `duration` (newest / shortest first) start `asc`.
+ */
+export function getDefaultSortDirection(key: ConnectionSortKey): SortDirection {
+  if (
+    key === "traffic" ||
+    key === "speed" ||
+    key === "download" ||
+    key === "upload"
+  ) {
+    return "desc";
+  }
+  return "asc";
+}
+
+/**
+ * Toggles direction when clicking the active sort key, or switches to a new key
+ * using its natural default direction.
+ */
+export function toggleConnectionSort(
+  current: ConnectionSortState,
+  clickedKey: ConnectionSortKey
+): ConnectionSortState {
+  if (current.key === clickedKey) {
+    return {
+      key: clickedKey,
+      dir: current.dir === "asc" ? "desc" : "asc",
+    };
+  }
+  return {
+    key: clickedKey,
+    dir: getDefaultSortDirection(clickedKey),
+  };
+}
+
+/**
+ * Click handler helper for the "流量" header sub-button: preserves `download` or
+ * `upload` when already active from the dropdown so clicking flips its direction
+ * cleanly without a dead click; otherwise activates/toggles total `traffic`.
+ */
+export function toggleTrafficColumnSort(
+  current: ConnectionSortState
+): ConnectionSortState {
+  if (current.key === "download" || current.key === "upload") {
+    return toggleConnectionSort(current, current.key);
+  }
+  return toggleConnectionSort(current, "traffic");
+}
+
+/**
+ * Computes WAI-ARIA `aria-sort` value for a table column header.
+ */
+export function getColumnAriaSort(
+  current: ConnectionSortState,
+  columnKeys: ConnectionSortKey | readonly ConnectionSortKey[]
+): "ascending" | "descending" | "none" {
+  const keys = Array.isArray(columnKeys) ? columnKeys : [columnKeys];
+  if (!keys.includes(current.key)) return "none";
+  return current.dir === "asc" ? "ascending" : "descending";
+}
+
+const VALID_SORT_KEYS: readonly ConnectionSortKey[] = [
+  "duration",
+  "host",
+  "source",
+  "rule",
+  "exit",
+  "traffic",
+  "speed",
+  "download",
+  "upload",
+];
+
+export function encodeSortOption(sort: ConnectionSortState): string {
+  return `${sort.key}:${sort.dir}`;
+}
+
+export function parseSortOption(raw: string | null | undefined): ConnectionSortState {
+  const trimmed = (raw || "").trim();
+  const [keyPart, dirPart] = trimmed.split(":");
+  if (!VALID_SORT_KEYS.includes(keyPart as ConnectionSortKey)) {
+    return DEFAULT_CONNECTION_SORT;
+  }
+  const key = keyPart as ConnectionSortKey;
+  const dir: SortDirection =
+    dirPart === "asc" || dirPart === "desc" ? dirPart : getDefaultSortDirection(key);
+  return { key, dir };
+}
+
+function parseStartTimestamp(iso?: string): number | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function compareStartNewestFirst(a: SortableConnectionLike, b: SortableConnectionLike): number {
+  const ta = parseStartTimestamp(a.start);
+  const tb = parseStartTimestamp(b.start);
+  if (ta === null && tb === null) return 0;
+  if (ta === null) return 1;
+  if (tb === null) return -1;
+  return tb - ta;
+}
+
+function normalizeSortText(raw: string | null | undefined): string {
+  const s = (raw || "").trim();
+  return s === "-" ? "" : s;
+}
+
+function compareNullableText(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  dir: SortDirection
+): number {
+  const textA = normalizeSortText(a);
+  const textB = normalizeSortText(b);
+  if (!textA && !textB) return 0;
+  if (!textA) return 1;
+  if (!textB) return -1;
+  const cmp = textA.localeCompare(textB, undefined, { numeric: true, sensitivity: "base" });
+  return dir === "asc" ? cmp : -cmp;
+}
+
+function compareNumbers(a: number, b: number, dir: SortDirection): number {
+  const na = Number.isFinite(a) ? a : 0;
+  const nb = Number.isFinite(b) ? b : 0;
+  const diff = na - nb;
+  return dir === "asc" ? diff : -diff;
+}
+
+/**
+ * Pure, deterministic connection sorter synced 1:1 between clickable desktop
+ * table headers and the sort dropdown.
+ */
+export function sortConnections<T extends SortableConnectionLike>(
+  items: readonly T[],
+  sort: ConnectionSortState
+): T[] {
+  const list = [...items];
+  const { key, dir } = sort;
+
+  list.sort((a, b) => {
+    let diff = 0;
+
+    if (key === "duration") {
+      // duration asc = shortest duration = newest start first; desc = longest-lived first
+      const ta = parseStartTimestamp(a.start);
+      const tb = parseStartTimestamp(b.start);
+      if (ta === null && tb === null) {
+        diff = 0;
+      } else if (ta === null) {
+        diff = 1;
+      } else if (tb === null) {
+        diff = -1;
+      } else {
+        diff = dir === "asc" ? tb - ta : ta - tb;
+      }
+    } else if (key === "host") {
+      diff = compareNullableText(a.targetHost, b.targetHost, dir);
+      if (diff === 0) {
+        const pa = Number(a.metadata?.destinationPort || 0);
+        const pb = Number(b.metadata?.destinationPort || 0);
+        diff = compareNumbers(pa, pb, dir);
+      }
+    } else if (key === "source") {
+      diff = compareNullableText(a.sourceLabel, b.sourceLabel, dir);
+      if (diff === 0) {
+        diff = compareNullableText(a.sourceIp, b.sourceIp, dir);
+      }
+    } else if (key === "rule") {
+      diff = compareNullableText(a.ruleDisplay, b.ruleDisplay, dir);
+      if (diff === 0) {
+        diff = compareNullableText(a.rawRuleTitle, b.rawRuleTitle, dir);
+      }
+    } else if (key === "exit") {
+      diff = compareNullableText(a.chainSplit.exitNode, b.chainSplit.exitNode, dir);
+      if (diff === 0) {
+        diff = compareNullableText(
+          (a.chainSplit.fullPath || []).join(" > "),
+          (b.chainSplit.fullPath || []).join(" > "),
+          dir
+        );
+      }
+    } else if (key === "traffic") {
+      const totalA = (a.download || 0) + (a.upload || 0);
+      const totalB = (b.download || 0) + (b.upload || 0);
+      diff = compareNumbers(totalA, totalB, dir);
+      if (diff === 0) diff = compareNumbers(a.download || 0, b.download || 0, dir);
+      if (diff === 0) diff = compareNumbers(a.totalSpeed || 0, b.totalSpeed || 0, dir);
+    } else if (key === "speed") {
+      diff = compareNumbers(a.totalSpeed || 0, b.totalSpeed || 0, dir);
+      if (diff === 0) {
+        const totalA = (a.download || 0) + (a.upload || 0);
+        const totalB = (b.download || 0) + (b.upload || 0);
+        diff = compareNumbers(totalA, totalB, "desc");
+      }
+    } else if (key === "download") {
+      diff = compareNumbers(a.download || 0, b.download || 0, dir);
+      if (diff === 0) diff = compareNumbers(a.upload || 0, b.upload || 0, dir);
+    } else if (key === "upload") {
+      diff = compareNumbers(a.upload || 0, b.upload || 0, dir);
+      if (diff === 0) diff = compareNumbers(a.download || 0, b.download || 0, dir);
+    }
+
+    if (diff !== 0) return diff;
+    const newestTie = compareStartNewestFirst(a, b);
+    if (newestTie !== 0) return newestTie;
+    return a.id.localeCompare(b.id);
+  });
+
+  return list;
+}
+
+/**
+ * Formats connection duration between `isoStart` and `endTimestampMs` (defaults
+ * to `Date.now()`). Passing `closedAt` keeps closed drawer snapshots frozen.
+ */
+export function formatConnectionDuration(
+  isoStart?: string,
+  endTimestampMs?: number | null
+): string {
+  if (!isoStart) return "-";
+  const ts = Date.parse(isoStart);
+  if (Number.isNaN(ts)) return "-";
+  const refNow =
+    typeof endTimestampMs === "number" && Number.isFinite(endTimestampMs)
+      ? endTimestampMs
+      : Date.now();
+  const sec = Math.max(0, Math.floor((refNow - ts) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${sec % 60}s`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ${min % 60}m`;
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+}
+
+/**
+ * Formats a Unix epoch timestamp (ms) into local `HH:MM:SS` clock string.
+ */
+export function formatClockTime(timestampMs: number | null | undefined): string {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "";
+  const dt = new Date(timestampMs);
+  if (Number.isNaN(dt.getTime())) return "";
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
 }

@@ -1,25 +1,49 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CONNECTIONS_DETAIL_MODE_KEY,
+  CONN_ROW_SELECTOR,
+  DEFAULT_CONNECTION_SORT,
+  DRAWER_ELEMENT_SELECTOR,
   ENRICH_BATCH_LIMIT,
+  LEGACY_CONNECTIONS_DETAIL_MODE_KEY,
+  MODAL_SURFACE_SELECTOR,
   aggregateSourcePills,
   buildIpDeviceMapFromDevices,
+  classifyDrawerOutsideTarget,
   classifyExitNode,
   classifyProtocol,
   computeAggregateSpeeds,
+  encodeSortOption,
   findUnenrichedConnectionIds,
+  formatClockTime,
+  formatConnectionDuration,
   formatDeviceSourceLabel,
   formatFiveTuple,
   formatRuleDisplay,
+  getColumnAriaSort,
+  getDefaultSortDirection,
   isMeaningfulDeviceName,
   learnIpDevicesFromEnrichment,
+  loadDetailModePreference,
   matchesTrafficTypeFilter,
   normalizeIp,
+  parseDetailMode,
   parseRuleDisplay,
+  parseSortOption,
   pruneAndMergeEnrichment,
+  reconcileDrawerSelection,
   reconcileIpDeviceMapFromDevices,
   resolveConnectionSource,
+  resolveRenderedConnections,
+  saveDetailModePreference,
+  shouldAutoFreezeInline,
+  shouldCloseDrawerOnOutsideInteraction,
+  sortConnections,
   splitConnectionChain,
+  toggleConnectionSort,
+  toggleTrafficColumnSort,
+  transitionInlineFreezeState,
 } from "../src/utils/connectionHelpers.ts";
 
 test("buildIpDeviceMapFromDevices caches valid device names and ignores bare-IP self-entries", () => {
@@ -437,4 +461,543 @@ test("utility helpers normalize IPs, aggregate speeds, classify protocol, format
     }),
     "[2001:db8::8]:51000 → [2001:db8::443]:443"
   );
+});
+
+test("detail view mode preference defaults to drawer, persists cleanly, and migrates legacy key", () => {
+  assert.equal(CONNECTIONS_DETAIL_MODE_KEY, "pg_connections_detail_mode");
+  assert.equal(LEGACY_CONNECTIONS_DETAIL_MODE_KEY, "pg_connections_detail_preview_mode");
+
+  assert.equal(parseDetailMode(null), "drawer");
+  assert.equal(parseDetailMode(undefined), "drawer");
+  assert.equal(parseDetailMode(""), "drawer");
+  assert.equal(parseDetailMode("unknown-mode"), "drawer");
+  assert.equal(parseDetailMode("drawer"), "drawer");
+  assert.equal(parseDetailMode("inline-freeze"), "inline-freeze");
+
+  // Fresh storage defaults to drawer
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  assert.equal(loadDetailModePreference(mockStorage), "drawer");
+
+  // Migrates legacy key into permanent pg_connections_detail_mode
+  store.set(LEGACY_CONNECTIONS_DETAIL_MODE_KEY, "inline-freeze");
+  assert.equal(loadDetailModePreference(mockStorage), "inline-freeze");
+  assert.equal(store.get(CONNECTIONS_DETAIL_MODE_KEY), "inline-freeze");
+  assert.equal(store.has(LEGACY_CONNECTIONS_DETAIL_MODE_KEY), false);
+
+  // Saving updates permanent key and cleans legacy key if present
+  store.set(LEGACY_CONNECTIONS_DETAIL_MODE_KEY, "inline-freeze");
+  saveDetailModePreference(mockStorage, "drawer");
+  assert.equal(store.get(CONNECTIONS_DETAIL_MODE_KEY), "drawer");
+  assert.equal(store.has(LEGACY_CONNECTIONS_DETAIL_MODE_KEY), false);
+
+  // Primary key takes precedence over legacy key
+  store.set(CONNECTIONS_DETAIL_MODE_KEY, "drawer");
+  store.set(LEGACY_CONNECTIONS_DETAIL_MODE_KEY, "inline-freeze");
+  assert.equal(loadDetailModePreference(mockStorage), "drawer");
+
+  // Resilient to storage exceptions
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error("quota");
+    },
+    setItem: () => {
+      throw new Error("quota");
+    },
+  };
+  assert.equal(loadDetailModePreference(throwingStorage), "drawer");
+  assert.doesNotThrow(() => saveDetailModePreference(throwingStorage, "inline-freeze"));
+});
+
+test("drawer click-outside classification ignores drawer, modals/ConfirmDialog, and connection rows while closing elsewhere", () => {
+  // Direct boolean policy checks
+  assert.equal(
+    shouldCloseDrawerOnOutsideInteraction({
+      isInsideDrawer: true,
+      isInsideModal: false,
+      isInsideConnRow: false,
+      isModalOpen: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCloseDrawerOnOutsideInteraction({
+      isInsideDrawer: false,
+      isInsideModal: true,
+      isInsideConnRow: false,
+      isModalOpen: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCloseDrawerOnOutsideInteraction({
+      isInsideDrawer: false,
+      isInsideModal: false,
+      isInsideConnRow: false,
+      isModalOpen: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCloseDrawerOnOutsideInteraction({
+      isInsideDrawer: false,
+      isInsideModal: false,
+      isInsideConnRow: true,
+      isModalOpen: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCloseDrawerOnOutsideInteraction({
+      isInsideDrawer: false,
+      isInsideModal: false,
+      isInsideConnRow: false,
+      isModalOpen: false,
+      isPrimaryButton: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldCloseDrawerOnOutsideInteraction({
+      isInsideDrawer: false,
+      isInsideModal: false,
+      isInsideConnRow: false,
+      isModalOpen: false,
+      isPrimaryButton: true,
+    }),
+    true
+  );
+
+  // Selector-based target classification
+  const makeTarget = (matchedSelectors) => ({
+    closest: (sel) => (matchedSelectors.includes(sel) ? {} : null),
+  });
+
+  // Inside drawer via ref or data attribute -> stay open
+  assert.equal(classifyDrawerOutsideTarget(makeTarget([]), { insideDrawerRef: true }), false);
+  assert.equal(classifyDrawerOutsideTarget(makeTarget([DRAWER_ELEMENT_SELECTOR])), false);
+
+  // Inside modal/ConfirmDialog or while modalOpen -> stay open
+  assert.equal(classifyDrawerOutsideTarget(makeTarget([MODAL_SURFACE_SELECTOR])), false);
+  assert.equal(classifyDrawerOutsideTarget(makeTarget([]), { modalOpen: true }), false);
+
+  // Another connection row/card -> stay open so row onClick switches/toggles in 1 click
+  assert.equal(classifyDrawerOutsideTarget(makeTarget([CONN_ROW_SELECTOR])), false);
+
+  // Anywhere else outside (whitespace, table header, sidebar, etc.) -> close drawer
+  assert.equal(classifyDrawerOutsideTarget(makeTarget([])), true);
+  assert.equal(classifyDrawerOutsideTarget(null), true);
+});
+
+test("reconcileDrawerSelection stays open with zeroed closed snapshot when connection leaves live list", () => {
+  const connA1 = {
+    id: "conn-a",
+    targetHost: "api.example.com",
+    download: 12000,
+    upload: 3400,
+    downSpeed: 4096,
+    upSpeed: 1024,
+    totalSpeed: 5120,
+  };
+  const connA2 = {
+    ...connA1,
+    download: 24000,
+    upload: 4200,
+    downSpeed: 8192,
+    upSpeed: 512,
+    totalSpeed: 8704,
+  };
+  const connB = {
+    id: "conn-b",
+    targetHost: "cdn.example.net",
+    download: 500,
+    upload: 200,
+    downSpeed: 256,
+    upSpeed: 64,
+    totalSpeed: 320,
+  };
+
+  // Tick 1: selected connection is live
+  const s1 = reconcileDrawerSelection("conn-a", null, null, [connA1, connB], 1_000_000);
+  assert.equal(s1.selectedId, "conn-a");
+  assert.equal(s1.snapshot, connA1);
+  assert.equal(s1.closedAt, null);
+  assert.equal(s1.isLive, true);
+
+  // Tick 2: still live -> snapshot updates with fresh counters and speeds
+  const s2 = reconcileDrawerSelection(
+    s1.selectedId,
+    s1.snapshot,
+    s1.closedAt,
+    [connA2, connB],
+    1_001_000
+  );
+  assert.equal(s2.selectedId, "conn-a");
+  assert.equal(s2.snapshot, connA2);
+  assert.equal(s2.closedAt, null);
+  assert.equal(s2.isLive, true);
+
+  // Tick 3: conn-a closes and vanishes from live list -> drawer stays OPEN with frozen snapshot & zeroed speed
+  const s3 = reconcileDrawerSelection(
+    s2.selectedId,
+    s2.snapshot,
+    s2.closedAt,
+    [connB],
+    1_002_000
+  );
+  assert.equal(s3.selectedId, "conn-a");
+  assert.equal(s3.isLive, false);
+  assert.equal(s3.closedAt, 1_002_000);
+  assert.equal(s3.snapshot?.targetHost, "api.example.com");
+  assert.equal(s3.snapshot?.download, 24000);
+  assert.equal(s3.snapshot?.upload, 4200);
+  assert.equal(s3.snapshot?.downSpeed, 0);
+  assert.equal(s3.snapshot?.upSpeed, 0);
+  assert.equal(s3.snapshot?.totalSpeed, 0);
+
+  // Tick 4: subsequent live ticks preserve original closedAt and snapshot object reference
+  const s4 = reconcileDrawerSelection(
+    s3.selectedId,
+    s3.snapshot,
+    s3.closedAt,
+    [connB],
+    1_005_000
+  );
+  assert.equal(s4.selectedId, "conn-a");
+  assert.equal(s4.isLive, false);
+  assert.equal(s4.closedAt, 1_002_000);
+  assert.equal(s4.snapshot, s3.snapshot);
+});
+
+test("reconcileDrawerSelection resumes live updates on ID reappearance and switches rows cleanly", () => {
+  const closedSnap = {
+    id: "conn-a",
+    targetHost: "api.example.com",
+    downSpeed: 0,
+    upSpeed: 0,
+    totalSpeed: 0,
+  };
+  const liveAgain = {
+    id: "conn-a",
+    targetHost: "api.example.com",
+    downSpeed: 2048,
+    upSpeed: 512,
+    totalSpeed: 2560,
+  };
+  const rowB = {
+    id: "conn-b",
+    targetHost: "media.example.org",
+    downSpeed: 9000,
+    upSpeed: 300,
+    totalSpeed: 9300,
+  };
+
+  // Matching ID reappears -> resumes live updates and clears closedAt
+  const resumed = reconcileDrawerSelection(
+    "conn-a",
+    closedSnap,
+    1_002_000,
+    [liveAgain, rowB],
+    1_008_000
+  );
+  assert.equal(resumed.selectedId, "conn-a");
+  assert.equal(resumed.snapshot, liveAgain);
+  assert.equal(resumed.closedAt, null);
+  assert.equal(resumed.isLive, true);
+
+  // Switching directly to a different row from a closed snapshot updates cleanly
+  const switched = reconcileDrawerSelection(
+    "conn-b",
+    closedSnap,
+    1_002_000,
+    [rowB],
+    1_009_000
+  );
+  assert.equal(switched.selectedId, "conn-b");
+  assert.equal(switched.snapshot, rowB);
+  assert.equal(switched.closedAt, null);
+  assert.equal(switched.isLive, true);
+
+  // Clearing selection or selecting a nonexistent ID with mismatched prevSnapshot resets cleanly
+  const cleared = reconcileDrawerSelection(null, rowB, null, [rowB], 1_010_000);
+  assert.deepEqual(cleared, { selectedId: null, snapshot: null, closedAt: null, isLive: false });
+
+  const orphan = reconcileDrawerSelection("conn-missing", rowB, null, [rowB], 1_010_000);
+  assert.deepEqual(orphan, { selectedId: null, snapshot: null, closedAt: null, isLive: false });
+});
+
+test("inline-freeze mode locks snapshot while expanded and releases cleanly without clobbering manual pause", () => {
+  assert.equal(shouldAutoFreezeInline("drawer", "c1"), false);
+  assert.equal(shouldAutoFreezeInline("inline-freeze", null), false);
+  assert.equal(shouldAutoFreezeInline("inline-freeze", ""), false);
+  assert.equal(shouldAutoFreezeInline("inline-freeze", "c1"), true);
+
+  const tick1 = [
+    { id: "c1", host: "alpha.example" },
+    { id: "c2", host: "beta.example" },
+    { id: "c3", host: "gamma.example" },
+  ];
+  const tick2 = [
+    { id: "c4", host: "new-top.example" },
+    { id: "c2", host: "beta.example" },
+  ]; // c1 disconnected in background, c4 inserted at top
+
+  let manualPaused = false;
+  let inlineState = { expandedId: null, frozenRows: null };
+
+  // Live before expanding
+  assert.equal(resolveRenderedConnections("inline-freeze", inlineState, tick1), tick1);
+
+  // Expand c1 -> locks tick1 snapshot
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "toggle",
+    id: "c1",
+    currentLiveRows: tick1,
+  });
+  assert.equal(inlineState.expandedId, "c1");
+  assert.equal(shouldAutoFreezeInline("inline-freeze", inlineState.expandedId), true);
+  assert.deepEqual(resolveRenderedConnections("inline-freeze", inlineState, tick2), tick1);
+
+  // Switch directly to c2 while frozen -> keeps same locked snapshot without jumping
+  const lockedRef = inlineState.frozenRows;
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "toggle",
+    id: "c2",
+    currentLiveRows: tick2,
+  });
+  assert.equal(inlineState.expandedId, "c2");
+  assert.equal(inlineState.frozenRows, lockedRef);
+
+  // Disconnecting a non-expanded sibling c3 removes it cleanly from frozenRows without collapsing c2
+  inlineState = transitionInlineFreezeState(inlineState, { type: "disconnect", id: "c3" });
+  assert.equal(inlineState.expandedId, "c2");
+  assert.deepEqual(
+    inlineState.frozenRows?.map((r) => r.id),
+    ["c1", "c2"]
+  );
+
+  // Collapse by toggling c2 again -> immediately unfreezes to latest live stream (tick2)
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "toggle",
+    id: "c2",
+    currentLiveRows: tick2,
+  });
+  assert.deepEqual(inlineState, { expandedId: null, frozenRows: null });
+  assert.equal(resolveRenderedConnections("inline-freeze", inlineState, tick2), tick2);
+  assert.equal(manualPaused, false);
+
+  // Manual pause interaction: if user manually paused on tick2, expanding & collapsing preserves manualPaused=true and tick2
+  manualPaused = true;
+  const manuallyPausedSnapshot = tick2;
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "toggle",
+    id: "c4",
+    currentLiveRows: manuallyPausedSnapshot,
+  });
+  assert.equal(inlineState.expandedId, "c4");
+  inlineState = transitionInlineFreezeState(inlineState, { type: "collapse" });
+  assert.deepEqual(inlineState, { expandedId: null, frozenRows: null });
+  assert.equal(manualPaused, true);
+  assert.equal(
+    resolveRenderedConnections("inline-freeze", inlineState, manuallyPausedSnapshot),
+    manuallyPausedSnapshot
+  );
+
+  // Disconnecting the currently expanded row cleanly collapses and unfreezes
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "toggle",
+    id: "c4",
+    currentLiveRows: tick2,
+  });
+  inlineState = transitionInlineFreezeState(inlineState, { type: "disconnect", id: "c4" });
+  assert.deepEqual(inlineState, { expandedId: null, frozenRows: null });
+
+  // Switching detail preview mode resets inline state without touching manual pause
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "toggle",
+    id: "c2",
+    currentLiveRows: tick2,
+  });
+  inlineState = transitionInlineFreezeState(inlineState, {
+    type: "mode-change",
+    mode: "drawer",
+  });
+  assert.deepEqual(inlineState, { expandedId: null, frozenRows: null });
+  assert.equal(manualPaused, true);
+});
+
+test("formatConnectionDuration freezes elapsed time at closedAt and formatClockTime formats HH:MM:SS", () => {
+  const startIso = "2026-12-19T02:00:00.000Z";
+  const startMs = Date.parse(startIso);
+  assert.equal(formatConnectionDuration(startIso, startMs + 42_000), "42s");
+  assert.equal(formatConnectionDuration(startIso, startMs + 195_000), "3m 15s");
+  assert.equal(formatConnectionDuration(startIso, startMs + 7_500_000), "2h 5m");
+  assert.equal(formatConnectionDuration(startIso, startMs - 5_000), "0s");
+  assert.equal(formatConnectionDuration("", startMs), "-");
+  assert.equal(formatConnectionDuration("not-a-date", startMs), "-");
+
+  const sampleClock = formatClockTime(new Date(2026, 11, 19, 9, 5, 7).getTime());
+  assert.equal(sampleClock, "09:05:07");
+  assert.equal(formatClockTime(null), "");
+});
+
+test("clickable header sort toggling, aria-sort, and dropdown encode/parse stay 1:1 synchronized", () => {
+  assert.deepEqual(DEFAULT_CONNECTION_SORT, { key: "duration", dir: "asc" });
+
+  // Natural defaults: text & duration start asc; traffic/speed/download/upload start desc
+  assert.equal(getDefaultSortDirection("host"), "asc");
+  assert.equal(getDefaultSortDirection("source"), "asc");
+  assert.equal(getDefaultSortDirection("rule"), "asc");
+  assert.equal(getDefaultSortDirection("exit"), "asc");
+  assert.equal(getDefaultSortDirection("duration"), "asc");
+  assert.equal(getDefaultSortDirection("traffic"), "desc");
+  assert.equal(getDefaultSortDirection("speed"), "desc");
+  assert.equal(getDefaultSortDirection("download"), "desc");
+  assert.equal(getDefaultSortDirection("upload"), "desc");
+
+  // Toggle active column flips asc <-> desc; switching column resets to that column's default
+  let state = DEFAULT_CONNECTION_SORT;
+  state = toggleConnectionSort(state, "duration");
+  assert.deepEqual(state, { key: "duration", dir: "desc" });
+  assert.equal(getColumnAriaSort(state, "duration"), "descending");
+  assert.equal(getColumnAriaSort(state, "host"), "none");
+
+  state = toggleConnectionSort(state, "host");
+  assert.deepEqual(state, { key: "host", dir: "asc" });
+  assert.equal(getColumnAriaSort(state, "host"), "ascending");
+
+  state = toggleConnectionSort(state, "host");
+  assert.deepEqual(state, { key: "host", dir: "desc" });
+
+  state = toggleConnectionSort(state, "speed");
+  assert.deepEqual(state, { key: "speed", dir: "desc" });
+  assert.equal(
+    getColumnAriaSort(state, ["traffic", "speed", "download", "upload"]),
+    "descending"
+  );
+
+  // Clicking 流量 from speed switches to traffic desc; clicking again flips to traffic asc
+  state = toggleTrafficColumnSort(state);
+  assert.deepEqual(state, { key: "traffic", dir: "desc" });
+  state = toggleTrafficColumnSort(state);
+  assert.deepEqual(state, { key: "traffic", dir: "asc" });
+
+  // Clicking 流量 while download/upload is selected from dropdown flips that key cleanly
+  state = toggleTrafficColumnSort({ key: "download", dir: "desc" });
+  assert.deepEqual(state, { key: "download", dir: "asc" });
+  state = toggleTrafficColumnSort({ key: "upload", dir: "desc" });
+  assert.deepEqual(state, { key: "upload", dir: "asc" });
+
+  // Dropdown encode/parse round-trip + invalid fallback
+  assert.equal(encodeSortOption({ key: "exit", dir: "desc" }), "exit:desc");
+  assert.deepEqual(parseSortOption("exit:desc"), { key: "exit", dir: "desc" });
+  assert.deepEqual(parseSortOption("traffic"), { key: "traffic", dir: "desc" });
+  assert.deepEqual(parseSortOption("host"), { key: "host", dir: "asc" });
+  assert.deepEqual(parseSortOption("bad:asc"), DEFAULT_CONNECTION_SORT);
+  assert.deepEqual(parseSortOption(null), DEFAULT_CONNECTION_SORT);
+});
+
+test("sortConnections orders asc and desc cleanly across host, source, rule, exit, traffic, speed, and duration", () => {
+  const sample = [
+    {
+      id: "c1",
+      start: "2026-12-19T10:00:50.000Z", // newest (shortest duration)
+      targetHost: "zeta.example.com",
+      sourceLabel: "Workstation",
+      sourceIp: "192.168.10.20",
+      ruleDisplay: "geosite-google",
+      rawRuleTitle: "rule_set=geosite-google",
+      chainSplit: { exitNode: "US-West-02", fullPath: ["默认代理", "US-West-02"] },
+      download: 200,
+      upload: 800, // total 1000
+      totalSpeed: 500,
+      metadata: { destinationPort: "443" },
+    },
+    {
+      id: "c2",
+      start: "2026-12-19T10:00:10.000Z", // oldest (longest duration)
+      targetHost: "alpha.example.com",
+      sourceLabel: "CT103 · api",
+      sourceIp: "192.168.10.103",
+      ruleDisplay: "domain_suffix:alpha.example.com",
+      rawRuleTitle: "domain_suffix (alpha.example.com)",
+      chainSplit: { exitNode: "DIRECT", fullPath: ["全球直连", "DIRECT"] },
+      download: 5000,
+      upload: 100, // total 5100
+      totalSpeed: 120,
+      metadata: { destinationPort: "80" },
+    },
+    {
+      id: "c3",
+      start: "2026-12-19T10:00:30.000Z", // middle duration
+      targetHost: "Beta.example.com",
+      sourceLabel: "NAS-Storage",
+      sourceIp: "192.168.10.42",
+      ruleDisplay: "final",
+      rawRuleTitle: "final",
+      chainSplit: { exitNode: "HK-Edge-01", fullPath: ["默认代理", "HK-Edge-01"] },
+      download: 1500,
+      upload: 1500, // total 3000
+      totalSpeed: 9000,
+      metadata: { destinationPort: "443" },
+    },
+  ];
+
+  const ids = (sort) => sortConnections(sample, sort).map((c) => c.id);
+
+  // Duration: asc = newest first, desc = longest-lived first
+  assert.deepEqual(ids({ key: "duration", dir: "asc" }), ["c1", "c3", "c2"]);
+  assert.deepEqual(ids({ key: "duration", dir: "desc" }), ["c2", "c3", "c1"]);
+
+  // Host: case-insensitive A->Z / Z->A
+  assert.deepEqual(ids({ key: "host", dir: "asc" }), ["c2", "c3", "c1"]);
+  assert.deepEqual(ids({ key: "host", dir: "desc" }), ["c1", "c3", "c2"]);
+
+  // Source: A->Z / Z->A
+  assert.deepEqual(ids({ key: "source", dir: "asc" }), ["c2", "c3", "c1"]);
+  assert.deepEqual(ids({ key: "source", dir: "desc" }), ["c1", "c3", "c2"]);
+
+  // Rule: A->Z / Z->A
+  assert.deepEqual(ids({ key: "rule", dir: "asc" }), ["c2", "c3", "c1"]);
+  assert.deepEqual(ids({ key: "rule", dir: "desc" }), ["c1", "c3", "c2"]);
+
+  // Exit node: A->Z / Z->A
+  assert.deepEqual(ids({ key: "exit", dir: "asc" }), ["c2", "c3", "c1"]);
+  assert.deepEqual(ids({ key: "exit", dir: "desc" }), ["c1", "c3", "c2"]);
+
+  // Total traffic (download + upload): desc / asc
+  assert.deepEqual(ids({ key: "traffic", dir: "desc" }), ["c2", "c3", "c1"]);
+  assert.deepEqual(ids({ key: "traffic", dir: "asc" }), ["c1", "c3", "c2"]);
+
+  // Live speed: desc / asc
+  assert.deepEqual(ids({ key: "speed", dir: "desc" }), ["c3", "c1", "c2"]);
+  assert.deepEqual(ids({ key: "speed", dir: "asc" }), ["c2", "c1", "c3"]);
+
+  // Download & upload individual keys
+  assert.deepEqual(ids({ key: "download", dir: "desc" }), ["c2", "c3", "c1"]);
+  assert.deepEqual(ids({ key: "download", dir: "asc" }), ["c1", "c3", "c2"]);
+  assert.deepEqual(ids({ key: "upload", dir: "desc" }), ["c3", "c1", "c2"]);
+  assert.deepEqual(ids({ key: "upload", dir: "asc" }), ["c2", "c1", "c3"]);
+
+  // Missing / "-" values stay at the bottom regardless of asc/desc
+  const withMissing = [
+    ...sample,
+    {
+      ...sample[0],
+      id: "c-empty",
+      start: "",
+      targetHost: "-",
+      chainSplit: { exitNode: "", fullPath: [] },
+    },
+  ];
+  assert.equal(sortConnections(withMissing, { key: "host", dir: "asc" }).at(-1)?.id, "c-empty");
+  assert.equal(sortConnections(withMissing, { key: "host", dir: "desc" }).at(-1)?.id, "c-empty");
+  assert.equal(sortConnections(withMissing, { key: "exit", dir: "asc" }).at(-1)?.id, "c-empty");
+  assert.equal(sortConnections(withMissing, { key: "exit", dir: "desc" }).at(-1)?.id, "c-empty");
+  assert.equal(sortConnections(withMissing, { key: "duration", dir: "asc" }).at(-1)?.id, "c-empty");
+  assert.equal(sortConnections(withMissing, { key: "duration", dir: "desc" }).at(-1)?.id, "c-empty");
 });
