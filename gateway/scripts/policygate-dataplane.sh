@@ -20,6 +20,8 @@ ENGINE="${GATEWAY_PROXY_ENGINE:-tproxy}"           # tproxy | tun
 LAN_IFACE="${GATEWAY_LAN_IFACE:-}"
 TRANSIT_IFACE="${GATEWAY_TRANSIT_IFACE:-}"
 PBR_GW="$(printf '%s' "${GATEWAY_PBR_GW:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+# The transit gateway normally sends the probes. An explicit empty peer opts out.
+PBR_PEER_IP="${PBR_PEER_IP-$PBR_GW}"
 LAN_SUBNET="${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
 LAN_IP="${GATEWAY_LAN_IP:-}"
 DNS_PORT="${GATEWAY_DNS_PORT:-1053}"
@@ -185,6 +187,27 @@ build_dns_bypass_rules() {
     fi
   done
   IFS="$old_ifs"
+}
+
+build_pbr_peer_dns_rule() {
+  case "$PBR_PEER_IP" in ''|*[!0-9.]*) return 0 ;; esac
+  addrs="$(ip -4 -o addr show dev "$TRANSIT_IFACE" 2>/dev/null)" || return 0
+  PBR_LOCAL_IP="$(printf '%s\n' "$addrs" | awk -v peer="$PBR_PEER_IP" '
+    function unicast(ip, octet, i) {
+      if (split(ip, octet, /[.]/) != 4) return 0
+      for (i = 1; i <= 4; i++)
+        if (octet[i] !~ /^[0-9]+$/ || octet[i] ~ /^0./ || octet[i] > 255) return 0
+      return octet[1] > 0 && octet[1] != 127 && octet[1] < 224
+    }
+    BEGIN { if (!unicast(peer)) exit }
+    $3 == "inet" {
+      split($4, addr, "/")
+      if (unicast(addr[1])) { print addr[1]; exit }
+    }')"
+  [ -n "$PBR_LOCAL_IP" ] && [ "$PBR_LOCAL_IP" != "$PBR_PEER_IP" ] || return 0
+  # Match the reply source of a wildcard DNS listener so conntrack can reverse the DNAT.
+  printf '        iifname "%s" ip saddr %s meta l4proto { tcp, udp } th dport 53 counter dnat ip to %s:%s\n' \
+    "$TRANSIT_IFACE" "$PBR_PEER_IP" "$PBR_LOCAL_IP" "$DNS_PORT"
 }
 
 replace_ip_rule() {
@@ -392,12 +415,14 @@ apply_pbr_return_table() {
   dns_bypass_rules="$(build_dns_bypass_rules "$TRANSIT_IFACE")"
   dstnat_block=""
   if is_truthy "$INTERCEPT_EXT_DNS" && [ -n "$LAN_IP" ]; then
+    peer_dns_rule="$(build_pbr_peer_dns_rule)"
     dstnat_block="$(cat <<EOF
     chain dstnat {
         type nat hook prerouting priority dstnat; policy accept;
         meta mark & $BYPASS_MARK == $BYPASS_MARK return
 ${dns_bypass_rules}
         iifname "$TRANSIT_IFACE" fib daddr type { local, broadcast, anycast, multicast } return
+${peer_dns_rule}
         iifname "$TRANSIT_IFACE" ip saddr $LAN_SUBNET meta l4proto $DNS_PROTO th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
     }
 EOF
