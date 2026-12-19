@@ -27,8 +27,34 @@ func (j job) clash() string {
 		"rule-providers", providers,
 		"rules", rules,
 		"dns", clashDNS(j.cfg.sub("dns").sub("servers")),
+		"sniffer", clashSniffer(),
 	)
 	return yaml(doc, "")
+}
+
+func clashSniffer() obj {
+	return newObj(
+		"enable", true,
+		"force-dns-mapping", true,
+		"parse-pure-ip", true,
+		"override-destination", true,
+		"sniff", newObj(
+			"HTTP", newObj(
+				"ports", []any{80, "8080-8880"},
+				"override-destination", true,
+			),
+			"TLS", newObj(
+				"ports", []any{443, 8443},
+			),
+			"QUIC", newObj(
+				"ports", []any{443, 8443},
+			),
+		),
+		"skip-domain", []string{
+			"Mijia Cloud",
+			"+.push.apple.com",
+		},
+	)
 }
 
 func clashServer(v any) string {
@@ -78,6 +104,31 @@ func clashDNS(servers obj) obj {
 		"enable", true,
 		"ipv6", false,
 		"enhanced-mode", "fake-ip",
+		"fake-ip-range", "198.18.0.1/16",
+		"fake-ip-filter", []string{
+			"*.lan",
+			"*.local",
+			"localhost.ptlogin2.qq.com",
+			"localhost.sec.qq.com",
+			"+.srv.nintendo.net",
+			"+.stun.playstation.net",
+			"xbox.*.microsoft.com",
+			"+.xboxlive.com",
+			"time.*.com",
+			"time.*.gov",
+			"time.*.edu.cn",
+			"time.*.apple.com",
+			"ntp.*.com",
+			"*.ntp.org.cn",
+			"+.pool.ntp.org",
+			"connectivitycheck.gstatic.com",
+			"captive.apple.com",
+			"connect.rom.miui.com",
+			"*.msftconnecttest.com",
+			"*.msftncsi.com",
+			"*.coloros.com",
+			"Mijia Cloud",
+		},
 		"default-nameserver", defaults,
 		"proxy-server-nameserver", ns,
 		"nameserver", ns,
