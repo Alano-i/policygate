@@ -245,6 +245,48 @@ clear_ra_acl() {
   delete_optional nft delete table inet policygate_ra_acl
 }
 
+# Replace only our tagged rules, in one transaction per existing Docker chain.
+# Always clean both families, even after IPv6 has been disabled.
+sync_docker_user_rules() {
+  for docker_family in ip ip6; do
+    if ! listing="$(nft -a list chain "$docker_family" filter DOCKER-USER 2>/dev/null)"; then
+      continue
+    fi
+    chain="$docker_family filter DOCKER-USER"
+    deletes="$(printf '%s\n' "$listing" | awk -v chain="$chain" '
+      /[[:space:]]comment "policygate_fwd"[[:space:]]+# handle [0-9]+$/ {
+        print "delete rule", chain, "handle", $NF
+      }')"
+    inserts=""
+    if [ "$1" = apply ] && { [ "$docker_family" = ip ] || is_truthy "$ENABLE_IPV6"; }; then
+      if [ "$MODE" = pbr_return ]; then
+        inserts="$(cat <<EOF
+insert rule $chain iifname "$TRANSIT_IFACE" oifname "$LAN_IFACE" counter accept comment "policygate_fwd"
+insert rule $chain iifname "$LAN_IFACE" oifname "$TRANSIT_IFACE" ct state established,related counter accept comment "policygate_fwd"
+EOF
+)"
+      else
+        # A blanket LAN hairpin accept would bypass unrelated host rules.
+        proto=icmp
+        [ "$docker_family" = ip ] || proto=icmpv6
+        inserts="$(cat <<EOF
+insert rule $chain iifname "$LAN_IFACE" oifname "$LAN_IFACE" $proto type echo-request counter accept comment "policygate_fwd"
+insert rule $chain iifname "$LAN_IFACE" oifname "$LAN_IFACE" $proto type echo-reply ct state established counter accept comment "policygate_fwd"
+EOF
+)"
+      fi
+    fi
+    [ -n "$deletes$inserts" ] || continue
+    if ! nft -f - <<EOF
+$deletes
+$inserts
+EOF
+    then
+      cleanup_error "could not update $chain"
+    fi
+  done
+}
+
 clear_rules() {
   if is_truthy "$RA_ACL_ENABLED"; then
     clear_ra_acl
@@ -259,6 +301,7 @@ clear_rules() {
     side_router:tproxy|pbr_return:tproxy) ;;
     *) log_err "invalid network mode or engine"; exit 1 ;;
   esac
+  sync_docker_user_rules clear
   delete_optional nft delete table inet policygate_tproxy
   clear_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
   delete_optional ip -4 route del local default dev lo table "$TPROXY_TABLE"
@@ -316,6 +359,10 @@ validate_inputs() {
     fi
     resolve_transit_iface
     resolve_lan_iface
+    if [ -z "$LAN_IFACE" ] || [ "$LAN_IFACE" = "$TRANSIT_IFACE" ]; then
+      log_err "pbr_return requires a LAN interface distinct from transit"
+      exit 1
+    fi
     if ! ip link show "$TRANSIT_IFACE" >/dev/null 2>&1; then
       log_err "transit interface '${TRANSIT_IFACE}' not found"
       exit 1
@@ -334,6 +381,8 @@ validate_inputs() {
       exit 1
     fi
   fi
+  validate_nft_iface GATEWAY_LAN_IFACE "$LAN_IFACE"
+  validate_nft_iface GATEWAY_TRANSIT_IFACE "$TRANSIT_IFACE"
 }
 
 apply_pbr_return_table() {
@@ -365,6 +414,11 @@ table inet policygate_pbr {
         iifname != "$TRANSIT_IFACE" ct direction reply ct mark & $PBR_MARK == $PBR_MARK meta mark set meta mark | $PBR_MARK counter
     }
 ${dstnat_block}
+    # TProxy terminates locally and proxy-originated connections lack the transit mark.
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$LAN_IFACE" ct direction original ct mark & $PBR_MARK == $PBR_MARK counter masquerade
+    }
     chain output {
         type route hook output priority mangle; policy accept;
         ct direction reply ct mark & $PBR_MARK == $PBR_MARK meta mark set meta mark | $PBR_MARK counter
@@ -437,6 +491,8 @@ ${ipv6_rules}
 }
 EOF
 
+  sync_docker_user_rules apply
+  [ "$cleanup_failed" = 0 ] || exit 1
   log_info "applied engine=tproxy mode=${MODE} in_iface=${IN_IFACE} tproxy_port=${TPROXY_PORT} ipv6=${ENABLE_IPV6}"
 }
 
