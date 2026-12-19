@@ -1737,7 +1737,11 @@ export function SystemSettings({
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--good)" }} />
                     <span>内置 DNS 服务运行中</span>
                     <span className="mono text-[11px] opacity-90">
-                      监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
+                      监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream}
+                      {builtinSummary.fallbackUpstreams.length > 0
+                        ? ` · 备用 ${builtinSummary.fallbackUpstreams.join(", ")}`
+                        : ""}
+                      {" · "}重写规则 {builtinSummary.rewritesCount} 条
                     </span>
                   </div>
                   <span className="text-[11px] opacity-85">无需填写 AdGuard Home 地址</span>

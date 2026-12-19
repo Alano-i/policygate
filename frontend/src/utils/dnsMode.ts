@@ -1,5 +1,6 @@
 import type {
   BuiltinDnsStatus,
+  BuiltinDnsUpstreamsUpdateRequest,
   DnsConfigResponse,
   DnsConfigSaveRequest,
   DnsProvider,
@@ -9,6 +10,7 @@ import type {
 } from "../types";
 
 export const BUILTIN_DNS_ENABLE_ENV = "GATEWAY_BUILTIN_DNS_ENABLED=1";
+export const DEFAULT_MAX_FALLBACK_UPSTREAMS = 5;
 
 export const DNS_PROVIDER_OPTIONS: {
   id: DnsProvider;
@@ -80,6 +82,10 @@ export interface BuiltinStatusSummary {
   running: boolean;
   listen: string;
   upstream: string;
+  fallbackUpstreams: string[];
+  upstreamsSource: "env" | "file" | "";
+  maxFallbackUpstreams: number;
+  primaryDegraded: boolean;
   rewritesCount: number;
   numQueries: number;
   numRewritten: number;
@@ -88,6 +94,12 @@ export interface BuiltinStatusSummary {
   logSize: number;
   logCapacity: number;
   avgMs: string;
+}
+
+export interface BuiltinUpstreamsDraftValidation {
+  ok: boolean;
+  error?: string;
+  payload?: BuiltinDnsUpstreamsUpdateRequest;
 }
 
 export interface DnsBadgeStyle {
@@ -323,12 +335,16 @@ export function getQuerylogBadge(
     if (
       reason === "upstreamerror" ||
       status === "servfail" ||
+      status === "refused" ||
       (rcode !== "" && rcode !== "NOERROR")
     ) {
       return { label: "错误", bg: "var(--critical-soft)", fg: "var(--critical-ink)" };
     }
     if (row.cached) {
       return { label: "缓存命中", bg: "var(--good-soft)", fg: "var(--good-ink)" };
+    }
+    if (reason === "fallback") {
+      return { label: "备用转发", bg: "var(--warning-soft)", fg: "var(--warning-ink)" };
     }
     return { label: "已转发", bg: "var(--chip)", fg: "var(--text-secondary)" };
   }
@@ -359,62 +375,193 @@ export function getQuerylogBadge(
   return { label: "已放行", bg: "var(--chip)", fg: "var(--text-secondary)" };
 }
 
+function isBuiltinStatusForSummary(status: DnsStatusResponse | null): boolean {
+  if (!status) return false;
+  if (
+    status.effective_provider === "adguard" ||
+    status.effective_provider === "disabled" ||
+    status.provider === "adguard" ||
+    status.provider === "disabled"
+  ) {
+    return false;
+  }
+  return (
+    isBuiltinStatusSnapshot(status) ||
+    status.upstream !== undefined ||
+    status.fallback_upstreams !== undefined ||
+    status.primary_degraded !== undefined ||
+    status.upstreams_source !== undefined ||
+    status.max_fallback_upstreams !== undefined
+  );
+}
+
+export function parseFallbackUpstreamsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of (raw || "").split(/[\r\n,，;；]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function normalizeUpstreamHost(host: string): string {
+  // Align with backend strings.TrimSuffix(strings.ToLower(host), ".") for domain hosts,
+  // without altering IPv4/numeric-dotted addresses (e.g. 1.1.1.1 or malformed 1.1.1.1.).
+  if (host.endsWith(".") && !/^[0-9.]+$/.test(host)) {
+    return host.slice(0, -1);
+  }
+  return host;
+}
+
+export function canonicalUpstreamKey(raw: string): string {
+  const s = raw.trim().toLowerCase();
+  if (!s) return "";
+  if (s.startsWith("[")) {
+    return s.endsWith("]") ? `${s}:53` : s;
+  }
+  const firstColon = s.indexOf(":");
+  if (firstColon !== -1 && s.indexOf(":", firstColon + 1) !== -1) {
+    return `[${s}]:53`;
+  }
+  if (firstColon === -1) {
+    return `${normalizeUpstreamHost(s)}:53`;
+  }
+  const host = normalizeUpstreamHost(s.slice(0, firstColon));
+  const port = s.slice(firstColon + 1);
+  return `${host}:${port}`;
+}
+
+export function validateBuiltinUpstreamsDraft(
+  upstream: string,
+  fallbackText: string,
+  maxFallbacks = DEFAULT_MAX_FALLBACK_UPSTREAMS
+): BuiltinUpstreamsDraftValidation {
+  const primary = (upstream || "").trim();
+  if (!primary) {
+    return { ok: false, error: "主上游 DNS 地址不能为空" };
+  }
+  if (primary.includes("://") || primary.includes("/") || /\s/.test(primary)) {
+    return {
+      ok: false,
+      error: "主上游地址格式无效，请填写 IP:端口 或 域名:端口（无需协议前缀）",
+    };
+  }
+  const limit =
+    typeof maxFallbacks === "number" && Number.isInteger(maxFallbacks) && maxFallbacks > 0
+      ? maxFallbacks
+      : DEFAULT_MAX_FALLBACK_UPSTREAMS;
+  const primaryKey = canonicalUpstreamKey(primary);
+  const parsed = parseFallbackUpstreamsInput(fallbackText);
+  const fallbacks: string[] = [];
+  const seen = new Set<string>([primaryKey]);
+  for (const item of parsed) {
+    if (item.includes("://") || item.includes("/") || /\s/.test(item)) {
+      return {
+        ok: false,
+        error: `备用上游「${item}」格式无效，请填写 IP:端口 或 域名:端口（无需协议前缀）`,
+      };
+    }
+    const key = canonicalUpstreamKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fallbacks.push(item);
+  }
+  if (fallbacks.length > limit) {
+    return {
+      ok: false,
+      error: `备用上游数量不能超过 ${limit} 个（当前有效 ${fallbacks.length} 个）`,
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      upstream: primary,
+      fallback_upstreams: fallbacks,
+    },
+  };
+}
+
 export function getBuiltinStatusSummary(
   config: DnsConfigResponse | null,
   status: DnsStatusResponse | null,
   fallbackRewritesCount = 0
 ): BuiltinStatusSummary {
   const b: Partial<BuiltinDnsStatus> = config?.builtin_status ?? {};
-  const enabled = Boolean(status?.enabled ?? b.enabled ?? config?.builtin_available ?? false);
-  const running = Boolean(status?.running ?? b.running ?? false);
-  const listen = status?.listen || b.listen || ":53";
+  // Never mix AdGuard Home /api/dns/status fields (such as AGH fallback_dns) into builtin summary.
+  const s: DnsStatusResponse | null = isBuiltinStatusForSummary(status) ? status : null;
+  const enabled = Boolean(s?.enabled ?? b.enabled ?? config?.builtin_available ?? false);
+  const running = Boolean(s?.running ?? b.running ?? false);
+  const listen = s?.listen || b.listen || ":53";
   const upstream =
-    status?.upstream || status?.upstream_dns?.[0] || b.upstream || "127.0.0.1:1053";
+    s?.upstream || s?.upstream_dns?.[0] || b.upstream || "127.0.0.1:1053";
+  const rawFallbacks =
+    Array.isArray(s?.fallback_upstreams)
+      ? s.fallback_upstreams
+      : Array.isArray(b.fallback_upstreams)
+      ? b.fallback_upstreams
+      : Array.isArray(s?.fallback_dns) && s.fallback_dns.length > 0
+      ? s.fallback_dns
+      : [];
+  const fallbackUpstreams = rawFallbacks.filter(
+    (item): item is string => typeof item === "string" && item.trim().length > 0
+  );
+  const rawSource = s?.upstreams_source ?? b.upstreams_source;
+  const upstreamsSource: "env" | "file" | "" =
+    rawSource === "env" || rawSource === "file" ? rawSource : "";
+  const rawMax = s?.max_fallback_upstreams ?? b.max_fallback_upstreams;
+  const maxFallbackUpstreams =
+    typeof rawMax === "number" && Number.isInteger(rawMax) && rawMax > 0
+      ? rawMax
+      : DEFAULT_MAX_FALLBACK_UPSTREAMS;
+  const primaryDegraded = Boolean(s?.primary_degraded ?? b.primary_degraded ?? false);
   const rewritesCount =
-    typeof status?.rewrites_count === "number"
-      ? status.rewrites_count
+    typeof s?.rewrites_count === "number"
+      ? s.rewrites_count
       : typeof b.rewrites_count === "number"
       ? b.rewrites_count
       : fallbackRewritesCount;
   const numQueries =
-    typeof status?.num_dns_queries === "number"
-      ? status.num_dns_queries
+    typeof s?.num_dns_queries === "number"
+      ? s.num_dns_queries
       : typeof b.num_dns_queries === "number"
       ? b.num_dns_queries
       : 0;
   const numRewritten =
-    typeof status?.num_rewritten === "number"
-      ? status.num_rewritten
+    typeof s?.num_rewritten === "number"
+      ? s.num_rewritten
       : typeof b.num_rewritten === "number"
       ? b.num_rewritten
       : 0;
   const numErrors =
-    typeof status?.num_errors === "number"
-      ? status.num_errors
+    typeof s?.num_errors === "number"
+      ? s.num_errors
       : typeof b.num_errors === "number"
       ? b.num_errors
       : 0;
   const cacheEntries =
-    typeof status?.cache_entries === "number"
-      ? status.cache_entries
+    typeof s?.cache_entries === "number"
+      ? s.cache_entries
       : typeof b.cache_entries === "number"
       ? b.cache_entries
       : 0;
   const logSize =
-    typeof status?.log_size === "number"
-      ? status.log_size
+    typeof s?.log_size === "number"
+      ? s.log_size
       : typeof b.log_size === "number"
       ? b.log_size
       : 0;
   const logCapacity =
-    typeof status?.log_capacity === "number"
-      ? status.log_capacity
+    typeof s?.log_capacity === "number"
+      ? s.log_capacity
       : typeof b.log_capacity === "number"
       ? b.log_capacity
       : 0;
   const avgRaw =
-    typeof status?.avg_processing_time_ms === "number"
-      ? status.avg_processing_time_ms
+    typeof s?.avg_processing_time_ms === "number"
+      ? s.avg_processing_time_ms
       : typeof b.avg_processing_time_ms === "number"
       ? b.avg_processing_time_ms
       : 0;
@@ -424,6 +571,10 @@ export function getBuiltinStatusSummary(
     running,
     listen,
     upstream,
+    fallbackUpstreams,
+    upstreamsSource,
+    maxFallbackUpstreams,
+    primaryDegraded,
     rewritesCount,
     numQueries,
     numRewritten,

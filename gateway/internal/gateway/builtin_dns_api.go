@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -11,8 +12,15 @@ func (s *Server) registerDNSRoutes() {
 	d := s.dns
 	s.mux.HandleFunc("GET /v1/dns/status", func(w http.ResponseWriter, r *http.Request) {
 		status := d.log.stats()
+		snap := d.currentUpstreams()
 		status["enabled"], status["running"] = d.cfg.Enabled, d.running.Load()
-		status["listen"], status["upstream"] = d.cfg.Listen, d.cfg.Upstream
+		status["listen"], status["upstream"] = d.cfg.Listen, snap.Upstream
+		fallbacks := make([]string, len(snap.FallbackUpstreams))
+		copy(fallbacks, snap.FallbackUpstreams)
+		status["fallback_upstreams"] = fallbacks
+		status["upstreams_source"] = snap.Source
+		status["max_fallback_upstreams"] = maxBuiltinDNSFallbackUpstreams
+		status["primary_degraded"] = d.primaryDegraded()
 		if d.tcp != nil {
 			status["listen"] = d.tcp.Addr().String()
 		}
@@ -65,6 +73,55 @@ func (s *Server) registerDNSRoutes() {
 		d.cache.clear()
 		writeJSON(w, 200, map[string]any{"ok": true})
 	}))
+	s.mux.HandleFunc("PUT /v1/dns/upstreams", requireDNS(s.updateDNSUpstreams))
+	s.mux.HandleFunc("DELETE /v1/dns/upstreams", requireDNS(s.resetDNSUpstreams))
+}
+
+func (s *Server) updateDNSUpstreams(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Upstream          string   `json:"upstream"`
+		FallbackUpstreams []string `json:"fallback_upstreams"`
+	}
+	if err := s.decodeStrictJSONBody(w, r, &body); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	snap, err := s.dns.setUpstreams(body.Upstream, body.FallbackUpstreams)
+	if err != nil {
+		code := 400
+		if errors.Is(err, errDNSUpstreamsPersist) {
+			code = 500
+		}
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":                 true,
+		"upstream":           snap.Upstream,
+		"fallback_upstreams": snap.FallbackUpstreams,
+		"upstreams_source":   snap.Source,
+	})
+}
+
+func (s *Server) resetDNSUpstreams(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength != 0 {
+		var empty struct{}
+		if err := s.decodeStrictJSONBody(w, r, &empty); err != nil && err != io.EOF {
+			writeDecodeError(w, err)
+			return
+		}
+	}
+	snap, err := s.dns.resetUpstreams()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":                 true,
+		"upstream":           snap.Upstream,
+		"fallback_upstreams": snap.FallbackUpstreams,
+		"upstreams_source":   snap.Source,
+	})
 }
 
 func (s *Server) changeDNSRewrite(w http.ResponseWriter, r *http.Request) {

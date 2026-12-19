@@ -56,6 +56,7 @@ import {
   resolveDnsViewMode,
   sanitizeQuerylogFiltersForProvider,
   shouldShowAghFields,
+  validateBuiltinUpstreamsDraft,
 } from "../utils/dnsMode";
 import type { RunPolicyMutation } from "../utils/rulesetDownload";
 
@@ -156,6 +157,15 @@ export function DnsManager({
   const [clearingCache, setClearingCache] = useState(false);
   const [confirmProtectionNext, setConfirmProtectionNext] = useState<boolean | null>(null);
   const [updatingProtection, setUpdatingProtection] = useState(false);
+
+  // Builtin DNS upstreams editor modal
+  const [upstreamsModalOpen, setUpstreamsModalOpen] = useState(false);
+  const [upstreamsPrimary, setUpstreamsPrimary] = useState("");
+  const [upstreamsFallbackText, setUpstreamsFallbackText] = useState("");
+  const [upstreamsError, setUpstreamsError] = useState("");
+  const [savingUpstreams, setSavingUpstreams] = useState(false);
+  const [resettingUpstreams, setResettingUpstreams] = useState(false);
+  const [confirmResetUpstreams, setConfirmResetUpstreams] = useState(false);
 
   // Policy hit simulation modal ("查命中")
   const [simModalOpen, setSimModalOpen] = useState(false);
@@ -614,6 +624,76 @@ export function DnsManager({
     () => getBuiltinStatusSummary(dnsConfig, status, rewrites.length),
     [dnsConfig, status, rewrites.length]
   );
+
+  const openUpstreamsModal = () => {
+    setUpstreamsPrimary(builtinSummary.upstream);
+    setUpstreamsFallbackText(builtinSummary.fallbackUpstreams.join("\n"));
+    setUpstreamsError("");
+    setConfirmResetUpstreams(false);
+    setUpstreamsModalOpen(true);
+  };
+
+  const closeUpstreamsModal = () => {
+    if (savingUpstreams || resettingUpstreams) return;
+    setUpstreamsModalOpen(false);
+    setConfirmResetUpstreams(false);
+  };
+
+  const handleSaveUpstreams = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingUpstreams || resettingUpstreams || confirmResetUpstreams) return;
+    const check = validateBuiltinUpstreamsDraft(
+      upstreamsPrimary,
+      upstreamsFallbackText,
+      builtinSummary.maxFallbackUpstreams
+    );
+    if (!check.ok || !check.payload) {
+      setUpstreamsError(check.error || "上游地址参数无效");
+      return;
+    }
+    setUpstreamsError("");
+    setSavingUpstreams(true);
+    try {
+      const res = await api.updateBuiltinDnsUpstreams(check.payload);
+      if (mountedRef.current) {
+        setUpstreamsModalOpen(false);
+        setConfirmResetUpstreams(false);
+        flash("ok", res.message || "已保存内置 DNS 上游配置并即时生效");
+      }
+      await Promise.all([fetchStatus(), fetchConfig()]);
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      if (mountedRef.current) {
+        setUpstreamsError(msg);
+      }
+      flash("error", msg);
+    } finally {
+      if (mountedRef.current) setSavingUpstreams(false);
+    }
+  };
+
+  const handleResetUpstreams = async () => {
+    if (savingUpstreams || resettingUpstreams) return;
+    setUpstreamsError("");
+    setResettingUpstreams(true);
+    try {
+      const res = await api.resetBuiltinDnsUpstreams();
+      if (mountedRef.current) {
+        setUpstreamsModalOpen(false);
+        setConfirmResetUpstreams(false);
+        flash("ok", res.message || "已恢复内置 DNS 环境变量默认上游");
+      }
+      await Promise.all([fetchStatus(), fetchConfig()]);
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      if (mountedRef.current) {
+        setUpstreamsError(msg);
+      }
+      flash("error", msg);
+    } finally {
+      if (mountedRef.current) setResettingUpstreams(false);
+    }
+  };
   const querylogStatusOptions = useMemo(
     () => getQuerylogStatusOptions(dnsViewMode.effectiveProvider),
     [dnsViewMode.effectiveProvider]
@@ -1068,8 +1148,38 @@ export function DnsManager({
                 className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 space-y-1"
                 style={{ "--stagger-idx": 3 } as React.CSSProperties}
               >
-                <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  监听与上游地址
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="text-xs truncate" style={{ color: "var(--text-secondary)" }}>
+                      监听与上游地址
+                    </div>
+                    {builtinSummary.upstreamsSource === "file" && (
+                      <span
+                        className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        WebUI 配置
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {builtinSummary.primaryDegraded && (
+                      <span
+                        className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                        style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                      >
+                        主上游降级
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pp-btn !px-2 !py-0.5 !text-[11px] !h-auto"
+                      onClick={openUpstreamsModal}
+                      title="编辑内置 DNS 主上游与备用上游"
+                    >
+                      <Pencil size={11} /> 编辑
+                    </button>
+                  </div>
                 </div>
                 <div className="text-xs font-sans truncate" title={builtinSummary.listen}>
                   <span>监听：</span>
@@ -1082,6 +1192,24 @@ export function DnsManager({
                 >
                   <span>上游：</span>
                   <span className="font-mono tabular-nums">{builtinSummary.upstream}</span>
+                </div>
+                <div
+                  className="text-[11px] font-sans truncate"
+                  style={{ color: "var(--text-muted)" }}
+                  title={
+                    builtinSummary.fallbackUpstreams.length > 0
+                      ? builtinSummary.fallbackUpstreams.join(", ")
+                      : "未配置备用上游，可点击右上角编辑添加"
+                  }
+                >
+                  <span>备用：</span>
+                  {builtinSummary.fallbackUpstreams.length > 0 ? (
+                    <span className="font-mono tabular-nums">
+                      {builtinSummary.fallbackUpstreams.join(", ")}
+                    </span>
+                  ) : (
+                    <span>未配置</span>
+                  )}
                 </div>
               </div>
             </div>
@@ -2080,9 +2208,31 @@ export function DnsManager({
                   color: "var(--good-ink)",
                 }}
               >
-                <div className="font-semibold">内置 DNS 服务已就绪</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold">内置 DNS 服务已就绪</div>
+                  <button
+                    type="button"
+                    className="pp-btn !px-2 !py-0.5 !text-[11px] !h-auto shrink-0"
+                    disabled={!dnsViewMode.isBuiltin}
+                    title={
+                      dnsViewMode.isBuiltin
+                        ? "编辑内置 DNS 主上游与备用上游"
+                        : "请先保存切换至内置 DNS 模式后再编辑上游"
+                    }
+                    onClick={() => {
+                      setConfigModalOpen(false);
+                      openUpstreamsModal();
+                    }}
+                  >
+                    <Pencil size={11} /> 编辑上游
+                  </button>
+                </div>
                 <div className="mono text-[11px] opacity-90">
-                  监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
+                  监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream}
+                  {builtinSummary.fallbackUpstreams.length > 0
+                    ? ` · 备用 ${builtinSummary.fallbackUpstreams.join(", ")}`
+                    : ""}
+                  {" · "}重写规则 {builtinSummary.rewritesCount} 条
                 </div>
               </div>
             ) : (
@@ -2309,6 +2459,178 @@ export function DnsManager({
                   disabled={savingConfig || !canSaveDnsConfig(cfgProvider, cfgUrl, Boolean(dnsConfig?.configured))}
                 >
                   {savingConfig ? "保存中..." : "保存修改"}
+                </button>
+              </div>
+            </div>
+          )}
+        </form>
+      </Modal>
+
+      {/* Builtin DNS Upstreams Editor Modal */}
+      <Modal
+        open={upstreamsModalOpen}
+        onClose={closeUpstreamsModal}
+        title="编辑内置 DNS 上游"
+      >
+        <form onSubmit={(e) => void handleSaveUpstreams(e)} className="space-y-4 text-xs">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span
+              className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium"
+              style={{
+                background:
+                  builtinSummary.upstreamsSource === "file" ? "var(--accent-soft)" : "var(--chip)",
+                color:
+                  builtinSummary.upstreamsSource === "file"
+                    ? "var(--accent)"
+                    : "var(--text-secondary)",
+              }}
+            >
+              {builtinSummary.upstreamsSource === "file"
+                ? "来源：WebUI 覆盖（持久化）"
+                : "来源：环境变量默认"}
+            </span>
+            {builtinSummary.primaryDegraded && (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold"
+                style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+              >
+                <AlertTriangle size={12} />
+                当前主上游处于降级状态
+              </span>
+            )}
+          </div>
+
+          <div>
+            <label className="block mb-1 font-semibold">主上游 DNS（必填）</label>
+            <input
+              className="pp-input w-full mono"
+              placeholder="127.0.0.1:1053 或 10.0.0.22:53"
+              value={upstreamsPrimary}
+              onChange={(e) => {
+                setUpstreamsPrimary(e.target.value);
+                if (upstreamsError) setUpstreamsError("");
+              }}
+              disabled={savingUpstreams || resettingUpstreams || confirmResetUpstreams}
+              required
+            />
+            <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+              支持 IPv4、IPv6（如 <code className="mono">[::1]:53</code>）或域名；省略端口默认使用{" "}
+              <code className="mono">:53</code>。
+            </p>
+            <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+              主上游默认应指向同机 <code className="mono">sing-box</code>（如{" "}
+              <code className="mono">127.0.0.1:1053</code>）；切勿指向内置 DNS 自身监听地址与端口（如省略端口默认{" "}
+              <code className="mono">:53</code> 的 <code className="mono">127.0.0.1</code>），避免形成解析环路。
+            </p>
+          </div>
+
+          <div>
+            <label className="block mb-1 font-semibold">
+              备用上游 DNS（可选，最多 {builtinSummary.maxFallbackUpstreams} 个）
+            </label>
+            <textarea
+              className="pp-input w-full mono"
+              rows={4}
+              placeholder={"127.0.0.1:1053\n223.5.5.5:53"}
+              value={upstreamsFallbackText}
+              onChange={(e) => {
+                setUpstreamsFallbackText(e.target.value);
+                if (upstreamsError) setUpstreamsError("");
+              }}
+              disabled={savingUpstreams || resettingUpstreams || confirmResetUpstreams}
+            />
+            <p className="mt-1 mb-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              每行一个或用逗号分隔，按顺序故障转移；留空表示关闭备用上游。
+            </p>
+          </div>
+
+          <div
+            className="rounded-lg px-3 py-2 text-[11px] leading-relaxed"
+            style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+          >
+            保存后立即热生效，自动清空 DNS 缓存并重置主上游熔断状态，无需重启容器。
+          </div>
+
+          {upstreamsError && (
+            <div
+              className="rounded-lg p-2.5 text-xs flex items-start gap-1.5"
+              style={{
+                background: "var(--critical-soft)",
+                border: "1px solid var(--critical)",
+                color: "var(--critical-ink)",
+              }}
+            >
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+              <span>{upstreamsError}</span>
+            </div>
+          )}
+
+          {confirmResetUpstreams ? (
+            <div
+              className="rounded-lg p-3 space-y-2.5"
+              style={{
+                background: "var(--critical-soft)",
+                border: "1px solid var(--critical)",
+                color: "var(--critical-ink)",
+              }}
+            >
+              <div className="font-medium leading-relaxed">
+                确认恢复为环境变量默认上游？将删除 WebUI 持久化配置并恢复环境变量默认值，同时清空 DNS 缓存并重置主上游熔断状态。
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="pp-btn"
+                  disabled={resettingUpstreams}
+                  onClick={() => setConfirmResetUpstreams(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-danger"
+                  disabled={savingUpstreams || resettingUpstreams}
+                  onClick={() => void handleResetUpstreams()}
+                >
+                  {resettingUpstreams ? "恢复中..." : "确认恢复默认"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 pt-2"
+              style={{ borderTop: "1px solid var(--grid)" }}
+            >
+              <div>
+                {builtinSummary.upstreamsSource === "file" && (
+                  <button
+                    type="button"
+                    className="pp-btn"
+                    disabled={savingUpstreams || resettingUpstreams}
+                    onClick={() => {
+                      setUpstreamsError("");
+                      setConfirmResetUpstreams(true);
+                    }}
+                  >
+                    恢复环境变量默认
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="pp-btn"
+                  disabled={savingUpstreams || resettingUpstreams}
+                  onClick={closeUpstreamsModal}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="pp-btn pp-btn-primary"
+                  disabled={savingUpstreams || resettingUpstreams || !upstreamsPrimary.trim()}
+                >
+                  {savingUpstreams ? "保存中..." : "保存并生效"}
                 </button>
               </div>
             </div>

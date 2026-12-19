@@ -343,11 +343,74 @@ func isLoopbackListenAddr(listenAddr string) bool {
 	return ip.IsLoopback()
 }
 
+const (
+	defaultBuiltinDNSFailoverThreshold = 3
+	defaultBuiltinDNSFailoverCooldown  = 15 * time.Second
+	maxBuiltinDNSFallbackUpstreams     = 5
+)
+
 type builtinDNSConfig struct {
-	Enabled                        bool
-	Listen, Upstream, RewritesPath string
-	LogCapacity                    int
-	Timeout                        time.Duration
+	Enabled                                       bool
+	Listen, Upstream, RewritesPath, UpstreamsPath string
+	FallbackUpstreams                             []string
+	LogCapacity                                   int
+	Timeout                                       time.Duration
+	FailoverThreshold                             int
+	FailoverCooldown                              time.Duration
+}
+
+func normalizeDNSUpstream(raw string) string {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		host := addr[1 : len(addr)-1]
+		if ip := net.ParseIP(host); ip != nil {
+			return net.JoinHostPort(host, "53")
+		}
+		return addr
+	}
+	if ip := net.ParseIP(addr); ip != nil {
+		return net.JoinHostPort(addr, "53")
+	}
+	if !strings.Contains(addr, ":") {
+		return net.JoinHostPort(addr, "53")
+	}
+	return addr
+}
+
+func normalizeFallbackUpstreams(primary string, raw []string) []string {
+	seen := make(map[string]struct{}, len(raw)+1)
+	if primary != "" {
+		seen[primary] = struct{}{}
+	}
+	out := make([]string, 0, min(len(raw), maxBuiltinDNSFallbackUpstreams))
+	for _, item := range raw {
+		addr := normalizeDNSUpstream(item)
+		if addr == "" {
+			continue
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+		if len(out) >= maxBuiltinDNSFallbackUpstreams {
+			break
+		}
+	}
+	return out
+}
+
+func defaultBuiltinDNSUpstreamsPath(rewritesPath string) string {
+	if strings.TrimSpace(rewritesPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(rewritesPath), "dns-upstreams.json")
 }
 
 func loadBuiltinDNSConfig() builtinDNSConfig {
@@ -360,12 +423,26 @@ func loadBuiltinDNSConfig() builtinDNSConfig {
 	if err != nil || ms <= 0 {
 		ms = 4000
 	}
+	upstream := normalizeDNSUpstream(envOrDefault("GATEWAY_BUILTIN_DNS_UPSTREAM", "127.0.0.1:1053"))
+	var rawFallbacks []string
+	if raw := os.Getenv("GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS"); raw != "" {
+		rawFallbacks = strings.Split(raw, ",")
+	}
+	rewritesPath := envOrDefault("GATEWAY_BUILTIN_DNS_REWRITES_PATH", "/var/lib/policygate-gateway/dns-rewrites.json")
+	upstreamsPath := strings.TrimSpace(os.Getenv("GATEWAY_BUILTIN_DNS_UPSTREAMS_PATH"))
+	if upstreamsPath == "" {
+		upstreamsPath = defaultBuiltinDNSUpstreamsPath(rewritesPath)
+	}
 	return builtinDNSConfig{
-		Enabled:      enabled == "1" || strings.EqualFold(enabled, "true"),
-		Listen:       envOrDefault("GATEWAY_BUILTIN_DNS_LISTEN", ":53"),
-		Upstream:     envOrDefault("GATEWAY_BUILTIN_DNS_UPSTREAM", "127.0.0.1:1053"),
-		RewritesPath: envOrDefault("GATEWAY_BUILTIN_DNS_REWRITES_PATH", "/var/lib/policygate-gateway/dns-rewrites.json"),
-		LogCapacity:  capacity,
-		Timeout:      time.Duration(ms) * time.Millisecond,
+		Enabled:           enabled == "1" || strings.EqualFold(enabled, "true"),
+		Listen:            envOrDefault("GATEWAY_BUILTIN_DNS_LISTEN", ":53"),
+		Upstream:          upstream,
+		FallbackUpstreams: normalizeFallbackUpstreams(upstream, rawFallbacks),
+		RewritesPath:      rewritesPath,
+		UpstreamsPath:     upstreamsPath,
+		LogCapacity:       capacity,
+		Timeout:           time.Duration(ms) * time.Millisecond,
+		FailoverThreshold: defaultBuiltinDNSFailoverThreshold,
+		FailoverCooldown:  defaultBuiltinDNSFailoverCooldown,
 	}
 }

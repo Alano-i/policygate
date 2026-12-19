@@ -81,7 +81,7 @@ func (l *dnsQueryLog) query(search, status string, limit int, before time.Time) 
 				continue
 			}
 		case "processed":
-			if e.Reason != "Upstream" || e.Cached {
+			if (e.Reason != "Upstream" && e.Reason != "Fallback") || e.Cached {
 				continue
 			}
 		default:
@@ -100,9 +100,11 @@ func (l *dnsQueryLog) query(search, status string, limit int, before time.Time) 
 // Only cache ordinary UDP address queries with a single positive response.
 // No sharing of EDNS options, DNSSEC data, negative answers or TCP frames.
 type dnsCacheEntry struct {
-	wire   []byte
-	stored time.Time
-	ttl    uint32
+	wire     []byte
+	stored   time.Time
+	ttl      uint32
+	upstream string
+	reason   string
 }
 type dnsCache struct {
 	mu         sync.Mutex
@@ -128,7 +130,7 @@ func (c *dnsCache) size() int {
 	return len(c.entries)
 }
 
-func (c *dnsCache) lookup(key string, q dnsMessage) ([]byte, uint64) {
+func (c *dnsCache) lookup(key string, q dnsMessage) ([]byte, string, string, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[key]; ok {
@@ -137,14 +139,14 @@ func (c *dnsCache) lookup(key string, q dnsMessage) ([]byte, uint64) {
 			pkt := append([]byte(nil), e.wire...)
 			dnsBE.PutUint16(pkt, q.id)
 			dnsBE.PutUint32(pkt[q.end+6:], e.ttl-age)
-			return pkt, c.generation
+			return pkt, e.upstream, e.reason, c.generation
 		}
 		delete(c.entries, key)
 	}
-	return nil, c.generation
+	return nil, "", "", c.generation
 }
 
-func (c *dnsCache) put(key string, generation uint64, q, m dnsMessage, pkt []byte) {
+func (c *dnsCache) put(key string, generation uint64, q, m dnsMessage, pkt []byte, upstream, reason string) {
 	if m.flags&(dnsTC|15) != 0 || m.end != q.end || dnsBE.Uint16(pkt[6:]) != 1 ||
 		dnsBE.Uint32(pkt[8:]) != 0 || len(m.answers) != 1 || m.answers[0].TTL == 0 || m.answers[0].TTL > 0x7fffffff ||
 		dnsBE.Uint16(pkt[q.end:]) != 0xc00c || dnsBE.Uint16(pkt[q.end+2:]) != q.qtype ||
@@ -162,5 +164,11 @@ func (c *dnsCache) put(key string, generation uint64, q, m dnsMessage, pkt []byt
 			break
 		}
 	}
-	c.entries[key] = dnsCacheEntry{append([]byte(nil), pkt...), time.Now(), m.answers[0].TTL}
+	c.entries[key] = dnsCacheEntry{
+		wire:     append([]byte(nil), pkt...),
+		stored:   time.Now(),
+		ttl:      m.answers[0].TTL,
+		upstream: upstream,
+		reason:   reason,
+	}
 }

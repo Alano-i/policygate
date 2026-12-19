@@ -7,6 +7,8 @@ import type {
   DeploymentMode,
   DiagnosticsRunResponse,
   DnsActionResponse,
+  BuiltinDnsUpstreamsResponse,
+  BuiltinDnsUpstreamsUpdateRequest,
   DnsConfigDeleteResponse,
   DnsConfigResponse,
   DnsConfigSaveRequest,
@@ -562,6 +564,17 @@ export const api = {
       method: "POST",
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({ enabled }),
+    }),
+  updateBuiltinDnsUpstreams: (payload: BuiltinDnsUpstreamsUpdateRequest) =>
+    req<BuiltinDnsUpstreamsResponse>("/api/dns/upstreams", {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  resetBuiltinDnsUpstreams: () =>
+    req<BuiltinDnsUpstreamsResponse>("/api/dns/upstreams", {
+      method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
     }),
 
   // One-Click Chain Diagnostics

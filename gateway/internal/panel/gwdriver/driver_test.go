@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -166,5 +167,68 @@ func TestRemoteFailureDiagnostics(t *testing.T) {
 		if err == nil || got["error_code"] != "RA_CERT_LIVE_FINGERPRINT_MISMATCH" || got["handshake_ok"] != true || got["matches_disk"] != false || len(api.Arr(got["ports"])) != 1 || api.Obj(got["cert"])["status"] != "expired" || strings.Contains(string(raw), "never-return") || strings.Contains(string(raw), "sensitive-text") {
 			t.Fatalf("unexpected redaction at %d", status)
 		}
+	}
+}
+
+func TestDNSUpstreamsControlResultErrors(t *testing.T) {
+	// 1. Passes through gateway error field on 400/409/422 and drops extra fields.
+	const errMsg = `invalid DNS upstream "127.0.0.1:53": points to built-in DNS listen address (self-loop)`
+	for _, status := range []int{400, 409, 422} {
+		rr := httptest.NewRecorder()
+		rr.WriteHeader(status)
+		_ = json.NewEncoder(rr).Encode(api.M{
+			"ok":    false,
+			"error": errMsg,
+			"extra": "should-not-leak",
+		})
+		got, err := controlResult("/v1/dns/upstreams", rr.Result(), nil, "ctl-secret", "api-secret")
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("status %d: got err=%v, want ErrInvalid", status, err)
+		}
+		if api.S(got, "error") != errMsg || got["extra"] != nil {
+			t.Fatalf("status %d: unexpected payload %#v", status, got)
+		}
+	}
+
+	// 2. Redacts configured secrets inside the error message.
+	rrSecret := httptest.NewRecorder()
+	rrSecret.WriteHeader(400)
+	_ = json.NewEncoder(rrSecret).Encode(api.M{
+		"ok":    false,
+		"error": "invalid DNS upstream containing super-ctl-token and super-api-secret",
+	})
+	gotSecret, err := controlResult("/v1/dns/upstreams", rrSecret.Result(), nil, "super-ctl-token", "super-api-secret")
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("secret redaction: got err=%v, want ErrInvalid", err)
+	}
+	redactedMsg := api.S(gotSecret, "error")
+	if strings.Contains(redactedMsg, "super-ctl-token") || strings.Contains(redactedMsg, "super-api-secret") || !strings.Contains(redactedMsg, "[redacted]") {
+		t.Fatalf("secret was not redacted in error message: %q", redactedMsg)
+	}
+
+	// 3. Truncates error messages longer than 256 bytes.
+	longMsg := strings.Repeat("x", 400)
+	rrLong := httptest.NewRecorder()
+	rrLong.WriteHeader(400)
+	_ = json.NewEncoder(rrLong).Encode(api.M{
+		"ok":    false,
+		"error": longMsg,
+	})
+	gotLong, err := controlResult("/v1/dns/upstreams", rrLong.Result(), nil)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("truncation: got err=%v, want ErrInvalid", err)
+	}
+	truncated := api.S(gotLong, "error")
+	if len(truncated) != 256 || truncated != longMsg[:256] {
+		t.Fatalf("expected error truncated to 256 bytes, got len=%d", len(truncated))
+	}
+
+	// 4. Empty error field returns nil map with ErrInvalid.
+	rrEmpty := httptest.NewRecorder()
+	rrEmpty.WriteHeader(400)
+	_ = json.NewEncoder(rrEmpty).Encode(api.M{"ok": false})
+	gotEmpty, err := controlResult("/v1/dns/upstreams", rrEmpty.Result(), nil)
+	if !errors.Is(err, ErrInvalid) || gotEmpty != nil {
+		t.Fatalf("empty error: got (%#v, %v), want (nil, ErrInvalid)", gotEmpty, err)
 	}
 }

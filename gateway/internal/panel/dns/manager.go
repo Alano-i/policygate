@@ -37,7 +37,7 @@ func (m *Manager) Register(mux *http.ServeMux) {
 	for _, p := range []string{"GET /api/dns/config", "PUT /api/dns/config", "DELETE /api/dns/config", "POST /api/dns/config/test"} {
 		api.Bind(mux, p, m.configuration)
 	}
-	for _, p := range []string{"GET /api/dns/status", "GET /api/dns/querylog", "GET /api/dns/rewrites", "POST /api/dns/rewrites", "PUT /api/dns/rewrites", "DELETE /api/dns/rewrites", "POST /api/dns/cache/clear", "POST /api/dns/protection"} {
+	for _, p := range []string{"GET /api/dns/status", "GET /api/dns/querylog", "GET /api/dns/rewrites", "POST /api/dns/rewrites", "PUT /api/dns/rewrites", "DELETE /api/dns/rewrites", "POST /api/dns/cache/clear", "POST /api/dns/protection", "PUT /api/dns/upstreams", "DELETE /api/dns/upstreams"} {
 		api.Bind(mux, p, m.handle)
 	}
 }
@@ -132,7 +132,7 @@ func (m *Manager) choose(ctx context.Context, all bool) provider {
 		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if data, e := p.driver.Call(probe, "GET", "/v1/dns/status", nil); e == nil {
-			p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
+			p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "fallback_upstreams", "upstreams_source", "max_fallback_upstreams", "primary_degraded", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
 		}
 	}
 	p.effective = p.configured
@@ -298,6 +298,7 @@ func (m *Manager) Status(ctx context.Context) api.M {
 		if upstream := api.S(p.status, "upstream"); upstream != "" {
 			out["upstream_dns"] = []string{upstream}
 		}
+		out["fallback_dns"] = api.Strings(p.status["fallback_upstreams"])
 	case "adguard":
 		if p.agh.base != "" {
 			m.stats(ctx, p.agh, out)
@@ -327,6 +328,9 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 	if path == "protection" && builtin {
 		return api.Bad("内置 DNS 不含广告拦截保护开关")
 	}
+	if path == "upstreams" && !builtin {
+		return api.Bad("仅内置 DNS 模式支持在线修改上游地址")
+	}
 	if builtin && p.status["enabled"] != true {
 		return api.Fail(503, "内置 DNS 未启用或无法连接，请检查原生网关设置")
 	}
@@ -352,6 +356,36 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 		result["message"] = "已清空 AdGuard Home DNS 缓存"
 		if builtin {
 			result["message"] = "已清空内置 DNS 缓存"
+		}
+	case "upstreams":
+		if method == "PUT" {
+			if config.Unsafe(b) {
+				return api.Bad("上游地址包含非法控制字符")
+			}
+			upstream := strings.TrimSpace(api.S(b, "upstream"))
+			if upstream == "" {
+				return api.Bad("主上游 DNS 不能为空")
+			}
+			fallbacks := []string{}
+			if raw, exists := b["fallback_upstreams"]; exists && raw != nil {
+				arr, ok := raw.([]any)
+				if !ok {
+					return api.Fail(422, "备用上游参数无效")
+				}
+				for _, v := range arr {
+					s, ok := v.(string)
+					if !ok {
+						return api.Fail(422, "备用上游参数无效")
+					}
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						fallbacks = append(fallbacks, trimmed)
+					}
+				}
+			}
+			body = api.M{"upstream": upstream, "fallback_upstreams": fallbacks}
+			result["message"] = "已保存内置 DNS 上游配置并即时生效"
+		} else {
+			result["message"] = "已恢复内置 DNS 环境变量默认上游"
 		}
 	case "rewrites":
 		aghPath = "rewrite/" + map[string]string{"GET": "list", "POST": "add", "PUT": "update", "DELETE": "delete"}[method]
@@ -394,6 +428,9 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 	if builtin {
 		data, e := p.driver.Call(ctx, method, "/v1/dns/"+path, body)
 		if errors.Is(e, gwdriver.ErrInvalid) {
+			if path == "upstreams" {
+				return api.Bad(formatUpstreamInvalidError(api.S(data, "error")))
+			}
 			return api.Bad("内置 DNS 参数无效")
 		}
 		if e != nil {
@@ -403,6 +440,11 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 		if it := api.Obj(data["item"]); it != nil {
 			it["enabled"] = true
 			result["item"] = it
+		}
+		if path == "upstreams" {
+			result["upstream"] = api.S(data, "upstream")
+			result["fallback_upstreams"] = api.Strings(data["fallback_upstreams"])
+			result["upstreams_source"] = api.Or(api.S(data, "upstreams_source"), "env")
 		}
 	} else {
 		if method == "DELETE" {
@@ -432,4 +474,38 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return api.M{"configured": true, "items": items}, nil
 	}
 	return result, nil
+}
+
+func formatUpstreamInvalidError(msg string) string {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	switch {
+	case lower == "":
+		return "内置 DNS 上游参数无效"
+	case strings.Contains(lower, "too many fallback upstreams"):
+		return "备用上游数量超出上限"
+	case strings.Contains(lower, "cannot be empty"):
+		return "主上游 DNS 不能为空"
+	case strings.Contains(lower, "self-loop"):
+		return "上游地址不能指向内置 DNS 自身监听端口，请避免形成解析环路"
+	case strings.Contains(lower, "unspecified ip"):
+		return "上游地址不能使用未指定 IP 地址"
+	case strings.Contains(lower, "multicast ip"):
+		return "上游地址不能使用组播 IP 地址"
+	case strings.Contains(lower, "broadcast ip"):
+		return "上游地址不能使用广播 IP 地址"
+	case strings.Contains(lower, "ip zone"):
+		return "上游地址不能包含 IPv6 作用域标识"
+	case strings.Contains(lower, "scheme or path"):
+		return "上游地址不能包含协议前缀或路径"
+	case strings.Contains(lower, "whitespace or control character"):
+		return "上游地址不能包含空白或控制字符"
+	case strings.Contains(lower, "brackets require an ipv6"):
+		return "上游地址方括号格式仅支持 IPv6 地址"
+	case strings.Contains(lower, "invalid dns upstream port"):
+		return "上游地址端口无效（端口范围需为 1-65535）"
+	case strings.Contains(lower, "invalid dns upstream host"):
+		return "上游地址主机名或 IP 无效"
+	default:
+		return "内置 DNS 上游地址无效"
+	}
 }

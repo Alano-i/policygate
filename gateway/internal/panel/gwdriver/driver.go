@@ -232,6 +232,18 @@ func controlResult(path string, resp *http.Response, err error, secrets ...strin
 		}
 		return diagnostic(out), ErrUnavailable
 	}
+	if path == "/v1/dns/upstreams" && err == nil && (resp.StatusCode == 400 || resp.StatusCode == 409 || resp.StatusCode == 422) {
+		defer resp.Body.Close()
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)
+		api.Redact(out, secrets...)
+		if msg := api.S(out, "error"); msg != "" {
+			if len(msg) > 256 {
+				msg = msg[:256]
+			}
+			return api.M{"error": msg}, ErrInvalid
+		}
+		return nil, ErrInvalid
+	}
 	if err = readResponse(resp, err, &out, health); err != nil {
 		return nil, err
 	}
