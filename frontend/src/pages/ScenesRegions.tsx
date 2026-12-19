@@ -1,7 +1,10 @@
 import { useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Star, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { SmoothCollapse } from "../components/SmoothCollapse";
+import { RegionNodes } from "../components/RegionNodes";
+import { BUILTIN_EXITS, candidateGroups, searchRegion } from "../utils/sceneRegions";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
@@ -23,8 +26,6 @@ interface ScenesRegionsProps {
   policyBusy?: boolean;
   runPolicyMutation?: RunPolicyMutation;
 }
-
-const SPECIAL_OPTIONS = ["DIRECT", "🐸 手动选择", "♻️ 自动选择"];
 
 const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string }[] = [
   { value: "fallback", label: "故障转移 · 默认 (fallback)" },
@@ -58,6 +59,8 @@ export function ScenesRegions({
   });
   const [showAddRegion, setShowAddRegion] = useState(false);
   const [newRegion, setNewRegion] = useState<RegionConfig>({ name: "", filter: "", prefer: "" });
+  const [regionQuery, setRegionQuery] = useState("");
+  const [pickerScene, setPickerScene] = useState<string | null>(null);
   const [sceneQuery, setSceneQuery] = useState("");
   const [expandedSceneOptions, setExpandedSceneOptions] = useState<Record<string, boolean>>({});
   const [sceneDrag, setSceneDrag] = useState<{
@@ -82,7 +85,7 @@ export function ScenesRegions({
   const candidateOptions = useMemo(() => {
     const regions = (policy.regions?.list || []).map((r) => r.name);
     const scenes = (policy.scenes || []).map((s) => s.name);
-    return [...regions, ...scenes, ...SPECIAL_OPTIONS];
+    return [...regions, ...scenes, ...BUILTIN_EXITS];
   }, [policy]);
 
   const retryReloadNodes = async () => {
@@ -202,15 +205,8 @@ export function ScenesRegions({
     void savePolicy({ ...policy, scenes });
   };
 
-  const addSceneOption = (sceneIdx: number, opt: string) => {
-    if (!opt) return;
-    const s = policy.scenes[sceneIdx];
-    if (s.options.includes(opt) || opt === s.name) return;
-    const scenes = policy.scenes.map((sc, i) =>
-      i === sceneIdx ? { ...sc, options: [...sc.options, opt] } : sc
-    );
-    void savePolicy({ ...policy, scenes });
-  };
+  const pickerIndex = policy.scenes.findIndex((scene) => scene.name === pickerScene);
+  const picker = policy.scenes[pickerIndex];
 
   const startEditNote = (idx: number, current: string) => {
     if (saving) {
@@ -341,7 +337,7 @@ export function ScenesRegions({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
           {policy.scenes.map((scene, sIdx) => {
             const sq = sceneQuery.trim().toLowerCase();
             if (
@@ -352,14 +348,203 @@ export function ScenesRegions({
             ) {
               return null;
             }
-            const addable = candidateOptions.filter((o) => o !== scene.name && !scene.options.includes(o));
+            const hasCandidates = candidateOptions.some((o) => o !== scene.name && !scene.options.includes(o));
             const routeCount = (policy.routes || []).filter((r) => r.to === scene.name).length;
             const isEditingNote = editingNoteIdx === sIdx;
             const isDraggingScene = sceneDrag?.sceneIdx === sIdx;
             const activeOptions = isDraggingScene ? sceneDrag.previewOptions : scene.options;
             const isOptsExpanded = Boolean(expandedSceneOptions[scene.name]);
-            const visibleOptions =
-              isOptsExpanded || activeOptions.length <= 6 ? activeOptions : activeOptions.slice(0, 6);
+            const renderOption = (opt: string, oIdx: number) => {
+              const isPlaceholder = isDraggingScene && sceneDrag.draggedOpt === opt;
+              const pillKey = `${sIdx}::${opt}`;
+              const moveFlashClass = getFlashClass(pillKey);
+              return (
+                <span
+                  key={opt}
+                  ref={(el) => {
+                    if (el) pillRefs.current.set(pillKey, el);
+                    else pillRefs.current.delete(pillKey);
+                  }}
+                  draggable={!saving && !isTouchOrCompact}
+                  onDragStart={(e) => {
+                    if (saving || isTouchOrCompact) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", opt);
+                    const initial = [...scene.options];
+                    const rafId = window.requestAnimationFrame(() => {
+                      const cur = sceneDragRef.current;
+                      if (!cur || cur.sceneIdx !== sIdx || cur.draggedOpt !== opt) return;
+                      cur.rafId = null;
+                      setSceneDrag({
+                        sceneIdx: sIdx,
+                        draggedOpt: opt,
+                        previewOptions: [...cur.previewOptions],
+                      });
+                    });
+                    sceneDragRef.current = {
+                      sceneIdx: sIdx,
+                      draggedOpt: opt,
+                      initialOptions: initial,
+                      previewOptions: [...initial],
+                      rafId,
+                    };
+                  }}
+                  onDragOver={(e) => {
+                    const cur = sceneDragRef.current;
+                    if (!cur || cur.sceneIdx !== sIdx) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (cur.draggedOpt === opt) return;
+                    const targetRect = e.currentTarget.getBoundingClientRect();
+                    const dragEl = pillRefs.current.get(`${sIdx}::${cur.draggedOpt}`);
+                    const dragRect = dragEl?.getBoundingClientRect();
+                    const crossRow = Boolean(
+                      dragRect && Math.abs(targetRect.top - dragRect.top) > targetRect.height * 0.5
+                    );
+                    const nextPreview = computeDragPreviewOrder(
+                      cur.previewOptions,
+                      cur.draggedOpt,
+                      opt,
+                      e.clientX,
+                      targetRect.left + targetRect.width / 2,
+                      crossRow
+                    );
+                    if (nextPreview !== cur.previewOptions) {
+                      if (cur.rafId != null) {
+                        window.cancelAnimationFrame(cur.rafId);
+                        cur.rafId = null;
+                      }
+                      cur.previewOptions = nextPreview;
+                      setSceneDrag({
+                        sceneIdx: sIdx,
+                        draggedOpt: cur.draggedOpt,
+                        previewOptions: nextPreview,
+                      });
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (sceneDragRef.current?.sceneIdx !== sIdx) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    commitSceneDragDrop(sIdx);
+                  }}
+                  onDragEnd={() => {
+                    clearSceneDrag();
+                  }}
+                  className={`group/pill pp-chip max-w-full ${
+                    oIdx === 0 ? "pp-chip-scene" : ""
+                  } ${moveFlashClass} select-none transition-colors duration-150 motion-reduce:transition-none ${
+                    saving || isTouchOrCompact ? "cursor-default" : "cursor-grab active:cursor-grabbing"
+                  }`}
+                  style={
+                    isPlaceholder
+                      ? {
+                          border: "1px dashed color-mix(in srgb, var(--accent) 72%, transparent)",
+                          background: "color-mix(in srgb, var(--accent) 10%, transparent)",
+                          color: "color-mix(in srgb, var(--accent) 72%, transparent)",
+                        }
+                      : {
+                          border: "1px solid transparent",
+                        }
+                  }
+                  title={
+                    isTouchOrCompact
+                      ? "点击左右箭头调整顺序，首位为默认出口"
+                      : "拖拽调整候选顺序，拖至第 1 位即设为默认出口"
+                  }
+                >
+                  <GripVertical
+                    size={11}
+                    className={`pg-desktop-only shrink-0 -ml-0.5 ${
+                      isPlaceholder ? "opacity-55" : "opacity-40 group-hover/pill:opacity-80"
+                    }`}
+                  />
+                  {oIdx === 0 ? (
+                    <Star size={12} fill="currentColor" className="shrink-0" aria-label="默认出口" />
+                  ) : (
+                    <button type="button" title="置顶设为默认" aria-label={`将 ${opt} 设为默认出口`}
+                      className="pg-touch-reveal opacity-0 group-hover/pill:opacity-70 focus:opacity-100 hover:!opacity-100 cursor-pointer"
+                      disabled={saving || isPlaceholder}
+                      onClick={() => setSceneDefault(sIdx, opt)}
+                    >
+                      <Star size={12} />
+                    </button>
+                  )}
+                  <span className={`truncate ${isPlaceholder ? "opacity-55" : ""}`}>{opt}</span>
+                  {scene.options.length > 1 && (
+                    <span
+                      className={`pg-touch-only items-center gap-0.5 ml-1 ${
+                        isPlaceholder ? "opacity-0 pointer-events-none" : ""
+                      }`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="pg-touch-step-btn"
+                        disabled={saving || oIdx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void stepSceneOption(sIdx, oIdx, -1, opt);
+                        }}
+                        title="左移一位"
+                        aria-label={`将 ${opt} 左移`}
+                      >
+                        <ArrowLeft size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="pg-touch-step-btn"
+                        disabled={saving || oIdx >= scene.options.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void stepSceneOption(sIdx, oIdx, 1, opt);
+                        }}
+                        title="右移一位"
+                        aria-label={`将 ${opt} 右移`}
+                      >
+                        <ArrowRight size={11} />
+                      </button>
+                    </span>
+                  )}
+                  {scene.options.length > 1 && (
+                    <button
+                      type="button"
+                      className={`${
+                        isPlaceholder
+                          ? "opacity-0 pointer-events-none"
+                          : "pg-touch-reveal opacity-0 group-hover/pill:opacity-70 hover:!opacity-100 focus:opacity-100"
+                      } transition-opacity cursor-pointer ml-0.5 bg-transparent border-0 p-0 text-inherit leading-none`}
+                      disabled={saving || isPlaceholder}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeSceneOption(sIdx, opt);
+                      }}
+                      title="移除选项"
+                      aria-label={`移除 ${opt}`}
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              );
+            };
+
+            // Keep the native drag source mounted for dragend (including Escape)
+            // when its preview crosses the collapse boundary.
+            const renderRange = (start: number, end: number) => {
+              const options = activeOptions.slice(start, end);
+              const pills = options.map((opt, i) => renderOption(opt, start + i));
+              if (isDraggingScene && !options.includes(sceneDrag.draggedOpt)) {
+                const original = scene.options.indexOf(sceneDrag.draggedOpt);
+                if (original >= start && original < end) {
+                  pills.push(<span key={sceneDrag.draggedOpt} hidden onDragEnd={clearSceneDrag} />);
+                }
+              }
+              return pills;
+            };
 
             return (
               <div key={scene.name} className="pp-card p-4 flex flex-col gap-3">
@@ -454,24 +639,6 @@ export function ScenesRegions({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="w-12 shrink-0" style={{ color: "var(--text-secondary)" }}>
-                    默认出口
-                  </span>
-                  <select
-                    className="pp-input flex-1 text-xs"
-                    disabled={saving}
-                    value={activeOptions[0] || ""}
-                    onChange={(e) => setSceneDefault(sIdx, e.target.value)}
-                  >
-                    {activeOptions.map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
@@ -485,7 +652,7 @@ export function ScenesRegions({
                     </span>
                   </div>
                   <div
-                    className="flex flex-wrap gap-1.5"
+                    className={scene.options.length > 12 ? "max-h-44 overflow-y-auto" : ""}
                     onDragOver={(e) => {
                       if (sceneDragRef.current?.sceneIdx !== sIdx) return;
                       e.preventDefault();
@@ -497,179 +664,23 @@ export function ScenesRegions({
                       commitSceneDragDrop(sIdx);
                     }}
                   >
-                    {visibleOptions.map((opt, oIdx) => {
-                      const isPlaceholder =
-                        isDraggingScene && sceneDrag?.draggedOpt === opt;
-                      const pillKey = `${sIdx}::${opt}`;
-                      const moveFlashClass = getFlashClass(pillKey);
-                      return (
-                        <span
-                          key={opt}
-                          ref={(el) => {
-                            if (el) pillRefs.current.set(pillKey, el);
-                            else pillRefs.current.delete(pillKey);
-                          }}
-                          draggable={!saving && !isTouchOrCompact}
-                          onDragStart={(e) => {
-                            if (saving || isTouchOrCompact) {
-                              e.preventDefault();
-                              return;
-                            }
-                            e.dataTransfer.effectAllowed = "move";
-                            e.dataTransfer.setData("text/plain", opt);
-                            const initial = [...scene.options];
-                            const rafId = window.requestAnimationFrame(() => {
-                              const cur = sceneDragRef.current;
-                              if (!cur || cur.sceneIdx !== sIdx || cur.draggedOpt !== opt) return;
-                              cur.rafId = null;
-                              setSceneDrag({
-                                sceneIdx: sIdx,
-                                draggedOpt: opt,
-                                previewOptions: [...cur.previewOptions],
-                              });
-                            });
-                            sceneDragRef.current = {
-                              sceneIdx: sIdx,
-                              draggedOpt: opt,
-                              initialOptions: initial,
-                              previewOptions: [...initial],
-                              rafId,
-                            };
-                          }}
-                          onDragOver={(e) => {
-                            const cur = sceneDragRef.current;
-                            if (!cur || cur.sceneIdx !== sIdx) return;
-                            e.preventDefault();
-                            e.dataTransfer.dropEffect = "move";
-                            if (cur.draggedOpt === opt) return;
-                            const targetRect = e.currentTarget.getBoundingClientRect();
-                            const dragEl = pillRefs.current.get(`${sIdx}::${cur.draggedOpt}`);
-                            const dragRect = dragEl?.getBoundingClientRect();
-                            const crossRow = Boolean(
-                              dragRect && Math.abs(targetRect.top - dragRect.top) > targetRect.height * 0.5
-                            );
-                            const nextPreview = computeDragPreviewOrder(
-                              cur.previewOptions,
-                              cur.draggedOpt,
-                              opt,
-                              e.clientX,
-                              targetRect.left + targetRect.width / 2,
-                              crossRow
-                            );
-                            if (nextPreview !== cur.previewOptions) {
-                              if (cur.rafId != null) {
-                                window.cancelAnimationFrame(cur.rafId);
-                                cur.rafId = null;
-                              }
-                              cur.previewOptions = nextPreview;
-                              setSceneDrag({
-                                sceneIdx: sIdx,
-                                draggedOpt: cur.draggedOpt,
-                                previewOptions: nextPreview,
-                              });
-                            }
-                          }}
-                          onDrop={(e) => {
-                            if (sceneDragRef.current?.sceneIdx !== sIdx) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            commitSceneDragDrop(sIdx);
-                          }}
-                          onDragEnd={() => {
-                            clearSceneDrag();
-                          }}
-                          className={`group/pill pp-chip ${
-                            oIdx === 0 ? "pp-chip-scene" : ""
-                          } ${moveFlashClass} select-none transition-colors duration-150 motion-reduce:transition-none ${
-                            saving || isTouchOrCompact ? "cursor-default" : "cursor-grab active:cursor-grabbing"
-                          }`}
-                          style={
-                            isPlaceholder
-                              ? {
-                                  border: "1px dashed color-mix(in srgb, var(--accent) 72%, transparent)",
-                                  background: "color-mix(in srgb, var(--accent) 10%, transparent)",
-                                  color: "color-mix(in srgb, var(--accent) 72%, transparent)",
-                                }
-                              : {
-                                  border: "1px solid transparent",
-                                }
-                          }
-                          title={
-                            isTouchOrCompact
-                              ? "点击左右箭头调整顺序，首位为默认出口"
-                              : "拖拽调整候选顺序，拖至第 1 位即设为默认出口"
-                          }
-                        >
-                          <GripVertical
-                            size={11}
-                            className={`pg-desktop-only shrink-0 -ml-0.5 ${
-                              isPlaceholder ? "opacity-55" : "opacity-40 group-hover/pill:opacity-80"
-                            }`}
-                          />
-                          <span className={isPlaceholder ? "opacity-55" : undefined}>{opt}</span>
-                          {scene.options.length > 1 && (
-                            <span
-                              className={`pg-touch-only items-center gap-0.5 ml-1 ${
-                                isPlaceholder ? "opacity-0 pointer-events-none" : ""
-                              }`}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                className="pg-touch-step-btn"
-                                disabled={saving || oIdx === 0}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void stepSceneOption(sIdx, oIdx, -1, opt);
-                                }}
-                                title="左移一位"
-                                aria-label={`将 ${opt} 左移`}
-                              >
-                                <ArrowLeft size={11} />
-                              </button>
-                              <button
-                                type="button"
-                                className="pg-touch-step-btn"
-                                disabled={saving || oIdx >= scene.options.length - 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void stepSceneOption(sIdx, oIdx, 1, opt);
-                                }}
-                                title="右移一位"
-                                aria-label={`将 ${opt} 右移`}
-                              >
-                                <ArrowRight size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {scene.options.length > 1 && (
-                            <button
-                              type="button"
-                              className={`${
-                                isPlaceholder
-                                  ? "opacity-0 pointer-events-none"
-                                  : "pg-touch-reveal opacity-0 group-hover/pill:opacity-70 hover:!opacity-100 focus:opacity-100"
-                              } transition-opacity cursor-pointer ml-0.5 bg-transparent border-0 p-0 text-inherit leading-none`}
-                              disabled={saving || isPlaceholder}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                removeSceneOption(sIdx, opt);
-                              }}
-                              title="移除选项"
-                              aria-label={`移除 ${opt}`}
-                            >
-                              ×
-                            </button>
-                          )}
-                        </span>
-                      );
-                    })}
+                    <div className="flex flex-wrap gap-1.5">
+                      {renderRange(0, 6)}
+                    </div>
+                    {scene.options.length > 6 && (
+                      <SmoothCollapse open={isOptsExpanded} lazy className="w-full">
+                        <div className="flex flex-wrap gap-1.5 pt-1.5">
+                          {renderRange(6, activeOptions.length)}
+                        </div>
+                      </SmoothCollapse>
+                    )}
                   </div>
                   {scene.options.length > 6 && (
                     <button
                       type="button"
                       className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0 transition hover:opacity-80"
                       style={{ color: "var(--accent)" }}
+                      aria-expanded={isOptsExpanded}
                       onClick={() =>
                         setExpandedSceneOptions((prev) => ({
                           ...prev,
@@ -683,24 +694,11 @@ export function ScenesRegions({
                   )}
                 </div>
 
-                {addable.length > 0 && (
-                  <div className="pt-1 mt-auto" style={{ borderTop: "1px solid var(--grid)" }}>
-                    <select
-                      className="pp-input w-full text-xs"
-                      value=""
-                      disabled={saving}
-                      onChange={(e) => {
-                        if (e.target.value) addSceneOption(sIdx, e.target.value);
-                      }}
-                    >
-                      <option value="">＋ 添加候选出口...</option>
-                      {addable.map((o) => (
-                        <option key={o} value={o}>
-                          {o}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                {hasCandidates && (
+                  <button type="button" className="pp-btn self-start !py-1 text-xs"
+                    disabled={saving} onClick={() => setPickerScene(scene.name)}>
+                    <Plus size={13} /> 添加候选出口
+                  </button>
                 )}
               </div>
             );
@@ -710,21 +708,34 @@ export function ScenesRegions({
 
       {/* Regions Section */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold m-0">地区组 (Regions)</h2>
-          <button className="pp-btn" onClick={() => setShowAddRegion(true)}>
-            <Plus size={14} /> 新增地区
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {policy.regions.list.length > 0 && (
+              <div className="relative">
+                <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: "var(--text-muted)" }} />
+                <input type="search" className="pp-input !py-1 !pl-7 !pr-2.5 text-xs w-52"
+                  placeholder="筛选地区 / 正则 / 节点..." value={regionQuery}
+                  onChange={(e) => setRegionQuery(e.target.value)} />
+              </div>
+            )}
+            <button className="pp-btn" onClick={() => setShowAddRegion(true)}>
+              <Plus size={14} /> 新增地区
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
           {policy.regions.list.map((reg, idx) => {
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
+            const result = searchRegion(reg, preview.matched_all, regionQuery);
+            if (!result) return null;
             const regionType = normalizeRegionType(reg.type);
             return (
               <div key={reg.name} className="pp-card p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="font-semibold text-[15px]">{reg.name}</div>
+                  <div className="font-semibold text-[15px] truncate" title={reg.name}>{reg.name}</div>
                   <div className="flex items-center gap-1.5">
                     <span className="pp-chip text-[11px]">
                       {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
@@ -814,34 +825,25 @@ export function ScenesRegions({
                   <div className="text-[11px] mb-1.5" style={{ color: "var(--text-secondary)" }}>
                     命中节点
                   </div>
-                  {preview.matched_all.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {preview.matched_all.map((tag, ni) => (
-                        <span
-                          key={tag}
-                          className="pp-chip text-xs"
-                          style={
-                            ni === 0
-                              ? { outline: "2px solid var(--accent)", outlineOffset: "-1px", fontWeight: 600 }
-                              : undefined
-                          }
-                        >
-                          {ni === 0 ? "主 · " : ""}
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="text-xs italic" style={{ color: "var(--text-muted)" }}>
-                      暂无匹配节点（生成配置时会自动跳过）
-                    </div>
-                  )}
+                  <RegionNodes primary={preview.matched_all[0]} {...result} search={regionQuery.trim().toLowerCase()} />
                 </div>
               </div>
             );
           })}
         </div>
       </section>
+
+      {picker && (
+        <CandidatePicker
+          policy={policy}
+          scene={picker}
+          saving={saving}
+          onClose={() => setPickerScene(null)}
+          onAdd={async (names) => {
+            if (await commitSceneOptionsOrder(pickerIndex, [...picker.options, ...names])) setPickerScene(null);
+          }}
+        />
+      )}
 
       {/* Add Scene Modal */}
       <Modal open={showAddScene} title="新增场景组" onClose={() => setShowAddScene(false)}>
@@ -979,5 +981,54 @@ export function ScenesRegions({
         }}
       />
     </div>
+  );
+}
+
+function CandidatePicker({ policy, scene, saving, onClose, onAdd }: {
+  policy: PolicyDocument;
+  scene: SceneConfig;
+  saving: boolean;
+  onClose: () => void;
+  onAdd: (names: string[]) => Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const groups = candidateGroups(policy.regions.list, policy.scenes, scene, query);
+  return (
+    <Modal open title={`添加候选出口 · ${scene.name}`} onClose={onClose} maxWidth="max-w-md">
+      <div className="space-y-4 text-xs" onKeyDown={(e) => {
+        if (e.key === "Escape") onClose();
+      }}>
+        <input autoFocus type="search" className="pp-input w-full" placeholder="搜索候选出口..."
+          value={query} onChange={(e) => setQuery(e.target.value)} />
+        <div className="space-y-4 max-h-[50vh] overflow-y-auto">
+          {groups.map(({ label, options }) => (
+            <div key={label}>
+              <div className="pb-1.5 font-medium" style={{ color: "var(--text-secondary)" }}>{label}</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {options.map((name) => {
+                  const checked = selected.includes(name);
+                  return (
+                    <label key={name} title={name}
+                      className={`pp-chip !py-2 cursor-pointer ${checked ? "pp-chip-scene" : ""}`}>
+                      <input type="checkbox" checked={checked} disabled={saving}
+                        style={{ accentColor: "var(--accent)" }}
+                        onChange={() => setSelected(checked ? selected.filter((v) => v !== name) : [...selected, name])} />
+                      <span className="truncate">{name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+          {!groups.length && <div style={{ color: "var(--text-muted)" }}>没有匹配的候选出口</div>}
+        </div>
+        <div className="flex justify-end gap-2">
+          <button className="pp-btn" onClick={onClose}>取消</button>
+          <button className="pp-btn pp-btn-primary" disabled={saving || !selected.length}
+            onClick={() => void onAdd(selected)}>添加 ({selected.length})</button>
+        </div>
+      </div>
+    </Modal>
   );
 }
