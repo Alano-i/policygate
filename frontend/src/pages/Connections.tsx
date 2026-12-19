@@ -1,8 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   Box,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  Loader2,
   Pause,
   Play,
   Plus,
@@ -11,6 +16,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { SmoothCollapse, SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
 import type {
   ClashConnectionItem,
@@ -18,11 +25,41 @@ import type {
   ConnectionEnrichmentItem,
 } from "../types";
 import {
+  DEVICES_REFRESH_MS,
+  ENRICH_BATCH_LIMIT,
+  ENRICH_DEBOUNCE_MS,
+  ENRICH_POLL_MS,
+  MAX_VISIBLE_SOURCE_CHIPS,
+  aggregateSourcePills,
+  classifyProtocol,
+  computeAggregateSpeeds,
+  findUnenrichedConnectionIds,
+  formatDeviceSourceLabel,
+  formatExactTimestamp,
+  formatFiveTuple,
+  formatRuleDisplay,
+  learnIpDevicesFromEnrichment,
+  matchesTrafficTypeFilter,
+  parseRuleDisplay,
+  pruneAndMergeEnrichment,
+  reconcileIpDeviceMapFromDevices,
+  resolveConnectionSource,
+  splitConnectionChain,
+  type ExitKind,
+  type IpDeviceMap,
+  type ParsedRule,
+  type ProtocolBadge,
+  type SplitChain,
+  type TrafficTypeFilter,
+} from "../utils/connectionHelpers";
+import {
   buildClashWsUrl,
   formatBytes,
   formatDurationSince,
   formatSpeed,
 } from "../utils/format";
+import { copyToClipboard } from "../utils/settingsMeta";
+import { sliceWithPinnedItem } from "../utils/uiHelpers";
 
 interface ConnectionsProps {
   onAddRule: (domainOrIp: string) => void;
@@ -30,89 +67,47 @@ interface ConnectionsProps {
 
 type SortKey = "newest" | "download" | "upload" | "speed";
 
-interface ParsedRule {
-  kind: string;
-  value: string;
-  isFinal: boolean;
-}
-
 interface EnrichedConn extends ClashConnectionItem {
   targetHost: string;
   downSpeed: number;
   upSpeed: number;
   totalSpeed: number;
-  chainDisplay: string[];
+  protocol: ProtocolBadge;
+  chainSplit: SplitChain;
   ruleDisplay: string;
   parsedRule: ParsedRule;
   rawRuleTitle: string;
+  sourceIp: string;
   sourceKey: string;
   sourceLabel: string;
   isContainer: boolean;
   containerHost: string;
   containerName: string;
+  containerMode: string;
   deviceName: string;
+  deviceSource: string;
 }
 
-function formatRuleDisplay(rule?: string, rulePayload?: string): string {
-  const raw = (rule || "").trim();
-  const payload = (rulePayload || "").trim();
-  if (!raw && !payload) return "final";
-  // Strip redundant sing-box " => route(<outbound>)" action suffix (already shown in 代理链路)
-  // and leading "rule_set=" prefix for compact display; full raw string stays in title & search.
-  let cleaned = raw.replace(/\s*=>\s*route\(.*\)\s*$/i, "").trim();
-  if (cleaned.startsWith("rule_set=")) {
-    cleaned = cleaned.slice("rule_set=".length).trim();
-  }
-  if (!cleaned) cleaned = raw || "final";
-  return payload ? `${cleaned}:${payload}` : cleaned;
-}
-
-function parseRuleDisplay(display: string): ParsedRule {
-  const trimmed = display.trim();
-  if (!trimmed || trimmed.toLowerCase() === "final") {
-    return { kind: "FINAL", value: "", isFinal: true };
-  }
-
-  const geositeMatch = /^geosite[-:=](.+)$/i.exec(trimmed);
-  if (geositeMatch && geositeMatch[1].trim()) {
-    return { kind: "GEOSITE", value: geositeMatch[1].trim(), isFinal: false };
-  }
-
-  const geoipMatch = /^geoip[-:=](.+)$/i.exec(trimmed);
-  if (geoipMatch && geoipMatch[1].trim()) {
-    return { kind: "GEOIP", value: geoipMatch[1].trim(), isFinal: false };
-  }
-
-  const suffixMatch = /^domain[_-]suffix[=:](.+)$/i.exec(trimmed);
-  if (suffixMatch && suffixMatch[1].trim()) {
-    return { kind: "SUFFIX", value: suffixMatch[1].trim(), isFinal: false };
-  }
-
-  const keywordMatch = /^domain[_-]keyword[=:](.+)$/i.exec(trimmed);
-  if (keywordMatch && keywordMatch[1].trim()) {
-    return { kind: "KEYWORD", value: keywordMatch[1].trim(), isFinal: false };
-  }
-
-  const domainMatch = /^domain[=:](.+)$/i.exec(trimmed);
-  if (domainMatch && domainMatch[1].trim()) {
-    return { kind: "DOMAIN", value: domainMatch[1].trim(), isFinal: false };
-  }
-
-  const cidrMatch = /^(?:source[_-])?ip[_-]cidr[=:](.+)$/i.exec(trimmed);
-  if (cidrMatch && cidrMatch[1].trim()) {
-    return { kind: "CIDR", value: cidrMatch[1].trim(), isFinal: false };
-  }
-
-  const genericMatch = /^([a-zA-Z][a-zA-Z0-9_-]*)[=:](.+)$/.exec(trimmed);
-  if (genericMatch && genericMatch[2].trim()) {
+function exitPillStyle(kind: ExitKind): React.CSSProperties {
+  if (kind === "direct") {
     return {
-      kind: genericMatch[1].toUpperCase(),
-      value: genericMatch[2].trim(),
-      isFinal: false,
+      background: "var(--good-soft)",
+      color: "var(--good-ink)",
+      border: "1px solid color-mix(in srgb, var(--good) 24%, transparent)",
     };
   }
-
-  return { kind: "", value: trimmed, isFinal: false };
+  if (kind === "reject") {
+    return {
+      background: "var(--critical-soft)",
+      color: "var(--critical-ink)",
+      border: "1px solid color-mix(in srgb, var(--critical) 26%, transparent)",
+    };
+  }
+  return {
+    background: "var(--accent-soft)",
+    color: "var(--accent)",
+    border: "1px solid color-mix(in srgb, var(--accent) 24%, transparent)",
+  };
 }
 
 function RuleCell({
@@ -188,26 +183,432 @@ function RuleCell({
   );
 }
 
+function ChainCell({ split, compact = false }: { split: SplitChain; compact?: boolean }) {
+  if (!split.exitNode) {
+    return (
+      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+        -
+      </span>
+    );
+  }
+
+  const fullTitle = split.fullPath.join(" › ");
+
+  return (
+    <div className="min-w-0" title={fullTitle}>
+      <div className="flex items-center min-w-0">
+        <span
+          className={`inline-flex items-center rounded-md font-semibold max-w-full min-w-0 ${
+            compact ? "px-1.5 py-0 text-[10.5px] leading-[18px]" : "px-2 py-0.5 text-[11px] leading-tight"
+          }`}
+          style={exitPillStyle(split.exitKind)}
+        >
+          <span className="truncate">{split.exitNode}</span>
+        </span>
+      </div>
+      {split.breadcrumbs.length > 0 && (
+        <div
+          className="text-[11px] leading-tight mt-0.5 truncate"
+          style={{ color: "var(--text-muted)" }}
+        >
+          {split.breadcrumbs.map((hop, idx) => (
+            <React.Fragment key={`${hop}-${idx}`}>
+              <span>{hop}</span>
+              {idx < split.breadcrumbs.length - 1 && (
+                <span className="mx-1 opacity-60" aria-hidden="true">
+                  ›
+                </span>
+              )}
+            </React.Fragment>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ConnectionDetailPanel({
+  conn,
+  closing,
+  onCopy,
+  onAddRule,
+  onCloseOne,
+}: {
+  conn: EnrichedConn;
+  closing: boolean;
+  onCopy: (text: string, label: string) => void;
+  onAddRule: (target: string) => void;
+  onCloseOne: (id: string) => void;
+}) {
+  const addTarget = (conn.metadata?.host || conn.metadata?.destinationIP || "").trim();
+  const fiveTuple = formatFiveTuple(conn.metadata);
+  const srcTag = formatDeviceSourceLabel(conn.deviceSource);
+  const extraMeta = [
+    conn.metadata?.type ? `入站：${conn.metadata.type}` : "",
+    conn.metadata?.dnsMode ? `DNS：${conn.metadata.dnsMode}` : "",
+    conn.metadata?.processPath ? `进程：${conn.metadata.processPath}` : "",
+  ].filter(Boolean);
+
+  return (
+    <div className="px-3.5 py-2.5">
+      <div
+        className="rounded-xl p-3.5 space-y-3 text-[11px]"
+        style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+      >
+        {/* Top target + quick actions */}
+        <div
+          className="flex flex-wrap items-start justify-between gap-2 pb-2.5"
+          style={{ borderBottom: "1px solid var(--grid)" }}
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className={`pg-proto-badge pg-proto-${conn.protocol.kind}`}>
+                {conn.protocol.label}
+              </span>
+              <span
+                className="mono font-semibold text-xs break-all"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {conn.targetHost}
+              </span>
+              {conn.metadata?.destinationPort && (
+                <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  :{conn.metadata.destinationPort}
+                </span>
+              )}
+            </div>
+            <div className="mono text-[11px] tabular-nums break-all" style={{ color: "var(--text-secondary)" }}>
+              {fiveTuple}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            {addTarget && (
+              <button
+                type="button"
+                className="pp-btn !py-1 !px-2 text-[11px]"
+                onClick={() => onCopy(addTarget, conn.metadata?.host ? "域名" : "目标地址")}
+              >
+                <Copy size={11} /> {conn.metadata?.host ? "复制域名" : "复制目标"}
+              </button>
+            )}
+            {addTarget && (
+              <button
+                type="button"
+                className="pp-btn pp-btn-primary !py-1 !px-2 text-[11px]"
+                onClick={() => onAddRule(addTarget)}
+              >
+                <Plus size={11} /> 加入分流规则
+              </button>
+            )}
+            <button
+              type="button"
+              className="pp-btn pp-btn-danger !py-1 !px-2 text-[11px]"
+              disabled={closing}
+              onClick={() => onCloseOne(conn.id)}
+            >
+              {closing ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
+              断开连接
+            </button>
+          </div>
+        </div>
+
+        {/* Structured metadata grid */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-5 gap-y-2">
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+              源设备 / 容器
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {conn.isContainer ? (
+                <span
+                  className="inline-flex items-center gap-1 font-semibold"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  <Box size={12} style={{ color: "var(--accent)" }} />
+                  <span className="break-all">
+                    {conn.containerHost} · {conn.containerName}
+                  </span>
+                </span>
+              ) : (
+                <span className="font-medium break-all" style={{ color: "var(--text-primary)" }}>
+                  {conn.deviceName}
+                </span>
+              )}
+              {srcTag && (
+                <span
+                  className="px-1.5 py-0 rounded text-[10px]"
+                  style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                >
+                  {srcTag}
+                </span>
+              )}
+              {conn.isContainer && conn.containerMode && (
+                <span
+                  className="px-1.5 py-0 rounded text-[10px] mono"
+                  style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                >
+                  {conn.containerMode}
+                </span>
+              )}
+            </div>
+            <div className="mono text-[10.5px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+              {conn.sourceIp || "-"}
+              {conn.isContainer && conn.deviceName && conn.deviceName !== conn.sourceIp
+                ? ` · 宿主机 ${conn.deviceName}`
+                : ""}
+            </div>
+          </div>
+
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+              命中规则与载荷
+            </div>
+            <div
+              className="mono font-medium break-all"
+              style={{ color: "var(--text-primary)" }}
+            >
+              {conn.rawRuleTitle}
+            </div>
+            {extraMeta.length > 0 && (
+              <div className="mono text-[10.5px] break-all" style={{ color: "var(--text-muted)" }}>
+                {extraMeta.join(" · ")}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+              建立时间与实时流量
+            </div>
+            <div className="mono tabular-nums" style={{ color: "var(--text-primary)" }}>
+              {formatExactTimestamp(conn.start)}{" "}
+              <span style={{ color: "var(--text-muted)" }}>
+                ({formatDurationSince(conn.start)})
+              </span>
+            </div>
+            <div className="mono tabular-nums flex items-center gap-2.5 flex-wrap text-[10.5px]">
+              <span style={{ color: "var(--good-ink)" }}>
+                ↓ {formatBytes(conn.download)}
+                {conn.downSpeed > 0 ? ` (${formatSpeed(conn.downSpeed)})` : ""}
+              </span>
+              <span style={{ color: "var(--accent)" }}>
+                ↑ {formatBytes(conn.upload)}
+                {conn.upSpeed > 0 ? ` (${formatSpeed(conn.upSpeed)})` : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Full routing chain hops */}
+        {conn.chainSplit.fullPath.length > 0 && (
+          <div className="space-y-1 pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
+            <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+              完整代理链路（{conn.chainSplit.fullPath.length} 跳）
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              {conn.chainSplit.fullPath.map((hop, idx) => {
+                const isExit = idx === conn.chainSplit.fullPath.length - 1;
+                return (
+                  <React.Fragment key={`${hop}-${idx}`}>
+                    {idx > 0 && (
+                      <span className="text-[11px] opacity-60" style={{ color: "var(--text-muted)" }}>
+                        ›
+                      </span>
+                    )}
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] ${
+                        isExit ? "font-semibold" : "font-medium"
+                      }`}
+                      style={
+                        isExit
+                          ? exitPillStyle(conn.chainSplit.exitKind)
+                          : {
+                              background: "var(--surface-2)",
+                              color: "var(--text-secondary)",
+                              border: "1px solid var(--border)",
+                            }
+                      }
+                    >
+                      {hop}
+                    </span>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function Connections({ onAddRule }: ConnectionsProps) {
   const [snapshot, setSnapshot] = useState<ClashConnectionsSnapshot | null>(null);
   const [paused, setPaused] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [search, setSearch] = useState("");
+  const [trafficType, setTrafficType] = useState<TrafficTypeFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("ALL");
+  const [showAllSources, setShowAllSources] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>("newest");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [closingId, setClosingId] = useState<string | null>(null);
+  const [confirmCloseAll, setConfirmCloseAll] = useState(false);
   const [closingAll, setClosingAll] = useState(false);
   const { flash } = useToast();
+
   const [enrichmentMap, setEnrichmentMap] = useState<Record<string, ConnectionEnrichmentItem>>({});
+  const [ipDeviceMap, setIpDeviceMap] = useState<IpDeviceMap>({});
 
   // Track previous byte counters for live per-connection speed computation
   const prevBytesRef = useRef<Map<string, { dl: number; ul: number; ts: number }>>(new Map());
   const [speeds, setSpeeds] = useState<Map<string, { down: number; up: number }>>(new Map());
+
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const latestConnsRef = useRef<ClashConnectionItem[]>([]);
+  const enrichmentMapRef = useRef<Record<string, ConnectionEnrichmentItem>>({});
   const enrichInFlightRef = useRef(false);
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+  const pendingEnrichRef = useRef(false);
+  const debounceTimerRef = useRef<number | null>(null);
+  const scheduleDebouncedEnrichRef = useRef<() => void>(() => {});
 
+  // Pre-load IP -> Device directory on mount + quiet periodic refresh so known devices never flash bare IP
+  useEffect(() => {
+    let cancelled = false;
+    const loadDevices = async () => {
+      try {
+        const res = await api.listTrafficDevices();
+        if (!cancelled && Array.isArray(res?.devices)) {
+          setIpDeviceMap((prev) => reconcileIpDeviceMapFromDevices(prev, res.devices));
+        }
+      } catch {
+        // ignore transient device lookup failures
+      }
+    };
+    void loadDevices();
+    const timer = window.setInterval(() => void loadDevices(), DEVICES_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // Single-flight enrichment controller: 250ms debounced on new connection IDs + 3s safety refresh
+  useEffect(() => {
+    let cancelled = false;
+
+    const scheduleDebounced = () => {
+      if (cancelled) return;
+      if (enrichInFlightRef.current) {
+        pendingEnrichRef.current = true;
+        return;
+      }
+      if (debounceTimerRef.current !== null) return;
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        void runEnrich();
+      }, ENRICH_DEBOUNCE_MS);
+    };
+
+    const runEnrich = async () => {
+      if (cancelled || enrichInFlightRef.current) return;
+      const conns = latestConnsRef.current;
+      if (!conns || conns.length === 0) return;
+
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      const batch = conns.slice(0, ENRICH_BATCH_LIMIT);
+      enrichInFlightRef.current = true;
+      pendingEnrichRef.current = false;
+      inFlightIdsRef.current = new Set(batch.map((c) => c.id));
+
+      try {
+        const payload = batch.map((c) => ({
+          id: c.id,
+          network: c.metadata?.network || "tcp",
+          sourceIP: c.metadata?.sourceIP || "",
+          sourcePort: c.metadata?.sourcePort || "",
+          destinationIP: c.metadata?.destinationIP || "",
+          destinationPort: c.metadata?.destinationPort || "",
+        }));
+        const res = await api.enrichConnections(payload);
+        if (!cancelled && res?.results) {
+          const activeIds = new Set(latestConnsRef.current.map((c) => c.id));
+          const merged = pruneAndMergeEnrichment(
+            enrichmentMapRef.current,
+            res.results,
+            activeIds
+          );
+          enrichmentMapRef.current = merged;
+          setEnrichmentMap(merged);
+          setIpDeviceMap((prev) => learnIpDevicesFromEnrichment(prev, res.results));
+        }
+      } catch {
+        // ignore transient enrichment errors; periodic safety refresh will recover
+      } finally {
+        enrichInFlightRef.current = false;
+        inFlightIdsRef.current = new Set();
+        if (!cancelled && pendingEnrichRef.current) {
+          pendingEnrichRef.current = false;
+          const remaining = findUnenrichedConnectionIds(
+            latestConnsRef.current,
+            enrichmentMapRef.current,
+            undefined,
+            ENRICH_BATCH_LIMIT
+          );
+          if (remaining.length > 0) {
+            scheduleDebounced();
+          }
+        }
+      }
+    };
+
+    scheduleDebouncedEnrichRef.current = scheduleDebounced;
+
+    const interval = window.setInterval(() => {
+      if (pausedRef.current) {
+        const missing = findUnenrichedConnectionIds(
+          latestConnsRef.current,
+          enrichmentMapRef.current,
+          inFlightIdsRef.current,
+          ENRICH_BATCH_LIMIT
+        );
+        if (missing.length === 0) return;
+      }
+      void runEnrich();
+    }, ENRICH_POLL_MS);
+
+    if (
+      findUnenrichedConnectionIds(
+        latestConnsRef.current,
+        enrichmentMapRef.current,
+        inFlightIdsRef.current,
+        ENRICH_BATCH_LIMIT
+      ).length > 0
+    ) {
+      scheduleDebounced();
+    }
+
+    return () => {
+      cancelled = true;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      window.clearInterval(interval);
+      enrichInFlightRef.current = false;
+      inFlightIdsRef.current = new Set();
+      pendingEnrichRef.current = false;
+    };
+  }, []);
+
+  // WebSocket live connection stream + immediate HTTP bootstrap
   useEffect(() => {
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
@@ -236,6 +637,24 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       prevBytesRef.current = nextPrev;
       setSpeeds(nextSpeeds);
       setSnapshot(data);
+
+      if (conns.length === 0) {
+        if (Object.keys(enrichmentMapRef.current).length > 0) {
+          enrichmentMapRef.current = {};
+          setEnrichmentMap({});
+        }
+        return;
+      }
+
+      const missingIds = findUnenrichedConnectionIds(
+        conns,
+        enrichmentMapRef.current,
+        inFlightIdsRef.current,
+        ENRICH_BATCH_LIMIT
+      );
+      if (missingIds.length > 0) {
+        scheduleDebouncedEnrichRef.current();
+      }
     };
 
     const connect = () => {
@@ -254,7 +673,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           const parsed = JSON.parse(ev.data) as ClashConnectionsSnapshot;
           applySnapshot(parsed);
         } catch {
-          // ignore
+          // ignore malformed WS frames
         }
       };
       ws.onclose = () => {
@@ -267,7 +686,6 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       };
     };
 
-    // Initial HTTP snapshot so UI renders immediately before first WS tick
     void api
       .getClashConnections()
       .then((snap) => {
@@ -283,53 +701,6 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     };
   }, []);
 
-  // Periodically enrich active connections with container labels & UniFi/manual device names
-  useEffect(() => {
-    let cancelled = false;
-    const runEnrich = async () => {
-      if (enrichInFlightRef.current) return;
-      const conns = latestConnsRef.current;
-      if (!conns || conns.length === 0) return;
-      enrichInFlightRef.current = true;
-      try {
-        const payload = conns.slice(0, 300).map((c) => ({
-          id: c.id,
-          network: c.metadata?.network || "tcp",
-          sourceIP: c.metadata?.sourceIP || "",
-          sourcePort: c.metadata?.sourcePort || "",
-          destinationIP: c.metadata?.destinationIP || "",
-          destinationPort: c.metadata?.destinationPort || "",
-        }));
-        const res = await api.enrichConnections(payload);
-        if (!cancelled && res?.results) {
-          setEnrichmentMap((prev) => {
-            const activeIds = new Set(conns.map((c) => c.id));
-            const next: Record<string, ConnectionEnrichmentItem> = {};
-            for (const [k, v] of Object.entries(prev)) {
-              if (activeIds.has(k)) next[k] = v;
-            }
-            for (const [k, v] of Object.entries(res.results)) {
-              next[k] = v;
-            }
-            return next;
-          });
-        }
-      } catch {
-        // ignore transient enrichment errors
-      } finally {
-        enrichInFlightRef.current = false;
-      }
-    };
-
-    const initialTimer = window.setTimeout(() => void runEnrich(), 400);
-    const interval = window.setInterval(() => void runEnrich(), 3000);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(initialTimer);
-      window.clearInterval(interval);
-    };
-  }, []);
-
   const enriched: EnrichedConn[] = useMemo(() => {
     const raw = snapshot?.connections || [];
     return raw.map((c) => {
@@ -337,18 +708,9 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       const host = (c.metadata?.host || "").trim();
       const destIp = (c.metadata?.destinationIP || "").trim();
       const targetHost = host || destIp || "-";
-      const srcIp = (c.metadata?.sourceIP || "").trim();
-      const metaEnr = enrichmentMap[c.id];
-
-      const containerHost = metaEnr?.container_host || "";
-      const containerName = metaEnr?.container_name || "";
-      const isContainer = Boolean(containerHost && containerName);
-      const deviceName = metaEnr?.device_name || srcIp || "未知";
-      const sourceLabel = isContainer ? `${containerHost} · ${containerName}` : deviceName;
-      const sourceKey = isContainer ? `container:${containerHost}:${containerName}` : srcIp || "未知";
-
-      // sing-box chains are inner-to-outer [leaf, ..., group]; reverse for intuitive Route -> Exit reading
-      const chainDisplay = Array.isArray(c.chains) ? [...c.chains].reverse() : [];
+      const sourceIp = (c.metadata?.sourceIP || "").trim();
+      const resolvedSource = resolveConnectionSource(sourceIp, enrichmentMap[c.id], ipDeviceMap);
+      const chainSplit = splitConnectionChain(c.chains);
       const ruleDisplay = formatRuleDisplay(c.rule, c.rulePayload);
       const parsedRule = parseRuleDisplay(ruleDisplay);
       const rawRuleTitle = c.rule
@@ -356,49 +718,62 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         : c.rulePayload
         ? `final (${c.rulePayload})`
         : "final";
+
       return {
         ...c,
         targetHost,
         downSpeed: sp.down,
         upSpeed: sp.up,
         totalSpeed: sp.down + sp.up,
-        chainDisplay,
+        protocol: classifyProtocol(c.metadata?.network),
+        chainSplit,
         ruleDisplay,
         parsedRule,
         rawRuleTitle,
-        sourceKey,
-        sourceLabel,
-        isContainer,
-        containerHost,
-        containerName,
-        deviceName,
+        sourceIp,
+        ...resolvedSource,
       };
     });
-  }, [snapshot, speeds, enrichmentMap]);
+  }, [snapshot, speeds, enrichmentMap, ipDeviceMap]);
 
-  // Extract distinct source devices / containers with counts for quick filter pills
-  const sourcePills = useMemo(() => {
-    const map = new Map<string, { key: string; label: string; isContainer: boolean; count: number }>();
+  const aggSpeed = useMemo(() => computeAggregateSpeeds(speeds.values()), [speeds]);
+
+  // Stable source chips aggregated via resolved instant device/container labels
+  const sourcePills = useMemo(() => aggregateSourcePills(enriched), [enriched]);
+
+  const sourceSlice = useMemo(
+    () =>
+      sliceWithPinnedItem(
+        sourcePills,
+        MAX_VISIBLE_SOURCE_CHIPS,
+        (p) => p.key === sourceFilter
+      ),
+    [sourcePills, sourceFilter]
+  );
+
+  const visibleSourcePills = showAllSources ? sourcePills : sourceSlice.visible;
+
+  // Traffic-type counts scoped to the current source filter
+  const trafficTypeCounts = useMemo(() => {
+    let all = 0;
+    let proxy = 0;
+    let direct = 0;
     for (const c of enriched) {
-      const prev = map.get(c.sourceKey);
-      if (prev) {
-        prev.count += 1;
-      } else {
-        map.set(c.sourceKey, {
-          key: c.sourceKey,
-          label: c.sourceLabel,
-          isContainer: c.isContainer,
-          count: 1,
-        });
-      }
+      if (sourceFilter !== "ALL" && c.sourceKey !== sourceFilter) continue;
+      all += 1;
+      if (c.chainSplit.exitKind === "proxy") proxy += 1;
+      else if (c.chainSplit.exitKind === "direct") direct += 1;
     }
-    return [...map.values()].sort((a, b) => b.count - a.count);
-  }, [enriched]);
+    return { all, proxy, direct };
+  }, [enriched, sourceFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = enriched.filter((c) => {
       if (sourceFilter !== "ALL" && c.sourceKey !== sourceFilter) {
+        return false;
+      }
+      if (!matchesTrafficTypeFilter(c.chainSplit.exitKind, trafficType)) {
         return false;
       }
       if (!q) return true;
@@ -407,6 +782,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         c.metadata?.destinationIP,
         c.metadata?.destinationPort,
         c.metadata?.sourceIP,
+        c.metadata?.network,
         c.sourceLabel,
         c.containerHost,
         c.containerName,
@@ -435,47 +811,152 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       sorted.sort((a, b) => b.totalSpeed - a.totalSpeed || b.download - a.download);
     }
     return sorted;
-  }, [enriched, search, sourceFilter, sortBy]);
+  }, [enriched, search, sourceFilter, trafficType, sortBy]);
 
-  const handleCloseOne = async (id: string) => {
-    setClosingId(id);
-    try {
-      await api.closeClashConnection(id);
-      flash("ok", "已断开该连接");
-    } catch (ex) {
-      flash("error", `断开失败：${ex instanceof Error ? ex.message : String(ex)}`);
-    } finally {
-      setClosingId(null);
-    }
-  };
+  const activeExpandedId = useMemo(
+    () => (expandedId && filtered.some((c) => c.id === expandedId) ? expandedId : null),
+    [expandedId, filtered]
+  );
 
-  const handleCloseAll = async () => {
-    if (!window.confirm(`确定断开当前全部 ${enriched.length} 条活跃连接吗？`)) return;
+  // Close expanded row detail cleanly with Escape
+  useEffect(() => {
+    if (!activeExpandedId || confirmCloseAll) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setExpandedId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeExpandedId, confirmCloseAll]);
+
+  const handleCopyText = useCallback(
+    (text: string, label: string) => {
+      if (!text) return;
+      void copyToClipboard(text);
+      flash("ok", `已复制${label}：${text}`);
+    },
+    [flash]
+  );
+
+  const handleCloseOne = useCallback(
+    async (id: string) => {
+      setClosingId(id);
+      try {
+        await api.closeClashConnection(id);
+        setExpandedId((prev) => (prev === id ? null : prev));
+        flash("ok", "已断开该连接");
+      } catch (ex) {
+        flash("error", `断开失败：${ex instanceof Error ? ex.message : String(ex)}`);
+      } finally {
+        setClosingId(null);
+      }
+    },
+    [flash]
+  );
+
+  const handleCloseAll = useCallback(async () => {
     setClosingAll(true);
     try {
       await api.closeAllClashConnections();
+      setConfirmCloseAll(false);
+      setExpandedId(null);
       flash("ok", "已请求断开全部连接");
     } catch (ex) {
       flash("error", `操作失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
       setClosingAll(false);
     }
+  }, [flash]);
+
+  const handleToggleRow = useCallback((id: string) => {
+    if (typeof window !== "undefined" && window.getSelection()?.toString()) return;
+    setExpandedId((prev) => (prev === id ? null : id));
+  }, []);
+
+  const hasActiveFilters =
+    search.trim() !== "" || sourceFilter !== "ALL" || trafficType !== "all";
+
+  const resetFilters = () => {
+    setSearch("");
+    setSourceFilter("ALL");
+    setTrafficType("all");
   };
+
+  const staleSourceFilterActive =
+    sourceFilter !== "ALL" && !sourcePills.some((p) => p.key === sourceFilter);
+
+  const trafficSegments: {
+    value: TrafficTypeFilter;
+    label: string;
+    count: number;
+    activeColor: string;
+  }[] = [
+    { value: "all", label: "全部", count: trafficTypeCounts.all, activeColor: "var(--accent)" },
+    { value: "proxy", label: "代理", count: trafficTypeCounts.proxy, activeColor: "var(--accent)" },
+    { value: "direct", label: "直连", count: trafficTypeCounts.direct, activeColor: "var(--good-ink)" },
+  ];
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-2">
-        <div>
+      {/* Header KPI & Live Controls */}
+      <div className="flex flex-wrap items-end justify-between gap-2.5">
+        <div className="min-w-0">
           <h2 className="text-lg sm:text-xl font-semibold m-0">实时连接</h2>
-          <p className="text-xs mt-0.5 m-0" style={{ color: "var(--text-secondary)" }}>
-            共 <span className="mono font-semibold">{enriched.length}</span> 条活跃连接（显示 {filtered.length} 条）· 累计 ↓{" "}
-            <span className="mono">{formatBytes(snapshot?.downloadTotal)}</span> / ↑{" "}
-            <span className="mono">{formatBytes(snapshot?.uploadTotal)}</span>
-          </p>
+          <div
+            className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs mt-1"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <span className="tabular-nums">
+              活跃{" "}
+              <span className="mono font-semibold" style={{ color: "var(--text-primary)" }}>
+                {enriched.length}
+              </span>{" "}
+              条
+              {filtered.length !== enriched.length && (
+                <span>
+                  （筛选{" "}
+                  <span className="mono font-semibold" style={{ color: "var(--accent)" }}>
+                    {filtered.length}
+                  </span>
+                  ）
+                </span>
+              )}
+            </span>
+
+            <span aria-hidden="true" style={{ color: "var(--border)" }}>
+              |
+            </span>
+
+            <span className="inline-flex items-center gap-1.5 mono tabular-nums">
+              <span
+                className={aggSpeed.down > 0 ? "font-semibold" : "font-normal"}
+                style={{ color: aggSpeed.down > 0 ? "var(--good-ink)" : "var(--text-muted)" }}
+                title="当前活跃连接实时总下载速率"
+              >
+                ↓ {formatSpeed(aggSpeed.down)}
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>·</span>
+              <span
+                className={aggSpeed.up > 0 ? "font-semibold" : "font-normal"}
+                style={{ color: aggSpeed.up > 0 ? "var(--accent)" : "var(--text-muted)" }}
+                title="当前活跃连接实时总上传速率"
+              >
+                ↑ {formatSpeed(aggSpeed.up)}
+              </span>
+            </span>
+
+            <span aria-hidden="true" className="hidden sm:inline" style={{ color: "var(--border)" }}>
+              |
+            </span>
+
+            <span className="mono tabular-nums text-[11px]" style={{ color: "var(--text-muted)" }}>
+              累计 ↓ {formatBytes(snapshot?.downloadTotal)} / ↑ {formatBytes(snapshot?.uploadTotal)}
+            </span>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <span
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium"
             style={{
@@ -494,31 +975,36 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             <span
               className={`w-1.5 h-1.5 rounded-full ${!paused && wsConnected ? "pg-sonar-dot" : ""}`}
               style={{
-                background: paused ? "var(--warning)" : wsConnected ? "var(--good)" : "var(--text-muted)",
+                background: paused
+                  ? "var(--warning)"
+                  : wsConnected
+                  ? "var(--good)"
+                  : "var(--text-muted)",
               }}
             />
             {paused ? "已暂停" : wsConnected ? "实时流" : "连接中"}
           </span>
 
-          <button className="pp-btn text-xs" onClick={() => setPaused((p) => !p)}>
+          <button type="button" className="pp-btn text-xs" onClick={() => setPaused((p) => !p)}>
             {paused ? <Play size={13} /> : <Pause size={13} />}
             {paused ? "恢复" : "暂停"}
           </button>
 
           <button
+            type="button"
             className="pp-btn pp-btn-danger text-xs"
             disabled={closingAll || enriched.length === 0}
-            onClick={() => void handleCloseAll()}
+            onClick={() => setConfirmCloseAll(true)}
           >
             <Trash2 size={13} /> 断开全部
           </button>
         </div>
       </div>
 
-      {/* Search, Sort & Source Device/Container Pills */}
+      {/* Filter Bar: Search, Traffic-Type Segmented Control, Sort & Source Chips */}
       <div className="pp-card p-3 space-y-2.5">
-        <div className="flex flex-col sm:flex-row gap-2">
-          <div className="relative flex-1">
+        <div className="flex flex-col lg:flex-row lg:items-center gap-2">
+          <div className="relative flex-1 min-w-0">
             <Search
               size={14}
               className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -526,342 +1012,668 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             />
             <input
               type="text"
-              className="pp-input w-full !pl-8 text-xs"
+              className="pp-input w-full !pl-8 !pr-7 text-xs"
               placeholder="筛选域名 / 目标 IP / 容器名 / 设备名 / 源 IP / 规则 / 出口节点..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            {search && (
+              <button
+                type="button"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer border-0 bg-transparent hover:opacity-80"
+                style={{ color: "var(--text-muted)" }}
+                onClick={() => setSearch("")}
+                aria-label="清空搜索"
+                title="清空搜索"
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
-          <select
-            className="pp-input text-xs sm:w-40"
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortKey)}
-            aria-label="排序方式"
-          >
-            <option value="newest">按最新排序</option>
-            <option value="speed">按实时速率</option>
-            <option value="download">按下载量</option>
-            <option value="upload">按上传量</option>
-          </select>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+            {/* Quick Traffic-Type Segmented Filter */}
+            <div
+              role="group"
+              aria-label="按流量类型筛选"
+              className="inline-flex items-center rounded-lg p-0.5 shrink-0"
+              style={{
+                background: "var(--surface-2)",
+                border: "1px solid color-mix(in srgb, var(--border) 72%, transparent)",
+              }}
+            >
+              {trafficSegments.map((seg) => {
+                const active = trafficType === seg.value;
+                return (
+                  <button
+                    key={seg.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setTrafficType(seg.value)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs cursor-pointer transition border-0"
+                    style={{
+                      background: active ? "var(--surface-1)" : "transparent",
+                      color: active ? seg.activeColor : "var(--text-secondary)",
+                      fontWeight: active ? 600 : 400,
+                      boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.09)" : "none",
+                    }}
+                  >
+                    <span>{seg.label}</span>
+                    <span className="mono tabular-nums text-[10px] opacity-75">{seg.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <select
+              className="pp-input text-xs sm:w-36 shrink-0"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortKey)}
+              aria-label="排序方式"
+            >
+              <option value="newest">按最新排序</option>
+              <option value="speed">按实时速率</option>
+              <option value="download">按下载量</option>
+              <option value="upload">按上传量</option>
+            </select>
+          </div>
         </div>
 
-        {sourcePills.length > 0 && (
-          <div className="flex items-center gap-1.5 flex-wrap text-xs">
-            <span className="text-[11px] mr-0.5" style={{ color: "var(--text-muted)" }}>
+        {(sourcePills.length > 0 || staleSourceFilterActive) && (
+          <div className="flex items-center gap-1.5 flex-wrap text-xs pt-0.5">
+            <span className="text-[11px] mr-0.5 shrink-0" style={{ color: "var(--text-muted)" }}>
               源设备 / 容器：
             </span>
             <button
               type="button"
-              className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
-              style={{
-                background: sourceFilter === "ALL" ? "var(--accent)" : "var(--surface-2)",
-                color: sourceFilter === "ALL" ? "#ffffff" : "var(--text-secondary)",
-                fontWeight: sourceFilter === "ALL" ? 600 : 400,
-              }}
+              className="pg-source-chip"
+              data-active={sourceFilter === "ALL" ? "true" : "false"}
+              aria-pressed={sourceFilter === "ALL"}
               onClick={() => setSourceFilter("ALL")}
             >
-              全部 ({enriched.length})
+              <span>全部</span>
+              <span className="mono tabular-nums text-[10px] opacity-80">{enriched.length}</span>
             </button>
-            {sourcePills.slice(0, 14).map((p) => {
+
+            {visibleSourcePills.map((p) => {
               const active = sourceFilter === p.key;
               return (
                 <button
                   key={p.key}
                   type="button"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] cursor-pointer transition"
-                  style={{
-                    background: active
-                      ? "var(--accent)"
-                      : p.isContainer
-                      ? "var(--accent-soft)"
-                      : "var(--surface-2)",
-                    color: active
-                      ? "#ffffff"
-                      : p.isContainer
-                      ? "var(--accent)"
-                      : "var(--text-secondary)",
-                    fontWeight: active || p.isContainer ? 600 : 400,
-                  }}
+                  className="pg-source-chip"
+                  data-active={active ? "true" : "false"}
+                  aria-pressed={active}
+                  title={`${p.label} (${p.count} 条连接)`}
                   onClick={() => setSourceFilter(active ? "ALL" : p.key)}
                 >
-                  {p.isContainer && <Box size={10} />}
-                  <span className="truncate max-w-[160px]">{p.label}</span>
-                  <span className="opacity-80">({p.count})</span>
+                  {p.isContainer && (
+                    <Box
+                      size={12}
+                      className="shrink-0"
+                      style={{ color: active ? "rgba(255, 255, 255, 0.92)" : "var(--accent)" }}
+                    />
+                  )}
+                  <span className="truncate max-w-[168px]">{p.label}</span>
+                  <span className="mono tabular-nums text-[10px] opacity-75">{p.count}</span>
                 </button>
               );
             })}
+
+            {staleSourceFilterActive && (
+              <button
+                type="button"
+                className="pg-source-chip"
+                data-active="true"
+                onClick={() => setSourceFilter("ALL")}
+                title="该设备当前无活跃连接，点击取消筛选"
+              >
+                <span className="truncate max-w-[168px]">
+                  {sourceFilter.startsWith("container:")
+                    ? sourceFilter.replace(/^container:/, "").replace(":", " · ")
+                    : ipDeviceMap[sourceFilter]?.displayName || sourceFilter}
+                </span>
+                <span className="mono tabular-nums text-[10px] opacity-80">0</span>
+                <X size={10} />
+              </button>
+            )}
+
+            {sourceSlice.hiddenCount > 0 && (
+              <button
+                type="button"
+                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer transition bg-transparent"
+                style={{
+                  border: "1px dashed var(--border)",
+                  color: "var(--text-secondary)",
+                }}
+                onClick={() => setShowAllSources((prev) => !prev)}
+              >
+                {showAllSources ? (
+                  <>
+                    <span>收起</span>
+                    <ChevronUp size={12} />
+                  </>
+                ) : (
+                  <>
+                    <span>展开全部 (+{sourceSlice.hiddenCount})</span>
+                    <ChevronDown size={12} />
+                  </>
+                )}
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Desktop Table (tightened fixed layout so + 加规则 & 断开 fit cleanly at 1280px with zero horizontal scroll) */}
-      <div className="hidden md:block pp-card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full table-fixed text-left border-collapse text-xs">
-            <thead>
-              <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
-                <th className="py-2 px-2 font-semibold w-[22.5%]">目标域名 / 地址</th>
-                <th className="py-2 px-2 font-semibold w-[16%]">源设备 / 容器</th>
-                <th className="py-2 px-2 font-semibold w-[15.5%]">命中规则</th>
-                <th className="py-2 px-2 font-semibold w-[17.5%]">代理链路</th>
-                <th className="py-2 px-2 font-semibold text-right w-[11.5%]">流量 / 速率</th>
-                <th className="py-2 px-2 font-semibold text-right w-[5.5%]">时长</th>
-                <th className="py-2 px-2 font-semibold text-right w-[11.5%]">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((c) => {
-                const addTarget = (c.metadata?.host || c.metadata?.destinationIP || "").trim();
-                const srcIp = c.metadata?.sourceIP || "-";
-                return (
-                  <tr key={c.id} style={{ borderBottom: "1px solid var(--grid)" }}>
-                    <td className="py-2 px-2">
-                      <div className="flex items-center gap-1 min-w-0">
-                        <span
-                          className="px-1 py-0.5 rounded text-[9px] uppercase mono shrink-0"
-                          style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                        >
-                          {c.metadata?.network || "tcp"}
+      {/* Desktop Table (lg+ >= 1024px): fixed pixel widths for compact columns so actions never clip */}
+      <div className="hidden lg:block pp-card overflow-clip">
+        <table
+          className="w-full table-fixed text-left text-xs"
+          style={{ borderCollapse: "separate", borderSpacing: 0 }}
+        >
+          <colgroup>
+            <col />
+            <col className="w-[13%] xl:w-[15%]" />
+            <col className="w-[12.5%] xl:w-[14%]" />
+            <col className="w-[15%] xl:w-[18%]" />
+            <col className="w-[116px] xl:w-[144px]" />
+            <col className="w-[68px]" />
+            <col className="w-[88px]" />
+          </colgroup>
+          <thead>
+            <tr style={{ color: "var(--text-secondary)" }}>
+              <th className="pg-conn-thead-cell py-2.5 pl-3 pr-2 font-semibold whitespace-nowrap">
+                目标域名 / 地址
+              </th>
+              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap">
+                源设备 / 容器
+              </th>
+              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap">
+                命中规则
+              </th>
+              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold whitespace-nowrap">
+                代理链路
+              </th>
+              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap">
+                流量 / 速率
+              </th>
+              <th className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap">
+                时长
+              </th>
+              <th className="pg-conn-thead-cell py-2.5 pl-2 pr-3 font-semibold text-right whitespace-nowrap">
+                操作
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.map((c) => {
+              const addTarget = (c.metadata?.host || c.metadata?.destinationIP || "").trim();
+              const isExpanded = activeExpandedId === c.id;
+              const isActiveRate = c.totalSpeed > 0;
+              return (
+                <React.Fragment key={c.id}>
+                  <tr
+                    className="pg-conn-row"
+                    data-expanded={isExpanded ? "true" : "false"}
+                    aria-expanded={isExpanded}
+                    tabIndex={0}
+                    onClick={() => handleToggleRow(c.id)}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                        e.preventDefault();
+                        handleToggleRow(c.id);
+                      }
+                    }}
+                  >
+                    {/* Target Host & Protocol */}
+                    <td className="py-2 pl-3 pr-2 align-middle">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <ChevronRight
+                          size={11}
+                          className={`shrink-0 transition-transform duration-150 ${
+                            isExpanded ? "rotate-90" : ""
+                          }`}
+                          style={{ color: isExpanded ? "var(--accent)" : "var(--text-muted)" }}
+                          aria-hidden="true"
+                        />
+                        <span className={`pg-proto-badge pg-proto-${c.protocol.kind}`}>
+                          {c.protocol.label}
                         </span>
-                        <span className="mono font-medium truncate text-[11px]" title={c.targetHost}>
+                        <span
+                          className="mono font-medium truncate text-[12px]"
+                          style={{ color: "var(--text-primary)" }}
+                          title={c.targetHost}
+                        >
                           {c.targetHost}
                         </span>
                         {c.metadata?.destinationPort && (
-                          <span className="mono text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
+                          <span
+                            className="mono text-[11px] shrink-0 tabular-nums"
+                            style={{ color: "var(--text-muted)" }}
+                          >
                             :{c.metadata.destinationPort}
                           </span>
                         )}
+                        {addTarget && (
+                          <button
+                            type="button"
+                            className="pg-conn-copy-hover pg-conn-action-btn pg-conn-action-copy !w-5 !h-5 !rounded ml-auto"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCopyText(addTarget, c.metadata?.host ? "域名" : "目标地址");
+                            }}
+                            title={`复制 ${addTarget}`}
+                            aria-label={`复制 ${addTarget}`}
+                          >
+                            <Copy size={11} />
+                          </button>
+                        )}
                       </div>
                       {c.metadata?.host && c.metadata?.destinationIP && (
-                        <div className="mono text-[10px] mt-0.5 truncate" style={{ color: "var(--text-muted)" }}>
+                        <div
+                          className="mono text-[11px] mt-0.5 pl-[18px] truncate tabular-nums"
+                          style={{ color: "var(--text-muted)" }}
+                          title={c.metadata.destinationIP}
+                        >
                           {c.metadata.destinationIP}
                         </div>
                       )}
                     </td>
 
-                    <td className="py-2 px-2">
+                    {/* Source Device / Container */}
+                    <td className="py-2 px-2 align-middle">
                       {c.isContainer ? (
                         <div className="min-w-0">
-                          <span
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold max-w-full"
-                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                            title={`${c.containerHost} · ${c.containerName} (${srcIp}:${c.metadata?.sourcePort || ""})`}
+                          <div
+                            className="inline-flex items-center gap-1.5 max-w-full min-w-0"
+                            title={`${c.containerHost} · ${c.containerName} (${c.sourceIp || "-"}:${
+                              c.metadata?.sourcePort || ""
+                            })`}
                           >
-                            <Box size={10} className="shrink-0" />
-                            <span className="truncate">
+                            <Box
+                              size={12}
+                              className="shrink-0"
+                              style={{ color: "var(--accent)" }}
+                            />
+                            <span
+                              className="font-medium truncate text-[11.5px]"
+                              style={{ color: "var(--text-primary)" }}
+                            >
                               {c.containerHost} · {c.containerName}
                             </span>
-                          </span>
-                          <div className="mono text-[10px] mt-0.5 truncate" style={{ color: "var(--text-muted)" }}>
-                            {srcIp}
                           </div>
+                          {c.sourceIp && (
+                            <div
+                              className="mono text-[10.5px] mt-0.5 truncate tabular-nums"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {c.sourceIp}
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="min-w-0">
                           <div
-                            className="font-medium truncate text-[11px]"
+                            className="font-medium truncate text-[11.5px]"
                             style={{ color: "var(--text-primary)" }}
-                            title={`${c.deviceName} (${srcIp})`}
+                            title={
+                              c.sourceIp && c.deviceName !== c.sourceIp
+                                ? `${c.deviceName} (${c.sourceIp})`
+                                : c.deviceName
+                            }
                           >
                             {c.deviceName}
                           </div>
-                          {c.deviceName !== srcIp && (
-                            <div className="mono text-[10px] truncate" style={{ color: "var(--text-muted)" }}>
-                              {srcIp}
+                          {c.sourceIp && c.deviceName !== c.sourceIp && (
+                            <div
+                              className="mono text-[10.5px] mt-0.5 truncate tabular-nums"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {c.sourceIp}
                             </div>
                           )}
                         </div>
                       )}
                     </td>
 
-                    <td className="py-2 px-2">
+                    {/* Matched Rule */}
+                    <td className="py-2 px-2 align-middle">
                       <RuleCell parsed={c.parsedRule} rawTitle={c.rawRuleTitle} layout="stacked" />
                     </td>
 
-                    <td className="py-2 px-2">
-                      <div className="flex items-center gap-1 flex-wrap min-w-0" title={c.chainDisplay.join(" → ")}>
-                        {c.chainDisplay.map((hop, idx) => {
-                          const isLast = idx === c.chainDisplay.length - 1;
-                          return (
-                            <React.Fragment key={`${hop}-${idx}`}>
-                              {idx > 0 && (
-                                <span className="text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
-                                  →
-                                </span>
-                              )}
-                              {isLast ? (
-                                <span
-                                  className="pp-chip pp-chip-scene text-[10px] !px-1.5 !py-0 max-w-full min-w-0"
-                                  title={c.chainDisplay.length > 1 ? `${hop} (${c.chainDisplay.join(" → ")})` : hop}
-                                >
-                                  <span className="truncate">{hop}</span>
-                                </span>
-                              ) : (
-                                <span
-                                  className="text-[10px] truncate max-w-full"
-                                  style={{ color: "var(--text-secondary)" }}
-                                  title={hop}
-                                >
-                                  {hop}
-                                </span>
-                              )}
-                            </React.Fragment>
-                          );
-                        })}
-                      </div>
+                    {/* Routing Chain (2-tier: exit pill + intermediate breadcrumb) */}
+                    <td className="py-2 px-2 align-middle">
+                      <ChainCell split={c.chainSplit} />
                     </td>
 
-                    <td className="py-2 px-2 mono text-right text-[11px]">
-                      <div className="truncate">
-                        <span style={{ color: "var(--good-ink)" }}>↓{formatBytes(c.download)}</span>
-                      </div>
-                      <div className="truncate text-[10px]">
-                        <span style={{ color: "var(--accent)" }}>↑{formatBytes(c.upload)}</span>
-                        {c.totalSpeed > 0 && (
-                          <span className="ml-1" style={{ color: "var(--text-muted)" }}>
-                            · {formatSpeed(c.totalSpeed)}
+                    {/* Traffic & Live Speed */}
+                    <td className="py-2 px-2 align-middle mono tabular-nums text-right">
+                      <div className="flex justify-end items-center min-h-[18px]">
+                        {isActiveRate ? (
+                          <span
+                            className="inline-flex items-center gap-1.5 px-1.5 py-0 rounded text-[10.5px] font-semibold leading-[17px] max-w-full truncate"
+                            title={`下载 ${formatSpeed(c.downSpeed)} · 上传 ${formatSpeed(c.upSpeed)}`}
+                            style={{
+                              background:
+                                c.downSpeed >= c.upSpeed ? "var(--good-soft)" : "var(--accent-soft)",
+                              border:
+                                c.downSpeed >= c.upSpeed
+                                  ? "1px solid color-mix(in srgb, var(--good) 24%, transparent)"
+                                  : "1px solid color-mix(in srgb, var(--accent) 24%, transparent)",
+                            }}
+                          >
+                            {c.downSpeed > 0 && (
+                              <span style={{ color: "var(--good-ink)" }}>
+                                ↓{formatSpeed(c.downSpeed)}
+                              </span>
+                            )}
+                            {c.upSpeed > 0 && (
+                              <span style={{ color: "var(--accent)" }}>
+                                ↑{formatSpeed(c.upSpeed)}
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span
+                            className="text-[10.5px] opacity-65"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            0 B/s
                           </span>
                         )}
                       </div>
+                      <div
+                        className="text-[10.5px] mt-0.5 truncate"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <span style={{ color: "var(--good-ink)" }}>↓</span>
+                        {formatBytes(c.download)}
+                        <span className="mx-1 opacity-45">/</span>
+                        <span style={{ color: "var(--accent)" }}>↑</span>
+                        {formatBytes(c.upload)}
+                      </div>
                     </td>
 
-                    <td className="py-2 px-2 mono text-right text-[11px] whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                    {/* Duration */}
+                    <td
+                      className="py-2 px-2 align-middle mono tabular-nums text-right text-[11px] whitespace-nowrap"
+                      style={{ color: "var(--text-muted)" }}
+                      title={formatExactTimestamp(c.start)}
+                    >
                       {formatDurationSince(c.start)}
                     </td>
 
-                    <td className="py-2 px-2 whitespace-nowrap text-right">
-                      <div className="inline-flex items-center gap-1">
+                    {/* Quiet Compact Actions */}
+                    <td
+                      className="py-2 pl-2 pr-3 align-middle whitespace-nowrap text-right"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="pg-conn-actions inline-flex items-center justify-end gap-0.5">
                         {addTarget && (
                           <button
                             type="button"
-                            className="pp-btn !py-0.5 !px-1.5 text-[10px]"
-                            style={{
-                              borderColor: "var(--accent)",
-                              color: "var(--accent)",
-                              background: "var(--accent-soft)",
-                            }}
+                            className="pg-conn-action-btn pg-conn-action-add"
                             onClick={() => onAddRule(addTarget)}
-                            title={`为 ${addTarget} 测试路由并加规则`}
+                            title="快速加入分流规则"
+                            aria-label="快速加入分流规则"
                           >
-                            <Plus size={10} /> 加规则
+                            <Plus size={14} />
                           </button>
                         )}
                         <button
                           type="button"
-                          className="pp-btn !p-1 pp-btn-danger"
+                          className="pg-conn-action-btn pg-conn-action-close"
                           disabled={closingId === c.id}
                           onClick={() => void handleCloseOne(c.id)}
-                          title="断开连接"
+                          title="断开此连接"
+                          aria-label="断开此连接"
                         >
-                          <X size={11} />
+                          {closingId === c.id ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <X size={14} />
+                          )}
                         </button>
                       </div>
                     </td>
                   </tr>
-                );
-              })}
-              {filtered.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                    {enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+
+                  <SmoothCollapseRow
+                    open={isExpanded}
+                    colSpan={7}
+                    rowStyle={{
+                      borderBottom: "1px solid var(--grid)",
+                      background: "var(--surface-2)",
+                    }}
+                  >
+                    <ConnectionDetailPanel
+                      conn={c}
+                      closing={closingId === c.id}
+                      onCopy={handleCopyText}
+                      onAddRule={onAddRule}
+                      onCloseOne={(id) => void handleCloseOne(id)}
+                    />
+                  </SmoothCollapseRow>
+                </React.Fragment>
+              );
+            })}
+            {filtered.length === 0 && (
+              <tr>
+                <td
+                  colSpan={7}
+                  className="py-10 text-center text-xs"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <div className="space-y-2">
+                    <div>
+                      {enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
+                    </div>
+                    {enriched.length > 0 && hasActiveFilters && (
+                      <button
+                        type="button"
+                        className="pp-btn !py-1 !px-2.5 text-xs"
+                        onClick={resetFilters}
+                      >
+                        重置筛选
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </div>
 
-      {/* Mobile Cards */}
-      <div className="md:hidden space-y-2">
+      {/* Mobile & Tablet Cards (< 1024px) */}
+      <div className="lg:hidden space-y-2">
         {filtered.map((c) => {
           const addTarget = (c.metadata?.host || c.metadata?.destinationIP || "").trim();
+          const isExpanded = activeExpandedId === c.id;
           return (
-            <div key={c.id} className="pp-card p-3 space-y-2 text-xs">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="px-1 py-0.5 rounded text-[10px] uppercase mono"
-                      style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                    >
-                      {c.metadata?.network || "tcp"}
-                    </span>
-                    <span className="mono font-semibold truncate">{c.targetHost}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5 flex-wrap text-[11px] mt-1">
-                    {c.isContainer ? (
-                      <span
-                        className="inline-flex items-center gap-1 px-1.5 py-0 rounded text-[10px] font-semibold"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                      >
-                        <Box size={10} /> {c.containerHost} · {c.containerName}
+            <div
+              key={c.id}
+              className="pp-card overflow-hidden text-xs"
+              style={{
+                borderColor: isExpanded ? "var(--accent)" : undefined,
+              }}
+            >
+              <div
+                className="p-3 space-y-2 cursor-pointer"
+                onClick={() => handleToggleRow(c.id)}
+                role="button"
+                tabIndex={0}
+                aria-expanded={isExpanded}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    handleToggleRow(c.id);
+                  }
+                }}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`pg-proto-badge pg-proto-${c.protocol.kind}`}>
+                        {c.protocol.label}
                       </span>
-                    ) : (
-                      <span className="font-medium">{c.deviceName}</span>
-                    )}
-                    <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      ({c.metadata?.sourceIP || "-"}) → :{c.metadata?.destinationPort || "-"} ·{" "}
-                      {formatDurationSince(c.start)}
-                    </span>
+                      <span
+                        className="mono font-semibold truncate text-[12px]"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {c.targetHost}
+                      </span>
+                      {c.metadata?.destinationPort && (
+                        <span
+                          className="mono text-[10.5px] shrink-0 tabular-nums"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          :{c.metadata.destinationPort}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap text-[11px] mt-1">
+                      {c.isContainer ? (
+                        <span
+                          className="inline-flex items-center gap-1 font-medium"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          <Box size={11} style={{ color: "var(--accent)" }} />
+                          <span>
+                            {c.containerHost} · {c.containerName}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                          {c.deviceName}
+                        </span>
+                      )}
+                      <span
+                        className="mono text-[10.5px] tabular-nums"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {c.sourceIp && c.deviceName !== c.sourceIp ? `(${c.sourceIp}) · ` : "· "}
+                        {formatDurationSince(c.start)}
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {addTarget && (
+
+                  <div
+                    className="flex items-center gap-1 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {addTarget && (
+                      <button
+                        type="button"
+                        className="pg-conn-action-btn pg-conn-action-add"
+                        style={{
+                          background: "var(--surface-2)",
+                          borderColor: "var(--border)",
+                        }}
+                        onClick={() => onAddRule(addTarget)}
+                        title="快速加入分流规则"
+                        aria-label="快速加入分流规则"
+                      >
+                        <Plus size={14} />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="pp-btn !py-1 !px-2 text-[11px]"
+                      className="pg-conn-action-btn pg-conn-action-close"
                       style={{
-                        borderColor: "var(--accent)",
-                        color: "var(--accent)",
-                        background: "var(--accent-soft)",
+                        background: "var(--surface-2)",
+                        borderColor: "var(--border)",
                       }}
-                      onClick={() => onAddRule(addTarget)}
+                      disabled={closingId === c.id}
+                      onClick={() => void handleCloseOne(c.id)}
+                      title="断开此连接"
+                      aria-label="断开此连接"
                     >
-                      <Plus size={11} /> 加规则
+                      {closingId === c.id ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <X size={14} />
+                      )}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="pp-btn !p-1 pp-btn-danger"
-                    disabled={closingId === c.id}
-                    onClick={() => void handleCloseOne(c.id)}
-                  >
-                    <X size={12} />
-                  </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <RuleCell parsed={c.parsedRule} rawTitle={c.rawRuleTitle} layout="inline" />
+                  <ChainCell split={c.chainSplit} compact />
+                </div>
+
+                <div
+                  className="flex items-center justify-between text-[11px] mono tabular-nums pt-1.5"
+                  style={{ borderTop: "1px solid var(--grid)" }}
+                >
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--good-ink)" }}>
+                    <ArrowDown size={11} /> {formatBytes(c.download)}
+                    {c.downSpeed > 0 && (
+                      <span
+                        className="px-1 py-0 rounded text-[10px] font-semibold"
+                        style={{ background: "var(--good-soft)" }}
+                      >
+                        {formatSpeed(c.downSpeed)}
+                      </span>
+                    )}
+                  </span>
+                  <span className="inline-flex items-center gap-1" style={{ color: "var(--accent)" }}>
+                    <ArrowUp size={11} /> {formatBytes(c.upload)}
+                    {c.upSpeed > 0 && (
+                      <span
+                        className="px-1 py-0 rounded text-[10px] font-semibold"
+                        style={{ background: "var(--accent-soft)" }}
+                      >
+                        {formatSpeed(c.upSpeed)}
+                      </span>
+                    )}
+                  </span>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <RuleCell parsed={c.parsedRule} rawTitle={c.rawRuleTitle} layout="inline" />
-                <span
-                  className="text-[11px] truncate max-w-full"
-                  style={{ color: "var(--text-secondary)" }}
-                  title={c.chainDisplay.join(" → ")}
-                >
-                  {c.chainDisplay.join(" → ")}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-[11px] mono pt-1" style={{ borderTop: "1px solid var(--grid)" }}>
-                <span className="inline-flex items-center gap-1" style={{ color: "var(--good-ink)" }}>
-                  <ArrowDown size={11} /> {formatBytes(c.download)}
-                  {c.downSpeed > 0 ? ` (${formatSpeed(c.downSpeed)})` : ""}
-                </span>
-                <span className="inline-flex items-center gap-1" style={{ color: "var(--accent)" }}>
-                  <ArrowUp size={11} /> {formatBytes(c.upload)}
-                  {c.upSpeed > 0 ? ` (${formatSpeed(c.upSpeed)})` : ""}
-                </span>
-              </div>
+              <SmoothCollapse open={isExpanded} lazy>
+                <div style={{ background: "var(--surface-2)", borderTop: "1px solid var(--grid)" }}>
+                  <ConnectionDetailPanel
+                    conn={c}
+                    closing={closingId === c.id}
+                    onCopy={handleCopyText}
+                    onAddRule={onAddRule}
+                    onCloseOne={(id) => void handleCloseOne(id)}
+                  />
+                </div>
+              </SmoothCollapse>
             </div>
           );
         })}
+
         {filtered.length === 0 && (
-          <div className="pp-card p-8 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-            {enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
+          <div className="pp-card p-8 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
+            <div>{enriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}</div>
+            {enriched.length > 0 && hasActiveFilters && (
+              <button
+                type="button"
+                className="pp-btn !py-1 !px-2.5 text-xs"
+                onClick={resetFilters}
+              >
+                重置筛选
+              </button>
+            )}
           </div>
         )}
       </div>
+
+      {/* Disconnect All Confirm Dialog */}
+      <ConfirmDialog
+        open={confirmCloseAll}
+        title="断开全部活跃连接"
+        targetName={`当前共 ${enriched.length} 条活跃连接`}
+        description="确定立即断开代理网关上全部活跃连接吗？正在进行的下载、会话或长连接会短暂中断并自动重连。"
+        confirmLabel="确认断开全部"
+        busy={closingAll}
+        onConfirm={handleCloseAll}
+        onCancel={() => setConfirmCloseAll(false)}
+      />
     </div>
   );
 }
