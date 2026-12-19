@@ -387,10 +387,28 @@ func (s *service) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	if strings.HasSuffix(r.Pattern, "/nodes") {
 		p, _, _ := s.Policy()
+		// Get both names from one merged snapshot, even during feed refresh.
+		original := map[string]string{}
+		if api.Obj(res["subscription"])["enabled"] != false {
+			for _, rec := range nodeparser.Records(s.State) {
+				if rec["subscription_id"] == r.PathValue("id") {
+					o := api.Obj(rec["outbound"])
+					plan.nodes = append(plan.nodes, o)
+					original[api.S(o, "tag")] = api.S(rec, "source_tag")
+				}
+			}
+		}
 		_, by := nodeparser.Regions(p, plan.nodes)
 		nodes := make([]api.M, 0, len(plan.nodes))
 		for _, o := range plan.nodes {
-			nodes = append(nodes, api.Copy(nodeparser.Mask(o, by[api.S(o, "tag")]), "tag", "type", "proto_label", "server", "server_port", "transport_type", "has_obfs", "client_compat", "matched_regions"))
+			row := api.Copy(nodeparser.Mask(o, by[api.S(o, "tag")]), "tag", "type", "proto_label", "server", "server_port", "transport_type", "has_obfs", "client_compat", "matched_regions")
+			if tag := original[api.S(o, "tag")]; tag != "" && tag != row["tag"] {
+				row["effective_tag"], row["tag"] = row["tag"], tag
+			}
+			if via := api.S(o, "detour"); via != "" {
+				row["detour"] = via
+			}
+			nodes = append(nodes, row)
 		}
 		res["nodes"], res["total"] = nodes, len(nodes)
 		return res, nil
@@ -452,7 +470,9 @@ func (s *service) prepare(r *http.Request, b api.M, plan *syncPlan) (api.M, *api
 	}
 	switch {
 	case strings.HasSuffix(r.Pattern, "/nodes"):
-		plan.nodes, _ = nodeparser.ReadList(s.SecretsDir, nodeparser.Cache(id), "outbounds")
+		if sub["enabled"] == false {
+			plan.nodes, _ = nodeparser.ReadList(s.SecretsDir, nodeparser.Cache(id), "outbounds")
+		}
 		res["subscription"] = view(sub, api.Obj(metas[id]))
 	case strings.HasSuffix(r.Pattern, "/sync-all"):
 		res["results"] = []api.M{}

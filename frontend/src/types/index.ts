@@ -358,7 +358,48 @@ export interface DetourOptions {
   subscriptions: DetourOption[];
 }
 
+export interface ServiceProbeResult {
+  id: string;
+  name: string;
+  category: "streaming" | "ai";
+  status: "available" | "limited" | "blocked" | "error";
+  region: string;
+  detail: string;
+  latency_ms: number;
+}
+
+export interface ExitProbeResult {
+  ok: boolean;
+  ip: string;
+  country_code: string;
+  country: string;
+  region: string;
+  city: string;
+  asn: number;
+  org: string;
+  isp: string;
+  probe_latency_ms: number;
+  timestamp: string;
+  path: string[];
+  services: ServiceProbeResult[];
+  speedtest?: {
+    ok: boolean;
+    download_mbps: number;
+    download_mbs: number;
+    bytes: number;
+    duration_ms: number;
+    error: string;
+  };
+}
+
+export interface NodeExitProbeCache {
+  supported: boolean;
+  reason: string;
+  results: Record<string, ExitProbeResult>;
+}
+
 export interface MaskedNode {
+  probe_tag?: string;
   id: string;
   tag: string;
   effective_tag?: string;
@@ -756,6 +797,8 @@ export interface SubscriptionSyncResult {
 }
 
 export interface SubscriptionNodePreview {
+  effective_tag?: string;
+  detour?: string;
   tag: string;
   type: string;
   proto_label: string;

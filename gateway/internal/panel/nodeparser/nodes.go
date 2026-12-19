@@ -209,7 +209,7 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 		tags := api.Unique(append([]string{"sub:" + SubscriptionSlug(name, id)}, api.Strings(sub["tags"])...))
 		for i, o := range obs {
 			NormalizeSubscriptionDetour(o)
-			obs[i] = api.M{"outbound": o, "enabled": true, "tier": tier, "tags": slices.Clone(tags)}
+			obs[i] = api.M{"subscription_id": id, "source_tag": api.S(o, "tag"), "outbound": o, "enabled": true, "tier": tier, "tags": slices.Clone(tags)}
 		}
 		add(obs, true)
 	}
@@ -430,7 +430,13 @@ func Register(m *http.ServeMux, s *api.State, analyze detourAnalyzer) {
 				}
 			}
 			preview, by := regions(p, merged.Nodes, view.Surge)
-			res["nodes"] = view.mask(a, by)
+			masked := view.mask(a, by)
+			for i, tag := range disabledProbeTags(a, merged.Nodes) {
+				if tag != api.S(masked[i], "tag") {
+					masked[i]["probe_tag"] = tag
+				}
+			}
+			res["nodes"] = masked
 			res["detour_options"] = view.options
 			res["regions_preview"] = preview
 			return res, nil

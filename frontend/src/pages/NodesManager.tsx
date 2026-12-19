@@ -13,6 +13,7 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  Globe2,
   GripVertical,
   KeyRound,
   ListFilter,
@@ -29,12 +30,15 @@ import {
 import { api } from "../api/client";
 import { QuotaGuardCard } from "../components/QuotaGuardCard";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { NodeExitProbeDrawer } from "../components/NodeExitProbeDrawer";
+import { exitBadge } from "../utils/exitProbe";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep } from "../utils/uiHelpers";
 import type {
+  ExitProbeResult,
   ExternalSubscription,
   FeatureFlags,
   IPTVStatus,
@@ -289,6 +293,37 @@ export function NodesManager({
   const [savingVps, setSavingVps] = useState(false);
   const [testingVps, setTestingVps] = useState(false);
   const [vpsTestRes, setVpsTestRes] = useState<VPSTestResponse | null>(null);
+
+  const [exitResults, setExitResults] = useState<Record<string, ExitProbeResult>>({});
+  const [exitReason, setExitReason] = useState("");
+  const [exitNode, setExitNode] = useState<{ name: string; protocol: string; detour?: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api.getNodeExitProbeCache().then((cache) => {
+      if (!active) return;
+      setExitResults((current) => ({ ...cache.results, ...current }));
+      if (cache.supported === false) setExitReason(cache.reason || "当前网关不支持出口体检");
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  const exitAction = (node: MaskedNode | SubscriptionNodePreview) => {
+    const name = ("probe_tag" in node && node.probe_tag) || node.effective_tag || node.tag;
+    const reason = exitReason || (!("enabled" in node) && previewSub?.enabled === false ? "请先启用该订阅" : "");
+    const cached = Object.prototype.hasOwnProperty.call(exitResults, name) && exitResults[name];
+    const label = cached && !reason ? exitBadge(cached) : "";
+    return (
+      <span title={reason || "出口体检"} className="inline-flex align-middle">
+        <button type="button" disabled={!!reason} aria-label={`出口体检 ${name}`}
+          className="pp-btn !px-1.5 !py-1 !text-[11px] !gap-1 min-h-6"
+          style={label ? { color: "var(--accent)", background: "var(--accent-soft)", borderColor: "transparent" } : undefined}
+          onClick={() => setExitNode({ name, protocol: node.proto_label, detour: node.detour })}>
+          <Globe2 size={13} /> {label}
+        </button>
+      </span>
+    );
+  };
 
   const loadSubscriptions = async () => {
     try {
@@ -1197,13 +1232,28 @@ export function NodesManager({
         </div>
       )}
 
+      {exitReason && (
+        <div role="status" className="rounded-lg px-3 py-2 text-xs text-[var(--text-secondary)] bg-[var(--surface-2)]">
+          {exitReason}
+        </div>
+      )}
+      {exitNode && (
+        <NodeExitProbeDrawer
+          {...exitNode}
+          reason={exitReason}
+          result={Object.prototype.hasOwnProperty.call(exitResults, exitNode.name) ? exitResults[exitNode.name] : undefined}
+          onClose={() => setExitNode(null)}
+          onResult={(result) => setExitResults((current) => ({ ...current, [exitNode.name]: result }))}
+        />
+      )}
+
       {/* ==================== TAB 2: 自建节点 ==================== */}
       {activeTab === "manual" && (
         <div className="space-y-5">
           {/* Nodes Table */}
           <div className="pp-card overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[880px] text-left border-collapse text-[13px]">
+            <div className="pg-node-list overflow-x-auto">
+              <table className="pg-node-manual w-full min-w-[880px] text-left border-collapse text-[13px]">
                 <thead>
                   <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
                     <th className="pg-desktop-only py-2.5 pl-2.5 pr-1 w-8 text-xs font-semibold whitespace-nowrap" aria-label="排序" />
@@ -1322,6 +1372,7 @@ export function NodesManager({
                       <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium">{n.effective_tag || n.tag}</span>
+                          {exitAction(n)}
                           {badge && (
                             <span
                               className="max-w-[13rem] truncate rounded-md px-1.5 py-0.5 text-[11px]"
@@ -2051,8 +2102,8 @@ export function NodesManager({
               {previewNodes.length === 0 ? "尚未同步节点，请先点击「立即同步」" : "无匹配节点"}
             </div>
           ) : (
-            <div className="max-h-[440px] overflow-auto rounded-lg" style={{ border: "1px solid var(--border)" }}>
-              <table className="w-full table-fixed min-w-[800px] text-left border-collapse text-xs">
+            <div className="pg-node-list max-h-[440px] overflow-auto rounded-lg" style={{ border: "1px solid var(--border)" }}>
+              <table className="pg-node-feed w-full table-fixed min-w-[800px] text-left border-collapse text-xs">
                 <colgroup>
                   <col className="w-[24%]" />
                   <col className="w-[100px]" />
@@ -2073,9 +2124,10 @@ export function NodesManager({
                   {filteredPreviewNodes.map((n, i) => (
                     <tr key={`${n.tag}-${i}`} style={{ borderBottom: "1px solid var(--grid)" }}>
                       <td className="py-2 px-3 align-middle min-w-0 font-medium">
-                        <span className="block truncate" title={n.tag}>
-                          {n.tag}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="truncate" title={n.tag}>{n.effective_tag || n.tag}</span>
+                          {exitAction(n)}
+                        </div>
                       </td>
                       <td className="py-2 px-3 align-middle whitespace-nowrap">
                         <span className="pp-chip mono text-[10px]">{n.proto_label}</span>

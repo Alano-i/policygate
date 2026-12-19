@@ -64,6 +64,7 @@ func (s *Server) Handler(kind transportKind) http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.registerDNSRoutes()
+	s.mux.HandleFunc("/v1/probe/exit", s.handleExitProbe)
 	s.mux.HandleFunc("/v1/readyz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)
@@ -108,7 +109,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodGet)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.supervisor.InfoSnapshot(s.agentVersion, runtime.GOARCH))
+	info := s.supervisor.InfoSnapshot(s.agentVersion, runtime.GOARCH)
+	info["exit_probe_supported"] = s.exitProbeSupported()
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleRemoteAccessStatus(w http.ResponseWriter, r *http.Request) {

@@ -447,6 +447,60 @@ samp {
   }
 }
 
+.pg-node-list {
+  container: nodes / inline-size;
+}
+
+/* Keep the node name and probe control together when the table cannot fit. */
+@container nodes (max-width: 930px) {
+  .pg-node-list table, .pg-node-list tbody {
+    display: block;
+    min-width: 0;
+  }
+  .pg-node-list thead, .pg-node-list colgroup {
+    display: none;
+  }
+  .pg-node-list tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 12px;
+  }
+  .pg-node-list tbody td {
+    padding: 0;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .pg-node-manual td:nth-child(2), .pg-node-feed td:first-child {
+    flex: 1 1 70%;
+  }
+  .pg-node-manual td:nth-child(4), .pg-node-feed td:nth-child(3) {
+    flex: 1 1 28%;
+    color: var(--text-secondary);
+  }
+  .pg-node-manual td:nth-child(6) > div, .pg-node-feed td:nth-child(5) > div {
+    flex-wrap: wrap;
+  }
+  .pg-node-manual td:last-child, .pg-node-feed td:last-child {
+    margin-left: auto;
+  }
+}
+
+@container nodes (max-width: 540px) {
+  .pg-node-manual td:nth-child(4), .pg-node-feed td:nth-child(3) {
+    flex-basis: 70%;
+  }
+  .pg-node-manual td:nth-child(6) {
+    flex-basis: 100%;
+  }
+  .pg-node-feed td:last-child {
+    margin-left: 0;
+  }
+}
+
 .pg-touch-step-btn {
   display: inline-flex;
   align-items: center;

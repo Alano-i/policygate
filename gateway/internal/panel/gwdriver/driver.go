@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"policygate/gateway/internal/exitprobe"
 	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
@@ -178,6 +179,9 @@ func JSON(client *http.Client, r *http.Request, out any) error {
 func (d *NativeAgentDriver) Call(ctx context.Context, method, path string, b api.M) (api.M, error) {
 	v := d.Runtime
 	c := Client(30 * time.Second)
+	if path == "/v1/probe/exit" {
+		c.Timeout = 45 * time.Second
+	}
 	base := v.GatewayCtlURL
 	if strings.TrimSpace(v.GatewayCtlToken) == "" && path != "/v1/healthz" {
 		return nil, ErrUnavailable
@@ -202,6 +206,19 @@ func (d *NativeAgentDriver) Call(ctx context.Context, method, path string, b api
 }
 
 func controlResult(path string, resp *http.Response, err error, secrets ...string) (api.M, error) {
+	if path == "/v1/probe/exit" && err == nil && resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		switch resp.StatusCode {
+		case 429:
+			return nil, exitprobe.ErrBusy
+		case 400, 413:
+			return nil, exitprobe.ErrInvalid
+		case 404, 501:
+			return nil, exitprobe.ErrUnsupported
+		default:
+			return nil, exitprobe.ErrProbe
+		}
+	}
 	// A stopped process is a valid health snapshot, including on HTTP 503.
 	health := path == "/v1/healthz"
 	remote := strings.HasPrefix(path, "/v1/remote-access/")

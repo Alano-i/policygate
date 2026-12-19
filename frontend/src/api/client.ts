@@ -48,6 +48,8 @@ import type {
   ManagedUnifiWansResponse,
   ManagedVerifyProviderRequest,
   ManagedVerifyProviderResponse,
+  ExitProbeResult,
+  NodeExitProbeCache,
   NodesResponse,
   OverlayPreset,
   PipelineLog,
@@ -316,6 +318,13 @@ export const api = {
     }),
 
   // Nodes
+  getNodeExitProbeCache: () => req<NodeExitProbeCache>("/api/nodes/probe-exit/cache"),
+  probeNodeExit: (nodeName: string, includeSpeedtest = false, signal?: AbortSignal) =>
+    req<ExitProbeResult>("/api/nodes/probe-exit", {
+      method: "POST",
+      body: JSON.stringify({ node_name: nodeName, include_speedtest: includeSpeedtest }),
+      signal,
+    }),
   listNodes: () => req<NodesResponse>("/api/nodes"),
   importNodeUris: (uris: string) =>
     req<NodesResponse>("/api/nodes/import-uri", {

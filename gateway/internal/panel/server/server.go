@@ -95,6 +95,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	if len(core) > 0 {
 		drivers.Local = core[0]
 	}
+	registerExitProbe(m, drivers)
 	idx := rulesets.Register(m, state, drivers)
 	kernel := kernelcaps.Register(m, state)
 	kernel.Drivers = drivers
