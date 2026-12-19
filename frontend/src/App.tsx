@@ -14,6 +14,7 @@ import {
 import { api, type AuthStatus } from "./api/client";
 import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
+import { useRuntimeMode } from "./components/ModeSwitch";
 import { Topbar } from "./components/Topbar";
 import { Connections } from "./pages/Connections";
 import { DnsManager } from "./pages/DnsManager";
@@ -104,14 +105,19 @@ export function App() {
     </main>
   );
 
-  return <Panel onLogout={auth.auth_required ? async () => {
+  const logout = async () => {
     try {
       await api.logout();
       setAuth({ auth_required: true, authenticated: false });
     } catch {
       window.alert("退出登录失败，请检查网络后重试");
     }
-  } : undefined} />;
+  };
+  return (
+    <ToastProvider>
+      <Panel onLogout={auth.auth_required ? logout : undefined} />
+    </ToastProvider>
+  );
 }
 
 function Panel({ onLogout }: { onLogout?: () => void }) {
@@ -422,6 +428,12 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const conflictCount = policyData?.conflicts?.length ?? 0;
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
+  const modeControl = useRuntimeMode(
+    !showWizard && !loading && !loadErr &&
+      status?.features?.deployment_mode !== "client_only" &&
+      status?.features?.gateway_configured !== false,
+    tab === "overview"
+  );
 
   const measureNavIndicator = useCallback((allowAnimate: boolean) => {
     const aside = asideRef.current;
@@ -505,22 +517,21 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
   const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
 
-  return (
-    <ToastProvider>
-    {showWizard ? (
-      <SetupWizard
-        onLogout={onLogout}
-        reopenMode={showWizardManual && !setupStatus?.needs_setup}
-        onInventoryChanged={handleWizardInventoryChanged}
-        onCompleted={async () => {
-          setShowWizardManual(false);
-          await refreshAll();
-        }}
-        onCancel={() => setShowWizardManual(false)}
-      />
-    ) : (
+  return showWizard ? (
+    <SetupWizard
+      onLogout={onLogout}
+      reopenMode={showWizardManual && !setupStatus?.needs_setup}
+      onInventoryChanged={handleWizardInventoryChanged}
+      onCompleted={async () => {
+        setShowWizardManual(false);
+        await refreshAll();
+      }}
+      onCancel={() => setShowWizardManual(false)}
+    />
+  ) : (
     <div className="min-h-screen flex flex-col pg-app-shell">
       <Topbar
+        modeControl={modeControl}
         onLogout={onLogout}
         dirty={dirty}
         hasLive={hasLive}
@@ -673,6 +684,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 <div key={tab} className="pg-page-enter">
                 {tab === "overview" && (
                   <Overview
+                    modeControl={modeControl}
                     features={status?.features}
                     onGoConnections={() => navigateTab("connections")}
                     onGoScenes={() => navigateTab("scenes")}
@@ -841,8 +853,6 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         })}
       </nav>
     </div>
-    )}
-    </ToastProvider>
   );
 }
 

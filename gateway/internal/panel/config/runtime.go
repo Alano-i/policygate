@@ -139,6 +139,10 @@ func (r *RuntimeSettingsStore) Preview(p map[string]any) (Runtime, error) {
 	} else {
 		v.ConnAgents = append([]Agent{}, v.ConnAgents...)
 	}
+	if value, ok := p["direct_delay_test_url"]; ok {
+		v.DirectDelayTestURL = str(value)
+	}
+	v.DirectDelayTestURL = directDelayURL(v.DirectDelayTestURL)
 	if !validDelay(v.DelayTestURL) {
 		v.DelayTestURL = DefaultDelayURL
 	}
@@ -170,6 +174,17 @@ func (r *RuntimeSettingsStore) EffectiveGatewayCtlToken(v Runtime) string {
 		}
 	}
 	return ""
+}
+
+func ValidDirectDelayURL(raw string) bool {
+	return strings.HasPrefix(raw, "https://") && validDelay(raw)
+}
+
+func directDelayURL(raw string) string {
+	if ValidDirectDelayURL(raw) {
+		return raw
+	}
+	return DefaultDirectDelayTestURL
 }
 
 func validDelay(raw string) bool {

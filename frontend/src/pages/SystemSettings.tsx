@@ -194,6 +194,8 @@ export function SystemSettings({
   // Section 6: Diagnostics Parameters
   const [delayTestUrl, setDelayTestUrl] = useState("");
   const [savedDelayTestUrl, setSavedDelayTestUrl] = useState("");
+  const [directDelayUrl, setDirectDelayUrl] = useState("");
+  const [savedDirectDelayUrl, setSavedDirectDelayUrl] = useState("");
   const [diagDomestic, setDiagDomestic] = useState("www.baidu.com");
   const [diagOverseas, setDiagOverseas] = useState("www.google.com");
   const [diagDnsServer, setDiagDnsServer] = useState("");
@@ -237,6 +239,8 @@ export function SystemSettings({
     setConnAgents(data.conn_agents || []);
     setDelayTestUrl(data.delay_test_url);
     setSavedDelayTestUrl(data.delay_test_url);
+    setDirectDelayUrl(data.direct_delay_test_url || "");
+    setSavedDirectDelayUrl(data.direct_delay_test_url || "");
     setDiagDomestic(data.diag_domestic_domain || "www.baidu.com");
     setDiagOverseas(data.diag_overseas_domain || "www.google.com");
     setDiagDnsServer(data.diag_dns_server || "");
@@ -869,10 +873,15 @@ export function SystemSettings({
   };
 
   const handleSaveDiag = async () => {
+    if (directDelayUrl.trim() && !directDelayUrl.trim().startsWith("https://")) {
+      flash("error", "直连测速地址必须使用 HTTPS");
+      return;
+    }
     setSavingDiag(true);
     try {
       const updated = await api.updateRuntimeSettings({
         ...(delayTestUrl !== savedDelayTestUrl ? { delay_test_url: delayTestUrl } : {}),
+        ...(directDelayUrl !== savedDirectDelayUrl ? { direct_delay_test_url: directDelayUrl.trim() } : {}),
         diag_domestic_domain: diagDomestic.trim(),
         diag_overseas_domain: diagOverseas.trim(),
         diag_dns_server: diagDnsServer.trim(),
@@ -2123,7 +2132,26 @@ export function SystemSettings({
             ))}
           </div>
           <p id="delay-test-hint" className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-            保存后，面板测速、链路诊断和新生成的策略组立即使用此默认地址。留空恢复 Cloudflare，已发布配置需重新发布。
+            保存后，代理节点测速、链路诊断和新生成的策略组立即使用此默认地址。留空恢复 Cloudflare，已发布配置需重新发布。
+          </p>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="direct-delay-url" className="text-xs font-medium">直连测速 URL</label>
+            <SourceBadge source={sources.direct_delay_test_url} />
+          </div>
+          <input
+            id="direct-delay-url"
+            type="url"
+            spellCheck={false}
+            className="pp-input w-full mono"
+            value={directDelayUrl}
+            onChange={(e) => setDirectDelayUrl(e.target.value)}
+            aria-describedby="direct-delay-hint"
+          />
+          <p id="direct-delay-hint" className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            直连出站和当前选中直连的策略组使用此 HTTPS 地址。留空恢复默认国内探针。
           </p>
         </div>
 

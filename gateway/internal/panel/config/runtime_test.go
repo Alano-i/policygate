@@ -151,3 +151,17 @@ func TestRedactionDoesNotFollowKeyLinks(t *testing.T) {
 		t.Fatal("collected a private key through a symlink")
 	}
 }
+
+func TestDirectDelayURL(t *testing.T) {
+	for raw, want := range map[string]string{"http://example.test/": DefaultDirectDelayTestURL, "": DefaultDirectDelayTestURL, "https://example.test/probe": "https://example.test/probe"} {
+		t.Setenv("DIRECT_DELAY_TEST_URL", raw)
+		cfg, err := Load()
+		if err != nil || cfg.DirectDelayTestURL != want {
+			t.Fatalf("probe %q: %v", raw, err)
+		}
+		rt, err := NewRuntimeSettingsStore(cfg, nil).Preview(map[string]any{"direct_delay_test_url": "http://example.test/"})
+		if err != nil || rt.DirectDelayTestURL != DefaultDirectDelayTestURL {
+			t.Fatal("unsafe override")
+		}
+	}
+}

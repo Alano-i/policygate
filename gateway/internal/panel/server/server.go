@@ -107,6 +107,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		return nil, err
 	}
 	collector.Register(m)
+	live.ConnectionsClosed = collector.ConnectionsClosed
 	resolver := &dns.Manager{Manager: drivers, DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve }}
 	resolver.Register(m)
 	prefs := &settings.Service{Devices: registry, Reconnect: collector.Reconnect, Manager: drivers, Kernel: kernel, AGHConfigured: func() bool { return resolver.URL() != "" }}

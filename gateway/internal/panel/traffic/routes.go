@@ -12,6 +12,8 @@ import (
 )
 
 func (c *TrafficCollector) Register(m *http.ServeMux) {
+	api.Bind(m, "GET /api/runtime/connections/closed", c.closedConnections)
+	api.Bind(m, "DELETE /api/runtime/connections/closed", c.closedConnections)
 	for _, p := range []string{"GET /api/traffic/summary", "GET /api/traffic/leaks", "GET /api/traffic/quota-forecast"} {
 		api.Bind(m, p, c.reports)
 	}

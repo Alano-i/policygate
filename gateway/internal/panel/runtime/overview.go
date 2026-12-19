@@ -4,9 +4,7 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,38 +46,13 @@ func (s *Service) delay(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(422, "节点名称无效")
 		}
 	}
-	results := api.M{}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	jobs := make(chan string)
-	for range min(6, len(names)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for name := range jobs {
-				p := "proxies/" + strings.ReplaceAll(url.QueryEscape(name), "+", "%20") + "/delay?url=" + url.QueryEscape(target) + "&timeout=" + strconv.Itoa(ms)
-				data, e := Clash(r.Context(), rt, p, time.Duration(ms+2500)*time.Millisecond)
-				out := api.M{"delay_ms": nil}
-				if e != nil {
-					out["error"] = "Gateway unavailable"
-				} else if delay := api.Int(data["delay"]); delay > 0 {
-					out["delay_ms"] = delay
-				} else {
-					out["error"] = "timeout"
-				}
-				mu.Lock()
-				results[name] = out
-				mu.Unlock()
-			}
-		}()
-	}
-	for _, n := range names {
-		if name := api.Str(n); name != "" {
-			jobs <- name
+	proxies := proxyMetadata(r, rt)
+	results := probeDelays(r, rt, api.Strings(names), ms, func(name string) string {
+		if isDirect(proxies, name) {
+			return rt.DirectDelayTestURL
 		}
-	}
-	close(jobs)
-	wg.Wait()
+		return target
+	})
 	return api.M{"results": results}, nil
 }
 
@@ -132,16 +105,7 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 	}
 	for _, name := range order {
 		p := api.Obj(proxies[name])
-		node := name
-		seen := map[string]bool{}
-		for !seen[node] && len(seen) < 10 {
-			seen[node] = true
-			next := api.S(api.Obj(proxies[node]), "now")
-			if next == "" || proxies[next] == nil {
-				break
-			}
-			node = next
-		}
+		node := resolveProxy(proxies, name)
 		end := api.Obj(proxies[node])
 		d, _ := latest(end)
 		own, _ := latest(p)
@@ -175,30 +139,32 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	gen := s.Settings.Generation()
 	rt := s.Runtime()
 	out := api.M{
-		"online":             false,
-		"version":            nil,
-		"momo_api_url":       rt.GatewayAPIURL,
-		"gateway_api_url":    rt.GatewayAPIURL,
-		"gateway_driver":     rt.GatewayDriver,
-		"deployment_mode":    rt.DeploymentMode,
-		"gateway_configured": rt.GatewayAPIURL != "",
-		"groups":             []any{},
-		"proxies":            api.M{},
-		"connections_count":  0,
-		"upload_total":       0,
-		"download_total":     0,
-		"memory_bytes":       0,
-		"failover_logs":      []any{},
-		"error":              nil,
+		"online":               false,
+		"clash_mode":           "",
+		"clash_mode_supported": false,
+		"version":              nil,
+		"momo_api_url":         rt.GatewayAPIURL,
+		"gateway_api_url":      rt.GatewayAPIURL,
+		"gateway_driver":       rt.GatewayDriver,
+		"deployment_mode":      rt.DeploymentMode,
+		"gateway_configured":   rt.GatewayAPIURL != "",
+		"groups":               []any{},
+		"proxies":              api.M{},
+		"connections_count":    0,
+		"upload_total":         0,
+		"download_total":       0,
+		"memory_bytes":         0,
+		"failover_logs":        []any{},
+		"error":                nil,
 	}
 	if rt.GatewayAPIURL == "" || rt.DeploymentMode == "client_only" {
 		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
-	var data [4]api.M
+	var data [5]api.M
 	var wg sync.WaitGroup
-	for i, path := range []string{"version", "proxies", "connections", "/v1/logs?source=all&tail=30"} {
+	for i, path := range []string{"version", "proxies", "connections", "/v1/logs?source=all&tail=30", "configs"} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -207,12 +173,15 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 				if d.Metadata()["control_available"] == true {
 					data[i], _ = d.Call(ctx, "GET", path, nil)
 				}
+			} else if path == "configs" {
+				data[i], _ = Clash(ctx, rt, path, 900*time.Millisecond)
 			} else {
 				data[i], _ = Clash(ctx, rt, path, 5*time.Second)
 			}
 		}()
 	}
 	wg.Wait()
+	out["clash_mode"], out["clash_mode_supported"] = modeStatus(data[4])
 	proxies := api.Obj(data[1]["proxies"])
 	if data[0] != nil {
 		out["version"] = api.S(data[0], "version")

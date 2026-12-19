@@ -24,6 +24,8 @@ import (
 
 type tracked struct {
 	container
+	last                                    M
+	closed                                  bool
 	ip, root, sample, rule, scene, outbound string
 	proxy                                   int
 	up, down                                int64
@@ -32,6 +34,7 @@ type tracked struct {
 type TrafficCollector struct {
 	*api.State
 	devices                         *devices.DeviceRegistry
+	deviceSnapshot                  func() devices.Snapshot
 	monitors                        *vps.Service
 	index                           *rulesets.Service
 	db                              *sql.DB
@@ -40,6 +43,8 @@ type TrafficCollector struct {
 	lastPrune                       time.Time
 	mu                              sync.Mutex
 	active                          map[string]tracked
+	history                         closedHistory
+	histGen                         uint64
 	direct                          map[string]container
 	pending                         buffer
 	connected                       bool
@@ -54,17 +59,21 @@ func New(state *api.State, d *devices.DeviceRegistry, v *vps.Service, index *rul
 	if e != nil {
 		return nil, e
 	}
+	if d == nil {
+		d = devices.New(state)
+	}
 	return &TrafficCollector{
-		State:     state,
-		devices:   d,
-		monitors:  v,
-		index:     index,
-		db:        db,
-		started:   time.Now(),
-		active:    map[string]tracked{},
-		pending:   newBuffer(),
-		reconnect: make(chan struct{}, 1),
-		resync:    make(chan struct{}, 1),
+		State:          state,
+		devices:        d,
+		deviceSnapshot: d.Snapshot,
+		monitors:       v,
+		index:          index,
+		db:             db,
+		started:        time.Now(),
+		active:         map[string]tracked{},
+		pending:        newBuffer(),
+		reconnect:      make(chan struct{}, 1),
+		resync:         make(chan struct{}, 1),
 	}, nil
 }
 
@@ -148,7 +157,6 @@ func (c *TrafficCollector) process(ctx context.Context, items []any, now time.Ti
 	}
 	resolved := c.resolve(ctx, meta, false)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	next := make(map[string]tracked, len(meta))
 	for _, raw := range items {
 		item := api.Obj(raw)
@@ -165,6 +173,7 @@ func (c *TrafficCollector) process(ctx context.Context, items []any, now time.Ti
 		up, down := int64(max(0, api.Int(item["upload"]))), int64(max(0, api.Int(item["download"])))
 		v := delta{tr.proxy, tr.ip, tr.host, tr.name, tr.sample, max(0, up-tr.up), max(0, down-tr.down), inc}
 		tr.up, tr.down = up, down
+		tr.last = item
 		next[id] = tr
 		if !exists {
 			if t, e := time.Parse(time.RFC3339Nano, api.S(item, "start")); e == nil && t.Before(c.started.Add(-5*time.Second)) {
@@ -181,8 +190,17 @@ func (c *TrafficCollector) process(ctx context.Context, items []any, now time.Ti
 		add(c.pending.short, bucket{now.Unix() / 300 * 300, tr.outbound}, v)
 		add(c.pending.hourly, hour{now.Unix() / 3600 * 3600, client, tr.root, tr.rule, tr.scene, tr.outbound}, v)
 	}
+	var closed []tracked
+	for id, tr := range c.active {
+		if _, present := next[id]; !present && !tr.closed {
+			closed = append(closed, tr)
+		}
+	}
 	c.active = next
 	c.lastEvent = api.Now()
+	gen := c.histGen
+	c.mu.Unlock()
+	c.recordClosed(closed, gen, now)
 }
 
 func (c *TrafficCollector) Reconnect() {
@@ -220,22 +238,19 @@ func (c *TrafficCollector) subscribe(ctx context.Context, v config.Runtime) bool
 	c.connected = true
 	c.lastError = nil
 	c.mu.Unlock()
-	var last time.Time
 	for {
 		_, data, e := ws.Read(ctx)
 		if e != nil {
 			return true
 		}
-		if time.Since(last) < 2*time.Second {
-			continue
-		}
 		var frame M
 		if json.Unmarshal(data, &frame) != nil || frame == nil {
 			continue
 		}
-		api.Redact(frame, v.GatewayAPISecret)
-		last = time.Now()
-		c.process(ctx, api.Arr(frame["connections"]), last)
+		api.Redact(frame, v.GatewayAPISecret, c.Config.AdminToken)
+		if items, ok := frame["connections"]; ok && (items == nil || api.Arr(items) != nil) {
+			c.process(ctx, api.Arr(items), time.Now())
+		}
 	}
 }
 

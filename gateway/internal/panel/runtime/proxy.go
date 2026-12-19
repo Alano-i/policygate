@@ -19,7 +19,8 @@ import (
 
 type Service struct {
 	*gwdriver.Manager
-	Kernel *kernelcaps.Resolver
+	Kernel            *kernelcaps.Resolver
+	ConnectionsClosed func(string)
 }
 
 func (s *Service) Register(m *http.ServeMux) {
@@ -27,6 +28,8 @@ func (s *Service) Register(m *http.ServeMux) {
 		m.HandleFunc(method+" /api/clash/{path...}", s.proxy)
 	}
 	api.Bind(m, "GET /api/runtime/overview", s.overview)
+	api.Bind(m, "GET /api/runtime/mode", s.mode)
+	api.Bind(m, "PATCH /api/runtime/mode", s.mode)
 	api.Bind(m, "POST /api/runtime/delay-test", s.delay)
 }
 
@@ -54,6 +57,10 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/clash/")
+	var directMembers []string
+	if r.Method == http.MethodGet && strings.HasSuffix(path, "/delay") {
+		directMembers = prepareDelay(r, rt, path)
+	}
 	target := rt.GatewayAPIURL + "/" + path
 	if r.URL.RawQuery != "" {
 		if q := r.URL.Query(); q.Has("token") {
@@ -83,6 +90,11 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
+	if r.Method == http.MethodDelete && res.StatusCode >= 200 && res.StatusCode < 300 && s.ConnectionsClosed != nil {
+		if id, ok := strings.CutPrefix(r.PathValue("path"), "connections/"); ok || path == "connections" {
+			s.ConnectionsClosed(id)
+		}
+	}
 	if res.StatusCode == 204 {
 		w.WriteHeader(204)
 		return
@@ -92,8 +104,16 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	w.Header().Set("Content-Type", api.Or(res.Header.Get("Content-Type"), "application/json"))
-	w.WriteHeader(res.StatusCode)
+	status := res.StatusCode
+	contentType := api.Or(res.Header.Get("Content-Type"), "application/json")
+	if len(directMembers) > 0 && (status == http.StatusOK || status == http.StatusGatewayTimeout) {
+		status, data = correctGroupDelay(r, rt, directMembers, status, data)
+		if status == http.StatusOK {
+			contentType = "application/json"
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(status)
 	w.Write(sanitize(data, rt.GatewayAPISecret, s.Config.AdminToken))
 }
 

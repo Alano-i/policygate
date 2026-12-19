@@ -292,21 +292,18 @@ export function ConnectionInspectorDrawer({
               <span>加入分流规则</span>
             </button>
 
-            <span
-              className="inline-flex"
-              title={!isLive ? "连接已断开" : "断开此连接"}
-            >
+            {isLive && (
               <button
                 type="button"
                 className="pp-btn pp-btn-danger !py-1.5 !px-2.5 text-xs"
-                disabled={!isLive || closing}
-                title={!isLive ? "连接已断开" : "断开此连接"}
+                disabled={closing}
+                title="断开此连接"
                 onClick={() => onDisconnect(conn.id)}
               >
                 {closing ? <Loader2 size={12} className="animate-spin" /> : <X size={12} />}
                 <span>断开连接</span>
               </button>
-            </span>
+            )}
           </div>
         </div>
 
@@ -335,7 +332,7 @@ export function ConnectionInspectorDrawer({
           {/* 1. Live Speed, Cumulative Traffic & Timing */}
           <InspectorCard
             icon={<Clock size={12} />}
-            title="实时速率与累计流量"
+            title={isLive ? "实时速率与累计流量" : "累计流量"}
             extra={
               <span
                 className="mono tabular-nums text-[10.5px] px-1.5 py-0.5 rounded"
@@ -345,7 +342,12 @@ export function ConnectionInspectorDrawer({
               </span>
             }
           >
-            <div className="grid grid-cols-2 gap-2">
+            {!isLive ? (
+              <div className="flex items-center justify-between mono tabular-nums">
+                <span style={{ color: "var(--good-ink)" }}>↓ {formatBytes(conn.download)}</span>
+                <span style={{ color: "var(--accent)" }}>↑ {formatBytes(conn.upload)}</span>
+              </div>
+            ) : <div className="grid grid-cols-2 gap-2">
               <div
                 className="rounded-lg p-2.5 space-y-1"
                 style={{
@@ -414,7 +416,7 @@ export function ConnectionInspectorDrawer({
                   累计 {formatBytes(conn.upload)}
                 </div>
               </div>
-            </div>
+            </div>}
 
             <div
               className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-2 text-[11px] mono tabular-nums"

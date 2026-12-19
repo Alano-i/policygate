@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -186,5 +187,81 @@ func TestRegionSelectorOmitsProbeFields(t *testing.T) {
 	surge := renderContent("surge")
 	if !strings.Contains(surge, "\njp-manual = select, JP-A, JP-B\n") {
 		t.Fatalf("surge selector region mismatch:\n%s", surge)
+	}
+}
+
+func TestRuntimeModeRouting(t *testing.T) {
+	for _, version := range []string{"1.12", "1.13", "1.14"} {
+		t.Run(version, func(t *testing.T) {
+			raw, err := Render([]byte(`{
+				"compat":"` + version + `",
+				"proxies":[{"type":"socks","tag":"test-proxy","server":"192.0.2.1","server_port":443}],
+				"overlay":{"experimental":{"clash_api":{"external_controller":"example.test:9090"}},"route_prepend_rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"}]},
+				"config":{
+					"route":{"rules":[{"domain":"example.test","outbound":"test-proxy"}]},
+					"client_routes":[{"match":{"source_ip_cidr":["192.0.2.0/24"]},"to":"direct"}],
+					"rules":[{"type":"inline","tag":"test","domain":["example.test"],"outbound":"test-proxy"}]
+				}
+			}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out struct{ Content string }
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			value, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := asObj(value)
+			ctl := doc.sub("experimental").sub("clash_api")
+			if ctl.s("default_mode") != "rule" || !ctl.truth("external_controller") {
+				t.Fatal("controller defaults")
+			}
+			rules := doc.sub("route").objects("rules")
+			if len(rules) != 8 || rules[0].s("action") != "sniff" || rules[1].s("action") != "hijack-dns" ||
+				!rules[2].yes("ip_is_private") || rules[2].s("outbound") != direct ||
+				rules[3].s("clash_mode") != "direct" || rules[3].s("outbound") != direct ||
+				rules[4].s("clash_mode") != "global" || rules[4].s("outbound") != "GLOBAL" ||
+				!rules[5].has("domain") || !rules[6].has("source_ip_cidr") || !rules[7].has("rule_set") {
+				t.Fatalf("unexpected route order %s", pretty(doc.sub("route")))
+			}
+			selector := find(doc.objects("outbounds"), "tag", "GLOBAL")
+			if selector.s("type") != "selector" || !slices.Equal(selector.list("outbounds"), []string{auto, "test-proxy"}) {
+				t.Fatal("invalid global selector")
+			}
+		})
+	}
+}
+
+func TestGlobalSelectorCandidates(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		children    []any
+		nodes, want []string
+	}{
+		{"empty", []any{auto}, nil, []string{"COMPATIBLE"}},
+		{"no primary", nil, []string{"one"}, []string{auto, "one"}},
+		{"primary", []any{"two", direct}, []string{"one", "two"}, []string{primary, auto, "one", "two"}},
+		{"direct first", []any{direct, auto}, []string{"one"}, []string{auto, "one"}},
+		{"deduplicate", []any{auto}, []string{"one", "two", "one"}, []string{primary, auto, "one", "two"}},
+		{"cycle", []any{"GLOBAL", "two"}, []string{"one", "two"}, []string{primary, auto, "one", "two"}},
+		{"only cycle", []any{"GLOBAL"}, []string{"one"}, []string{auto, "one"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := job{target: "singbox", cfg: newObj("groups", []obj{newObj("id", primary, "children", tc.children)})}
+			for _, tag := range tc.nodes {
+				j.nodes = append(j.nodes, newObj("type", "socks", "tag", tag))
+			}
+			out := j.outbounds()
+			got := find(out, "tag", "GLOBAL").oneOrMany("outbounds")
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("GLOBAL = %v, want %v", got, tc.want)
+			}
+			if slices.Contains(find(out, "tag", primary).oneOrMany("outbounds"), "GLOBAL") {
+				t.Fatal("retained GLOBAL cycle")
+			}
+		})
 	}
 }

@@ -116,6 +116,7 @@ func (s *Service) view() api.M {
 		"diag_dns_server":         v.DiagDNSServer,
 		"diag_pbr_probe_enabled":  p["diag_pbr_probe_enabled"],
 		"delay_test_url":          v.DelayTestURL,
+		"direct_delay_test_url":   v.DirectDelayTestURL,
 		"target_singbox_version":  v.TargetSingBoxVersion,
 		"kernel_feature_toggles":  v.KernelFeatureToggles,
 	}
@@ -319,6 +320,20 @@ func (s *Service) update(b api.M) *api.Failure {
 			x = strings.Join(strings.Fields(x), " ")
 			if !gwdriver.ReloadCommand.MatchString(x) {
 				return bad
+			}
+		case "direct_delay_test_url":
+			if !isString {
+				return invalid
+			}
+			if str == "" {
+				delete(p, k)
+				if s.Config.DirectDelayTestURL != "" && s.Config.DirectDelayTestURL != config.DefaultDirectDelayTestURL {
+					p[k] = ""
+				}
+				continue
+			}
+			if !config.ValidDirectDelayURL(str) {
+				return invalid
 			}
 		case "delay_test_url":
 			if !isString {

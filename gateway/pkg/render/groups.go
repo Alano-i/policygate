@@ -197,7 +197,7 @@ func (j job) groups() ([]group, []group, set) {
 	for _, r := range regions {
 		known.add(r.id)
 	}
-	groups := prune(j.candidates(), known)
+	groups := j.prune(j.candidates(), known)
 	for _, g := range groups {
 		known.add(g.id)
 	}
@@ -206,8 +206,12 @@ func (j job) groups() ([]group, []group, set) {
 
 // Remove intracomponent edges first, then keep only groups with a path
 // to a usable policy. Dynamic Surge selectors need no static members.
-func prune(groups []group, base set) []group {
+func (j job) prune(groups []group, base set) []group {
 	edges := graph{helper: {primary}}
+	// Only sing-box can route GLOBAL back through the primary group.
+	if j.target == "singbox" && len(j.nodes) > 0 {
+		edges["GLOBAL"] = []string{primary}
+	}
 	for _, g := range groups {
 		edges[g.id] = g.children
 	}

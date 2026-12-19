@@ -2,8 +2,10 @@ import React, { useState } from "react";
 import { Compass, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
 import { api } from "../api/client";
 import type { DomainTestResponse } from "../types";
+import { ModeSwitch, type ModeControl } from "./ModeSwitch";
 
 interface TopbarProps {
+  modeControl: ModeControl;
   dirty: boolean;
   hasLive: boolean;
   liveShortSha?: string;
@@ -17,6 +19,7 @@ interface TopbarProps {
 }
 
 export function Topbar({
+  modeControl,
   dirty,
   hasLive,
   liveShortSha,
@@ -64,7 +67,7 @@ export function Topbar({
 
       {/* Desktop-only quick domain tester (hidden on mobile and hidden when already on RulesWorkbench) */}
       {!hideQuickSearch && (
-        <div className="hidden md:flex relative flex-1 max-w-md mx-auto">
+        <div className="hidden md:flex min-w-0 relative flex-1 max-w-md mx-auto">
           <form onSubmit={handleTest} className="flex items-center w-full">
             <Search
               size={14}
@@ -148,6 +151,7 @@ export function Topbar({
 
       {/* Status pill & theme toggle */}
       <div className="flex items-center gap-2 shrink-0 ml-auto md:ml-0">
+        <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
         <button
           onClick={onGoPublish}
           className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs cursor-pointer transition"

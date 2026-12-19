@@ -9,6 +9,12 @@ import {
   LEGACY_CONNECTIONS_DETAIL_MODE_KEY,
   MODAL_SURFACE_SELECTOR,
   aggregateSourcePills,
+  captureDisconnected,
+  describeConnection,
+  enrichHistory,
+  filterConnections,
+  fromClosedConnection,
+  mergeHistory,
   buildIpDeviceMapFromDevices,
   classifyDrawerOutsideTarget,
   classifyExitNode,
@@ -1000,4 +1006,82 @@ test("sortConnections orders asc and desc cleanly across host, source, rule, exi
   assert.equal(sortConnections(withMissing, { key: "exit", dir: "desc" }).at(-1)?.id, "c-empty");
   assert.equal(sortConnections(withMissing, { key: "duration", dir: "asc" }).at(-1)?.id, "c-empty");
   assert.equal(sortConnections(withMissing, { key: "duration", dir: "desc" }).at(-1)?.id, "c-empty");
+});
+
+const start = "2026-01-01T00:00:00Z";
+const sample = {
+  id: "sample", start, chains: ["direct"], download: 45, upload: 6,
+  rule: "domain", rulePayload: "example.test",
+  metadata: { host: "example.test", sourceIP: "192.0.2.5", destinationPort: "443" },
+};
+const attribution = {
+  source_ip: "192.0.2.5", device_name: "test-device", device_source: "manual",
+  container_name: "worker", container_host: "test-host", container_mode: "bridge",
+  display_label: "test-host · worker",
+};
+
+test("captureDisconnected freezes only missing IDs with their final counters and source", () => {
+  const now = Date.parse(start) + 1300;
+  const active = { ...sample, id: "active" };
+  const rows = captureDisconnected([sample, active], [active], { sample: attribution }, now);
+  assert.deepEqual(rows, [{ ...sample, closedAt: now, attribution }]);
+  assert.deepEqual(captureDisconnected([active], [active], {}, now), []);
+  const conn = describeConnection(rows[0], rows[0].attribution, {});
+  assert.equal(formatConnectionDuration(conn.start, conn.closedAt), "1s");
+  assert.equal(conn.sourceLabel, "test-host · worker");
+  assert.equal(conn.totalSpeed, 0);
+  const selection = reconcileDrawerSelection(conn.id, null, null, [conn], now + 2000);
+  assert.equal(selection.isLive, false);
+  assert.equal(selection.closedAt, now);
+});
+
+test("mergeHistory deduplicates server and local snapshots and retains richer fields", () => {
+  const server = fromClosedConnection({
+    ...attribution, id: sample.id, start, closed_at: "2026-01-01T00:00:02Z",
+    download: 39, upload: 10, host: "", inbound_type: "mixed", inbound_name: "test",
+    rule: "", chains: [], container_host: "", container_name: "",
+  });
+  const local = captureDisconnected([sample], [], {
+    sample: { ...attribution, device_name: "192.0.2.5", device_source: "ip" },
+  }, Date.parse(start) + 1000);
+  for (const rows of [mergeHistory(local, [server]), mergeHistory([server], local)]) {
+    assert.equal(rows.length, 1);
+    const [conn] = rows;
+    assert.equal(conn.closedAt, server.closedAt);
+    assert.equal(conn.download, 45);
+    assert.equal(conn.upload, 10);
+    assert.equal(conn.metadata.host, "example.test");
+    assert.equal(conn.metadata.type, "mixed/test");
+    assert.equal(conn.attribution.device_name, "test-device");
+    assert.equal(conn.attribution.container_name, "worker");
+    assert.deepEqual(conn.chains, ["direct"]);
+  }
+  const late = enrichHistory([server], { sample: attribution });
+  assert.equal(late[0].attribution.container_name, "worker");
+  assert.deepEqual(enrichHistory([], { sample: attribution }), []);
+});
+
+test("mergeHistory keeps the latest 500 unique IDs", () => {
+  const rows = mergeHistory([], Array.from({ length: 513 }, (_, i) => ({
+    ...sample, id: String(i), closedAt: Date.parse(start) + i,
+  })));
+  assert.equal(rows.length, 500);
+  assert.equal(rows[0].id, "512");
+  assert.equal(rows.at(-1).id, "13");
+});
+
+test("history shares search, source and exit filters and sorts by close time or elapsed time", () => {
+  const t = Date.parse(start);
+  const direct = describeConnection({ ...sample, closedAt: t + 12000 }, attribution, {});
+  const edge = describeConnection({
+    ...sample, id: "edge", start: new Date(t + 3000).toISOString(), closedAt: t + 4500,
+    chains: ["proxy", "group"], download: 300, metadata: { host: "edge.example.test" },
+  }, undefined, {});
+  const rows = [edge, direct];
+  assert.deepEqual(filterConnections(rows, "WORKER", direct.sourceKey, "direct"), [direct]);
+  assert.deepEqual(filterConnections(rows, "example", "ALL", "proxy"), [edge]);
+  assert.deepEqual(filterConnections(rows, "group", "ALL", "direct"), []);
+  assert.deepEqual(sortConnections(rows, parseSortOption("closed:desc")), [direct, edge]);
+  assert.deepEqual(sortConnections(rows, parseSortOption("duration:asc")), [edge, direct]);
+  assert.deepEqual(sortConnections(rows, parseSortOption("traffic:desc")), [edge, direct]);
 });

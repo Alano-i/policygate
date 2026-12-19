@@ -133,7 +133,7 @@ func (j job) invalidDetours() (set, set) {
 	for k := range valid {
 		known.add(k)
 	}
-	for _, g := range prune(j.candidates(), known) {
+	for _, g := range j.prune(j.candidates(), known) {
 		valid.add(g.id)
 		if g.subnet {
 			ground.add(g.id)

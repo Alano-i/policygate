@@ -68,6 +68,8 @@ func TestCT05Runtime(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/configs":
+			fmt.Fprint(w, `{"mode":"Rule"}`)
 		case "/version":
 			fmt.Fprint(w, `{"version":"sing-box 1.13.6"}`)
 		case "/connections":
@@ -110,6 +112,8 @@ func TestCT05Runtime(t *testing.T) {
 	}
 	overview := request(200, "GET", "runtime/overview", "").json(t)
 	check(t, overview, "online", true)
+	check(t, overview, "clash_mode", "rule")
+	check(t, overview, "clash_mode_supported", true)
 	check(t, overview, "connections_count", 1)
 	check(t, overview, "upload_total", 123)
 	check(t, overview["groups"].([]any)[0].(object), "resolved_node", "unit")

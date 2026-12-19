@@ -27,6 +27,7 @@ import {
 import { api, recheckSession } from "../api/client";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
+import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
 import { SmoothCollapse } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
@@ -59,6 +60,7 @@ import {
 } from "../utils/uiHelpers";
 
 interface OverviewProps {
+  modeControl: ModeControl;
   features?: FeatureFlags;
   onGoConnections: () => void;
   onGoScenes: () => void;
@@ -163,6 +165,7 @@ function TrafficSparkline({ samples }: { samples: ClashTrafficFrame[] }) {
 }
 
 export function Overview({
+  modeControl,
   features,
   onGoConnections,
   onGoScenes,
@@ -215,12 +218,13 @@ export function Overview({
   }, []);
 
   const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
+  const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
   const fetchOverview = useCallback(async (silent = false) => {
     const generation = ++overviewGeneration.current;
     if (!silent) setRefreshingOverview(true);
     try {
-      const ov = await api.getRuntimeOverview();
+      const ov = await loadOverview();
       if (!mountedRef.current || generation !== overviewGeneration.current) return;
       setOverview(ov);
       if (ov.memory_bytes > 0) {
@@ -245,7 +249,7 @@ export function Overview({
         setLoading(false);
       }
     }
-  }, []);
+  }, [loadOverview, flash]);
 
   const fetchVps = useCallback(async () => {
     try {
@@ -493,16 +497,17 @@ export function Overview({
   const getMember = (name: string) => overview?.proxies[name] ?? groupsByName.get(name);
   const getMemberDelay = (name: string) => getMember(name)?.delay ?? null;
 
+  const globalGroup = modeControl.mode === "global" ? groupsByName.get("GLOBAL") : undefined;
   const sceneGroups = useMemo(
-    () => (overview?.groups || []).filter((g) => g.category === "scene"),
+    () => (overview?.groups || []).filter((g) => g.name !== "GLOBAL" && g.category === "scene"),
     [overview]
   );
   const regionGroups = useMemo(
-    () => (overview?.groups || []).filter((g) => g.category === "region"),
+    () => (overview?.groups || []).filter((g) => g.name !== "GLOBAL" && g.category === "region"),
     [overview]
   );
   const utilityGroups = useMemo(
-    () => (overview?.groups || []).filter((g) => g.category === "utility"),
+    () => (overview?.groups || []).filter((g) => g.name !== "GLOBAL" && g.category === "utility"),
     [overview]
   );
 
@@ -954,6 +959,7 @@ export function Overview({
                 : "离线"}
             </span>
           </div>
+          <ModeSwitch control={modeControl} className="inline-flex self-start lg:hidden" />
           <div>
             <div className="flex items-center justify-between gap-2">
               <div className="text-[15px] font-semibold mono whitespace-nowrap">
@@ -1386,16 +1392,18 @@ export function Overview({
 
       {/* Scene & Region Quick Switch Section */}
       {(() => {
-        const totalGroupCount = sceneGroups.length + regionGroups.length + utilityGroups.length;
+        const totalGroupCount = sceneGroups.length + regionGroups.length + utilityGroups.length + (globalGroup ? 1 : 0);
         const matchesGroup = (g: RuntimeGroup) =>
           !gq ||
           g.name.toLowerCase().includes(gq) ||
           g.now.toLowerCase().includes(gq) ||
           g.all.some(matchesMember);
+        const visibleGlobal = globalGroup && matchesGroup(globalGroup) ? globalGroup : undefined;
         const visibleScenes = sceneGroups.filter(matchesGroup);
         const visibleRegions = regionGroups.filter(matchesGroup);
         const visibleUtilities = utilityGroups.filter(matchesGroup);
         const visibleGroups = [
+          ...(visibleGlobal ? [visibleGlobal] : []),
           ...(sceneSectionOpen ? visibleScenes : []),
           ...(regionSectionOpen ? visibleRegions : []),
           ...(showUtilityGroups ? visibleUtilities : []),
@@ -1420,7 +1428,7 @@ export function Overview({
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            {totalGroupCount > 8 && (
+            {(totalGroupCount > 8 || globalGroupQuery) && (
               <div className="relative">
                 <Search
                   size={12}
@@ -1468,6 +1476,8 @@ export function Overview({
             </button>
           </div>
         </div>
+
+        {visibleGlobal && renderGroupCard(visibleGlobal)}
 
         {visibleScenes.length > 0 && (
           <div>
@@ -1528,13 +1538,13 @@ export function Overview({
           </SmoothCollapse>
         )}
 
-        {gq && visibleScenes.length === 0 && visibleRegions.length === 0 && (!showUtilityGroups || visibleUtilities.length === 0) && (
+        {gq && !visibleGlobal && visibleScenes.length === 0 && visibleRegions.length === 0 && (!showUtilityGroups || visibleUtilities.length === 0) && (
           <div className="text-xs py-4 text-center" style={{ color: "var(--text-muted)" }}>
             没有匹配「{globalGroupQuery.trim()}」的策略组或节点
           </div>
         )}
 
-        {overview?.online && sceneGroups.length === 0 && regionGroups.length === 0 && (
+        {overview?.online && !globalGroup && sceneGroups.length === 0 && regionGroups.length === 0 && (
           <div className="text-xs py-4 text-center" style={{ color: "var(--text-muted)" }}>
             暂未读取到代理分组信息
           </div>

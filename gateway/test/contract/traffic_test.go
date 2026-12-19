@@ -22,6 +22,9 @@ const directIP = "203.0.113.22"
 func mockTraffic(t *testing.T) string {
 	t.Helper()
 	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /connections/a", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/connections", func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -147,6 +150,17 @@ func TestCT07Traffic(t *testing.T) {
 		check(t, enriched["b"].(object), "container_mode", "macvlan")
 		check(t, enriched["c"].(object), "device_name", "Desk")
 		check(t, enriched["c"].(object), "container_name", "app")
+		const closed = "runtime/connections/closed"
+		s.expect(t, 404, "DELETE", "/api/clash/connections/b", "")
+		check(t, get(closed), "total", 0)
+		s.expect(t, 204, "DELETE", "/api/clash/connections/a", "")
+		snapshot := firstRow(t, get(closed), "connections")
+		check(t, snapshot, "id", "a")
+		check(t, snapshot, "device_name", "Desk")
+		check(t, snapshot, "container_name", "app")
+		check(t, snapshot, "download", 80)
+		check(t, call(t, s, "DELETE", closed, nil), "ok", true)
+		check(t, get(closed), "total", 0)
 		check(t, call(t, s, "DELETE", dev+"/"+agentIP, nil), "ok", true)
 		s.expect(t, 404, "DELETE", "/api/"+dev+"/"+agentIP, "")
 	})

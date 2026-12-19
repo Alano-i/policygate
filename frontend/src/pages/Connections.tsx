@@ -14,6 +14,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Rows3,
   Search,
   Trash2,
@@ -37,29 +38,32 @@ import {
   ENRICH_POLL_MS,
   MAX_VISIBLE_SOURCE_CHIPS,
   aggregateSourcePills,
-  classifyProtocol,
+  captureDisconnected,
+  describeConnection,
+  enrichHistory,
+  filterConnections,
+  formatClockTime,
+  formatConnectionDuration,
+  fromClosedConnection,
+  mergeHistory,
+  type HistoryConnection,
   computeAggregateSpeeds,
   encodeSortOption,
   findUnenrichedConnectionIds,
   formatDeviceSourceLabel,
   formatExactTimestamp,
   formatFiveTuple,
-  formatRuleDisplay,
   getColumnAriaSort,
   learnIpDevicesFromEnrichment,
   loadDetailModePreference,
-  matchesTrafficTypeFilter,
-  parseRuleDisplay,
   parseSortOption,
   pruneAndMergeEnrichment,
   reconcileDrawerSelection,
   reconcileIpDeviceMapFromDevices,
-  resolveConnectionSource,
   resolveRenderedConnections,
   saveDetailModePreference,
   shouldAutoFreezeInline,
   sortConnections,
-  splitConnectionChain,
   toggleConnectionSort,
   toggleTrafficColumnSort,
   transitionInlineFreezeState,
@@ -78,7 +82,6 @@ import {
 import {
   buildClashWsUrl,
   formatBytes,
-  formatDurationSince,
   formatSpeed,
 } from "../utils/format";
 import { copyToClipboard } from "../utils/settingsMeta";
@@ -358,7 +361,7 @@ function ConnectionDetailPanel({
                 <Plus size={11} /> 加入分流规则
               </button>
             )}
-            <span
+            {conn.closedAt == null && <span
               className="inline-flex"
               title={closedInBackground ? "连接已在后台断开" : "断开此连接"}
             >
@@ -372,7 +375,7 @@ function ConnectionDetailPanel({
                 {closing ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
                 断开连接
               </button>
-            </span>
+            </span>}
           </div>
         </div>
 
@@ -442,12 +445,12 @@ function ConnectionDetailPanel({
 
           <div className="space-y-0.5 min-w-0">
             <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-              建立时间与实时流量
+              {conn.closedAt != null ? "断开时间与累计流量" : "建立时间与实时流量"}
             </div>
             <div className="mono tabular-nums" style={{ color: "var(--text-primary)" }}>
-              {formatExactTimestamp(conn.start)}{" "}
+              {formatExactTimestamp(conn.closedAt ?? conn.start)}{" "}
               <span style={{ color: "var(--text-muted)" }}>
-                ({formatDurationSince(conn.start)})
+                ({formatConnectionDuration(conn.start, conn.closedAt)})
               </span>
             </div>
             <div className="mono tabular-nums flex items-center gap-2.5 flex-wrap text-[10.5px]">
@@ -508,13 +511,23 @@ function ConnectionDetailPanel({
 
 export function Connections({ onAddRule }: ConnectionsProps) {
   const [snapshot, setSnapshot] = useState<ClashConnectionsSnapshot | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [history, setHistory] = useState<HistoryConnection[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const historyRequest = useRef(0);
+  const observed = useRef<ClashConnectionItem[]>([]);
   const [paused, setPaused] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [search, setSearch] = useState("");
   const [trafficType, setTrafficType] = useState<TrafficTypeFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("ALL");
   const [showAllSources, setShowAllSources] = useState(false);
-  const [sort, setSort] = useState<ConnectionSortState>(DEFAULT_CONNECTION_SORT);
+  const [activeSort, setActiveSort] = useState<ConnectionSortState>(DEFAULT_CONNECTION_SORT);
+  const [historySort, setHistorySort] = useState<ConnectionSortState>({ key: "closed", dir: "desc" });
+  const sort = showHistory ? historySort : activeSort;
+  const setSort = showHistory ? setHistorySort : setActiveSort;
   const [detailMode, setDetailMode] = useState<ConnectionDetailMode>(readInitialDetailMode);
   const [drawerState, setDrawerState] =
     useState<DrawerSelectionState<EnrichedConn>>(EMPTY_DRAWER_STATE);
@@ -541,6 +554,61 @@ export function Connections({ onAddRule }: ConnectionsProps) {
   const pendingEnrichRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
   const scheduleDebouncedEnrichRef = useRef<() => void>(() => {});
+
+  const loadHistory = useCallback(async (silent = false) => {
+    const request = ++historyRequest.current;
+    setRefreshing(true);
+    try {
+      const data = await api.getClosedConnections();
+      if (request !== historyRequest.current) return;
+      const incoming = data.connections.map(fromClosedConnection);
+      setHistory((prev) => mergeHistory(prev, incoming));
+    } catch (error) {
+      if (!silent && request === historyRequest.current) {
+        flash("error", error instanceof Error ? error.message : "无法加载断开历史");
+      }
+    } finally {
+      if (request === historyRequest.current) setRefreshing(false);
+    }
+  }, [flash]);
+
+  useEffect(() => {
+    void loadHistory(true);
+    return () => { historyRequest.current++; };
+  }, [loadHistory]);
+
+  const switchView = (closed: boolean) => {
+    if (closed === showHistory) return;
+    setDrawerState(EMPTY_DRAWER_STATE);
+    setInlineState(EMPTY_INLINE_FREEZE_STATE);
+    setShowHistory(closed);
+    if (closed) void loadHistory();
+  };
+
+  const clearHistory = async () => {
+    setClearing(true);
+    historyRequest.current++;
+    setRefreshing(false);
+    try {
+      await api.clearClosedConnections();
+      setHistory([]);
+      setDrawerState(EMPTY_DRAWER_STATE);
+      setInlineState(EMPTY_INLINE_FREEZE_STATE);
+      setConfirmClear(false);
+      flash("ok", "已清空断开历史");
+    } catch (error) {
+      flash("error", error instanceof Error ? error.message : "清空历史失败");
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  // Track every frame independently of paused or frozen display rows.
+  const observeConnections = useCallback((conns: ClashConnectionItem[], now: number) => {
+    const closed = captureDisconnected(observed.current, conns, enrichmentMapRef.current, now);
+    observed.current = conns;
+    if (closed.length) setHistory((prev) => mergeHistory(prev, closed));
+  }, []);
 
   // Pre-load IP -> Device directory on mount + quiet periodic refresh so known devices never flash bare IP
   useEffect(() => {
@@ -606,6 +674,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         }));
         const res = await api.enrichConnections(payload);
         if (!cancelled && res?.results) {
+          setHistory((prev) => enrichHistory(prev, res.results));
           const activeIds = new Set(latestConnsRef.current.map((c) => c.id));
           const merged = pruneAndMergeEnrichment(
             enrichmentMapRef.current,
@@ -681,10 +750,14 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     let retryTimer: number | null = null;
     let closedByCleanup = false;
 
+    let receivedFrame = false;
     const applySnapshot = (data: ClashConnectionsSnapshot) => {
-      if (pausedRef.current) return;
+      if (data.connections !== null && !Array.isArray(data.connections)) return;
       const now = Date.now();
       const conns = data.connections || [];
+      observeConnections(conns, now);
+      receivedFrame = true;
+      if (pausedRef.current) return;
       latestConnsRef.current = conns;
       const nextPrev = new Map<string, { dl: number; ul: number; ts: number }>();
       const nextSpeeds = new Map<string, { down: number; up: number }>();
@@ -727,7 +800,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     const connect = () => {
       if (closedByCleanup) return;
       try {
-        ws = new WebSocket(buildClashWsUrl("connections"));
+        ws = new WebSocket(buildClashWsUrl("connections", "interval=500"));
       } catch {
         return;
       }
@@ -756,7 +829,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     void api
       .getClashConnections()
       .then((snap) => {
-        if (!closedByCleanup) applySnapshot(snap);
+        if (!closedByCleanup && !receivedFrame) applySnapshot(snap);
       })
       .catch(() => {});
 
@@ -766,42 +839,19 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, []);
+  }, [observeConnections]);
 
-  const enriched: EnrichedConn[] = useMemo(() => {
-    const raw = snapshot?.connections || [];
-    return raw.map((c) => {
-      const sp = speeds.get(c.id) || { down: 0, up: 0 };
-      const host = (c.metadata?.host || "").trim();
-      const destIp = (c.metadata?.destinationIP || "").trim();
-      const targetHost = host || destIp || "-";
-      const sourceIp = (c.metadata?.sourceIP || "").trim();
-      const resolvedSource = resolveConnectionSource(sourceIp, enrichmentMap[c.id], ipDeviceMap);
-      const chainSplit = splitConnectionChain(c.chains);
-      const ruleDisplay = formatRuleDisplay(c.rule, c.rulePayload);
-      const parsedRule = parseRuleDisplay(ruleDisplay);
-      const rawRuleTitle = c.rule
-        ? `${c.rule}${c.rulePayload ? ` (${c.rulePayload})` : ""}`
-        : c.rulePayload
-        ? `final (${c.rulePayload})`
-        : "final";
-
-      return {
-        ...c,
-        targetHost,
-        downSpeed: sp.down,
-        upSpeed: sp.up,
-        totalSpeed: sp.down + sp.up,
-        protocol: classifyProtocol(c.metadata?.network),
-        chainSplit,
-        ruleDisplay,
-        parsedRule,
-        rawRuleTitle,
-        sourceIp,
-        ...resolvedSource,
-      };
-    });
-  }, [snapshot, speeds, enrichmentMap, ipDeviceMap]);
+  const liveRows = useMemo(
+    () => showHistory ? [] : (snapshot?.connections ?? []).map((c) =>
+      describeConnection(c, enrichmentMap[c.id], ipDeviceMap, speeds.get(c.id))
+    ),
+    [showHistory, snapshot, speeds, enrichmentMap, ipDeviceMap]
+  );
+  const historyRows = useMemo(
+    () => showHistory ? history.map((c) => describeConnection(c, c.attribution, ipDeviceMap)) : [],
+    [showHistory, history, ipDeviceMap]
+  );
+  const enriched = showHistory ? historyRows : liveRows;
 
   const aggSpeed = useMemo(() => computeAggregateSpeeds(speeds.values()), [speeds]);
 
@@ -837,7 +887,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     [detailMode, inlineState, enriched]
   );
 
-  const liveConnIds = useMemo(() => new Set(enriched.map((c) => c.id)), [enriched]);
+  const liveConnIds = useMemo(() => new Set(liveRows.map((c) => c.id)), [liveRows]);
 
   // Stable source chips aggregated via rendered device/container labels (stays motionless while inline detail is frozen)
   const sourcePills = useMemo(() => aggregateSourcePills(displayEnriched), [displayEnriched]);
@@ -868,41 +918,10 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     return { all, proxy, direct };
   }, [displayEnriched, sourceFilter]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = displayEnriched.filter((c) => {
-      if (sourceFilter !== "ALL" && c.sourceKey !== sourceFilter) {
-        return false;
-      }
-      if (!matchesTrafficTypeFilter(c.chainSplit.exitKind, trafficType)) {
-        return false;
-      }
-      if (!q) return true;
-      const hay = [
-        c.metadata?.host,
-        c.metadata?.destinationIP,
-        c.metadata?.destinationPort,
-        c.metadata?.sourceIP,
-        c.metadata?.network,
-        c.sourceLabel,
-        c.containerHost,
-        c.containerName,
-        c.deviceName,
-        c.rule,
-        c.rulePayload,
-        c.ruleDisplay,
-        c.parsedRule.kind,
-        c.parsedRule.value,
-        ...(c.chains || []),
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(q);
-    });
-
-    return sortConnections(list, sort);
-  }, [displayEnriched, search, sourceFilter, trafficType, sort]);
+  const filtered = useMemo(
+    () => sortConnections(filterConnections(displayEnriched, search, sourceFilter, trafficType), sort),
+    [displayEnriched, search, sourceFilter, trafficType, sort]
+  );
 
   const activeExpandedId = useMemo(
     () =>
@@ -983,6 +1002,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       setClosingId(id);
       try {
         await api.closeClashConnection(id);
+        observeConnections(observed.current.filter((c) => c.id !== id), Date.now());
         latestConnsRef.current = latestConnsRef.current.filter((c) => c.id !== id);
         setSnapshot((prev) =>
           prev && Array.isArray(prev.connections)
@@ -1002,13 +1022,14 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         setClosingId(null);
       }
     },
-    [flash]
+    [flash, observeConnections]
   );
 
   const handleCloseAll = useCallback(async () => {
     setClosingAll(true);
     try {
       await api.closeAllClashConnections();
+      observeConnections([], Date.now());
       setConfirmCloseAll(false);
       latestConnsRef.current = [];
       setSnapshot((prev) => (prev ? { ...prev, connections: [] } : prev));
@@ -1019,7 +1040,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     } finally {
       setClosingAll(false);
     }
-  }, [flash]);
+  }, [flash, observeConnections]);
 
   const handleToggleRow = useCallback(
     (conn: EnrichedConn) => {
@@ -1032,8 +1053,8 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           return {
             selectedId: conn.id,
             snapshot: conn,
-            closedAt: null,
-            isLive: true,
+            closedAt: conn.closedAt ?? null,
+            isLive: conn.closedAt == null,
           };
         });
         return;
@@ -1048,6 +1069,10 @@ export function Connections({ onAddRule }: ConnectionsProps) {
     },
     [detailMode, enriched]
   );
+
+  const emptyMessage = displayEnriched.length > 0
+    ? "没有符合筛选条件的连接"
+    : showHistory ? "暂无断开历史" : "当前没有活跃连接";
 
   const hasActiveFilters =
     search.trim() !== "" || sourceFilter !== "ALL" || trafficType !== "all";
@@ -1077,13 +1102,39 @@ export function Connections({ onAddRule }: ConnectionsProps) {
       {/* Header KPI & Live Controls */}
       <div className="flex flex-wrap items-end justify-between gap-2.5">
         <div className="min-w-0">
-          <h2 className="text-lg sm:text-xl font-semibold m-0">实时连接</h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-lg sm:text-xl font-semibold m-0">实时连接</h2>
+            <div
+              role="group"
+              aria-label="连接视图"
+              className="inline-flex items-center rounded-full p-0.5"
+              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+            >
+              {[false, true].map((closed) => (
+                <button
+                  key={String(closed)}
+                  type="button"
+                  aria-pressed={closed === showHistory}
+                  onClick={() => switchView(closed)}
+                  className="rounded-full px-2.5 py-1 text-xs cursor-pointer tabular-nums whitespace-nowrap transition"
+                  style={{
+                    background: closed === showHistory ? "var(--surface-1)" : "transparent",
+                    color: closed === showHistory ? "var(--accent)" : "var(--text-secondary)",
+                    fontWeight: closed === showHistory ? 600 : 400,
+                    boxShadow: closed === showHistory ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                  }}
+                >
+                  {closed ? "已断开历史" : "活跃连接"} ({closed ? history.length : snapshot?.connections?.length ?? 0})
+                </button>
+              ))}
+            </div>
+          </div>
           <div
             className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs mt-1"
             style={{ color: "var(--text-secondary)" }}
           >
             <span className="tabular-nums">
-              活跃{" "}
+              {showHistory ? "已断开" : "活跃"}{" "}
               <span className="mono font-semibold" style={{ color: "var(--text-primary)" }}>
                 {enriched.length}
               </span>{" "}
@@ -1103,6 +1154,9 @@ export function Connections({ onAddRule }: ConnectionsProps) {
               |
             </span>
 
+            {showHistory ? (
+              <span style={{ color: "var(--text-muted)" }}>仅保留最近 500 条记录</span>
+            ) : <>
             <span className="inline-flex items-center gap-1.5 mono tabular-nums">
               <span
                 className={aggSpeed.down > 0 ? "font-semibold" : "font-normal"}
@@ -1128,10 +1182,11 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             <span className="mono tabular-nums text-[11px]" style={{ color: "var(--text-muted)" }}>
               累计 ↓ {formatBytes(snapshot?.downloadTotal)} / ↑ {formatBytes(snapshot?.uploadTotal)}
             </span>
+            </>}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
           {/* Detail View Mode Preference */}
           <div
             role="group"
@@ -1177,6 +1232,16 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             </button>
           </div>
 
+          {showHistory ? (
+            <>
+              <button type="button" className="pp-btn text-xs" disabled={refreshing || clearing} onClick={() => void loadHistory()}>
+                <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} /> 刷新
+              </button>
+              <button type="button" className="pp-btn text-xs" disabled={!history.length || clearing} onClick={() => setConfirmClear(true)}>
+                <Trash2 size={13} /> 清空历史
+              </button>
+            </>
+          ) : <>
           <span
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium"
             style={{
@@ -1218,6 +1283,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           >
             <Trash2 size={13} /> 断开全部
           </button>
+          </>}
         </div>
       </div>
 
@@ -1292,10 +1358,16 @@ export function Connections({ onAddRule }: ConnectionsProps) {
               aria-label="排序方式"
             >
               <optgroup label="时间与流量">
-                <option value="duration:asc">按最新连接（默认）</option>
+                {showHistory && <>
+                  <option value="closed:desc">按最新断开（默认）</option>
+                  <option value="closed:asc">按最早断开</option>
+                </>}
+                <option value="duration:asc">{showHistory ? "按连接时长（最短）" : "按最新连接（默认）"}</option>
                 <option value="duration:desc">按连接时长（最长）</option>
-                <option value="speed:desc">按实时速率（高 → 低）</option>
-                <option value="speed:asc">按实时速率（低 → 高）</option>
+                {!showHistory && <>
+                  <option value="speed:desc">按实时速率（高 → 低）</option>
+                  <option value="speed:asc">按实时速率（低 → 高）</option>
+                </>}
                 <option value="traffic:desc">按累计流量（高 → 低）</option>
                 <option value="traffic:asc">按累计流量（低 → 高）</option>
                 <option value="download:desc">按下载量（高 → 低）</option>
@@ -1439,7 +1511,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                     : "var(--text-muted)",
                 }}
               />
-              {paused ? `手动已暂停 · ${enriched.length} 条` : `后台实时 ${enriched.length} 条`}
+              {showHistory ? `历史 ${enriched.length} 条` : paused ? `手动已暂停 · ${enriched.length} 条` : `后台实时 ${enriched.length} 条`}
             </span>
           </div>
 
@@ -1465,8 +1537,8 @@ export function Connections({ onAddRule }: ConnectionsProps) {
             <col className="w-[12.5%] xl:w-[14%]" />
             <col className="w-[15%] xl:w-[18%]" />
             <col className="w-[116px] xl:w-[144px]" />
-            <col className="w-[68px]" />
-            <col className="w-[88px]" />
+            <col className={showHistory ? "w-[96px]" : "w-[68px]"} />
+            <col className={showHistory ? "w-[60px]" : "w-[88px]"} />
           </colgroup>
           <thead>
             <tr style={{ color: "var(--text-secondary)" }}>
@@ -1558,6 +1630,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                         <span>流量</span>
                         {isTrafficActive && <SortIndicator active dir={sort.dir} />}
                       </button>
+                      {!showHistory && <>
                       <span
                         className="text-[11px] opacity-40 select-none px-0.5"
                         aria-hidden="true"
@@ -1576,24 +1649,36 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                           <SortIndicator active={isSpeedActive} dir={sort.dir} />
                         )}
                       </button>
+                      </>}
                     </div>
                   );
                 })()}
               </th>
               <th
                 className="pg-conn-thead-cell py-2.5 px-2 font-semibold text-right whitespace-nowrap"
-                aria-sort={getColumnAriaSort(sort, "duration")}
+                aria-sort={getColumnAriaSort(sort, showHistory ? ["closed", "duration"] : "duration")}
               >
                 <div className="flex justify-end">
+                  {showHistory && (
+                    <button
+                      type="button"
+                      className="pg-conn-sort-btn"
+                      data-active={sort.key === "closed"}
+                      onClick={() => setSort((prev) => toggleConnectionSort(prev, "closed"))}
+                      title="按断开时间排序"
+                    >
+                      断开{sort.key === "closed" ? <SortIndicator active dir={sort.dir} /> : " / "}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="pg-conn-sort-btn"
                     data-active={sort.key === "duration" ? "true" : "false"}
                     onClick={() => setSort((prev) => toggleConnectionSort(prev, "duration"))}
-                    title="按连接时长排序（升序：最新优先 / 降序：最长优先）"
+                    title="按连接时长排序"
                   >
                     <span>时长</span>
-                    <SortIndicator active={sort.key === "duration"} dir={sort.dir} />
+                    {(!showHistory || sort.key === "duration") && <SortIndicator active={sort.key === "duration"} dir={sort.dir} />}
                   </button>
                 </div>
               </th>
@@ -1608,11 +1693,11 @@ export function Connections({ onAddRule }: ConnectionsProps) {
               const isExpanded = activeExpandedId === c.id;
               const isDrawerSelected =
                 detailMode === "drawer" &&
-                drawerState.isLive &&
+                (showHistory || drawerState.isLive) &&
                 drawerState.selectedId === c.id;
               const isActiveRate = c.totalSpeed > 0;
               const isClosedInBg =
-                isInlineAutoFrozen && !paused && wsConnected && !liveConnIds.has(c.id);
+                !showHistory && isInlineAutoFrozen && !paused && wsConnected && !liveConnIds.has(c.id);
               return (
                 <React.Fragment key={c.id}>
                   <tr
@@ -1763,7 +1848,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
 
                     {/* Traffic & Live Speed */}
                     <td className="py-2 px-2 align-middle mono tabular-nums text-right">
-                      <div className="flex justify-end items-center min-h-[18px]">
+                      {!showHistory && <div className="flex justify-end items-center min-h-[18px]">
                         {isActiveRate ? (
                           <span
                             className="inline-flex items-center gap-1.5 px-1.5 py-0 rounded text-[10.5px] font-semibold leading-[17px] max-w-full truncate"
@@ -1796,14 +1881,14 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                             0 B/s
                           </span>
                         )}
-                      </div>
+                      </div>}
                       <div
-                        className="text-[10.5px] mt-0.5 truncate"
+                        className={showHistory ? "text-[11px] leading-4" : "text-[10.5px] mt-0.5 truncate"}
                         style={{ color: "var(--text-secondary)" }}
                       >
                         <span style={{ color: "var(--good-ink)" }}>↓</span>
                         {formatBytes(c.download)}
-                        <span className="mx-1 opacity-45">/</span>
+                        {showHistory ? <br /> : <span className="mx-1 opacity-45">/</span>}
                         <span style={{ color: "var(--accent)" }}>↑</span>
                         {formatBytes(c.upload)}
                       </div>
@@ -1813,9 +1898,10 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                     <td
                       className="py-2 px-2 align-middle mono tabular-nums text-right text-[11px] whitespace-nowrap"
                       style={{ color: "var(--text-muted)" }}
-                      title={formatExactTimestamp(c.start)}
+                      title={formatExactTimestamp(c.closedAt ?? c.start)}
                     >
-                      {formatDurationSince(c.start)}
+                      {c.closedAt != null && <div style={{ color: "var(--text-primary)" }}>{formatClockTime(c.closedAt)}</div>}
+                      {formatConnectionDuration(c.start, c.closedAt)}
                     </td>
 
                     {/* Quiet Compact Actions */}
@@ -1835,7 +1921,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                             <Plus size={14} />
                           </button>
                         )}
-                        <button
+                        {!showHistory && <button
                           type="button"
                           className="pg-conn-action-btn pg-conn-action-close"
                           disabled={closingId === c.id}
@@ -1848,7 +1934,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                           ) : (
                             <X size={14} />
                           )}
-                        </button>
+                        </button>}
                       </div>
                     </td>
                   </tr>
@@ -1884,9 +1970,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                 >
                   <div className="space-y-2">
                     <div>
-                      {displayEnriched.length === 0
-                        ? "当前没有活跃连接"
-                        : "没有符合筛选条件的连接"}
+                      {emptyMessage}
                     </div>
                     {displayEnriched.length > 0 && hasActiveFilters && (
                       <button
@@ -1912,10 +1996,10 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           const isExpanded = activeExpandedId === c.id;
           const isDrawerSelected =
             detailMode === "drawer" &&
-            drawerState.isLive &&
+            (showHistory || drawerState.isLive) &&
             drawerState.selectedId === c.id;
           const isClosedInBg =
-            isInlineAutoFrozen && !paused && wsConnected && !liveConnIds.has(c.id);
+            !showHistory && isInlineAutoFrozen && !paused && wsConnected && !liveConnIds.has(c.id);
           return (
             <div
               key={c.id}
@@ -1981,7 +2065,8 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                         style={{ color: "var(--text-muted)" }}
                       >
                         {c.sourceIp && c.deviceName !== c.sourceIp ? `(${c.sourceIp}) · ` : "· "}
-                        {formatDurationSince(c.start)}
+                        {c.closedAt != null && `${formatClockTime(c.closedAt)} 断开 · `}
+                        {formatConnectionDuration(c.start, c.closedAt)}
                       </span>
                     </div>
                   </div>
@@ -2005,7 +2090,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                         <Plus size={14} />
                       </button>
                     )}
-                    <button
+                    {!showHistory && <button
                       type="button"
                       className="pg-conn-action-btn pg-conn-action-close"
                       style={{
@@ -2022,7 +2107,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
                       ) : (
                         <X size={14} />
                       )}
-                    </button>
+                    </button>}
                   </div>
                 </div>
 
@@ -2081,7 +2166,7 @@ export function Connections({ onAddRule }: ConnectionsProps) {
         {filtered.length === 0 && (
           <div className="pp-card p-8 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
             <div>
-              {displayEnriched.length === 0 ? "当前没有活跃连接" : "没有符合筛选条件的连接"}
+              {emptyMessage}
             </div>
             {displayEnriched.length > 0 && hasActiveFilters && (
               <button
@@ -2104,13 +2189,23 @@ export function Connections({ onAddRule }: ConnectionsProps) {
           closedAt={drawerState.closedAt}
           streamPaused={paused}
           closing={Boolean(drawerState.selectedId && closingId === drawerState.selectedId)}
-          modalOpen={confirmCloseAll}
+          modalOpen={confirmCloseAll || confirmClear}
           onClose={handleCloseDrawer}
           onCopy={handleCopyText}
           onAddRule={onAddRule}
           onDisconnect={(id) => void handleCloseOne(id)}
         />
       )}
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="清空断开历史"
+        description="确定清空全部断开记录吗？清空后无法恢复，活跃连接不受影响。"
+        confirmLabel="确认清空"
+        busy={clearing}
+        onConfirm={clearHistory}
+        onCancel={() => setConfirmClear(false)}
+      />
 
       {/* Disconnect All Confirm Dialog */}
       <ConfirmDialog

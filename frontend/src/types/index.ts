@@ -744,7 +744,16 @@ export interface FailoverLogEntry {
   raw: string;
 }
 
+export type ClashMode = "rule" | "global" | "direct";
+
+export interface RuntimeMode {
+  mode: ClashMode | "";
+  supported: boolean;
+}
+
 export interface RuntimeOverview {
+  clash_mode: ClashMode | "";
+  clash_mode_supported: boolean;
   online: boolean;
   version: string | null;
   momo_api_url: string;
@@ -796,6 +805,33 @@ export interface ClashConnectionItem {
   chains: string[];
   rule: string;
   rulePayload?: string;
+}
+
+export interface ClosedConnection extends ConnectionEnrichmentItem {
+  id: string;
+  start: string;
+  closed_at: string;
+  duration_sec: number;
+  download: number;
+  upload: number;
+  network: string;
+  host: string;
+  destination_ip: string;
+  destination_port: string;
+  source_port: string;
+  rule: string;
+  rule_payload: string;
+  chains: string[];
+  inbound_type: string;
+  inbound_name: string;
+  dns_mode: string;
+  process_path?: string;
+}
+
+export interface ClosedConnectionsResponse {
+  connections: ClosedConnection[];
+  total: number;
+  capacity: number;
 }
 
 export interface ClashConnectionsSnapshot {
@@ -1401,6 +1437,7 @@ export interface RuntimeSettingsResponse {
   sub_fetch_proxy: string;
   conn_agents: ConnAgentEntry[];
   delay_test_url: string;
+  direct_delay_test_url: string;
   diag_domestic_domain: string;
   diag_overseas_domain: string;
   diag_dns_server: string;

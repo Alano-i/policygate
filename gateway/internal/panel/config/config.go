@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	DefaultDelayURL = "http://cp.cloudflare.com/generate_204"
-	defaultSocket   = "/run/policygate/gateway-ctl.sock"
+	DefaultDirectDelayTestURL = "https://connectivitycheck.platform.hicloud.com/generate_204"
+	DefaultDelayURL           = "http://cp.cloudflare.com/generate_204"
+	defaultSocket             = "/run/policygate/gateway-ctl.sock"
 )
 
 type Agent struct {
@@ -41,6 +42,7 @@ type Runtime struct {
 	GatewayAPIURL, GatewayAPISecret, GatewayLocalCheckURL, GatewayReloadCmd string
 	SubBaseURL, SubFetchProxy, RouterSSH                                    string
 	ConnAgents                                                              []Agent
+	DirectDelayTestURL                                                      string
 	DiagDomesticDomain, DiagOverseasDomain, DiagDNSServer, DelayTestURL     string
 	DiagPBRProbeEnabled                                                     bool
 	TargetSingBoxVersion                                                    string
@@ -125,7 +127,8 @@ func Load() (Settings, error) {
 		DiagDomesticDomain: fallback(env("DIAG_DOMESTIC_DOMAIN"), "www.baidu.com"),
 		DiagOverseasDomain: fallback(env("DIAG_OVERSEAS_DOMAIN"), "www.google.com"),
 		DiagDNSServer:      env("DIAG_DNS_SERVER"), DiagPBRProbeEnabled: enabled("DIAG_PBR_PROBE_ENABLED"),
-		DelayTestURL: fallback(os.Getenv("DELAY_TEST_URL"), DefaultDelayURL),
+		DelayTestURL:       fallback(os.Getenv("DELAY_TEST_URL"), DefaultDelayURL),
+		DirectDelayTestURL: directDelayURL(os.Getenv("DIRECT_DELAY_TEST_URL")),
 	}
 	if s.GatewayDriver != "" && s.GatewayDriver != "native_agent" && s.GatewayDriver != "legacy_ssh" {
 		return s, errors.New("invalid GATEWAY_DRIVER")

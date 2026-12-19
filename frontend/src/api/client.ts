@@ -1,6 +1,9 @@
 import type {
   ExternalSubscriptionsResponse,
   ClashConnectionsSnapshot,
+  ClosedConnectionsResponse,
+  ClashMode,
+  RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
   DelayTestResponse,
@@ -368,6 +371,9 @@ export const api = {
 
   // Live Runtime & Clash Same-Origin Proxy
   getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
+  getRuntimeMode: () => req<RuntimeMode>("/api/runtime/mode"),
+  setRuntimeMode: (mode: ClashMode) =>
+    req<RuntimeMode>("/api/runtime/mode", { method: "PATCH", body: JSON.stringify({ mode }) }),
   testProxyDelays: (names: string[], url?: string, timeout_ms?: number) =>
     req<DelayTestResponse>("/api/runtime/delay-test", {
       method: "POST",
@@ -383,6 +389,8 @@ export const api = {
       body: JSON.stringify({ name: targetName }),
     }),
   getClashConnections: () => req<ClashConnectionsSnapshot>("/api/clash/connections"),
+  getClosedConnections: () => req<ClosedConnectionsResponse>("/api/runtime/connections/closed?limit=500"),
+  clearClosedConnections: () => req<{ ok: boolean }>("/api/runtime/connections/closed", { method: "DELETE" }),
   closeClashConnection: (id: string) =>
     req<void>(`/api/clash/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   closeAllClashConnections: () =>
@@ -612,6 +620,7 @@ export const api = {
     sub_fetch_proxy?: string;
     conn_agents?: ConnAgentEntry[];
     delay_test_url?: string;
+    direct_delay_test_url?: string;
     diag_domestic_domain?: string;
     diag_overseas_domain?: string;
     diag_dns_server?: string;

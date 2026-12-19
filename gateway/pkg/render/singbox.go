@@ -29,9 +29,13 @@ func (j job) outbounds() []obj {
 	regions, groups, _ := j.groups()
 	var out []obj
 	aux := []string{direct}
+	global := []string{auto}
 	for _, g := range append(groups, regions...) {
 		if g.kind == "service" && g.id == primary {
 			aux = []string{primary, direct}
+			if len(g.children) > 0 && g.children[0] != direct {
+				global = []string{primary, auto}
+			}
 		}
 		b := newObj("type", "selector", "tag", g.id, "outbounds", g.children)
 		if g.raw.s("type") == "urltest" {
@@ -51,6 +55,9 @@ func (j job) outbounds() []obj {
 	all := tags(j.nodes)
 	if len(all) == 0 {
 		all = []string{"COMPATIBLE"}
+		global = all
+	} else {
+		global = unique(append(global, all...)...)
 	}
 	var tolerance any = 100
 	if a.truth("tolerance") {
@@ -59,7 +66,7 @@ func (j job) outbounds() []obj {
 	out = append(out, newObj("type", "selector", "tag", manual, "outbounds", all),
 		newObj("type", "urltest", "tag", auto, "outbounds", all, "url", j.delay(a), "interval", a.or("interval", "10m"), "tolerance", tolerance),
 		newObj("type", "urltest", "tag", helper, "outbounds", aux, "url", j.delay(nil), "interval", "5m", "tolerance", 50),
-		newObj("type", "selector", "tag", "GLOBAL", "outbounds", all),
+		newObj("type", "selector", "tag", "GLOBAL", "outbounds", global),
 		newObj("type", "direct", "tag", direct))
 	if len(j.nodes) == 0 {
 		out = append(out, newObj("type", "direct", "tag", "COMPATIBLE"))
@@ -142,13 +149,25 @@ func (j job) singbox(version any, ra obj) obj {
 			j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，不支持 DNS 响应评估防污染（evaluate / match_response），已自动回退为标准 rule_set 静态 DNS 规则，原配置保留")
 		}
 	}
-	var rules []obj
+	// Mode overrides must see traffic before policy decisions, but never
+	// bypass protocol detection, DNS interception or local destinations.
+	var rules, policy []obj
 	for _, r := range append(j.overlay.objects("route_prepend_rules"), route.objects("rules")...) {
-		if !r.truth("outbound") || valid[r.s("outbound")] {
+		if r.truth("outbound") && !valid[r.s("outbound")] {
+			continue
+		}
+		if action := r.s("action"); action == "sniff" || action == "hijack-dns" || r.yes("ip_is_private") && r.s("outbound") == direct {
 			rules = append(rules, r)
+		} else {
+			policy = append(policy, r)
 		}
 	}
-	rules = append(rules, newObj("ip_is_private", true, "outbound", direct), newObj("clash_mode", "direct", "outbound", direct), newObj("clash_mode", "global", "outbound", "GLOBAL"))
+	rules = append(rules,
+		newObj("ip_is_private", true, "outbound", direct),
+		newObj("clash_mode", "direct", "outbound", direct),
+		newObj("clash_mode", "global", "outbound", "GLOBAL"),
+	)
+	rules = append(rules, policy...)
 	clients, neighbor := j.clientRoutes(c, valid)
 	rules = append(rules, clients...)
 	for _, r := range j.cfg.objects("rules") {
@@ -189,6 +208,7 @@ func (j job) singbox(version any, ra obj) obj {
 	}
 	inbound := j.applyOverlay(c, r, neighbor)
 	exp := newObj("cache_file", newObj("enabled", true)).merge(j.overlay.sub("experimental"))
+	exp.ensure("clash_api").set("default_mode", "rule")
 	doc := newObj("log", log, "dns", d, "inbounds", inbound, "outbounds", outbound, "route", r, "experimental", exp)
 	stripLegacy(doc, ra)
 	j.adapt(doc, c)

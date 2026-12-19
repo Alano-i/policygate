@@ -1,5 +1,6 @@
 import type {
   ClashConnectionItem,
+  ClosedConnection,
   ClashConnectionMetadata,
   ConnectionEnrichmentItem,
   TrafficDeviceItem,
@@ -16,6 +17,7 @@ export const LEGACY_CONNECTIONS_DETAIL_MODE_KEY = "pg_connections_detail_preview
 export type ConnectionDetailMode = "drawer" | "inline-freeze";
 
 export type ConnectionSortKey =
+  | "closed"
   | "duration"
   | "host"
   | "source"
@@ -62,6 +64,7 @@ export interface DrawerOutsideClickContext {
 }
 
 export interface SortableConnectionLike {
+  closedAt?: number;
   id: string;
   start?: string;
   targetHost: string;
@@ -128,6 +131,7 @@ export interface SourcePillItem {
 }
 
 export interface EnrichedConn extends ClashConnectionItem {
+  closedAt?: number;
   targetHost: string;
   downSpeed: number;
   upSpeed: number;
@@ -148,7 +152,154 @@ export interface EnrichedConn extends ClashConnectionItem {
   deviceSource: string;
 }
 
+export interface HistoryConnection extends ClashConnectionItem {
+  closedAt: number;
+  attribution?: ConnectionEnrichmentItem;
+}
+
+export function fromClosedConnection(row: ClosedConnection): HistoryConnection {
+  return {
+    id: row.id,
+    start: row.start,
+    closedAt: Date.parse(row.closed_at),
+    upload: row.upload,
+    download: row.download,
+    rule: row.rule,
+    rulePayload: row.rule_payload,
+    chains: row.chains,
+    metadata: {
+      network: row.network,
+      type: [row.inbound_type, row.inbound_name].filter(Boolean).join("/"),
+      host: row.host,
+      destinationIP: row.destination_ip,
+      destinationPort: row.destination_port,
+      sourceIP: row.source_ip,
+      sourcePort: row.source_port,
+      dnsMode: row.dns_mode,
+      processPath: row.process_path,
+    },
+    attribution: row,
+  };
+}
+
+export function captureDisconnected(
+  previous: readonly ClashConnectionItem[],
+  current: readonly ClashConnectionItem[],
+  attribution: Readonly<Record<string, ConnectionEnrichmentItem>>,
+  now: number
+): HistoryConnection[] {
+  const active = new Set(current.map((c) => c.id));
+  return previous
+    .filter((c) => c.id && !active.has(c.id))
+    .map((c) => ({ ...c, closedAt: now, attribution: attribution[c.id] }));
+}
+
+function mergeAttribution(
+  prev?: ConnectionEnrichmentItem,
+  next?: ConnectionEnrichmentItem
+): ConnectionEnrichmentItem | undefined {
+  if (!prev || !next) return next ?? prev;
+  const device = isMeaningfulDeviceName(next.device_name, next.source_ip, next.device_source) ? next : prev;
+  const container = next.container_host && next.container_name ? next : prev;
+  return {
+    source_ip: next.source_ip || prev.source_ip,
+    device_name: device.device_name,
+    device_source: device.device_source,
+    container_host: container.container_host,
+    container_name: container.container_name,
+    container_mode: container.container_mode,
+    display_label: container.container_name ? container.display_label : device.display_label,
+  };
+}
+
+export function mergeHistory(
+  previous: readonly HistoryConnection[],
+  incoming: readonly HistoryConnection[]
+): HistoryConnection[] {
+  const rows = new Map(previous.map((row) => [row.id, row]));
+  for (const row of incoming) {
+    if (!row.id || !Number.isFinite(row.closedAt)) continue;
+    const old = rows.get(row.id);
+    if (!old) {
+      rows.set(row.id, row);
+      continue;
+    }
+    const metadata = { ...old.metadata };
+    for (const [key, value] of Object.entries(row.metadata ?? {})) {
+      if (value) metadata[key as keyof ClashConnectionMetadata] = value;
+    }
+    rows.set(row.id, {
+      ...row,
+      metadata,
+      start: row.start || old.start,
+      chains: row.chains?.length ? row.chains : old.chains,
+      rule: row.rule || old.rule,
+      rulePayload: row.rulePayload || old.rulePayload,
+      closedAt: Math.max(row.closedAt, old.closedAt),
+      download: Math.max(row.download, old.download),
+      upload: Math.max(row.upload, old.upload),
+      attribution: mergeAttribution(old.attribution, row.attribution),
+    });
+  }
+  return [...rows.values()].sort((a, b) => b.closedAt - a.closedAt).slice(0, 500);
+}
+
+export function enrichHistory(
+  history: HistoryConnection[],
+  results: Readonly<Record<string, ConnectionEnrichmentItem>>
+): HistoryConnection[] {
+  if (!history.some((row) => results[row.id])) return history;
+  return history.map((row) => results[row.id]
+    ? { ...row, attribution: mergeAttribution(row.attribution, results[row.id]) }
+    : row);
+}
+
+export function describeConnection(
+  c: ClashConnectionItem & { closedAt?: number },
+  attribution: ConnectionEnrichmentItem | undefined,
+  devices: IpDeviceMap,
+  speed = { down: 0, up: 0 }
+): EnrichedConn {
+  const sourceIp = (c.metadata?.sourceIP || "").trim();
+  const ruleDisplay = formatRuleDisplay(c.rule, c.rulePayload);
+  return {
+    ...c,
+    targetHost: c.metadata?.host?.trim() || c.metadata?.destinationIP?.trim() || "-",
+    downSpeed: speed.down,
+    upSpeed: speed.up,
+    totalSpeed: speed.down + speed.up,
+    protocol: classifyProtocol(c.metadata?.network),
+    chainSplit: splitConnectionChain(c.chains),
+    ruleDisplay,
+    parsedRule: parseRuleDisplay(ruleDisplay),
+    rawRuleTitle: `${c.rule || "final"}${c.rulePayload ? ` (${c.rulePayload})` : ""}`,
+    sourceIp,
+    ...resolveConnectionSource(sourceIp, attribution, devices),
+  };
+}
+
+export function filterConnections(
+  items: readonly EnrichedConn[],
+  search: string,
+  sourceFilter: string,
+  trafficType: TrafficTypeFilter
+): EnrichedConn[] {
+  const q = search.trim().toLowerCase();
+  return items.filter((c) => {
+    if (sourceFilter !== "ALL" && c.sourceKey !== sourceFilter) return false;
+    if (!matchesTrafficTypeFilter(c.chainSplit.exitKind, trafficType)) return false;
+    if (!q) return true;
+    return [
+      c.metadata?.host, c.metadata?.destinationIP, c.metadata?.destinationPort, c.metadata?.sourceIP,
+      c.metadata?.sourcePort, c.metadata?.network, c.metadata?.type, c.sourceLabel, c.containerHost,
+      c.containerName, c.deviceName, c.rule, c.rulePayload, c.ruleDisplay, c.parsedRule.kind,
+      c.parsedRule.value, ...(c.chains || []),
+    ].filter(Boolean).join(" ").toLowerCase().includes(q);
+  });
+}
+
 export interface DrawerSnapshotLike {
+  closedAt?: number;
   id: string;
   downSpeed: number;
   upSpeed: number;
@@ -532,10 +683,10 @@ export function formatFiveTuple(meta: ClashConnectionMetadata | null | undefined
   return `${formatHostPort(srcIp, srcPort)} → ${formatHostPort(dstIp, dstPort)}`;
 }
 
-export function formatExactTimestamp(iso?: string): string {
-  if (!iso) return "-";
+export function formatExactTimestamp(iso?: string | number): string {
+  if (iso == null || iso === "") return "-";
   const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
+  if (Number.isNaN(dt.getTime())) return String(iso);
   const pad = (v: number) => String(v).padStart(2, "0");
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(
     dt.getHours()
@@ -634,6 +785,7 @@ export function saveDetailModePreference(
 /**
  * Reconciles right-side inspector drawer state against the latest live
  * connection list:
+ * - A history entry keeps its own close time and frozen counters.
  * - While `selectedId` exists in `liveList`, refreshes `snapshot` live and clears
  *   `closedAt` (also resumes live updates if a matching ID reappears or switches
  *   cleanly to a different row).
@@ -664,8 +816,8 @@ export function reconcileDrawerSelection<T extends DrawerSnapshotLike>(
     return {
       selectedId: cleanId,
       snapshot: liveMatch,
-      closedAt: null,
-      isLive: true,
+      closedAt: liveMatch.closedAt ?? null,
+      isLive: liveMatch.closedAt == null,
     };
   }
 
@@ -820,6 +972,7 @@ export function resolveRenderedConnections<T>(
  */
 export function getDefaultSortDirection(key: ConnectionSortKey): SortDirection {
   if (
+    key === "closed" ||
     key === "traffic" ||
     key === "speed" ||
     key === "download" ||
@@ -877,6 +1030,7 @@ export function getColumnAriaSort(
 }
 
 const VALID_SORT_KEYS: readonly ConnectionSortKey[] = [
+  "closed",
   "duration",
   "host",
   "source",
@@ -959,7 +1113,13 @@ export function sortConnections<T extends SortableConnectionLike>(
   list.sort((a, b) => {
     let diff = 0;
 
-    if (key === "duration") {
+    if (key === "closed") {
+      diff = compareNumbers(a.closedAt ?? 0, b.closedAt ?? 0, dir);
+    } else if (key === "duration" && a.closedAt != null && b.closedAt != null) {
+      const elapsed = (c: SortableConnectionLike) =>
+        Math.max(0, (c.closedAt ?? 0) - (parseStartTimestamp(c.start) ?? c.closedAt ?? 0));
+      diff = compareNumbers(elapsed(a), elapsed(b), dir);
+    } else if (key === "duration") {
       // duration asc = shortest duration = newest start first; desc = longest-lived first
       const ta = parseStartTimestamp(a.start);
       const tb = parseStartTimestamp(b.start);
