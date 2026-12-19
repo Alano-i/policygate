@@ -257,7 +257,47 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+export interface TailscaleConfig {
+  enabled: boolean;
+  hostname: string;
+  advertise_routes: string[];
+  control_url: string;
+  advertise_exit_node: boolean;
+  accept_routes: boolean;
+  ephemeral: boolean;
+  state_directory: string;
+}
+
+export interface TailscaleView extends TailscaleConfig {
+  has_auth_key: boolean;
+  auth_key_preview: string;
+  supported: boolean;
+  kernel_version: string;
+  missing_tag_reason: string;
+  suggested_route: string;
+}
+
+const snapshotPost = (body: string) => ({ method: "POST", headers: REMOTE_ACCESS_CSRF_HEADERS, body });
+
 export const api = {
+  getTailscale: () => req<TailscaleView>("/api/remote-access/tailscale"),
+  saveTailscale: (data: TailscaleConfig & { auth_key?: string; clear_auth_key: boolean }) =>
+    req<TailscaleView>("/api/remote-access/tailscale", {
+      method: "PUT", headers: REMOTE_ACCESS_CSRF_HEADERS, body: JSON.stringify(data),
+    }),
+  exportSnapshot: async (include_secrets: boolean) => {
+    const res = await adminFetch("/api/backup/export", {
+      ...snapshotPost(JSON.stringify({ include_secrets })),
+      headers: { ...REMOTE_ACCESS_CSRF_HEADERS, "Content-Type": "application/json" },
+    });
+    if (!res.ok) throw await parseErrorResponse(res);
+    const name = res.headers.get("Content-Disposition")?.match(/policygate-backup-[0-9-]+\.json/)?.[0];
+    return { blob: await res.blob(), name: name || "policygate-backup.json" };
+  },
+  previewSnapshot: (body: string) =>
+    req<import("../utils/backup").BackupPreview>("/api/backup/preview", snapshotPost(body)),
+  restoreSnapshot: (body: string) =>
+    req<{ ok: true; restored_files: number; needs_publish: true }>("/api/backup/restore", snapshotPost(body)),
   authStatus: () => req<AuthStatus>("/api/auth/status"),
   login: (token: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) }),
   logout: () => req("/api/auth/logout", { method: "POST" }),

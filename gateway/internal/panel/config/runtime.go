@@ -155,7 +155,8 @@ func (r *RuntimeSettingsStore) Preview(p map[string]any) (Runtime, error) {
 	}
 	v.KernelFeatureToggles = map[string]bool{}
 	for _, k := range []string{"dns_optimistic", "ruleset_initial_path"} {
-		v.KernelFeatureToggles[k], _ = object(p["kernel_feature_toggles"])[k].(bool)
+		enabled, set := object(p["kernel_feature_toggles"])[k].(bool)
+		v.KernelFeatureToggles[k] = enabled || (!set && k == "ruleset_initial_path")
 	}
 	return v, nil
 }
@@ -232,3 +233,15 @@ func validDelay(raw string) bool {
 
 // ValidDelayURL applies runtime settings constraints to per-group probes.
 func ValidDelayURL(raw string) bool { return validDelay(raw) }
+
+// Restore holds snapshot readers until either every replacement has
+// succeeded or the original files have been reinstated.
+func (r *RuntimeSettingsStore) Restore(apply func() error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := apply(); err != nil {
+		return err
+	}
+	r.generation++
+	return nil
+}

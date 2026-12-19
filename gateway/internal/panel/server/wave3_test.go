@@ -150,6 +150,44 @@ func TestExplicitCapabilityRefresh(t *testing.T) {
 	}
 }
 
+func TestDiffRefreshesExpiredNativeProbe(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		json.NewEncoder(w).Encode(api.M{"singbox": api.M{"version": "1.14.9", "tags": []string{"with_tailscale"}}})
+	}))
+	defer srv.Close()
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, Runtime: config.Runtime{
+		GatewayDriver: "native_agent", GatewayCtlURL: srv.URL, GatewayCtlToken: "unit-control", DNSProvider: "auto", DeploymentMode: "pbr_router",
+	}}
+	h := testPanel(t, cfg, st, config.NewRuntimeSettingsStore(cfg, st))
+	get := func(path string, want int32) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || calls.Load() != want {
+			t.Fatalf("%s returned %d, probes %d, want %d", path, w.Code, calls.Load(), want)
+		}
+	}
+	get("/api/gateway/capabilities", 1)
+	const file = "cache/gateway_kernel.json"
+	var cached api.M
+	if err := store.ReadJSON(st.DataDir, file, &cached); err != nil {
+		t.Fatal(err)
+	}
+	cached["probed_epoch"] = time.Now().Unix() - 60
+	if err := store.WriteJSON(filepath.Join(st.DataDir, file), cached); err != nil {
+		t.Fatal(err)
+	}
+	get("/api/status", 1)
+	get("/api/publish/diff", 2)
+	get("/api/publish/diff", 2)
+}
+
 func TestProbeDoesNotLockSettings(t *testing.T) {
 	started, finish := make(chan struct{}), make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

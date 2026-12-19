@@ -98,6 +98,7 @@ export function GatewayKernelCapabilitiesCard({
   const tierCItems = capabilities.filter((c) => c.mode === "user_feature");
   const tags = snapshot?.tags || [];
   const runtimeHints = snapshot?.runtime_hints;
+  const seedCount = Object.keys(runtimeHints?.ruleset_seeds ?? {}).length;
 
   const showTopVersionSelector = isClientOnly || targetVersion !== "auto";
 
@@ -294,7 +295,7 @@ export function GatewayKernelCapabilitiesCard({
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold" style={{ color: "var(--text-secondary)" }}>
-                  可选内核优化（默认关闭，按需开启）
+                  可选内核优化
                 </span>
                 <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
                   仅作用于 sing-box 渲染输出，不影响 Clash / Surge
@@ -302,7 +303,7 @@ export function GatewayKernelCapabilitiesCard({
               </div>
               <div className="space-y-1.5">
                 {tierBItems.map((item) => {
-                  const checked = Boolean(featureToggles[item.id] ?? item.user_enabled);
+                  const checked = item.supported && Boolean(featureToggles[item.id] ?? item.user_enabled);
                   const disabled = !item.supported || savingToggleId !== null;
                   return (
                     <div
@@ -348,6 +349,11 @@ export function GatewayKernelCapabilitiesCard({
                         </div>
                         <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                           {item.supported ? item.description : item.reason}
+                          {item.id === "ruleset_initial_path" && item.version_supported && (
+                            <div className="mt-1 break-all mono">
+                              /var/lib/policygate-gateway/rulesets/ · {seedCount} 个种子
+                            </div>
+                          )}
                         </div>
                       </div>
                       <label className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer select-none">

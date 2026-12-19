@@ -20,6 +20,7 @@ import (
 	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
+	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
 )
@@ -146,14 +147,21 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		data := subdelivery.Verified(s.State, m, "singbox")
 		s.Live.RUnlock()
 		data, err := devices.Overlay(s.State, data)
+		if err == nil {
+			data, err = remoteaccess.RecheckGateway(data, s.Kernel)
+		}
 		if err != nil || data == nil || s.Validator != nil && s.Validator.Validate(r.Context(), data) != nil || s.Drivers != nil && s.generation != s.Settings.Generation() {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
-		return api.Obj(s.reload(r.Context(), m)["gateway_sync"]), nil
+		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
+		return api.Obj(s.reload(r.Context(), m, ts)["gateway_sync"]), nil
 	}
 
 	var j *batch
 	if strings.HasSuffix(r.Pattern, "/diff") {
+		if s.driver == "native_agent" && s.Controller != nil {
+			s.Kernel.RefreshExpired()
+		}
 		j = s.compile()
 		s.Live.RLock()
 		canRender := s.Manifest()["singbox_compat"] != nil && !s.PrivateIsolation()
@@ -250,4 +258,11 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	res["has_live"] = m != nil
 	res["live"] = m
 	return res, nil
+}
+
+func (s *Service) BeginRestore() (func(), bool) {
+	if !s.busy.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	return func() { s.busy.Store(false) }, true
 }

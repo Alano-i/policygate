@@ -117,10 +117,19 @@ func (k *Resolver) topology(deployment string, p api.M) (string, string) {
 	return mode, "tproxy"
 }
 
-// Resolve permits remote I/O only on an explicit capabilities request.
-// Summaries and generator compatibility may still consult a local controller.
+// Resolve may consult a local controller even when remote probes are disabled.
 func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 	k.live(refresh, allowProbe)
+	return k.snapshot(refresh, false)
+}
+
+// CachedFeature compares drafts with the last confirmed target state. Expiry
+// alone is not a capability change. Never probe or use this for rendering.
+func (k *Resolver) CachedFeature(id string) bool {
+	return api.Obj(k.snapshot(false, true)["effective_map"])[id] == true
+}
+
+func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	rt := k.Runtime()
@@ -131,7 +140,7 @@ func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 	if store.ReadJSON(k.DataDir, file, &p) != nil || api.S(p, "cache_key") != key || api.S(p, "source") == "local_panel" {
 		p = nil
 	}
-	if refresh || !k.checked {
+	if !cachedOnly && (refresh || !k.checked) {
 		k.local = probe(k.Config.SingBoxBin)
 		k.checked = true
 	}
@@ -139,7 +148,8 @@ func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 	detected, _ := version(api.S(p, "detected_version"))
 	eff := detected
 	override := api.Or(rt.TargetSingBoxVersion, "auto")
-	stale := p != nil && time.Now().Unix()-int64(api.Int(p["probed_epoch"])) >= 60
+	expired := !cachedOnly && p != nil && expiredProbe(p)
+	stale := expired
 	if ver, _ := version(override); ver != "" {
 		eff = ver
 		source = "manual_override"
@@ -163,6 +173,7 @@ func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 	if hints == nil {
 		hints = api.M{}
 	}
+	hints["ruleset_seed_dir_ready"] = len(api.Obj(hints["ruleset_seeds"])) > 0
 	mode, engine := k.topology(rt.DeploymentMode, p)
 	local, lv := version(api.S(k.local, "detected_version"))
 	m := api.M{
@@ -194,6 +205,13 @@ func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 		id := api.S(c, "id")
 		_, minimum := version(api.S(c, "min_version"))
 		verOK := slices.Compare(v[:], minimum[:]) >= 0
+		// An override may cap compatibility, but cannot grant a feature
+		// absent on the actual gateway (or on an unprobed target).
+		if id == "tailscale_endpoint" || id == "ruleset_initial_path" {
+			actual, av := version(detected)
+			verOK = verOK && !expired && rt.DeploymentMode != "client_only" && slices.Compare(av[:], minimum[:]) >= 0 &&
+				!strings.HasPrefix(actual, api.S(c, "min_version")+"-")
+		}
 		tagsOK, runtimeOK := true, true
 		for _, t := range api.Strings(c["required_tags"]) {
 			tagsOK = tagsOK && known && slices.Contains(tags, t)
@@ -236,6 +254,8 @@ func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 		}
 		code, reason := "ok", "已满足全部条件"
 		switch {
+		case !verOK && (id == "tailscale_endpoint" || id == "ruleset_initial_path") && (expired || detected == ""):
+			code, reason = "probe_required", "请刷新网关内核探测"
 		case !verOK:
 			code, reason = "version_too_low", "最低要求 "+api.S(c, "min_version")
 		case !tagsOK:
@@ -286,6 +306,6 @@ func Compat(m api.M) api.M {
 		"tags_known": m["tags_known"],
 		"tags":       m["tags"],
 		"features":   m["effective_map"],
-		"options":    api.M{},
+		"options":    api.Copy(api.Obj(m["runtime_hints"]), "ruleset_seeds"),
 	}
 }

@@ -24,6 +24,7 @@ var uncertain = errors.New("RA_PUBLISH_UNCERTAIN_LOCKED")
 var denied = errors.New("RA_REVOKED_CREDENTIAL_IN_ARTIFACT")
 
 type Plan struct {
+	Tailscale                          Tailscale `json:"-"`
 	Config, Server, Binding, rev, base M
 	Devices                            map[string]M
 	scope                              map[string][]M
@@ -327,6 +328,10 @@ func (a *Service) Publish(ctx context.Context, p *Plan, i M, rendered map[string
 	if err != nil {
 		return nil, err
 	}
+	raw, err = GatewayConfig(raw, p.Tailscale, obj(i["singbox_compat"]))
+	if err != nil {
+		return nil, err
+	}
 	sha := digest(raw)
 	maps.Copy(i, M{
 		"intent_id":                   "intent-" + api.ID(),
@@ -539,6 +544,9 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 		}
 	}
 	raw, e = devices.Overlay(a.State, raw)
+	if e == nil {
+		raw, e = RecheckGateway(raw, a.Kernel)
+	}
 	if e != nil || p.Validate(ctx, raw) != nil {
 		return fail()
 	}
@@ -550,6 +558,11 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	ok := a.guard(p) && !pending(a.load("intent")) && m["commit_sha"] == a.Manifest()["commit_sha"]
 	a.unlock()
 	if !ok {
+		return fail()
+	}
+	ts, _ := LoadTailscale(a.SecretsDir)
+	raw, e = GatewayConfig(raw, ts, obj(m["singbox_compat"]))
+	if e != nil {
 		return fail()
 	}
 	b := p.payload(string(raw))
@@ -604,6 +617,14 @@ func boundCert(g M, leaf, fq string) bool {
 func (a *Service) DraftChanged() bool {
 	a.Remote.RLock()
 	defer a.Remote.RUnlock()
+	ts, err := LoadTailscale(a.SecretsDir)
+	var expected string
+	if ts.Enabled && a.Kernel != nil && a.Kernel.CachedFeature("tailscale_endpoint") {
+		expected = ts.Fingerprint()
+	}
+	if err != nil || expected != str(obj(a.Manifest()["singbox_compat"]), "tailscale_fingerprint") {
+		return true
+	}
 	d, active := a.load("draft"), a.load("active")
 	return pending(a.load("intent")) || active["emergency_disabled"] == true || (d["enabled"] == true || a.PrivateIsolation() || obj(d["legacy_takeover"])["taken_over"] == true) && canonical(d) != canonical(active["config"])
 }

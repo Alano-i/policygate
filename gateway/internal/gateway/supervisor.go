@@ -234,6 +234,13 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 	var extraSecrets []string
 	if json.Unmarshal(raw, &doc) == nil && doc != nil {
 		extraSecrets = extractManagedInboundSecrets(doc)
+		if endpoints, ok := doc["endpoints"].([]any); ok {
+			for _, entry := range endpoints {
+				if ep, ok := entry.(map[string]any); ok && ep["type"] == "tailscale" {
+					extraSecrets = append(extraSecrets, asString(ep["auth_key"]))
+				}
+			}
+		}
 	}
 	commit := ""
 	gen := ""
@@ -677,6 +684,8 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 		hints = *verInfo.Runtime
 	}
 	hints.DHCPLeaseFilesReady = dhcpLeaseFilesReady(activePath)
+	hints.RulesetSeeds = rulesetSeeds(filepath.Join(filepath.Dir(s.cfg.ConfigPath), "rulesets"))
+	hints.LANPrefix = lanPrefix(s.cfg)
 	verInfo.Runtime = &hints
 
 	lkgAvailable := false

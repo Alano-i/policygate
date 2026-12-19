@@ -56,11 +56,19 @@ func (s *Service) boostGateway() devices.Gateway {
 			return nil
 		}
 		data, err := devices.Overlay(s.State, raw)
+		if err == nil {
+			data, err = remoteaccess.RecheckGateway(data, s.Kernel)
+		}
 		if err != nil || s.Validator != nil && s.Validator.Validate(ctx, data) != nil {
 			return os.ErrInvalid
 		}
 		if s.Drivers != nil && s.Settings.Generation() != s.generation {
 			return os.ErrInvalid
+		}
+		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
+		data, err = remoteaccess.GatewayConfig(data, ts, api.Obj(m["singbox_compat"]))
+		if err != nil {
+			return err
 		}
 		return s.Controller.Apply(ctx, api.S(m, "commit_sha"), data)
 	}

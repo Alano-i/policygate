@@ -25,6 +25,8 @@ import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../componen
 import type { GuideTabId } from "../components/NetworkingGuideModal";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
 import { NotificationsCard } from "../components/NotificationsCard";
+import { TailscaleCard } from "../components/TailscaleCard";
+import { BackupRestoreCard } from "../components/BackupRestoreCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -73,6 +75,7 @@ import {
 } from "../utils/settingsMeta";
 
 interface SystemSettingsProps {
+  admin: boolean;
   onSettingsChanged: () => void | Promise<void>;
   onOpenWizard: () => void;
   onGoPublish?: () => void;
@@ -94,6 +97,7 @@ function SourceBadge({ source }: { source?: SettingSource }) {
 }
 
 export function SystemSettings({
+  admin,
   onSettingsChanged,
   onOpenWizard,
   onGoPublish,
@@ -297,8 +301,8 @@ export function SystemSettings({
     setAghDirty(false);
   };
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [settings, overlay, ssh, dnsCfg, unifiCfg] = await Promise.all([
         api.getRuntimeSettings(),
@@ -1625,6 +1629,7 @@ export function SystemSettings({
       )}
 
       {/* ==================== Top-Level Card: Managed Remote Access ==================== */}
+      {admin && <TailscaleCard key={`tailscale-${raRefreshSignal}`} kernel={kernelCaps} onSaved={onSettingsChanged} onGoPublish={onGoPublish} />}
       <RemoteAccessCard
         sectionTitle={`${gatewayDriver === "legacy_ssh" ? "4." : "3."} 远程接入（回家入站）`}
         kernelCaps={kernelCaps}
@@ -2268,7 +2273,11 @@ export function SystemSettings({
         </div>
       </section>
 
-      <NotificationsCard />
+      <NotificationsCard key={`alerts-${raRefreshSignal}`} />
+      {admin && <BackupRestoreCard onGoPublish={onGoPublish} onRestored={async () => {
+        setRaRefreshSignal(n => n + 1);
+        await Promise.all([loadAll(true), onSettingsChanged()]);
+      }} />}
     </div>
   );
 }

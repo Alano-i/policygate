@@ -89,7 +89,7 @@ func allowWrite(r *http.Request) bool {
 	if r.Header.Get("Origin") != "" || r.Referer() != "" {
 		return sameOrigin(r)
 	}
-	return !strings.HasPrefix(r.URL.Path, "/api/remote-access") || header(r) != "" ||
+	return (!strings.HasPrefix(r.URL.Path, "/api/remote-access") && !strings.HasPrefix(r.URL.Path, "/api/backup/")) || header(r) != "" ||
 		strings.TrimSpace(r.Header.Get("X-PolicyGate-CSRF")) != "" || strings.TrimSpace(r.Header.Get("X-Requested-With")) != ""
 }
 
@@ -108,7 +108,8 @@ func (a Auth) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {
-				if !a.authenticated(r) || strings.HasPrefix(path, "/api/devices/") && a.Config.AdminToken == "" {
+				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || path == "/api/remote-access/tailscale"
+				if !a.authenticated(r) || adminOnly && a.Config.AdminToken == "" {
 					a.WriteAPIError(w, 401, "", "Admin authentication required")
 					return
 				}

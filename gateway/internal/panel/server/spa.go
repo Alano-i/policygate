@@ -92,8 +92,19 @@ func spa(dir string) http.Handler {
 			notFound(w)
 			return
 		}
-		if first == "assets" && rest != "" {
-			assets, e := resolve(root, "assets")
+		switch name {
+		case "manifest.webmanifest":
+			w.Header().Set("Content-Type", "application/manifest+json")
+		case "sw.js":
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		}
+		if first == "icons" && rest == "" {
+			notFound(w)
+			return
+		}
+		if (first == "assets" || first == "icons") && rest != "" {
+			assets, e := resolve(root, first)
 			if e != nil || serveFile(w, r, filepath.Join(root, assets), rest) != nil {
 				notFound(w)
 			}

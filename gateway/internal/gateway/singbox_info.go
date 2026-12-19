@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 // SingBoxCapabilities describes version-derived feature capabilities of the local sing-box binary.
 type SingBoxCapabilities struct {
+	TailscaleEndpoint            bool   `json:"tailscale_endpoint"`
 	Semver                       string `json:"semver"`
 	Major                        int    `json:"major"`
 	Minor                        int    `json:"minor"`
@@ -38,10 +40,12 @@ type SingBoxCapabilities struct {
 
 // SingBoxRuntimeHints captures lightweight, read-only runtime prerequisites on the gateway host/container.
 type SingBoxRuntimeHints struct {
-	DHCPLeaseFilesReady bool   `json:"dhcp_lease_files_ready"`
-	HasLibcronet        bool   `json:"has_libcronet"`
-	KernelTLSModule     bool   `json:"kernel_tls_module"`
-	OSKernel            string `json:"os_kernel"`
+	RulesetSeeds        map[string]string `json:"ruleset_seeds,omitempty"`
+	LANPrefix           string            `json:"lan_prefix,omitempty"`
+	DHCPLeaseFilesReady bool              `json:"dhcp_lease_files_ready"`
+	HasLibcronet        bool              `json:"has_libcronet"`
+	KernelTLSModule     bool              `json:"kernel_tls_module"`
+	OSKernel            string            `json:"os_kernel"`
 }
 
 // SingBoxVersionInfo summarizes `sing-box version` output.
@@ -242,6 +246,8 @@ func ParseSingBoxVersionOutput(raw string) SingBoxVersionInfo {
 			}
 		}
 	}
+	c := &info.Capabilities
+	c.TailscaleEndpoint = (c.Major > 1 || c.Major == 1 && c.Minor >= 12) && !strings.HasPrefix(info.Version, "1.12.0-") && slices.Contains(info.Tags, "with_tailscale")
 	return info
 }
 
@@ -283,7 +289,7 @@ func buildCapabilities(semver string, major, minor, patch int) SingBoxCapabiliti
 		KTLS:                         ge113,
 		DNSEvaluate:                  ge114,
 		OptimisticDNS:                ge114,
-		RulesetInitialPath:           ge114,
+		RulesetInitialPath:           ge114 && !strings.HasPrefix(semver, "1.14.0-"),
 		SourceMACRule:                ge114,
 	}
 }

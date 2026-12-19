@@ -177,3 +177,16 @@ func (e *Engine) save(patch M) (M, *api.Failure) {
 	e.mu.Unlock()
 	return public(next), nil
 }
+
+func (e *Engine) Reload() error {
+	e.write.Lock()
+	defer e.write.Unlock()
+	c, err := e.load()
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.config = c
+	e.mu.Unlock()
+	return nil
+}

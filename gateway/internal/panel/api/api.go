@@ -33,7 +33,7 @@ type State struct {
 	*store.PolicyStore
 	Config                    config.Settings
 	Settings                  *config.RuntimeSettingsStore
-	Draft, Nodes, ConfigWrite sync.Mutex
+	Draft, Nodes, ConfigWrite sync.RWMutex
 	Subs                      sync.RWMutex
 	Live                      sync.RWMutex
 	// When nested, acquire Live before Remote. Neither protects network I/O.

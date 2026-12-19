@@ -1,0 +1,256 @@
+// Package backup handles portable draft snapshots. Published generations,
+// revocations, sessions, timers, databases and download caches stay local.
+package backup
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"go.yaml.in/yaml/v3"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/remoteaccess"
+	"policygate/gateway/internal/panel/store"
+)
+
+const limit = 5 << 20
+const draft = "secrets/remote-access/draft.json"
+const creds = "secrets/remote-access/credentials/"
+const tokens = "secrets/tokens.json"
+const runtimeFile = "secrets/runtime_settings.json"
+
+var paths = []string{
+	"data/policy.yaml", "data/quota_guard.json", "data/dns_rewrites.json",
+	"secrets/nodes.json", "secrets/subscriptions.json", runtimeFile, tokens,
+	"secrets/notifications.json", "secrets/vps_monitors.json", "secrets/home-wg.json",
+	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
+	draft, "secrets/remote-access/dns_credentials.json", "secrets/remote-access/tailscale.json",
+}
+var ref = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+var invalid = errors.New("invalid snapshot")
+
+type Bundle struct {
+	Schema   int               `json:"schema_version"`
+	Product  string            `json:"product"`
+	Version  string            `json:"policygate_version"`
+	Exported time.Time         `json:"exported_at"`
+	Secrets  bool              `json:"include_secrets"`
+	Hash     string            `json:"sha256"`
+	Files    map[string]string `json:"files"`
+}
+
+func checksum(files map[string]string) string {
+	// encoding/json sorts string keys, independent of request or filesystem order.
+	b, _ := json.Marshal(files)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+func secret(name string) bool { return strings.HasPrefix(name, "secrets/") }
+
+// Only credentials referenced by this very draft are portable. In particular,
+// never enumerate or accept the active generation's independent credential set.
+func credentials(files map[string]string) ([]string, error) {
+	raw, ok := files[draft]
+	if !ok {
+		return nil, nil
+	}
+	var d struct {
+		Grants []struct {
+			Ref string `json:"credential_ref"`
+		} `json:"grants"`
+	}
+	if json.Unmarshal([]byte(raw), &d) != nil {
+		return nil, invalid
+	}
+	var names []string
+	for _, g := range d.Grants {
+		if !ref.MatchString(g.Ref) {
+			return nil, invalid
+		}
+		names = append(names, creds+g.Ref+".json")
+	}
+	return names, nil
+}
+
+func (s *Service) location(name string) (string, string) {
+	_, rel, _ := strings.Cut(name, "/")
+	if secret(name) {
+		return s.SecretsDir, rel
+	}
+	return s.DataDir, rel
+}
+
+func (s *Service) read(name string) ([]byte, fs.FileMode, error) {
+	root, rel := s.location(name)
+	f, e := store.OpenFile(root, rel)
+	if e != nil {
+		return nil, 0, e
+	}
+	defer f.Close()
+	st, e := f.Stat()
+	if e != nil || st.Size() > limit {
+		return nil, 0, invalid
+	}
+	raw, e := io.ReadAll(io.LimitReader(f, limit+1))
+	if e != nil || len(raw) > limit {
+		return nil, 0, invalid
+	}
+	return raw, st.Mode().Perm(), nil
+}
+
+func (s *Service) export(withSecrets bool) (Bundle, error) {
+	// Match restore's lock order so related files come from one snapshot.
+	s.ConfigWrite.RLock()
+	defer s.ConfigWrite.RUnlock()
+	s.Draft.RLock()
+	defer s.Draft.RUnlock()
+	s.Nodes.RLock()
+	defer s.Nodes.RUnlock()
+	s.Subs.RLock()
+	defer s.Subs.RUnlock()
+	s.Remote.RLock()
+	defer s.Remote.RUnlock()
+
+	b := Bundle{Schema: 1, Product: "policygate", Version: s.Version, Exported: time.Now().UTC(), Secrets: withSecrets, Files: map[string]string{}}
+	remaining := limit
+	read := func(name string) error {
+		raw, _, err := s.read(name)
+		if err != nil {
+			return err
+		}
+		remaining -= len(raw)
+		if remaining < 0 || !utf8.Valid(raw) {
+			return invalid
+		}
+		b.Files[name] = string(raw)
+		return nil
+	}
+	for _, name := range paths {
+		if !withSecrets && secret(name) {
+			continue
+		}
+		if e := read(name); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return b, e
+		}
+	}
+	names, e := credentials(b.Files)
+	if e != nil {
+		return b, e
+	}
+	for _, name := range names {
+		if e = read(name); e != nil {
+			return b, e
+		}
+	}
+	b.Hash = checksum(b.Files)
+	return b, nil
+}
+
+func (s *Service) validate(b Bundle) (api.M, error) {
+	if b.Schema != 1 || b.Product != "policygate" || b.Exported.IsZero() || b.Version == "" || len(b.Files) == 0 || checksum(b.Files) != b.Hash {
+		return nil, invalid
+	}
+	credentialNames, e := credentials(b.Files)
+	if e != nil {
+		return nil, e
+	}
+	allowed := map[string]bool{}
+	for _, name := range paths {
+		allowed[name] = true
+	}
+	for _, name := range credentialNames {
+		allowed[name] = true
+		if _, ok := b.Files[name]; !ok {
+			return nil, invalid
+		}
+	}
+	summary := api.M{"rules": 0, "groups": 0, "nodes": 0, "subscriptions": 0, "dns_rewrites": 0}
+	var files []api.M
+	for _, name := range slices.Sorted(maps.Keys(b.Files)) {
+		if !allowed[name] || secret(name) && !b.Secrets {
+			return nil, invalid
+		}
+		raw := []byte(b.Files[name])
+		if name == "data/policy.yaml" {
+			var p api.M
+			if _, e := store.CanonicalYAML(raw); e != nil || yaml.Unmarshal(raw, &p) != nil {
+				return nil, invalid
+			}
+			summary["rules"] = len(api.Arr(api.Default(p["routes"], p["rules"])))
+			summary["groups"] = len(api.Arr(api.Default(p["scenes"], p["groups"])))
+		} else {
+			var doc any
+			if json.Unmarshal(raw, &doc) != nil || doc == nil {
+				return nil, invalid
+			}
+			m := api.Obj(doc)
+			switch name {
+			case "data/dns_rewrites.json", "data/quota_guard.json", "secrets/nodes.json", "secrets/subscriptions.json", tokens, "secrets/vps_monitors.json":
+				key := strings.TrimSuffix(filepath.Base(name), ".json")
+				if key == "vps_monitors" {
+					key = "monitors"
+				}
+				if key == "dns_rewrites" {
+					key = "rewrites"
+				}
+				list := api.Arr(doc)
+				if m != nil {
+					list = api.Arr(m[key])
+				}
+				if list == nil {
+					return nil, invalid
+				}
+				for _, item := range list {
+					if api.Obj(item) == nil {
+						return nil, invalid
+					}
+				}
+				switch key {
+				case "nodes", "subscriptions":
+					summary[key] = len(list)
+				case "rewrites":
+					summary["dns_rewrites"] = len(list)
+				}
+			default:
+				if m == nil {
+					return nil, invalid
+				}
+				switch name {
+				case runtimeFile:
+					if _, e := s.Settings.Preview(m); e != nil || config.Unsafe(m) {
+						return nil, invalid
+					}
+				case "secrets/remote-access/tailscale.json":
+					if _, e := remoteaccess.ParseTailscale(raw); e != nil {
+						return nil, invalid
+					}
+				}
+				if strings.HasPrefix(name, creds) && (name != creds+api.S(m, "credential_ref")+".json" || api.S(m, "secret") == "") {
+					return nil, invalid
+				}
+			}
+		}
+		root, rel := s.location(name)
+		f, e := store.OpenFile(root, rel)
+		if e == nil {
+			f.Close()
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return nil, invalid
+		}
+		files = append(files, api.M{"path": name, "size_bytes": len(raw), "is_secret": secret(name), "exists_locally": e == nil})
+	}
+	return api.M{"valid": true, "exported_at": b.Exported, "policygate_version": b.Version, "include_secrets": b.Secrets, "file_count": len(files), "files": files, "summary": summary}, nil
+}

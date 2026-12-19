@@ -163,7 +163,7 @@ func (j job) ensureSniff(rules []obj) []obj {
 	return append(rules, newObj("action", "sniff"))
 }
 
-func (j job) singbox(version any, ra obj) obj {
+func (j job) singbox(version any, ra, ts obj) obj {
 	c := compatibility(version)
 	outbound := j.outbounds()
 	valid := names(tags(outbound)...)
@@ -276,6 +276,21 @@ func (j job) singbox(version any, ra obj) obj {
 	j.adapt(doc, c)
 	if ra.yes("enabled") {
 		j.remoteServer(doc, ra, c)
+	}
+	if ts.yes("enabled") {
+		if !c.tailscale {
+			j.degrade("tailscale_endpoint", "omit_safely", "endpoints", "目标网关需 sing-box 1.12+ 和 with_tailscale 标签，已跳过 Tailscale 并保留配置")
+		} else {
+			// The endpoint uses the dialer's inherited route.default_mark.
+			ep := newObj("type", "tailscale", "tag", "ra-tailscale", "udp_timeout", "5m")
+			for _, key := range []string{"hostname", "state_directory", "advertise_routes", "advertise_exit_node", "accept_routes", "ephemeral"} {
+				ep.optional(key, ts, key)
+			}
+			if ts.trim("control_url") != "" {
+				ep.set("control_url", ts.s("control_url"))
+			}
+			doc.set("endpoints", []obj{ep})
+		}
 	}
 	return doc
 }

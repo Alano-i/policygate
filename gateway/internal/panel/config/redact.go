@@ -12,10 +12,11 @@ import (
 )
 
 var (
+	tsKey     = regexp.MustCompile(`tskey-[a-zA-Z0-9_-]+`)
 	sensitive = regexp.MustCompile(`(?i)token|secret|password|key|uuid|auth|legacy_prefix|api_hash|credential`)
 	pem       = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
 	bearer    = regexp.MustCompile(`(?i)(\bbearer\s+)[^\s&"',}\];]+`)
-	inline    = regexp.MustCompile(`(?i)(\b(?:token|device_token|sentinel_token|token_hash|secret|password|pass|key|uuid|auth|authorization|private[_-]key|key_pem|api_key|api_hash|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature)["']?\s*[:=]\s*["']?)[^\s&"',}\];]+`)
+	inline    = regexp.MustCompile(`(?i)(\b(?:auth_key|token|device_token|sentinel_token|token_hash|secret|password|pass|key|uuid|auth|authorization|private[_-]key|key_pem|api_key|api_hash|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature)["']?\s*[:=]\s*["']?)[^\s&"',}\];]+`)
 	userInfo  = regexp.MustCompile(`(://)[^/@\s]+@`)
 )
 
@@ -74,7 +75,7 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 	for _, v := range extra {
 		visit("", v)
 	}
-	for _, name := range []string{"tokens.json", "nodes.json", "subscriptions.json", "notifications.json", "runtime_settings.json", "home-wg.json", "vps_monitors.json", "singbox-overlay.json", "singbox-momo-overlay.json", "client-overlay.json", "remote-access/draft.json", "remote-access/active.json", "remote-access/dns_credentials.json", "remote-access/credentials.json", "remote-access/tokens.json", "remote-access/revocations.json"} {
+	for _, name := range []string{"tokens.json", "nodes.json", "subscriptions.json", "notifications.json", "runtime_settings.json", "home-wg.json", "vps_monitors.json", "singbox-overlay.json", "singbox-momo-overlay.json", "client-overlay.json", "remote-access/tailscale.json", "remote-access/draft.json", "remote-access/active.json", "remote-access/dns_credentials.json", "remote-access/credentials.json", "remote-access/tokens.json", "remote-access/revocations.json"} {
 		var obj any
 		if store.ReadJSON(s.SecretsDir, name, &obj) == nil {
 			if name == "subscriptions.json" {
@@ -144,6 +145,7 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 
 // RedactText masks inline credentials without scanning the private store.
 func RedactText(text string) string {
+	text = tsKey.ReplaceAllString(text, "***")
 	text = userInfo.ReplaceAllString(text, "${1}***@")
 	text = bearer.ReplaceAllString(text, "${1}***")
 	return inline.ReplaceAllString(text, "${1}***")

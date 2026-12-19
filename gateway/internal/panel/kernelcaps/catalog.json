@@ -151,7 +151,7 @@
     "category": "ruleset",
     "mode": "auto_optimize",
     "title": "规则集冷启动本地预置（initial_path）",
-    "description": "为远程规则集提供本地 .srs 种子文件，加速网关冷启动并在离线时兜底。",
+    "description": "启动时优先读取网关 rulesets 目录中与标签同名的 .srs 文件，后续仍按计划更新。",
     "min_version": "1.14.0",
     "requires_label": "sing-box >= 1.14.0 · 需本地种子目录"
   },
@@ -308,5 +308,21 @@
     "description": "支持出站 tls.kernel_tx（仅建议纯 TCP+TLS 节点），依赖宿主机内核加载 tls 模块。",
     "min_version": "1.13.0",
     "requires_label": "sing-box >= 1.13.0 · 需内核 tls 模块"
+  },
+  {
+    "required_tags": [
+      "with_tailscale"
+    ],
+    "required_runtime": [],
+    "downgrade_behavior": "omit_safely",
+    "schema_verified": true,
+    "recommended_label": "在「远程接入」中配置",
+    "id": "tailscale_endpoint",
+    "category": "protocol",
+    "mode": "user_feature",
+    "title": "Tailscale 无公网接入",
+    "description": "通过原生端点接入家庭网络，可单独开启出口节点。",
+    "min_version": "1.12.0",
+    "requires_label": "sing-box >= 1.12.0 · with_tailscale"
   }
 ]

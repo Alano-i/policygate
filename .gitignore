@@ -34,3 +34,4 @@ notifications.json
 quota_guard.json
 quota_guard_state.json
 device_boosts.json
+remote-access/tailscale.json

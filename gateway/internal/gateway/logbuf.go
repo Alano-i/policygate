@@ -35,9 +35,10 @@ type LogBuffer struct {
 }
 
 var (
+	tsKeyPattern  = regexp.MustCompile(`tskey-[a-zA-Z0-9_-]+`)
 	bearerPattern = regexp.MustCompile(`(?i)(Bearer\s+)([^\s"',;]+)`)
-	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:secret|password|token|authorization|private_key|uuid)"\s*:\s*")([^"]+)(")`)
-	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:secret|password|token|uuid)=)([^\s,&]+)`)
+	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:auth_key|secret|password|token|authorization|private_key|uuid)"\s*:\s*")([^"]+)(")`)
+	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:auth_key|secret|password|token|uuid)=)([^\s,&]+)`)
 	ansiEscapeRe  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
@@ -108,6 +109,7 @@ func redactText(msg string, secrets []string) string {
 			out = strings.ReplaceAll(out, sec, "***")
 		}
 	}
+	out = tsKeyPattern.ReplaceAllString(out, "***")
 	out = bearerPattern.ReplaceAllString(out, "${1}***")
 	out = jsonSecretRe.ReplaceAllString(out, "${1}***${3}")
 	out = kvSecretRe.ReplaceAllString(out, "${1}***")

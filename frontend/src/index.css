@@ -1287,3 +1287,23 @@ samp {
     transform: none !important;
   }
 }
+
+.pg-ts-toggle {
+  appearance: none;
+  flex: none;
+  width: 36px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  cursor: pointer;
+}
+.pg-ts-toggle::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+.pg-ts-toggle:checked { background: var(--accent); }
+.pg-ts-toggle:checked::before { transform: translateX(16px); }

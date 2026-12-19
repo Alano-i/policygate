@@ -13,6 +13,7 @@ import (
 	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
+	"policygate/gateway/internal/panel/backup"
 	"policygate/gateway/internal/panel/compiler"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/devices"
@@ -133,6 +134,8 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	diagnostics.Register(m, resolver, ra.CachedDiagnostics)
 	diagnostics.RegisterDomain(m, drivers, idx, collector)
 	ra.Register(m)
+	ra.Kernel = kernel
+	ra.RegisterTailscale(m)
 	pub.Register(m)
 	center := pub.DeviceCenter(registry)
 	center.Enrich = collector.Enrich
@@ -140,6 +143,8 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	center.Register(m)
 	alerts := notify.New(state)
 	alerts.Register(m)
+	snapshots := &backup.Service{State: state, Version: gateway.Version, Begin: pub.BeginRestore, ReloadNotifications: alerts.Reload, Reconnect: collector.Reconnect}
+	snapshots.Register(m)
 	guard := vps.NewGuard(monitors, alerts)
 	guard.Register(m)
 	subs := subscriptions.Register(m, state, pub.Auto)

@@ -8,6 +8,8 @@ import (
 
 type compat struct {
 	version                                       string
+	seeds                                         obj
+	tailscale                                     bool
 	modern, typed, resolver, tunArray             bool
 	removeInbound, removeOutbound                 bool
 	removeStrategy, removeDNSOutbound, removeRDRC bool
@@ -70,7 +72,9 @@ func compatibility(v any) compat {
 		ktls:              flag("tls_ktls", flag("ktls", ge(13))),
 		evaluate:          flag("dns_evaluate", ge(14)),
 		optimistic:        explicitOpt,
-		initialPath:       flag("ruleset_initial_path", ge(14)),
+		initialPath:       ge(14) && flag("ruleset_initial_path", true),
+		seeds:             input.sub("options").sub("ruleset_seeds"),
+		tailscale:         ge(12) && m != nil && tags["with_tailscale"] && flag("tailscale_endpoint", true),
 		tags:              tags,
 		tagsKnown:         len(tags) > 0 || input.yes("tags_known"),
 	}
@@ -101,7 +105,18 @@ func (j job) adapt(doc obj, c compat) {
 	} else {
 		r.del("find_neighbor")
 	}
-	if !c.initialPath {
+	if c.initialPath {
+		for _, rs := range r.objects("rule_set") {
+			if c.seeds != nil {
+				rs.del("initial_path")
+			}
+			if rs.s("type") == "remote" && rs.s("format") == "binary" {
+				if path := c.seeds.s(rs.s("tag")); path != "" {
+					rs.set("initial_path", path)
+				}
+			}
+		}
+	} else {
 		n := 0
 		for _, rs := range r.objects("rule_set") {
 			if rs.has("initial_path") {

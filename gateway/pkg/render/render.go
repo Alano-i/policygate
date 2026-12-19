@@ -117,7 +117,7 @@ func renderOne(input, options, meta obj) string {
 		return j.surge()
 	default:
 		j.target = "singbox"
-		return pretty(j.singbox(input.get("compat"), ra))
+		return pretty(j.singbox(input.get("compat"), ra, input.sub("tailscale")))
 	}
 }
 

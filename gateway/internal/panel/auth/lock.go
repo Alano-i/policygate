@@ -21,18 +21,22 @@ func Locked(root string) bool {
 		EmergencyDisabled bool `json:"emergency_disabled"`
 	}
 	var draft struct{ Enabled bool }
+	var ts struct {
+		Enabled bool
+		AuthKey string `json:"auth_key"`
+	}
 	var intent struct{ Status string }
 	var dns struct {
 		Provider    string
 		Credentials map[string]string
 	}
-	for name, out := range map[string]any{"active": &active, "draft": &draft, "intent": &intent, "dns_credentials": &dns} {
+	for name, out := range map[string]any{"tailscale": &ts, "active": &active, "draft": &draft, "intent": &intent, "dns_credentials": &dns} {
 		err := store.ReadJSON(root, "remote-access/"+name+".json", &out)
 		if out == nil || err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return true
 		}
 	}
-	if active.Enabled || active.Config.Enabled || active.Migrated || active.EverEnabled || active.EmergencyDisabled || draft.Enabled {
+	if ts.Enabled || ts.AuthKey != "" || active.Enabled || active.Config.Enabled || active.Migrated || active.EverEnabled || active.EmergencyDisabled || draft.Enabled {
 		return true
 	}
 	switch intent.Status {

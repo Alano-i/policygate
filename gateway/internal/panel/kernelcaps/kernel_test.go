@@ -22,7 +22,7 @@ func TestProbeCache(t *testing.T) {
 	cfg := config.Settings{Runtime: config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlSocket: "/run/fixture.sock", DeploymentMode: "pbr_router"}, SecretsDir: st.SecretsDir, DataDir: st.DataDir, SingBoxBin: bin}
 	k := Resolver{State: &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}}
 	m := k.Resolve(true, true)
-	if m["effective_version"] != "1.12.0" || m["source"] != "safe_baseline_112" || m["local_panel_version"] != "1.14.0-beta.1" || m["version_mismatch_with_local"] != true || m["tags_known"] != false || m["network_mode"] != "pbr_return" || len(m["capabilities"].([]api.M)) != 21 {
+	if m["effective_version"] != "1.12.0" || m["source"] != "safe_baseline_112" || m["local_panel_version"] != "1.14.0-beta.1" || m["version_mismatch_with_local"] != true || m["tags_known"] != false || m["network_mode"] != "pbr_return" || len(m["capabilities"].([]api.M)) != 22 {
 		t.Fatal("local version promoted to gateway")
 	}
 	cache := filepath.Join(st.DataDir, "cache/gateway_kernel.json")

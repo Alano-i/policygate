@@ -77,7 +77,13 @@ export function App() {
   if (!auth) return (
     <main className="p-8 text-center text-sm">
       {error || "正在连接 PolicyGate..."}
-      {error && <button className="pp-btn ml-3" onClick={() => location.reload()}>重试</button>}
+      {error && (
+        <div className="mt-4 flex gap-2 flex-wrap justify-center">
+          <button className="pp-btn" onClick={() => location.reload()}>重试</button>
+          <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
+          <NetworkingGuideModal open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
+        </div>
+      )}
     </main>
   );
 
@@ -816,6 +822,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 )}
                 {tab === "settings" && (
                   <SystemSettings
+                    admin={Boolean(onLogout)}
                     onSettingsChanged={refreshAll}
                     onOpenWizard={() => setShowWizardManual(true)}
                     onGoPublish={() => navigateTab("publish")}

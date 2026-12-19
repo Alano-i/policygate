@@ -48,7 +48,7 @@ func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
 	p["detected_version"] = v["version"]
 	p["tags"] = api.Strings(v["tags"])
 	p["tags_known"] = driver == "native_agent" || v["tags"] != nil && v["tags_known"] != false
-	p["runtime_hints"] = api.Copy(api.Obj(api.Default(v["runtime"], info["runtime"])), "dhcp_lease_files_ready", "has_libcronet", "kernel_tls_module", "os_kernel")
+	p["runtime_hints"] = api.Copy(api.Obj(api.Default(v["runtime"], info["runtime"])), "ruleset_seeds", "lan_prefix", "dhcp_lease_files_ready", "has_libcronet", "kernel_tls_module", "os_kernel")
 	k.record(gen, p)
 }
 
@@ -89,6 +89,19 @@ func fastLocal(d gwdriver.GatewayController) bool {
 	return false
 }
 
+func expiredProbe(p api.M) bool {
+	return time.Now().Unix()-int64(api.Int(p["probed_epoch"])) >= 60
+}
+
+// RefreshExpired lets diff recheck a known target without turning a cold
+// status request into a remote connection.
+func (k *Resolver) RefreshExpired() {
+	var old api.M
+	if store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == k.key(k.Runtime()) && expiredProbe(old) {
+		k.live(false, true)
+	}
+}
+
 func (k *Resolver) live(refresh, allowProbe bool) {
 	if k.Drivers == nil {
 		return
@@ -100,7 +113,7 @@ func (k *Resolver) live(refresh, allowProbe bool) {
 		return
 	}
 	var old api.M
-	if !refresh && store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == k.key(rt) && (old["source"] == rt.GatewayDriver+"_live" || rt.RouterSSH == "" && rt.GatewayDriver == "legacy_ssh" && old["source"] == "clash_api_version") && time.Now().Unix()-int64(api.Int(old["probed_epoch"])) < 60 {
+	if !refresh && store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == k.key(rt) && (old["source"] == rt.GatewayDriver+"_live" || rt.RouterSSH == "" && rt.GatewayDriver == "legacy_ssh" && old["source"] == "clash_api_version") && !expiredProbe(old) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
