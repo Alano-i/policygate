@@ -207,6 +207,137 @@ func TestDiagnosticStackListeners(t *testing.T) {
 	}
 }
 
+func TestCanUseLocalGatewayLoopback(t *testing.T) {
+	cases := []struct {
+		name     string
+		embedded bool
+		apiURL   string
+		want     bool
+	}{
+		// Case 1: embedded AIO always shares loopback regardless of API URL.
+		{"embedded_empty", true, "", true},
+		{"embedded_loopback", true, "http://127.0.0.1:9095", true},
+		{"embedded_remote_url", true, "http://192.168.1.2:9095", true},
+		{"embedded_unix_url", true, "unix:///run/policygate/gateway-ctl.sock", true},
+
+		// Case 2: split + loopback HTTP/HTTPS IPv4 / 127.0.0.0/8 / IPv6 / localhost.
+		{"split_http_ipv4_loopback", false, "http://127.0.0.1:9095", true},
+		{"split_https_ipv4_loopback", false, "https://127.0.0.1:9095", true},
+		{"split_http_127_subnet", false, "http://127.0.0.2:9095", true},
+		{"split_http_ipv6_loopback", false, "http://[::1]:9095", true},
+		{"split_https_ipv6_loopback", false, "https://[::1]:9095", true},
+		{"split_http_localhost", false, "http://localhost:9095", true},
+		{"split_https_localhost_upper", false, "HTTPS://LOCALHOST:9095", true},
+
+		// Case 3: split + unix:// must NEVER assume shared host loopback (bridge container).
+		{"split_unix_scheme", false, "unix:///run/policygate/gateway-ctl.sock", false},
+		{"split_unix_rel", false, "unix://gateway-ctl.sock", false},
+		{"split_empty", false, "", false},
+
+		// Case 4: split + non-loopback LAN / remote / docker bridge hostnames.
+		{"split_lan_ipv4", false, "http://192.168.1.2:9095", false},
+		{"split_doc_remote_ipv4", false, "http://192.0.2.10:9095", false},
+		{"split_docker_host_alias", false, "http://host.docker.internal:9095", false},
+		{"split_localhost_subdomain", false, "http://localhost.example:9095", false},
+		{"split_userinfo_spoof", false, "http://127.0.0.1@192.0.2.10:9095", false},
+		{"split_ipv6_non_loopback", false, "http://[2001:db8::1]:9095", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canUseLocalGatewayLoopback(tc.embedded, tc.apiURL); got != tc.want {
+				t.Fatalf("canUseLocalGatewayLoopback(%v, %q) = %v, want %v", tc.embedded, tc.apiURL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHostNetworkSplitLocalInbounds(t *testing.T) {
+	for _, apiURL := range []string{"http://127.0.0.1:9095", "https://localhost:9095", "http://[::1]:9095"} {
+		rt := config.Runtime{
+			GatewayDriver:    "native_agent",
+			GatewayAPIURL:    apiURL,
+			GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+		}
+		s := fixture(t, config.Settings{Embedded: false, Runtime: rt}).s
+		// Bootstrap fallback (no overlay yet) exposes default local mixed-in.
+		local, mixed, dns := LocalInbounds(s, rt)
+		if !local || mixed == nil || mixed.Host != "127.0.0.1:7890" || dns != "" {
+			t.Fatalf("%s bootstrap: got local=%v mixed=%v dns=%q", apiURL, local, mixed, dns)
+		}
+		// Explicit loopback mixed-in & dns-in listeners become reachable in host-network split.
+		if err := s.SaveOverlay(api.M{"inbounds": []any{
+			api.M{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+			api.M{"type": "direct", "tag": "dns-in", "listen": "::1", "listen_port": 1053},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		local, mixed, dns = LocalInbounds(s, rt)
+		if !local || mixed == nil || mixed.Host != "127.0.0.1:7890" || dns != "[::1]:1053" {
+			t.Fatalf("%s explicit loopback: got local=%v mixed=%v dns=%q", apiURL, local, mixed, dns)
+		}
+		// Wildcard listeners map to 127.0.0.1 just like embedded mode.
+		if got := GatewayListenHost(false, rt, "0.0.0.0"); got != "127.0.0.1" {
+			t.Fatalf("%s wildcard: got %q, want 127.0.0.1", apiURL, got)
+		}
+	}
+
+	// Non-loopback split (bridge container with UDS + LAN/remote API URL) keeps loopback blocked.
+	for _, apiURL := range []string{"http://192.168.1.2:9095", "unix:///run/policygate/gateway-ctl.sock", ""} {
+		rt := config.Runtime{
+			GatewayDriver:    "native_agent",
+			GatewayAPIURL:    apiURL,
+			GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+		}
+		s := fixture(t, config.Settings{Embedded: false, Runtime: rt}).s
+		if err := s.SaveOverlay(api.M{"inbounds": []any{
+			api.M{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+			api.M{"type": "direct", "tag": "dns-in", "listen": "127.0.0.1", "listen_port": 1053},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		local, mixed, dns := LocalInbounds(s, rt)
+		if !local || mixed != nil || dns != "" {
+			t.Fatalf("%s non-loopback split must not probe loopback: local=%v mixed=%v dns=%q", apiURL, local, mixed, dns)
+		}
+	}
+}
+
+func TestForPolicySplitLocalityGuard(t *testing.T) {
+	policy := api.M{"settings": api.M{"ruleset_download_detour": "🚀 默认代理"}}
+	cases := []struct {
+		name      string
+		apiURL    string
+		listen    string
+		wantLocal string
+	}{
+		{"bridge_split_skips_loopback", "http://host.docker.internal:9095", "127.0.0.1", ""},
+		{"lan_split_skips_loopback", "http://192.168.1.2:9095", "127.0.0.1", ""},
+		{"empty_api_url_skips_loopback", "", "127.0.0.1", ""},
+		{"host_split_uses_loopback", "http://127.0.0.1:9095", "127.0.0.1", "127.0.0.1:7890"},
+		{"host_split_ipv6_loopback", "http://[::1]:9095", "::1", "[::1]:7890"},
+		{"bridge_split_maps_wildcard", "http://host.docker.internal:9095", "0.0.0.0", "host.docker.internal:7890"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := config.Runtime{
+				GatewayDriver:    "native_agent",
+				GatewayAPIURL:    tc.apiURL,
+				GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+			}
+			s := fixture(t, config.Settings{Embedded: false, Runtime: rt}).s
+			if err := s.SaveOverlay(api.M{"inbounds": []any{
+				api.M{"type": "mixed", "listen": tc.listen, "listen_port": 7890},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			f := ForPolicy(s, policy)
+			if f.local != tc.wantLocal || (f.proxy != nil) != (tc.wantLocal != "") {
+				t.Fatalf("ForPolicy(%s) local=%q proxy=%v, want %q", tc.name, f.local, f.proxy != nil, tc.wantLocal)
+			}
+		})
+	}
+}
+
 func TestGatewayInboundPriority(t *testing.T) {
 	s := fixture(t, config.Settings{Embedded: true}).s
 	doc := func(port int) string {

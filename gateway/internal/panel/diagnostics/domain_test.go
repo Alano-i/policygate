@@ -248,15 +248,32 @@ func TestDomainDiagnostics(t *testing.T) {
 			}
 		})
 	}
-	t.Run("split deployment loopback", func(t *testing.T) {
+	t.Run("split deployment bridge loopback skipped", func(t *testing.T) {
 		state.Config.Embedded = false
 		defer func() { state.Config.Embedded = true }()
+		if err := state.Settings.SavePanelData(api.M{"gateway_api_url": "http://host.docker.internal:9095"}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = state.Settings.SavePanelData(api.M{}) }()
 		before := tunnels.Load()
 		result := run()
 		d, p := api.Obj(result["dns"]), api.Obj(result["probe"])
 		if tunnels.Load() != before || d["resolver"] != "" || d["error"] != nil || d["skipped_reason"] != "未检测到可用的网关 DNS" ||
 			p["available"] != false || p["error"] != nil || !strings.Contains(api.S(p, "skipped_reason"), "分离部署") ||
 			api.Obj(result["verdict"])["status"] != "warn" {
+			t.Fatal(result)
+		}
+	})
+	t.Run("split deployment host-network loopback", func(t *testing.T) {
+		state.Config.Embedded = false
+		defer func() { state.Config.Embedded = true }()
+		dnsAddr.Store(testDNS(t, "192.0.2.8", 0))
+		rewritten.Store(false)
+		before := tunnels.Load()
+		result := run()
+		d, p, v := api.Obj(result["dns"]), api.Obj(result["probe"]), api.Obj(result["verdict"])
+		if tunnels.Load() != before+1 || d["available"] != true || d["rcode"] != "NOERROR" ||
+			p["ok"] != true || v["status"] != "ok" {
 			t.Fatal(result)
 		}
 	})

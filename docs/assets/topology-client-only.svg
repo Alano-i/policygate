@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 300" width="820" height="300" role="img" aria-label="PolicyGate 纯客户端订阅拓扑图">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .t-title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-h { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .t-mono { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; }
+      .t-blue { fill: #1d4ed8; }
+      .t-green { fill: #047857; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="818" height="298" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="30" class="t-title">模式一：纯客户端订阅（client_only）—— 零改动主路由，仅托管多端订阅</text>
+
+  <!-- Client Devices -->
+  <rect x="28" y="54" width="218" height="92" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="137" y="82" text-anchor="middle" class="t-h">手机 / 电脑 / 平板终端</text>
+  <text x="137" y="103" text-anchor="middle" class="t-sub">sing-box · Mihomo · Surge</text>
+  <text x="137" y="124" text-anchor="middle" class="t-sub">客户端本机执行分流规则</text>
+
+  <!-- PolicyGate Panel -->
+  <rect x="28" y="198" width="218" height="74" rx="11" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="137" y="226" text-anchor="middle" class="t-h t-blue">PolicyGate 控制面（panel）</text>
+  <text x="137" y="248" text-anchor="middle" class="t-mono t-blue">http://192.168.1.2:8080/sub</text>
+
+  <!-- Subscription Pull Arrow -->
+  <line x1="137" y1="198" x2="137" y2="152" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-blue)"/>
+  <rect x="148" y="160" width="128" height="24" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="212" y="176" text-anchor="middle" class="t-sub t-blue">定时拉取配置订阅</text>
+
+  <!-- Main Router -->
+  <rect x="330" y="64" width="194" height="72" rx="11" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+  <text x="427" y="92" text-anchor="middle" class="t-h">主路由（保持原状）</text>
+  <text x="427" y="114" text-anchor="middle" class="t-mono">192.168.1.1 · 零侵入</text>
+
+  <line x1="246" y1="100" x2="324" y2="100" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
+
+  <!-- Domestic Direct -->
+  <rect x="606" y="48" width="186" height="58" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="699" y="73" text-anchor="middle" class="t-h t-green">国内网站 / 内网服务</text>
+  <text x="699" y="93" text-anchor="middle" class="t-sub t-green">DIRECT 直连出口</text>
+
+  <!-- Overseas Proxy -->
+  <rect x="606" y="128" width="186" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="699" y="153" text-anchor="middle" class="t-h t-blue">海外出站代理节点</text>
+  <text x="699" y="173" text-anchor="middle" class="t-sub t-blue">客户端加密隧道转发</text>
+
+  <path d="M 524 84 L 600 84" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <path d="M 524 114 C 556 114, 558 157, 600 157" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+
+  <!-- Summary Footer -->
+  <rect x="330" y="208" width="462" height="64" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="348" y="232" class="t-h">适用场景与故障半径</text>
+  <text x="348" y="253" class="t-sub">无需修改路由器 DHCP/VLAN，故障半径为零；仅影响安装并开启客户端的终端。</text>
+</svg>

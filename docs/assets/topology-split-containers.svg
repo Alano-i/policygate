@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 320" width="820" height="320" role="img" aria-label="PolicyGate 双容器分离部署架构图">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .t-title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-h { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .t-mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; }
+      .t-blue { fill: #1d4ed8; }
+      .t-green { fill: #047857; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="818" height="318" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="30" class="t-title">推荐架构：双容器分离部署（docker-compose.stack.yml）—— 控制面无断流升级</text>
+
+  <!-- Control Plane: panel -->
+  <rect x="26" y="54" width="320" height="162" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.7"/>
+  <text x="186" y="80" text-anchor="middle" class="t-h t-blue">控制面容器：panel（--role=panel）</text>
+  <text x="186" y="100" text-anchor="middle" class="t-mono">bridge 网络 · cap_drop: [ALL] · 零网络特权</text>
+  <rect x="44" y="112" width="284" height="28" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="186" y="130" text-anchor="middle" class="t-sub">Web UI / 规则编译 / 订阅托管 / 流量统计 (:8080)</text>
+  <rect x="44" y="146" width="284" height="26" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="186" y="163" text-anchor="middle" class="t-mono">持久化挂载：./data &amp; ./secrets</text>
+  <rect x="44" y="178" width="284" height="26" rx="6" fill="#dbeafe"/>
+  <text x="186" y="195" text-anchor="middle" class="t-sub t-blue">可随时 --no-deps --force-recreate 升级</text>
+
+  <!-- Data Plane: gateway -->
+  <rect x="474" y="54" width="320" height="162" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.7"/>
+  <text x="634" y="80" text-anchor="middle" class="t-h t-green">数据面容器：gateway（--role=gateway）</text>
+  <text x="634" y="100" text-anchor="middle" class="t-mono">host 网络 · NET_ADMIN / NET_RAW / NET_BIND_SERVICE</text>
+  <rect x="492" y="112" width="284" height="28" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="634" y="130" text-anchor="middle" class="t-sub">内置 Go DNS（TCP/UDP :53）→ sing-box :1053</text>
+  <rect x="492" y="146" width="284" height="26" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="634" y="163" text-anchor="middle" class="t-sub">sing-box TProxy :7895 · LKG 崩溃自动回滚</text>
+  <rect x="492" y="178" width="284" height="26" rx="6" fill="#d1fae5"/>
+  <text x="634" y="195" text-anchor="middle" class="t-sub t-green">不依赖 panel，panel 重启期间转发与 DNS 0 中断</text>
+
+  <!-- UDS Control Channel -->
+  <line x1="346" y1="112" x2="468" y2="112" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <rect x="356" y="82" width="108" height="22" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="410" y="97" text-anchor="middle" class="t-mono t-blue">UDS + Token</text>
+
+  <!-- Clash API Read Channel -->
+  <line x1="346" y1="158" x2="468" y2="158" stroke="#64748b" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-slate)"/>
+  <rect x="356" y="166" width="108" height="22" rx="6" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="410" y="181" text-anchor="middle" class="t-mono">Clash API :9095</text>
+
+  <!-- Optional Profiles Footer -->
+  <rect x="26" y="234" width="768" height="66" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="44" y="257" class="t-h">按需启用可选扩展 Profile（默认仅启动 gateway + panel 双容器）</text>
+  <text x="44" y="278" class="t-sub">• 外接 AdGuard Home：追加 --profile agh（同时设 GATEWAY_BUILTIN_DNS_ENABLED=0）   • 容器流量归因探针：追加 --profile conn-agent</text>
+</svg>

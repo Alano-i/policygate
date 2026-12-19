@@ -6,10 +6,10 @@
 
 ## 给用户的「一句话启动提示词」
 
-如需由通用 AI Agent / AI 编程助手协助完成安装，将以下提示词（连同仓库地址或本地路径）发给助手即可：
+如需由通用运维 Agent / AI 编程助手协助完成安装或路由器对接，可直接载入标准化技能 [`skills/policygate-ops/SKILL.md`](../skills/policygate-ops/SKILL.md)，或将以下提示词（连同仓库地址或本地路径）发给助手：
 
 ```text
-请先阅读当前仓库的 docs/INSTALL-BY-AGENT.md，严格按照其中的 [AUTO] / [NEED_HUMAN] 标记和安全红线，分阶段引导我完成 PolicyGate 的环境预检、容器启动、网页初始化引导、首次发布和全链路验收。
+请先阅读当前仓库的 skills/policygate-ops/SKILL.md 与 docs/INSTALL-BY-AGENT.md，严格按照其中的 [AUTO] / [NEED_HUMAN] 标记和安全红线，分阶段引导我完成 PolicyGate 的环境预检、双容器分离栈（或 AIO）部署、对应路由器对接（参考 docs/routers/）和全链路验收。
 ```
 
 ---
@@ -20,9 +20,9 @@ v2.0 的三个镜像共用 Go 程序 `policygate`。默认不包含 Python、Nod
 
 | 支持级别 | 部署方式与架构 | 说明与编排入口 |
 | :--- | :--- | :--- |
+| **推荐：双容器分离** | 方式一，`--role=panel`（约 24 MB）与 `--role=gateway`（含内置 `:53` DNS） | `docker-compose.stack.yml` + `.env.stack`。默认仅启动 `gateway` + `panel` 双容器，UDS + 令牌鉴权；单独重建 `panel`（保留 `--env-file .env.stack` + `--no-deps --force-recreate panel`）不中断转发和 DNS。外接 AdGuard Home 用 `--profile agh`，容器探针用 `--profile conn-agent`。 |
 | 单容器 | AIO，`--role=aio`，约 120 MB | `docker-compose.aio.yml` + `.env.aio`。两个常驻进程（PolicyGate 和 sing-box 1.14.9），进程内控制无需网关令牌，内置 Go DNS 监听 TCP/UDP `:53`。容器重启期间转发与 DNS 均中断。 |
-| 权限分离 | 方式一，`--role=panel`（约 24 MB）与 `--role=gateway` | `docker-compose.stack.yml` + `.env.stack`。UDS 和令牌鉴权，单独重启面板不中断转发和 DNS。详见[原生网关栈指南](NATIVE-GATEWAY-STACK.md)。 |
-| 外部网关 | 方式二，`--role=panel` | `docker-compose.yml`。使用纯 Go SSH 接入 OpenWrt / Linux（`legacy_ssh`），或仅提供订阅（`client_only`）。 |
+| 外部网关 / 纯订阅 | 方式二，`--role=panel` | `docker-compose.yml`。使用纯 Go SSH 接入 OpenWrt / Linux（`legacy_ssh`），或仅提供订阅（`client_only`）。 |
 | 暂不支持 | FakeIP 静态路由、纯 Mihomo 透明代理主网关 | 原生网关采用 RealIP。 |
 
 ---
@@ -49,20 +49,20 @@ Agent 接手任务后，第一步向用户发送如下精简问卷（若用户�
 > 请确认以下基础环境信息（**请勿在聊天中发送任何密码、密钥或外部订阅链接**）：
 >
 > 1. **部署方式**：你计划采用哪一种？
+>    - **方式一（推荐 · 双容器分离）**：`docker-compose.stack.yml`（默认仅 `gateway` + `panel`，内置 `:53` DNS，免 SSH，支持无断流升级 `panel`；外接 AdGuard Home 按需追加 `--profile agh`）
+>      - 1A. 主路由 PBR + Exclude NAT 模式（`pbr_return`）
+>      - 1B. 单网卡标准旁路由模式（`side_router`）
 >    - **单容器 AIO**（`docker-compose.aio.yml`，单容器双进程；允许宿主网络权限和维护重启期间转发/DNS 中断吗？TCP/UDP `:53` 能否仅向可信客户端开放？）
 >      - AIO-A. 主路由 PBR + Exclude NAT 模式（`pbr_return`）
 >      - AIO-B. 单网卡标准旁路由模式（`side_router`）
->    - **方式一（权限分离）**：3+1 原生 `sing-box` 网关全栈（`docker-compose.stack.yml`，免 SSH）
->      - 1A. 主路由 PBR + Exclude NAT 模式（`pbr_return`）
->      - 1B. 单网卡标准旁路由模式（`side_router`）
 >    - **方式二（兼容）**：仅部署控制面（`docker-compose.yml`），对接已有网关或纯客户端模式
 >      - 2A. 主路由 PBR + 已有 OpenWrt `momo` / `sing-box 1.12.x`（`pbr_router` + `legacy_ssh`）
 >      - 2B. 传统旁路由 + 已有 `sing-box 1.12.x`（`side_router` + `legacy_ssh`）
 >      - 2C. 仅多端订阅与外部订阅整合，无透明代理网关（`client_only`）
-> 2. **宿主机信息**：Docker 宿主机（或非特权 LXC）的局域网 IP、管理端口（默认 `8080`）、局域网网段（例如 `192.168.1.0/24`）及 LAN 网卡名（例如 `eth0`）？宿主机是否无本地浏览器（无头环境）？
+> 2. **宿主机与主路由信息**：Docker 宿主机（或非特权 LXC）的局域网 IP、管理端口（默认 `8080`）、局域网网段（例如 `192.168.1.0/24`）、LAN 网卡名（例如 `eth0`），以及主路由品牌/系统（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）？宿主机是否无本地浏览器（无头环境）？
 > 3. **网络拓扑参数（按所选方式回复）**：
->    - 若选 **AIO-A** 或 **方式一 `1A`**（`pbr_return`）：请提供 Transit VLAN 接口名与主路由中转网关 IP（例如 `eth0.90` / `10.20.0.1`），以及是否同机/独立运行 AdGuard Home（若独立部署请告知其 IP）。
->    - 若选 **AIO-B** 或 **方式一 `1B`**（`side_router`）：确认 LAN 网卡名，以及是否同机/独立运行 AdGuard Home。
+>    - 若选 **方式一 `1A`** 或 **AIO-A**（`pbr_return`）：请提供 Transit VLAN 接口名与主路由中转网关 IP（例如 `eth0.90` / `10.0.0.1`），以及使用默认内置 `:53` DNS 还是外接 AdGuard Home（`--profile agh`）。
+>    - 若选 **方式一 `1B`** 或 **AIO-B**（`side_router`）：确认 LAN 网卡名，以及使用默认内置 `:53` DNS 还是外接 AdGuard Home。
 >    - 若选 **方式二 `2A`/`2B`**：请提供已有网关的局域网 IP 与 Clash API 端口（常见 `9095`），以及是否启用内置 SSH 密钥管理与 `extras/pbr-return`。
 
 **⏸️ 检查点**：等待用户回复后进入 Phase 1。
@@ -125,7 +125,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
 | `GATEWAY_LAN_SUBNET` | 可先留空 | LAN 网段（如 `192.168.1.0/24`） |
 | `GATEWAY_LAN_IP` | 可先留空 | 宿主机 LAN IP（如 `192.168.1.2`） |
 | `GATEWAY_TRANSIT_IFACE` | 留空 | AIO-A 填 Transit 网卡（如 `eth0.90`）；AIO-B 留空 |
-| `GATEWAY_PBR_GW` | 留空 | AIO-A 填主路由中转网关 IP（如 `10.20.0.1`）；AIO-B 留空 |
+| `GATEWAY_PBR_GW` | 留空 | AIO-A 填主路由中转网关 IP（如 `10.0.0.1`）；AIO-B 留空 |
 | `GATEWAY_INTERCEPT_EXT_DNS` | Phase 4 切入接管时的默认项（`1`）；Phase 2 为 `none` 时数据面直接退出，不安装防火墙劫持 | `1`（切入后兜底终端硬编码外部 `:53` DNS） |
 | `GATEWAY_DNS_PORT` | Phase 4 切入接管时的默认项（留空）；Phase 2 为 `none` 时不生效 | 留空（或 `53`）且启用内置 DNS 时同时劫持 **UDP/TCP `:53`** 至内置 `:53`；显式设 `GATEWAY_DNS_PORT=1053` 时仅劫持 **UDP `:53`** 直转 `sing-box :1053`（如绕过内置 DNS 或关闭内置 DNS 对接外部 AGH） |
 
@@ -162,7 +162,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    ```
    确认 `policygate healthcheck` 返回 0、`sing-box version` 为 `1.14.9`，且 `docker top policygate` 仅显示 `policygate --role=aio` 与 `sing-box` 两个常驻进程。
 
-### 方式一：启动 3+1 原生 `sing-box` 网关全栈
+### 方式一：启动双容器分离原生 `sing-box` 网关栈（推荐）
 
 1. **初始化目录与 `0600` 控制面令牌（严禁回显令牌内容）**：
    ```bash
@@ -173,14 +173,15 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    fi
    cp -n .env.stack.example .env.stack
    ```
-   根据 Phase 0 确认的非敏感网络参数（`SUB_BASE_URL`、`GATEWAY_NETWORK_MODE`、`GATEWAY_LAN_IFACE`、`GATEWAY_LAN_SUBNET`、`GATEWAY_LAN_IP`、`GATEWAY_TRANSIT_IFACE`、`GATEWAY_PBR_GW`、`GATEWAY_DNS_BYPASS_IPS`、`POLICYGATE_PORT`）写入 `.env.stack`（不改动受追踪的 `docker-compose.stack.yml`）。
-2. `[NEED_HUMAN]` 若启用透明转发，先展示宿主路由和防火墙变更及回滚命令，获确认后再**校验并构建启动 3+1 栈**：
+   根据 Phase 0 确认的非敏感网络参数（`SUB_BASE_URL`、`GATEWAY_NETWORK_MODE`、`GATEWAY_LAN_IFACE`、`GATEWAY_LAN_SUBNET`、`GATEWAY_LAN_IP`、`GATEWAY_TRANSIT_IFACE`、`GATEWAY_PBR_GW`、`GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS`、`POLICYGATE_PORT`）写入 `.env.stack`（不改动受追踪的 `docker-compose.stack.yml`）。默认开启内置 `:53` DNS（`GATEWAY_BUILTIN_DNS_ENABLED=1`、`AGH_URL=`）；仅在需要外接 AdGuard Home 时设置 `GATEWAY_BUILTIN_DNS_ENABLED=0`、`GATEWAY_DNS_PORT=1053`、`AGH_URL=http://host.docker.internal:3000` 并追加 `--profile agh`。
+2. `[NEED_HUMAN]` 若启用透明转发，先展示宿主路由和防火墙变更及回滚命令，获确认后再**校验并构建启动双容器分离栈**：
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
+   docker compose -f docker-compose.stack.yml --env-file .env.stack config --services   # 确认默认仅 gateway 与 panel
    docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    ```
-   > 如用户明确启用 `+1` 容器归因探针，追加 `--profile conn-agent`。
-3. **验证权限边界与健康检查**：
+   > 如用户明确启用外接 AdGuard Home 或容器归因探针，分别追加 `--profile agh` / `--profile conn-agent`。
+3. **验证权限边界、健康检查与无断流升级能力**：
    ```bash
    PORT="${POLICYGATE_PORT:-8080}"
    PORT="${PORT##*:}"
@@ -191,6 +192,14 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    docker compose -f docker-compose.stack.yml --env-file .env.stack ps
    docker inspect --format 'panel: Privileged={{.HostConfig.Privileged}} CapDrop={{.HostConfig.CapDrop}} CapAdd={{.HostConfig.CapAdd}}' policygate-panel
    ```
+   > **日常控制面零断流升级**（务必保留 `--env-file .env.stack` 与任何自定义 `-f` 覆盖文件；拉取预构建镜像需配合 `PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag>` 或预先写入 `.env.stack`，本地源码构建用 `--build`）：
+   > ```bash
+   > PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+   >   docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
+   > PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+   >   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps --force-recreate panel
+   > ```
+   > **存量 3+1（外接 AGH）升级二选一**：继续使用 AGH 请在整栈命令追加 `--profile agh`；若改用内置 `:53` DNS 精简为 2 容器，先停并删旧 `dns` 容器释放 `:53`，在 `.env.stack` 设 `GATEWAY_BUILTIN_DNS_ENABLED=1` 并清空 `AGH_URL`，再拉起 `gateway` + `panel` 并在面板「系统设置」切换 DNS 提供商。从 AIO 无损迁移至双容器分离部署见 [`skills/policygate-ops/SKILL.md`](../skills/policygate-ops/SKILL.md) 与 [图文组网手册](NETWORKING-GUIDE.md#34-单容器-aio-无损迁移至双容器分离部署)。
 
 ### 方式二：启动单容器控制面（兼容模式）
 
@@ -241,10 +250,10 @@ curl -fsS "http://127.0.0.1:${PORT}/api/status" && echo ""
   3. **第 3 步**：向导第 3 步仅提供可选的 AdGuard Home 连接配置（不展示内置 DNS 状态）。若使用内置 Go DNS（`:53` → `127.0.0.1:1053`），直接跳过此步，完成向导后在「DNS 管理」/「系统设置」或 `GET /api/dns/config` 核对实际生效的 Provider（保留旧 `./secrets` 时确认未被 `secrets/runtime_settings.json` 或有效 AGH URL 覆盖）；若外接独立 AdGuard Home，则可在此步填写并测试 AGH 地址（同机共用 `:53` 时仍须保持 `GATEWAY_BUILTIN_DNS_ENABLED=0`）。
   4. **第 4 步**：添加外部订阅或自建节点，完成向导后前往 **「预演与发布」** 运行预演校验并勾选「发布后立即重载代理网关」原子推送生效；若为保留已有线上 `./data` 卷的升级/迁移场景，面板提示未同步时可直接点击 **「网关未同步 · 重新下发」**（`POST /api/publish/reapply?sha=<commit_sha>`）重新下发已发布制品而无需改动草稿。完成后进入 Phase 4 切换透明转发。
   - **本机拉取代理提示**：AIO 内置 `sing-box` 在 `127.0.0.1:7890` 监听本地 mixed 代理，但首次冷启动阶段的 `bootstrap-config.json` 仅有 `direct` 出站；需先导入节点并发布含有效代理出站与分流规则的策略后，再在 `.env.aio` 设置 `SUB_FETCH_PROXY=http://127.0.0.1:7890` 或在「系统设置 → 拉取代理」配置（注意：系统设置保存到 `secrets/runtime_settings.json` 的 `sub_fetch_proxy` 优先于环境变量），即可让规则集索引刷新、外部订阅拉取与发布前远端 URL 校验经本机网关代理完成（尤其适用于宿主机直连 GitHub 受限或规则集下载切换代理出口且未配 `gh_proxy` 的场景）。
-- **若为方式一（3+1 原生网关全栈）**：
+- **若为方式一（双容器分离原生网关栈）**：
   1. **第 1 步**：选择对应运行模式（`pbr_router` 或 `side_router`），确认 `SUB_BASE_URL`。
   2. **第 2 步**：选择 **「内置原生 `sing-box` 网关（推荐，免 SSH）」** → 点击 **「从网关自动探测」** 通过 UDS `/v1/info` 自动读取 `sing-box` 版本与端口，保存并下一步。
-  3. **第 3 步**：配置同机或独立 AdGuard Home（确认上游为 `127.0.0.1:1053` 或 `<网关IP>:1053`、后备为 `223.5.5.5` 并开启乐观缓存）。
+  3. **第 3 步**：默认双容器内置 `:53` DNS 已生效，直接跳过并在完成后进入「DNS 管理」核对状态与备用上游；若显式启用了 `--profile agh`，在此步配置 AdGuard Home 地址并测试。
   4. **第 4 步**：添加外部订阅或自建节点，完成向导后前往 **「预演与发布」** 运行预演校验并勾选「发布后重载网关」直接原子推送生效。
 - **若为方式二（对接已有外部网关）**：
   1. **第 1 步**：选择 `pbr_router` / `side_router` / `client_only` 并确认 `SUB_BASE_URL`。
@@ -261,7 +270,7 @@ curl -fsS "http://127.0.0.1:${PORT}/api/status" && echo ""
   1. 对照 Phase 2 `.env.aio` 参数表核对 `GATEWAY_NETWORK_MODE`、网卡、网段、IP 与 DNS 劫持项，向用户完整展示即将写入 `.env.aio` 的非敏感参数、宿主路由/防火墙影响及回滚命令（改回 `GATEWAY_NETWORK_MODE=none` 重建，或在主路由停用 PBR）。
   2. 获 `[NEED_HUMAN]` 明确确认后，更新 `.env.aio` 并执行 `docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait`。
   3. AIO-A（`pbr_return`）由 `[NEED_HUMAN]` 在主路由仅对 1 台测试终端配置指向本机 Transit IP 的 PBR 与 Exclude NAT；AIO-B（`side_router`）仅在 1 台测试终端将网关与 DNS 指向本机 LAN IP。单机验证通过后再放量，避免全网直接切换。
-- **方式一 `pbr_return` 模式**：数据面 `policygate_pbr` 已由原生 `gateway` 容器自动管理，**无需**部署 `extras/pbr-return`；仅需 `[NEED_HUMAN]` 在主路由控制台配置指向原生网关 Transit IP（如 `10.20.0.2`）的 PBR 与 **Exclude NAT**（建议先仅对 1 台测试终端配置金丝雀规则，详见 [原生网关栈指南·第 6 节](NATIVE-GATEWAY-STACK.md#6-独立非特权-lxc-旁挂四阶段零风险验收-runbook)）。
+- **方式一 `pbr_return` / `side_router` 模式**：数据面规则已由原生 `gateway` 容器自动管理，**无需**部署 `extras/pbr-return`；对照用户路由器品牌直接参考对应的分步指南（[UniFi](routers/unifi.md) · [爱快](routers/ikuai.md) · [OpenWrt](routers/openwrt.md) · [RouterOS](routers/routeros.md) · [OPNsense](routers/opnsense.md) · [家用硬路由](routers/consumer-router.md)），先向用户展示变更方案与完整回滚步骤（含 DNS 恢复），获 `[NEED_HUMAN]` 确认后仅对 1 台测试终端完成金丝雀验收（灰度期保持 DNS 变更仅作用于该测试终端），再决定是否放量全屋。
 - **方式二 `pbr_router`（已有 OpenWrt）**：
   1. `[NEED_HUMAN]` 在主路由配置 PBR 与 Exclude NAT。
   2. `[AUTO]` 准备 `extras/pbr-return/pbr-return.env` 后，完整展示参数、变更清单与精确回滚命令（`/etc/init.d/pbr-return stop`），等待 `[NEED_HUMAN]` 明确回复「确认部署 `pbr-return`」后方可执行 `./deploy.sh`。
@@ -302,14 +311,17 @@ Agent 输出简洁验收报告：
    - AIO 回滚：先切回备用网关和 DNS，再恢复旧镜像和备份；
    - 分离栈内核回滚：`./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --rollback`；
    - OpenWrt 回程停用（兼容模式）：`/etc/init.d/pbr-return stop`；
-   - 紧急全网恢复直连：在主路由临时停用 PBR 或切回原网关。
+   - 紧急全网恢复直连：在主路由停用 PBR（或切回原默认网关）；若全屋 DHCP Option 6 唯一指向已停机的 PolicyGate，同步恢复主路由 DNS 下发、刷新终端租约并以 `dig +short www.baidu.com` 验收。
 
 ---
 
 ## 相关文档
 
 - [README.md](../README.md) — 项目概览、部署方式与兼容矩阵
-- [3+1 原生 `sing-box` 网关栈指南](NATIVE-GATEWAY-STACK.md) — 原生栈详细配置、内核升级、迁移与 LXC 旁挂验收
+- [**运维 Agent 标准化技能 (`policygate-ops`)**](../skills/policygate-ops/SKILL.md) — 可复用自动化部署、升级、迁移与非破坏性排障 Skill
+- [**图文组网、双容器分离与断网自救手册**](NETWORKING-GUIDE.md) — 3 种组网模式 SVG 图解、零断流升级与离线自救
+- **六大路由器分步配置指南**：[UniFi](routers/unifi.md) · [爱快 iKuai](routers/ikuai.md) · [OpenWrt](routers/openwrt.md) · [RouterOS v7](routers/routeros.md) · [OPNsense / pfSense](routers/opnsense.md) · [普通家用硬路由](routers/consumer-router.md)
+- [原生 `sing-box` 网关栈指南](NATIVE-GATEWAY-STACK.md) — 原生栈详细配置、内核升级、迁移与 LXC 旁挂验收
 - [纯手动安装指南](INSTALL-MANUAL.md) — 适合人类逐步手工执行的安装指南
 - [UniFi PBR 同拓扑部署指南](UNIFI-PBR-TOPOLOGY.md) — 主路由 Exclude NAT 与对称回程底层参考
 - [外部订阅使用指南](EXTERNAL-SUBSCRIPTIONS.md) — 订阅格式、协议三端兼容性与过滤规则

@@ -212,6 +212,8 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		"gateway_kernel":         kernel,
 		"deployment_mode":        rt.DeploymentMode,
 		"gateway_driver":         rt.GatewayDriver,
+		"dns_provider":           rt.DNSProvider,
+		"embedded_gateway":       s.Config.Embedded,
 		"iptv_enabled":           s.Config.IPTVSourceURL != "" && s.Config.IPTVMSD != "",
 		"unifi_configured":       exists(s.Config.UnifiEnvPath),
 		"conn_agents_configured": len(rt.ConnAgents) > 0,
@@ -248,6 +250,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	if s.Drivers != nil {
 		maps.Copy(api.Obj(res["gateway"]), s.Drivers.Current().Metadata())
 	}
+	res["embedded_gateway"] = s.Config.Embedded
 	res["gateway_kernel"] = kernel
 	res["settings_generation"] = s.Settings.Generation()
 	res["features"] = features

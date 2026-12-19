@@ -1,9 +1,104 @@
 package dns
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
 )
+
+func TestBuiltinQuerylogFilterForwarding(t *testing.T) {
+	var seenStatuses []string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/dns/status":
+			_ = json.NewEncoder(w).Encode(api.M{"enabled": true, "running": true, "listen": ":53", "upstream": "127.0.0.1:1053"})
+		case "/v1/dns/querylog":
+			st := r.URL.Query().Get("status")
+			seenStatuses = append(seenStatuses, st)
+			items := []api.M{}
+			switch st {
+			case "fallback":
+				items = append(items, api.M{
+					"time": "2026-12-20T00:00:01Z", "client": "192.168.1.20",
+					"question": api.M{"name": "fb.example", "type": "A"},
+					"status": "forwarded", "rcode": "NOERROR", "reason": "Fallback",
+					"upstream": "223.5.5.5:53", "cached": false, "answer": []any{},
+				})
+			case "rewrite", "rewritten":
+				items = append(items, api.M{
+					"time": "2026-12-20T00:00:02Z", "client": "192.168.1.21",
+					"question": api.M{"name": "nas.home.test", "type": "A"},
+					"status": "rewritten", "rcode": "NOERROR", "reason": "Rewrite",
+					"upstream": "rewrite", "cached": false, "answer": []any{},
+				})
+			case "error":
+				items = append(items, api.M{
+					"time": "2026-12-20T00:00:03Z", "client": "192.168.1.22",
+					"question": api.M{"name": "fail.example", "type": "A"},
+					"status": "servfail", "rcode": "SERVFAIL", "reason": "UpstreamError",
+					"upstream": "127.0.0.1:1053", "cached": false, "answer": []any{},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(api.M{"items": items, "total": len(items)})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir: st.DataDir, SecretsDir: st.SecretsDir,
+		Runtime: config.Runtime{
+			DNSProvider:     "builtin",
+			GatewayDriver:   "native_agent",
+			GatewayCtlURL:   gw.URL,
+			GatewayCtlToken: "test-token",
+		},
+	}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	mgr := &Manager{Manager: &gwdriver.Manager{State: state}}
+	mux := http.NewServeMux()
+	mgr.Register(mux)
+
+	for _, tc := range []struct {
+		query      string
+		wantDomain string
+	}{
+		{"fallback", "fb.example"},
+		{"rewritten", "nas.home.test"},
+		{"rewrite", "nas.home.test"},
+		{"error", "fail.example"},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/dns/querylog?response_status="+tc.query, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%s: got HTTP %d (%s)", tc.query, w.Code, w.Body.String())
+		}
+		var out api.M
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		items := api.Arr(out["items"])
+		if len(items) != 1 || api.S(api.Obj(items[0]), "domain") != tc.wantDomain {
+			t.Fatalf("status=%s: unexpected items %v", tc.query, items)
+		}
+	}
+	wantSeen := []string{"fallback", "rewritten", "rewrite", "error"}
+	if strings.Join(seenStatuses, ",") != strings.Join(wantSeen, ",") {
+		t.Fatalf("forwarded statuses = %v, want %v", seenStatuses, wantSeen)
+	}
+}
 
 func TestFormatUpstreamInvalidError(t *testing.T) {
 	cases := []struct {

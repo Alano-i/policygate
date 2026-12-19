@@ -22,6 +22,7 @@ import {
 import { api } from "../api/client";
 import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
+import type { GuideTabId } from "../components/NetworkingGuideModal";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
@@ -75,6 +76,7 @@ interface SystemSettingsProps {
   onSettingsChanged: () => void | Promise<void>;
   onOpenWizard: () => void;
   onGoPublish?: () => void;
+  onOpenGuide?: (tab?: GuideTabId) => void;
   policyDevices?: Record<string, DeviceConfig>;
 }
 
@@ -95,11 +97,13 @@ export function SystemSettings({
   onSettingsChanged,
   onOpenWizard,
   onGoPublish,
+  onOpenGuide,
   policyDevices,
 }: SystemSettingsProps) {
   const { flash } = useToast();
   const [loading, setLoading] = useState(true);
   const [sources, setSources] = useState<Record<string, SettingSource>>({});
+  const [embeddedGateway, setEmbeddedGateway] = useState<boolean | null>(null);
   const [raRefreshSignal, setRaRefreshSignal] = useState(0);
 
   // Section 1: Basic & Mode
@@ -256,6 +260,9 @@ export function SystemSettings({
     setTargetSingboxVersion(data.target_singbox_version || "auto");
     setKernelFeatureToggles(data.kernel_feature_toggles || {});
     setSources(data.sources || {});
+    setEmbeddedGateway(
+      typeof data.embedded_gateway === "boolean" ? data.embedded_gateway : null
+    );
   };
 
   const fetchKernelCapabilities = useCallback(async (refresh = false) => {
@@ -1020,7 +1027,34 @@ export function SystemSettings({
           <div className="flex items-center gap-2 flex-wrap">
             <Server size={16} style={{ color: "var(--accent)" }} />
             <h3 className="text-sm font-semibold m-0">2. 代理网关与模板</h3>
+            {embeddedGateway !== null && (
+              <span
+                data-testid="deployment-arch-pill"
+                className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+                style={{
+                  background: embeddedGateway ? "var(--chip)" : "var(--accent-soft)",
+                  color: embeddedGateway ? "var(--text-secondary)" : "var(--accent)",
+                  border: `1px solid ${
+                    embeddedGateway
+                      ? "var(--border)"
+                      : "color-mix(in srgb, var(--accent) 32%, transparent)"
+                  }`,
+                }}
+              >
+                {embeddedGateway ? "AIO" : "分离部署"}
+              </span>
+            )}
             <SourceBadge source={sources.gateway_driver} />
+            {onOpenGuide && (
+              <button
+                type="button"
+                className="text-[11px] underline bg-transparent border-0 p-0 cursor-pointer"
+                style={{ color: "var(--text-muted)" }}
+                onClick={() => onOpenGuide("rescue")}
+              >
+                查看组网与升级手册
+              </button>
+            )}
             {deploymentMode === "client_only" && (
               <span className="pp-chip text-[11px]" style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
                 当前为纯客户端模式（网关暂未激活）

@@ -69,15 +69,19 @@ func (l *dnsQueryLog) query(search, status string, limit int, before time.Time) 
 		switch status {
 		case "", "all":
 		case "error":
-			if e.RCode == "NOERROR" {
+			if e.RCode == "NOERROR" && e.Reason != "UpstreamError" {
 				continue
 			}
 		case "cached":
 			if !e.Cached {
 				continue
 			}
-		case "rewritten":
+		case "rewritten", "rewrite":
 			if e.Reason != "Rewrite" {
+				continue
+			}
+		case "fallback":
+			if e.Reason != "Fallback" {
 				continue
 			}
 		case "processed":

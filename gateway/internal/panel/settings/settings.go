@@ -153,6 +153,7 @@ func (s *Service) view() api.M {
 	view["gateway_ctl_token_set"] = v.GatewayCtlToken != ""
 	view["gateway_ctl_token_file_available"] = s.Settings.EffectiveGatewayCtlToken(config.Runtime{}) != ""
 	view["effective_diag_pbr_probe_enabled"] = v.DiagPBRProbeEnabled
+	view["embedded_gateway"] = s.Config.Embedded
 	return view
 }
 

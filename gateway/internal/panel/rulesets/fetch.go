@@ -59,7 +59,7 @@ func ForPolicy(state *api.State, policy api.M) Fetcher {
 		f.mirror = strings.TrimRight(prefix, "/") + "/"
 	}
 	if localGateway(state.Config.Embedded, rt) {
-		if u := loopbackProxy(gatewayInbounds(state)); u != nil {
+		if u := localFetchProxy(state.Config.Embedded, rt, gatewayInbounds(state)); u != nil {
 			f.local = u.Host
 			f.proxy = &http.Transport{
 				Proxy:                  http.ProxyURL(u),

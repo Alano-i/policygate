@@ -1510,3 +1510,56 @@ func TestBuiltinDNSUpstreamsHotUpdatePersistAndReset(t *testing.T) {
 		t.Fatal("expected Start() to fail closed on corrupted dns-upstreams.json")
 	}
 }
+
+func TestBuiltinDNSQueryLogStatusFilters(t *testing.T) {
+	now := time.Now().UTC()
+	l := dnsQueryLog{entries: make([]dnsLogEntry, 16)}
+	fixtures := []dnsLogEntry{
+		{Time: now, Client: "192.168.1.10", Question: dnsQuestion{Name: "upstream.test", Type: "A"}, Status: "forwarded", RCode: "NOERROR", Reason: "Upstream", Upstream: "127.0.0.1:1053", Cached: false},
+		{Time: now.Add(time.Second), Client: "192.168.1.10", Question: dnsQuestion{Name: "cached.test", Type: "A"}, Status: "forwarded", RCode: "NOERROR", Reason: "Upstream", Upstream: "127.0.0.1:1053", Cached: true},
+		{Time: now.Add(2 * time.Second), Client: "192.168.1.11", Question: dnsQuestion{Name: "nas.home.test", Type: "A"}, Status: "rewritten", RCode: "NOERROR", Reason: "Rewrite", Upstream: "rewrite", Cached: false},
+		{Time: now.Add(3 * time.Second), Client: "192.168.1.12", Question: dnsQuestion{Name: "fallback.test", Type: "A"}, Status: "forwarded", RCode: "NOERROR", Reason: "Fallback", Upstream: "223.5.5.5:53", Cached: false},
+		{Time: now.Add(4 * time.Second), Client: "192.168.1.13", Question: dnsQuestion{Name: "nx.test", Type: "A"}, Status: "nxdomain", RCode: "NXDOMAIN", Reason: "Upstream", Upstream: "127.0.0.1:1053", Cached: false},
+		{Time: now.Add(5 * time.Second), Client: "192.168.1.14", Question: dnsQuestion{Name: "servfail.test", Type: "A"}, Status: "servfail", RCode: "SERVFAIL", Reason: "UpstreamError", Upstream: "127.0.0.1:1053", Cached: false},
+		{Time: now.Add(6 * time.Second), Client: "192.168.1.15", Question: dnsQuestion{Name: "refused.test", Type: "A"}, Status: "refused", RCode: "REFUSED", Reason: "UpstreamError", Upstream: "127.0.0.1:1053", Cached: false},
+	}
+	for _, entry := range fixtures {
+		l.add(entry)
+	}
+
+	names := func(items []dnsLogEntry) []string {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			out = append(out, it.Question.Name)
+		}
+		return out
+	}
+
+	cases := []struct {
+		status string
+		want   []string
+	}{
+		{"all", []string{"refused.test", "servfail.test", "nx.test", "fallback.test", "nas.home.test", "cached.test", "upstream.test"}},
+		{"", []string{"refused.test", "servfail.test", "nx.test", "fallback.test", "nas.home.test", "cached.test", "upstream.test"}},
+		{"rewrite", []string{"nas.home.test"}},
+		{"rewritten", []string{"nas.home.test"}},
+		{"fallback", []string{"fallback.test"}},
+		{"error", []string{"refused.test", "servfail.test", "nx.test"}},
+		{"cached", []string{"cached.test"}},
+		{"processed", []string{"nx.test", "fallback.test", "upstream.test"}},
+	}
+	for _, tc := range cases {
+		t.Run("status_"+tc.status, func(t *testing.T) {
+			items, total := l.query("", tc.status, 20, time.Time{})
+			got := names(items)
+			if total != len(tc.want) || len(got) != len(tc.want) {
+				t.Fatalf("query(status=%q) = %v (total=%d), want %v", tc.status, got, total, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("query(status=%q)[%d] = %q, want %q (all=%v)", tc.status, i, got[i], tc.want[i], got)
+				}
+			}
+		})
+	}
+}

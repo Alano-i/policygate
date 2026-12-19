@@ -30,6 +30,8 @@ services:
       GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-auto}"
       GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"
       GATEWAY_PBR_GW: "${GATEWAY_PBR_GW:-}"
+      # Unset inherits GATEWAY_PBR_GW; explicit empty string opts out of peer DNS probe DNAT.
+      PBR_PEER_IP: "${PBR_PEER_IP-${GATEWAY_PBR_GW:-}}"
       GATEWAY_LAN_SUBNET: "${GATEWAY_LAN_SUBNET:-}"
       GATEWAY_LAN_IP: "${GATEWAY_LAN_IP:-}"
       GATEWAY_DNS_PORT: "${GATEWAY_DNS_PORT:-}"

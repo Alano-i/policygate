@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" width="820" height="330" role="img" aria-label="PolicyGate 多线策略路由 PBR 对称回程拓扑图">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .t-title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-h { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .t-mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; }
+      .t-blue { fill: #1d4ed8; }
+      .t-amber { fill: #b45309; }
+      .t-green { fill: #047857; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="818" height="328" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="30" class="t-title">模式三：多线策略路由 PBR（pbr_return · 推荐生产）—— 主路由保底 + 真实源 IP</text>
+
+  <!-- LAN Clients -->
+  <rect x="24" y="64" width="168" height="106" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="108" y="92" text-anchor="middle" class="t-h">局域网终端</text>
+  <text x="108" y="114" text-anchor="middle" class="t-mono">192.168.1.100</text>
+  <text x="108" y="135" text-anchor="middle" class="t-mono t-green">GW: 192.168.1.1</text>
+  <text x="108" y="154" text-anchor="middle" class="t-mono t-blue">DNS: 192.168.1.2</text>
+
+  <!-- Main Router -->
+  <rect x="246" y="52" width="210" height="130" rx="11" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+  <text x="351" y="78" text-anchor="middle" class="t-h">主路由（默认网关）</text>
+  <text x="351" y="99" text-anchor="middle" class="t-mono">LAN: 192.168.1.1</text>
+  <text x="351" y="118" text-anchor="middle" class="t-mono t-blue">Transit VLAN: 10.0.0.1</text>
+  <rect x="262" y="130" width="178" height="24" rx="6" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="351" y="146" text-anchor="middle" class="t-sub t-green">PBR + Exclude NAT</text>
+  <text x="351" y="172" text-anchor="middle" class="t-sub">禁 PBR 快速回退直连</text>
+
+  <line x1="192" y1="117" x2="240" y2="117" stroke="#64748b" stroke-width="2" marker-end="url(#arrow-slate)"/>
+
+  <!-- PolicyGate Gateway -->
+  <rect x="548" y="48" width="246" height="140" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.7"/>
+  <text x="671" y="74" text-anchor="middle" class="t-h t-blue">PolicyGate 原生网关（gateway）</text>
+  <text x="671" y="94" text-anchor="middle" class="t-mono">LAN: 192.168.1.2 · eth0.90: 10.0.0.2</text>
+  <rect x="564" y="106" width="214" height="28" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="671" y="124" text-anchor="middle" class="t-sub">TProxy :7895 + 内置 DNS :53</text>
+  <rect x="564" y="142" width="214" height="28" rx="6" fill="#fffbeb" stroke="#fde68a"/>
+  <text x="671" y="160" text-anchor="middle" class="t-sub t-amber">对称回程 table 90（mark 0x1000）</text>
+
+  <!-- Forward PBR Arrow -->
+  <line x1="456" y1="90" x2="542" y2="90" stroke="#2563eb" stroke-width="2.1" marker-end="url(#arrow-blue)"/>
+  <text x="499" y="80" text-anchor="middle" class="t-sub t-blue">PBR 去程</text>
+
+  <!-- Symmetric Return Arrow -->
+  <line x1="548" y1="138" x2="462" y2="138" stroke="#d97706" stroke-width="2.1" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <text x="505" y="155" text-anchor="middle" class="t-sub t-amber">对称回程</text>
+
+  <!-- Gateway Outbound Path (LAN -> Main Router WAN) -->
+  <path d="M 671 188 L 671 206 L 351 206 L 351 187" fill="none" stroke="#059669" stroke-width="1.7" stroke-dasharray="4 3" marker-end="url(#arrow-green)"/>
+  <rect x="444" y="194" width="144" height="22" rx="6" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="516" y="209" text-anchor="middle" class="t-sub t-green">网关出网经 LAN 走主路由</text>
+
+  <!-- Bottom Notes -->
+  <rect x="24" y="230" width="770" height="80" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="42" y="253" class="t-h">为什么生产环境首选 pbr_return？</text>
+  <text x="42" y="274" class="t-sub">1. 终端默认网关始终是主路由 192.168.1.1；保留有效 DNS 时禁 PBR 即秒级直连，若唯一 DNS 指向停机网关须同步恢复主路由 DNS。</text>
+  <text x="42" y="294" class="t-sub">2. 主路由对中转口关闭源 NAT（Exclude NAT），PolicyGate 可完整观测每台终端的真实源 IP（RealIP 无 FakeIP 副作用）。</text>
+</svg>

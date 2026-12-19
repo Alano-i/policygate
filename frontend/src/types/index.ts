@@ -627,6 +627,8 @@ export interface GatewayMetadata {
 export interface FeatureFlags {
   deployment_mode?: DeploymentMode;
   gateway_driver?: GatewayDriverKind;
+  dns_provider?: DnsProvider;
+  embedded_gateway?: boolean;
   iptv_enabled: boolean;
   unifi_configured: boolean;
   conn_agents_configured: boolean;
@@ -656,6 +658,7 @@ export interface GatewaySync {
 
 export interface SystemStatus {
   settings_generation?: number;
+  embedded_gateway?: boolean;
   gateway_out_of_sync?: boolean;
   gateway_sync?: GatewaySync | null;
   dirty: boolean;
@@ -1502,6 +1505,7 @@ export interface RuntimeSettingsResponse {
   diag_dns_server: string;
   diag_pbr_probe_enabled: boolean | null;
   effective_diag_pbr_probe_enabled: boolean;
+  embedded_gateway?: boolean;
   target_singbox_version?: TargetSingBoxVersion;
   kernel_feature_toggles?: Record<string, boolean>;
   sources: Record<string, SettingSource>;

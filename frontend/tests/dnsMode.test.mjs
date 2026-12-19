@@ -303,21 +303,40 @@ test("builtin and disabled modes hide AGH inputs and save without requiring AGH 
 test("querylog status options and row badges align strictly with builtin vs AGH contracts", () => {
   assert.deepEqual(
     getQuerylogStatusOptions("builtin").map((o) => o.value),
-    ["all", "rewritten", "forwarded", "cached", "nxdomain", "error"]
+    ["all", "rewritten", "fallback", "error"]
+  );
+  assert.deepEqual(
+    getQuerylogStatusOptions("builtin").map((o) => o.label),
+    ["全部", "自定义重写", "备用上游", "失败"]
   );
   assert.equal(
-    BUILTIN_QUERYLOG_STATUS_OPTIONS.some((o) => o.value === "blocked" || o.value === "whitelisted"),
+    BUILTIN_QUERYLOG_STATUS_OPTIONS.some(
+      (o) => o.value === "blocked" || o.value === "whitelisted" || o.value === "cached"
+    ),
     false
   );
   assert.deepEqual(getQuerylogStatusOptions("adguard"), ADGUARD_QUERYLOG_STATUS_OPTIONS);
+  assert.equal(
+    ADGUARD_QUERYLOG_STATUS_OPTIONS.some((o) => o.value === "cached" && o.label === "缓存命中"),
+    true
+  );
 
-  // Switching from AGH "blocked"/"deep" filters to builtin resets safely to "all" + "fast"
+  // Switching from AGH "cached"/"blocked"/"deep" filters to builtin resets safely to "all" + "fast"
+  assert.equal(sanitizeQuerylogStatusForProvider("cached", "builtin"), "all");
   assert.equal(sanitizeQuerylogStatusForProvider("blocked", "builtin"), "all");
   assert.equal(sanitizeQuerylogStatusForProvider("deep", "builtin"), "all");
   assert.equal(sanitizeQuerylogStatusForProvider("whitelisted", "builtin"), "all");
   assert.equal(sanitizeQuerylogStatusForProvider("rewritten", "builtin"), "rewritten");
-  assert.equal(sanitizeQuerylogStatusForProvider("nxdomain", "adguard"), "all");
+  assert.equal(sanitizeQuerylogStatusForProvider("fallback", "builtin"), "fallback");
+  assert.equal(sanitizeQuerylogStatusForProvider("error", "builtin"), "error");
+  assert.equal(sanitizeQuerylogStatusForProvider("fallback", "adguard"), "all");
+  assert.equal(sanitizeQuerylogStatusForProvider("error", "adguard"), "all");
+  assert.equal(sanitizeQuerylogStatusForProvider("cached", "adguard"), "cached");
   assert.equal(sanitizeQuerylogStatusForProvider("blocked", "adguard"), "blocked");
+  assert.deepEqual(
+    sanitizeQuerylogFiltersForProvider({ responseStatus: "cached", queryMode: "deep" }, "builtin"),
+    { responseStatus: "all", queryMode: "fast" }
+  );
   assert.deepEqual(
     sanitizeQuerylogFiltersForProvider({ responseStatus: "blocked", queryMode: "deep" }, "builtin"),
     { responseStatus: "all", queryMode: "fast" }
@@ -331,8 +350,16 @@ test("querylog status options and row badges align strictly with builtin vs AGH 
     { responseStatus: "rewritten", queryMode: "fast" }
   );
   assert.deepEqual(
+    sanitizeQuerylogFiltersForProvider({ responseStatus: "fallback", queryMode: "deep" }, "builtin"),
+    { responseStatus: "fallback", queryMode: "fast" }
+  );
+  assert.deepEqual(
     sanitizeQuerylogFiltersForProvider({ responseStatus: "blocked", queryMode: "deep" }, "adguard"),
     { responseStatus: "blocked", queryMode: "deep" }
+  );
+  assert.deepEqual(
+    sanitizeQuerylogFiltersForProvider({ responseStatus: "cached", queryMode: "fast" }, "adguard"),
+    { responseStatus: "cached", queryMode: "fast" }
   );
 
   // Builtin row badges

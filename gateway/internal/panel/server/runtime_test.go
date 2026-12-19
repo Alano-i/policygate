@@ -256,3 +256,47 @@ func TestGroupDelayFallback(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestEmbeddedGatewayExposedInStatusAndSettings(t *testing.T) {
+	for _, embedded := range []bool{false, true} {
+		st, err := store.New(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Settings{
+			Embedded:   embedded,
+			DataDir:    st.DataDir,
+			SecretsDir: st.SecretsDir,
+			AdminToken: "test-admin",
+			Runtime:    config.Runtime{DNSProvider: "auto", DeploymentMode: "pbr_router"},
+		}
+		panel := testPanel(t, cfg, st, config.NewRuntimeSettingsStore(cfg, st))
+		get := func(path string) api.M {
+			t.Helper()
+			r := httptest.NewRequest("GET", path, nil)
+			r.Header.Set("X-Admin-Token", cfg.AdminToken)
+			w := httptest.NewRecorder()
+			panel.ServeHTTP(w, r)
+			if w.Code != 200 {
+				t.Fatalf("GET %s = %d: %s", path, w.Code, w.Body.String())
+			}
+			var out api.M
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		status := get("/api/status")
+		if status["embedded_gateway"] != embedded || api.Obj(status["features"])["embedded_gateway"] != embedded {
+			t.Fatalf("embedded=%v /api/status mismatch: %v", embedded, status)
+		}
+		features := get("/api/features")
+		if features["embedded_gateway"] != embedded || features["dns_provider"] != "auto" {
+			t.Fatalf("embedded=%v /api/features mismatch: %v", embedded, features)
+		}
+		rtSettings := get("/api/settings/runtime")
+		if rtSettings["embedded_gateway"] != embedded {
+			t.Fatalf("embedded=%v /api/settings/runtime mismatch: %v", embedded, rtSettings)
+		}
+	}
+}

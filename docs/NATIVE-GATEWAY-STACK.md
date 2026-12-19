@@ -1,47 +1,48 @@
-# PolicyGate 3+1 原生 `sing-box` 网关栈指南
+# PolicyGate 双容器分离原生 `sing-box` 网关栈指南
 
-本文档说明 PolicyGate 3+1 原生 `sing-box` 网关栈（`docker-compose.stack.yml`）的架构边界、双网络模式配置、免 SSH 本地控制面鉴权、`sing-box` 内核升级与回滚、从 OpenWrt `momo` 平滑迁移步骤，以及独立非特权 LXC 旁挂验收流程。
+本文档说明 PolicyGate 原生 `sing-box` 分离网关栈（`docker-compose.stack.yml`，默认仅启动 `gateway` + `panel` 两个容器，外接 AdGuard Home `--profile agh` 与容器探针 `--profile conn-agent` 按需开启）的架构边界、双网络模式配置、免 SSH 本地控制面鉴权、`sing-box` 内核升级与回滚、从 OpenWrt `momo` 平滑迁移步骤，以及独立非特权 LXC 旁挂验收流程。
 
-> 下文示例统一使用 RFC1918 地址：`192.168.1.1`（主路由）、`192.168.1.2`（原生网关宿主机/LXC）、`192.168.1.3`（AdGuard Home 若独立部署）、`192.168.1.88`（测试终端）、`10.20.0.1` / `10.20.0.2`（Transit VLAN，接口示例 `eth0.90`）。实际部署时请替换为你的局域网参数。
+> 下文示例统一使用 RFC1918 地址：`192.168.1.1`（主路由）、`192.168.1.2`（原生网关宿主机/LXC）、`192.168.1.3`（AdGuard Home 若独立部署）、`192.168.1.88`（测试终端）、`10.0.0.1` / `10.0.0.2`（Transit VLAN，接口示例 `eth0.90`）。实际部署时请替换为你的局域网参数，并确保 LAN 与中转网段互不重叠。
 
 ---
 
-## 1. 3+1 架构与最小权限矩阵
+## 1. 双容器分离架构与最小权限矩阵
 
-v2.0 的分离栈从根 Dockerfile 构建同一 Go 程序的 `panel` 和 `gateway` 目标，分别运行 `--role=panel` 和 `--role=gateway`。`gateway-ctl` 是指向 `policygate` 的兼容入口。单容器 AIO 和 v1.x 原地升级见[手动安装指南](INSTALL-MANUAL.md)。
+v2.0 的分离栈从根 Dockerfile 构建同一 Go 程序的 `panel` 和 `gateway` 目标，分别运行 `--role=panel` 和 `--role=gateway`。`gateway-ctl` 是指向 `policygate` 的兼容入口。默认 `docker compose -f docker-compose.stack.yml --env-file .env.stack up -d` 仅启动 **`gateway`**（含内置 TCP/UDP `:53` Go DNS）与 **`panel`** 两个容器；外接 AdGuard Home（`dns`）归属可选 `--profile agh`。单容器 AIO 和 v1.x 原地升级见[手动安装指南](INSTALL-MANUAL.md)。
 
 ```mermaid
 flowchart TB
     subgraph LAN["私有网络 LAN (192.168.1.0/24)"]
         DEV["局域网终端 (192.168.1.88)"]
-        MR["主路由 (192.168.1.1 / Transit 10.20.0.1)"]
+        MR["主路由 (192.168.1.1 / Transit 10.0.0.1)"]
     end
 
-    subgraph Stack["PolicyGate 3+1 标准栈 (docker-compose.stack.yml)"]
+    subgraph Stack["PolicyGate 双容器分离栈 (docker-compose.stack.yml)"]
         subgraph DataPlane["数据面（独立运行 · 不依赖控制面）"]
-            DNS["1. dns (AdGuard Home)\nRealIP DNS :53 · 乐观缓存"]
-            GW["2. gateway (policygate-gateway)\nsing-box + gateway-ctl + nftables\nTProxy :7895 | DNS :1053 | Mixed :7890 | Clash API :9095"]
+            GW["1. gateway (policygate-gateway)\n内置 Go DNS :53 + sing-box + gateway-ctl + nftables\nTProxy :7895 | DNS :1053 | Mixed :7890 | Clash API :9095"]
+            DNS["[可选 --profile agh] dns (AdGuard Home)\n外接 RealIP DNS :53 · 广告过滤"]
         end
 
         subgraph ControlPlane["控制面（无网络特权 · 可随时重启）"]
-            PANEL["3. panel (policygate-panel)\nWeb UI + 策略编译 + /sub + SQLite 统计"]
+            PANEL["2. panel (policygate-panel)\nWeb UI + 策略编译 + /sub + SQLite 统计"]
         end
 
         SOCK[("共享卷 gateway-ctl-run\n/run/policygate/gateway-ctl.sock")]
         STATE[("持久化卷 gateway-state\nconfig.json / config.json.lkg / cache.db")]
     end
 
-    CA["[+1 可选] conn-agent\nDocker 容器流量归因探针"]
+    CA["[可选 --profile conn-agent] conn-agent\nDocker 容器流量归因探针"]
 
-    DEV -->|"UDP/TCP :53"| DNS
-    DNS -->|"上游 :1053"| GW
+    DEV -->|"UDP/TCP :53"| GW
+    DEV -.->|"启用 --profile agh 时"| DNS
+    DNS -.->|"上游 :1053"| GW
     DEV -->|"PBR Transit 或旁路由直连"| MR
     MR --> GW
     GW <--> STATE
     PANEL <-->|"UDS + Bearer Token"| SOCK
     SOCK <--> GW
     PANEL <-->|"Clash HTTP/WS :9095"| GW
-    PANEL <-->|"AGH HTTP API"| DNS
+    PANEL -.->|"启用 --profile agh 时"| DNS
     PANEL -.->|"可选 /resolve"| CA
 ```
 
@@ -49,17 +50,41 @@ flowchart TB
 
 | 容器 | 镜像 | 网络模式 | Capabilities / 权限 | 持久化与运行时卷 | 安全边界 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`gateway`** | `policygate-gateway:singbox-<ver>`（`target: gateway`，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；轮换期间可同时读取新旧令牌 |
-| **`dns`** | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW` |
-| **`panel`** | `policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 无网络特权、无 `host` 网络、无 Docker Socket |
+| **`gateway`** *(默认)* | `policygate-gateway:singbox-<ver>`（`target: gateway`，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；默认内置 Go DNS 监听 `:53`；轮换期间可同时读取新旧令牌 |
+| **`panel`** *(默认)* | `policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 无网络特权、无 `host` 网络、无 Docker Socket |
+| **`dns`** *(可选 `--profile agh`)* | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW`；启用时须设 `GATEWAY_BUILTIN_DNS_ENABLED=0` |
 | **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
 
 ### 重启/升级 `panel` 不断网、不断 DNS 机制
 
-1. **无反向依赖**：`gateway` 与 `dns` 均不声明 `depends_on: panel`。更新控制面执行 `docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps panel` 或 `restart panel` 时，数据面容器、进程与 `nftables` 规则完全不受影响。
+1. **无反向依赖**：`gateway`（及可选 `dns`）均不声明 `depends_on: panel`。更新控制面时保留 `--env-file .env.stack`（及任何自定义 `-f` 覆盖文件）执行：
+   ```bash
+   # 拉取 GHCR 预构建镜像并无断流重建（或将 PANEL_IMAGE 写入 .env.stack）：
+   PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+     docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
+   PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+     docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps --force-recreate panel
+
+   # 本地源码构建重建：
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build --no-deps --force-recreate panel
+   ```
+   数据面容器、进程、内置 `:53` DNS 与 `nftables` 规则完全不受影响。
 2. **本地持久化 + 推送制**：`gateway` 启动直接加载持久化卷中的 `/var/lib/policygate-gateway/config.json`（空白首次启动回退内置 `bootstrap-config.json`），不再反向拉取 `panel` 的 `/sub`。
 3. **原子落盘 + LKG 自动回滚**：`gateway-ctl` 写入新配置严格执行 `sing-box check` → 备份 `config.json.lkg` → 临时文件 `fsync` + `os.Rename` → 重启并探活 Clash API；运行期启动失败自动恢复至 `config.json.lkg`。
-4. **DNS 防抖**：AdGuard Home 配置上游 `127.0.0.1:1053`（或 `<网关IP>:1053`）、国内后备 `fallback_dns: ["223.5.5.5", "119.29.29.29"]` 与 `cache_optimistic: true`，确保网关热重载或内核升级窗口内解析不中断。
+4. **DNS 防抖**：内置 `:53` DNS 支持配置国内备用上游（`GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`）；若启用 `--profile agh`，在 AdGuard Home 配置上游 `127.0.0.1:1053`（或 `<网关IP>:1053`）、国内后备 `fallback_dns: ["223.5.5.5", "119.29.29.29"]` 与 `cache_optimistic: true`。
+
+### 存量 3+1（带外接 AdGuard Home）升级路径二选一
+
+新版 `docker-compose.stack.yml` 将 `dns` 移入 `profiles: ["agh"]` 并将内置 DNS 默认设为启用。存量 3+1 用户（旧 `.env.stack` 中 `GATEWAY_BUILTIN_DNS_ENABLED=0`）升级后请二选一：
+- **路径 A（继续沿用外接 AGH）**：启动命令统一追加 `--profile agh`：
+  ```bash
+  docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh up -d
+  ```
+- **路径 B（迁移至内置 `:53` DNS，精简为 2 容器）**：
+  1. 停止并移除旧 `dns` 容器释放 `:53`：`docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh stop dns && docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh rm -f dns`；
+  2. 修改 `.env.stack`：`GATEWAY_BUILTIN_DNS_ENABLED=1`、`AGH_URL=`，移除显式 `GATEWAY_DNS_PORT=1053`；
+  3. 用默认命令启动 2 容器：`docker compose -f docker-compose.stack.yml --env-file .env.stack up -d`；
+  4. 打开面板「DNS 管理 / 系统设置」核对并切换已保存的 DNS 提供商为「内置 DNS 服务」（必要时移除旧 AGH 连接配置），执行 `dig +short +time=2 @127.0.0.1 www.baidu.com` 验收。
 
 ---
 
@@ -99,7 +124,8 @@ flowchart TB
       extra_hosts: !reset []
       environment:
         GATEWAY_API_URL: http://127.0.0.1:9095
-        AGH_URL: http://127.0.0.1:3000
+        # 仅在显式启用 `--profile agh` 外接同机 AdGuard Home 时取消下行注释：
+        # AGH_URL: http://127.0.0.1:3000
   ```
   使用覆盖文件时，`panel` 将直接监听宿主 `:8080`，端口映射中的回环限制不再生效。启动前设置 `ADMIN_TOKEN` 并限制防火墙访问。
   ```bash
@@ -164,16 +190,18 @@ GATEWAY_LAN_IFACE=eth0
 GATEWAY_LAN_SUBNET=192.168.1.0/24
 GATEWAY_LAN_IP=192.168.1.2
 GATEWAY_TRANSIT_IFACE=eth0.90
-GATEWAY_PBR_GW=10.20.0.1
+GATEWAY_PBR_GW=10.0.0.1
+GATEWAY_BUILTIN_DNS_ENABLED=1
 GATEWAY_INTERCEPT_EXT_DNS=1
-GATEWAY_DNS_BYPASS_IPS=192.168.1.3
+# 仅在独立主机运行 AdGuard Home 时填入其 IP：
+GATEWAY_DNS_BYPASS_IPS=
 ```
 
 > `pbr_return` 模式下强制使用 `tproxy`（设置 `GATEWAY_PROXY_ENGINE=tun` 会触发 Fail-Closed 拒绝启动，避免对称回程 conntrack 失配）。主路由 PBR 与 Exclude NAT 配置细节见 [UniFi PBR 同拓扑指南](UNIFI-PBR-TOPOLOGY.md)。
 
 #### 模式二：`side_router`（单网卡标准旁路由）
 
-适用拓扑：局域网终端（全部或指定设备）将默认网关指向本机 `192.168.1.2`、DNS 指向 AdGuard Home。无需 Transit VLAN，自动跳过 `policygate_pbr` 与 table `90`。
+适用拓扑：局域网终端（全部或指定设备）将默认网关与 DNS 指向本机 `192.168.1.2`（默认由内置 `:53` DNS 接管，可选 `--profile agh`）。无需 Transit VLAN，自动跳过 `policygate_pbr` 与 table `90`。
 
 `.env.stack` 关键参数（默认 TProxy）：
 
@@ -202,7 +230,7 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 ### 两种通信与鉴权形态
 
-1. **同机 3+1 标准栈（默认，不暴露监听端口）**：
+1. **同机双容器分离栈（默认，不暴露监听端口）**：
    - 通道：共享卷内 Unix Domain Socket `/run/policygate/gateway-ctl.sock`（`0660`）。
    - 鉴权：除文件系统权限隔离外，仍强制校验 `Authorization: Bearer <token>`（`subtle.ConstantTimeCompare` 常量时间比对），令牌存放于 `./secrets/gateway-ctl.token`（`0600`），可用 `GATEWAY_CTL_TOKEN_HOST_PATH` 指定其他宿主路径。`gateway` 和 `panel` 只读挂载同一文件至 `/run/secrets/gateway-ctl/token`。
 2. **跨机独立网关与远端 `panel`**：
@@ -324,7 +352,7 @@ docker build --target gateway \
 PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重新录入订阅与节点：
 
 1. **备份现有数据**：保留原 `./data`（含 `policy.yaml`、历史索引和旧版 `.git`）和 `./secrets`（含外部订阅、节点与 AGH 凭据）。
-2. **旁挂拉起原生 `gateway`（与 `dns`）**：在新 Linux 宿主机或独立 LXC 使用 `docker-compose.stack.yml` 启动 3+1 栈，并将原 `./data` 与 `./secrets` 迁移至新实例（额外生成 `./secrets/gateway-ctl.token`）。
+2. **旁挂拉起原生 `gateway` 与 `panel`**：在新 Linux 宿主机或独立 LXC 使用 `docker-compose.stack.yml` 启动双容器分离栈（需保留外接 AGH 时追加 `--profile agh`），并将原 `./data` 与 `./secrets` 迁移至新实例（额外生成 `./secrets/gateway-ctl.token`）。
 3. **面板热切换驱动**：打开「系统设置 → 2. 代理网关与模板」，将网关驱动切换为 **「内置原生 `sing-box` 网关（`native_agent`）」**（支持与 `legacy_ssh` 免重启互切），点击 **「从网关自动探测」** 自动匹配 `/var/lib/policygate-gateway/cache.db` 与 `default_mark: 512` 并保存。
 4. **首次预演并原子推送**：在「预演与发布」完成校验与发布，此时配置通过 UDS `/v1/apply` 直接落盘至原生 `gateway`，旧 OpenWrt 网关仍保持在线不受影响。
 5. **单机金丝雀验证后切流**：按第 6 节完成单机验证，再在主路由将 PBR 下一跳（或 DHCP 网关/DNS）指向新原生网关，保留旧 OpenWrt 网关待机 7 天作为 10 秒回退备份。
@@ -338,12 +366,12 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
 ### 阶段 A：宿主机与 LXC 环境预检（不改动现网）
 
 - [ ] 宿主机内核 ≥ 5.10，已加载 `nf_tables`、`nft_tproxy`、`nf_tproxy_ipv4`、`nf_conntrack`。
-- [ ] 新建独立非特权 LXC（开启 `nesting=1,keyctl=1`），分配独立静态 LAN IP（如 `192.168.1.2`）；若测试 `pbr_return`，额外配置独立 Transit VLAN 网卡 IP（如 `10.20.0.2`）。
+- [ ] 新建独立非特权 LXC（开启 `nesting=1,keyctl=1`），分配独立静态 LAN IP（如 `192.168.1.2`）；若测试 `pbr_return`，额外配置独立 Transit VLAN 网卡 IP（如 `10.0.0.2`）。
 - [ ] 在 LXC 内确认 `:53` 未被 `systemd-resolved` 占用，且 `ip_forward=1`、`rp_filter=0`、`send_redirects=0` 已配置生效。
 
-### 阶段 B：3+1 标准栈旁挂启动与控制面自检（尚未切入流量）
+### 阶段 B：双容器分离栈旁挂启动与控制面自检（尚未切入流量）
 
-- [ ] 使用 `docker-compose.stack.yml` 启动 `gateway`、`dns`、`panel`，确认 `docker compose ps` 状态健康。
+- [ ] 使用 `docker-compose.stack.yml` 默认启动 `gateway` 与 `panel`（如需外接 AdGuard Home 则追加 `--profile agh` 并设 `GATEWAY_BUILTIN_DNS_ENABLED=0`），确认 `docker compose ps` 状态健康。
 - [ ] 核验权限边界：
   ```bash
   docker inspect --format 'panel: Privileged={{.HostConfig.Privileged}} CapDrop={{.HostConfig.CapDrop}} CapAdd={{.HostConfig.CapAdd}}' policygate-panel
@@ -355,9 +383,9 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
 
 ### 阶段 C：单测试终端金丝雀验证（仅 1 台测试设备）
 
-- [ ] 仅将 **1 台测试终端**（示例 `192.168.1.88`）指向新 LXC：
-  - `pbr_return` 模式：主路由仅对该单机 IP 建一条高优先级 PBR 指向新 LXC Transit IP（`10.20.0.2`）并启用 Exclude NAT，终端 DNS 指向新 `dns` IP。
-  - `side_router` 模式：仅在该单机手动配置静态网关为 `192.168.1.2`、DNS 为新 `dns` IP。
+- [ ] 仅将 **1 台测试终端**（示例 `192.168.1.88`）指向新 LXC（灰度期保持 DNS 变更仅作用于该测试终端）：
+  - `pbr_return` 模式：主路由仅对该单机 IP 建一条高优先级 PBR 指向新 LXC Transit IP（`10.0.0.2`）并启用 Exclude NAT，仅在该测试终端手设 DNS 指向 `192.168.1.2`。
+  - `side_router` 模式：仅在该单机手动配置静态网关为 `192.168.1.2`、DNS 为 `192.168.1.2`。
 - [ ] **RealIP 与真实源 IP 验证**：测试机解析国内与海外域名均无 FakeIP（`198.18.0.0/15` / `28.0.0.0/8`）；新 `panel` 实时连接页面准确显示 `192.168.1.88`。
 - [ ] **硬编码外部 DNS 兜底验证**：在测试机执行 `dig @8.8.8.8 example.com`，确认正常返回且无 `unexpected source` 告警。
 - [ ] **控制面重启不断网演练**：测试机持续拉流/下载或持续发起请求期间，在 LXC 执行：
@@ -371,4 +399,4 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
 ### 阶段 D：切流与 10 秒紧急回退预案
 
 - [ ] 阶段 C 全项通过后，逐步扩大主路由 PBR 生效范围（或切换 DHCP 网关与 DNS）。
-- [ ] **10 秒紧急回退**：保留原网关待机 7 天；若出现任何异常，在主路由将 PBR 下一跳或 DHCP 选项切回原地址即可在 10 秒内全网恢复，无需进入容器排障。
+- [ ] **完整紧急回退**：保留原网关待机 7 天；若出现异常，在主路由禁用 PBR 规则或恢复 DHCP 网关；若全屋 DHCP Option 6 已唯一指向已停机的 PolicyGate，同步恢复主路由可用 DNS、刷新终端租约并以 `dig +short www.baidu.com` 验收恢复。

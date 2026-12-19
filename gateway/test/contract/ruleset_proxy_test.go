@@ -133,7 +133,7 @@ func TestLocalRuleSetRouting(t *testing.T) {
 		"type": "mixed", "listen": "127.0.0.1", "listen_port": proxy.Listener.Addr().(*net.TCPAddr).Port,
 		"users": []object{{"username": "fixture-account", "password": "fixture-private"}},
 	}}}))
-	s := startBinary(t, rulesetTLSBinary(t, origin), v, "GATEWAY_DRIVER=native_agent", "GATEWAY_CTL_SOCKET="+filepath.Join(v.secrets, "ctl.sock"), "MIHOMO_BIN=missing-mihomo", "SINGBOX_BIN=missing-singbox")
+	s := startBinary(t, rulesetTLSBinary(t, origin), v, "GATEWAY_DRIVER=native_agent", "GATEWAY_CTL_SOCKET="+filepath.Join(v.secrets, "ctl.sock"), "GATEWAY_API_URL=http://127.0.0.1:9095", "MIHOMO_BIN=missing-mihomo", "SINGBOX_BIN=missing-singbox")
 	p := call(t, s, "GET", "policy", nil)["policy"].(object)
 	p["settings"] = object{"ruleset_download_detour": "🚀 默认代理", "gh_proxy": mirror.URL + "/"}
 	p["routes"] = []object{{"geosite": "cn", "to": "DIRECT"}, {"geosite": "github", "to": "DIRECT"}}

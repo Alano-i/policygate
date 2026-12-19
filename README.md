@@ -6,11 +6,13 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 
 三个镜像共用一个 Go 程序 `policygate`。下表大小为默认镜像解压后的近似值，随架构变化。
 
-| 入口 | 运行方式 | 适用场景 |
-| --- | --- | --- |
-| [AIO](docker-compose.aio.yml) | `--role=aio`，约 120 MB。一个容器常驻两个进程，PolicyGate 和 sing-box 1.14.9。内置 Go DNS 监听 TCP/UDP `:53`。 | 单机部署。面板进程内调用网关，无需网关控制令牌。重启容器会中断转发和 DNS。 |
-| [分离栈](docker-compose.stack.yml) | `--role=panel`（约 24 MB）与 `--role=gateway` 权限分离，通过 Unix 套接字和令牌通信。另有 AdGuard Home 和可选的 `conn-agent`。 | 要求面板升级期间转发和 DNS 不中断。支持 `pbr_return` 和 `side_router`。 |
-| [独立面板](docker-compose.yml) | 仅 `--role=panel`。通过纯 Go SSH 驱动 `legacy_ssh` 对接 OpenWrt / Linux，也可只供客户端订阅。 | 已有外部网关，或仅管理客户端配置。 |
+| 部署模式 | Compose 入口 | 运行方式与权限 | 适用场景与升级体验 |
+| :--- | :--- | :--- | :--- |
+| **仅客户端订阅 / 外部面板** | [`docker-compose.yml`](docker-compose.yml) | 仅 `--role=panel`（约 24 MB），通过纯 Go SSH 对接外部 OpenWrt / Linux，或纯 `client_only` 托管订阅。 | 零改动主路由，仅管理多端订阅；或已有外部网关。 |
+| **AIO 单容器** | [`docker-compose.aio.yml`](docker-compose.aio.yml) | `--role=aio`（约 120 MB），单容器双进程（PolicyGate + sing-box 1.14.9），内置 Go DNS 监听 TCP/UDP `:53`。 | 单机最简体验，进程内控制无需网关令牌；重启容器会短暂中断转发和 DNS。 |
+| **推荐：双容器分离部署（stack）** | [`docker-compose.stack.yml`](docker-compose.stack.yml) | 默认仅启动 `gateway`（内置 `:53` DNS + TProxy）与 `panel`（约 24 MB，`cap_drop: [ALL]`），UDS + 令牌通信；外接 AdGuard Home（`--profile agh`）与 `conn-agent`（`--profile conn-agent`）按需开启。 | 生产推荐；支持 `pbr_return` 与 `side_router`，**单独升级 `panel` 期间全屋转发与 DNS 零中断**。 |
+
+> 新手与进阶组网选型、6 大主流路由器（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）分步图解及断网 3 分钟离线自救，请参阅 [**图文组网与排障手册**](docs/NETWORKING-GUIDE.md)。
 
 发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.0` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。下文的 Compose 命令仍从源码构建。
 
@@ -33,6 +35,31 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 
 打开 `http://127.0.0.1:8080`，在系统设置中保存原生网关 Overlay，添加节点后预演并发布。远程访问请使用 HTTPS，限制管理地址。启用透明转发前按[手动安装指南](docs/INSTALL-MANUAL.md)核对网卡、路由和防火墙。
 
+## 双容器分离部署：无断流升级与 AIO 无损迁移
+
+1. **控制面零断流升级**（数据面 `gateway` 转发与内置 `:53` DNS 零中断；**务必保留 `--env-file .env.stack` 及部署时的全部 `-f` 覆盖文件**，避免丢失 `ADMIN_TOKEN`、端口绑定与镜像标签）：
+   ```sh
+   # 方式 A：拉取 GHCR 预构建镜像并无断流重建控制面（也可直接将 PANEL_IMAGE 写入 .env.stack）：
+   PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+     docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
+   PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+     docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps --force-recreate panel
+
+   # 方式 B：本地源码构建并无断流重建控制面：
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build --no-deps --force-recreate panel
+   ```
+   > 存量 3+1（带外接 AdGuard Home）用户升级新版 `docker-compose.stack.yml` 时，继续沿用 AGH 请追加 `--profile agh`；若改用内置 `:53` DNS 精简为 2 容器，请按 [图文组网手册·存量 3+1 切换](docs/NETWORKING-GUIDE.md#33-存量-31外接-adguard-home升级路径二选一) 先停旧 `dns` 容器并切换配置。
+2. **AIO 单容器无损迁移至双容器分离部署**（完整保留 `./data` 与 `./secrets`）：
+   ```sh
+   tar -czf policygate-aio-backup-$(date +%Y%m%d).tar.gz ./data ./secrets .env.aio
+   cp -n .env.stack.example .env.stack
+   openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
+   # 将 .env.aio 中的网络模式、网卡与 ADMIN_TOKEN 对齐写入 .env.stack 后切换容器：
+   docker compose -f docker-compose.aio.yml --env-file .env.aio down
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   ```
+   详细步骤（含 Clash API 可达监听核对与验证清单）见 [图文组网手册·双容器迁移](docs/NETWORKING-GUIDE.md#34-单容器-aio-无损迁移至双容器分离部署) 与 [手动安装指南](docs/INSTALL-MANUAL.md)。
+
 ## 从 v1.x 原地升级
 
 1. 停止旧面板写入，完整备份 `./data`（包括 `.git` 和 SQLite WAL）、`./secrets`、环境文件和已有命名卷。保留原挂载路径、管理员令牌和项目名。
@@ -49,9 +76,12 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 
 ## 文档与组件
 
-- [3+1 原生 `sing-box` 网关栈指南](docs/NATIVE-GATEWAY-STACK.md)：原生栈部署、双模式、内核升级、从 `momo` 迁移与 LXC 旁挂验收 Runbook。
-- [AI Agent 辅助安装手册](docs/INSTALL-BY-AGENT.md)：面向通用 AI Agent 的分阶段预检、部署与验收 Runbook。
-- [手动安装指南](docs/INSTALL-MANUAL.md)：AIO、分离栈、外部网关和升级步骤。
+- [**图文组网、双容器分离与断网自救手册**](docs/NETWORKING-GUIDE.md)：3 种组网模式 SVG 图解、零断流升级、AIO 无损迁移与离线 3 分钟自救清单。
+- **六大路由器分步配置手册**：[UniFi](docs/routers/unifi.md) · [爱快 iKuai](docs/routers/ikuai.md) · [OpenWrt](docs/routers/openwrt.md) · [MikroTik RouterOS v7](docs/routers/routeros.md) · [OPNsense / pfSense](docs/routers/opnsense.md) · [普通家用硬路由](docs/routers/consumer-router.md)。
+- [**运维 Agent 标准化技能 (`policygate-ops`)**](skills/policygate-ops/SKILL.md)：面向 AI 助手的可复用部署、升级、路由器联调与非破坏性排障 Skill。
+- [AI 助手辅助安装手册](docs/INSTALL-BY-AGENT.md)：面向通用运维 Agent 的分阶段预检、部署与验收 Runbook。
+- [手动安装指南](docs/INSTALL-MANUAL.md)：双容器分离栈、AIO、外部网关和升级步骤。
+- [原生 `sing-box` 网关栈指南](docs/NATIVE-GATEWAY-STACK.md)：原生栈权限矩阵、双模式、内核升级、从 `momo` 迁移与 LXC 旁挂验收 Runbook。
 - [UniFi PBR 同拓扑指南](docs/UNIFI-PBR-TOPOLOGY.md)：Exclude NAT、对称回程、RealIP DNS 与故障回滚说明。
 - [外部订阅指南](docs/EXTERNAL-SUBSCRIPTIONS.md)：订阅格式、协议兼容性、正则过滤与代理拉取说明。
 - [`scripts/upgrade-gateway.sh`](scripts/upgrade-gateway.sh)：原生 `gateway` 镜像只读预检升级与一键回滚脚本。

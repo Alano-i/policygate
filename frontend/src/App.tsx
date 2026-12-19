@@ -12,6 +12,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { api, type AuthStatus } from "./api/client";
+import { NetworkingGuideModal, type GuideTabId } from "./components/NetworkingGuideModal";
 import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
 import { useRuntimeMode } from "./components/ModeSwitch";
@@ -55,6 +56,7 @@ export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loginGuideOpen, setLoginGuideOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -101,7 +103,22 @@ export function App() {
         </label>
         {error && <p role="alert" className="text-sm" style={{ color: "var(--critical-ink)" }}>{error}</p>}
         <button className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录..." : "登录"}</button>
+        <div className="pt-1 text-center">
+          <button
+            type="button"
+            className="text-xs underline bg-transparent border-0 cursor-pointer"
+            style={{ color: "var(--text-muted)" }}
+            onClick={() => setLoginGuideOpen(true)}
+          >
+            组网与离线排障手册
+          </button>
+        </div>
       </form>
+      <NetworkingGuideModal
+        open={loginGuideOpen}
+        onClose={() => setLoginGuideOpen(false)}
+        initialTab="rescue"
+      />
     </main>
   );
 
@@ -137,6 +154,8 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
   const [showWizardManual, setShowWizardManual] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideInitialTab, setGuideInitialTab] = useState<GuideTabId>("topology");
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
@@ -542,6 +561,21 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         onJumpQuickAdd={jumpToRuleWithDomain}
         onGoPublish={() => navigateTab("publish")}
         onGoSettings={() => navigateTab("settings")}
+        onOpenGuide={() => {
+          setGuideInitialTab("topology");
+          setGuideOpen(true);
+        }}
+      />
+
+      <NetworkingGuideModal
+        open={guideOpen}
+        onClose={() => setGuideOpen(false)}
+        deploymentMode={status?.features?.deployment_mode}
+        embeddedGateway={status?.embedded_gateway ?? status?.features?.embedded_gateway}
+        subBaseUrl={status?.features?.sub_base_url}
+        dnsProvider={status?.features?.dns_provider}
+        aghConfigured={status?.features?.agh_configured}
+        initialTab={guideInitialTab}
       />
 
       <div className="flex flex-1 min-h-0">
@@ -777,6 +811,10 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onSettingsChanged={refreshAll}
                     onOpenWizard={() => setShowWizardManual(true)}
                     onGoPublish={() => navigateTab("publish")}
+                    onOpenGuide={(targetTab) => {
+                      setGuideInitialTab(targetTab || "topology");
+                      setGuideOpen(true);
+                    }}
                     policyDevices={policyData?.policy?.devices}
                   />
                 )}

@@ -1,0 +1,205 @@
+---
+name: policygate-ops
+description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.0 (2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
+---
+
+# PolicyGate Operations Skill (`policygate-ops`)
+
+Use this skill when operating a user's self-hosted PolicyGate deployment: initial setup, choosing between 2-container split (`docker-compose.stack.yml`), AIO (`docker-compose.aio.yml`), or `client_only`, zero-drop `panel` upgrades, legacy 3+1 upgrade transitions, lossless AIO-to-split migrations, per-router integration, or offline/live troubleshooting.
+
+## Hard Safety Rules (Non-Negotiable)
+
+1. **Never collect or print secrets**: Never ask the user to paste subscription URLs, `ADMIN_TOKEN`, `clash_api.secret`, AdGuard Home credentials, UniFi API keys, or SSH private keys in chat. Never print `./secrets/*`, `.env`, `.env.aio`, or `.env.stack`.
+2. **Never edit tracked Compose files**: Keep `docker-compose.yml`, `docker-compose.aio.yml`, and `docker-compose.stack.yml` untouched. Customize only via untracked `.env*` or `docker-compose.override.yml`.
+3. **Always gate traffic-disrupting changes behind `[NEED_HUMAN]`**: Before modifying router DHCP/PBR/WAN/NAT settings, writing host `sysctl` / firewall rules, stopping/restarting the data-plane `gateway` container, or applying `extras/pbr-return`, present the exact change plan and complete rollback procedure (including DNS restoration if DHCP Option 6 changes), and wait for explicit human confirmation.
+4. **Never guess network parameters**: Discover interfaces, IPs, and listening ports via read-only inspection or ask the user first.
+5. **Canary before full cutover**: For any router integration, follow `backup -> 1 test device canary (e.g. 192.168.1.100, keeping DNS scoped to the canary) -> verify domestic/overseas/DNS -> full cutover`.
+
+---
+
+## Workflow 1: Pre-Flight Host & Router Environment Detection (`[AUTO]` Read-Only)
+
+Run read-only checks first to determine host readiness and detect existing services:
+
+```bash
+docker --version && docker compose version
+uname -r
+lsmod 2>/dev/null | grep -E 'nf_tables|nft_tproxy|nf_tproxy_ipv4|nf_conntrack' || true
+ip -4 -o addr show
+ip -4 route show default
+sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter net.ipv4.conf.all.send_redirects 2>/dev/null || true
+ss -lunpt 2>/dev/null | grep -E ':(53|1053|3000|7890|7895|8080|9095)\b' || echo "Ports free"
+docker ps -a --filter name=policygate --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+```
+
+Identify and report to the user:
+- Whether Docker Compose v2 is ready and whether an existing PolicyGate instance (`policygate` AIO, 2-container split, or legacy 3+1 with `policygate-dns`) is already running;
+- Whether host TCP/UDP `:53` is occupied (e.g. `systemd-resolved` stub listener, `dnsmasq`, or external AdGuard Home);
+- Whether `ip_forward=1`, `rp_filter=0`, and `send_redirects=0` (required for `side_router`) are already set;
+- Which router platform the user runs (`UniFi`, `iKuai`, `OpenWrt`, `RouterOS`, `OPNsense/pfSense`, or consumer router) and desired networking mode (`client_only`, `side_router`, or `pbr_return`).
+
+---
+
+## Workflow 2: Deployment Selection & Launch
+
+Choose the deployment architecture with the user:
+
+| Architecture | Compose File | Containers | Best For |
+| :--- | :--- | :--- | :--- |
+| **Recommended: 2-Container Split** | `docker-compose.stack.yml` | `gateway` (built-in `:53` DNS + TProxy) + `panel` (`cap_drop: [ALL]`) | Production transparent gateway; zero-drop `panel` upgrades without interrupting forwarding/DNS. Optional `--profile agh` or `--profile conn-agent`. |
+| **Single-Container AIO** | `docker-compose.aio.yml` | `policygate` (`--role=aio`, in-process control + built-in `:53` DNS) | Simplest single-container host install; container restart briefly interrupts forwarding and DNS. |
+| **Client-Only / External Panel** | `docker-compose.yml` | `policygate` (`--role=panel` only) | Multi-client subscription hosting (`client_only`) or connecting to an existing external OpenWrt/Linux gateway via SSH. |
+
+### Recommended 2-Container Split (`docker-compose.stack.yml`)
+
+1. `[AUTO]` Prepare directories, `0600` control token (never print it), and `.env.stack`:
+   ```bash
+   umask 077
+   mkdir -p ./data ./secrets && chmod 700 ./secrets
+   if [ ! -f ./secrets/gateway-ctl.token ]; then
+     openssl rand -hex 32 > ./secrets/gateway-ctl.token
+     chmod 600 ./secrets/gateway-ctl.token
+   fi
+   cp -n .env.stack.example .env.stack
+   ```
+   Fill non-secret network fields (`SUB_BASE_URL`, `GATEWAY_NETWORK_MODE`, `GATEWAY_LAN_IFACE`, `GATEWAY_LAN_SUBNET`, `GATEWAY_LAN_IP`, and for `pbr_return`: `GATEWAY_TRANSIT_IFACE`, `GATEWAY_PBR_GW`, optional `PBR_PEER_IP`, plus `GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`). Keep `GATEWAY_BUILTIN_DNS_ENABLED=1` and `AGH_URL=` for default 2-container mode.
+2. `[NEED_HUMAN]` If `GATEWAY_NETWORK_MODE` is `side_router` or `pbr_return` (or host `sysctl` / `:53` changes are needed), display exact changes and rollback command (`GATEWAY_NETWORK_MODE=none` or `docker compose -f docker-compose.stack.yml --env-file .env.stack down`) and obtain explicit approval before starting.
+3. `[AUTO]` Validate and start ONLY the 2 default containers (`gateway` + `panel`):
+   ```bash
+   docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
+   docker compose -f docker-compose.stack.yml --env-file .env.stack config --services
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   curl -fsS http://127.0.0.1:8080/health
+   ```
+   - Optional external AdGuard Home: set `GATEWAY_BUILTIN_DNS_ENABLED=0`, `GATEWAY_DNS_PORT=1053`, `AGH_URL=http://host.docker.internal:3000` and append `--profile agh`.
+   - Optional container attribution probe: append `--profile conn-agent`.
+
+### Single-Container AIO (`docker-compose.aio.yml`)
+
+Start safely with `GATEWAY_NETWORK_MODE=none` first, let the user complete Web UI onboarding & initial publish, then gate enabling `side_router` / `pbr_return` behind `[NEED_HUMAN]`:
+
+```bash
+umask 077
+mkdir -p ./data ./secrets && chmod 700 ./secrets
+cp -n .env.aio.example .env.aio
+docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
+docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
+docker exec policygate policygate healthcheck
+```
+
+---
+
+## Workflow 3: Zero-Drop Panel Upgrade, Legacy 3+1 Transition & AIO-to-Split Migration
+
+### Zero-Drop Panel-Only Upgrade (Split Stack)
+
+Upgrading `panel` NEVER interrupts data-plane `gateway` forwarding or built-in `:53` DNS. **ALWAYS preserve `--env-file .env.stack` and any custom `-f` override files** (e.g. `-f docker-compose.lxc-override.yml`) so `ADMIN_TOKEN`, bind ports, and image tags are never dropped:
+
+```bash
+# Prebuilt GHCR image upgrade (or set PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> in .env.stack):
+PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+  docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
+PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
+  docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps --force-recreate panel
+
+# Local source build upgrade:
+docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build --no-deps --force-recreate panel
+```
+
+Verify `curl -fsS http://127.0.0.1:8080/health` returns `{"status":"ok"}` and `docker ps` shows `policygate-gateway` uptime unchanged.
+
+> `[NEED_HUMAN]` Gate: Upgrading or restarting the `gateway` data-plane container DOES briefly interrupt active traffic. Always confirm a maintenance window and run read-only preflight with an explicit target tag first:
+> ```bash
+> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag singbox-1.14.9 --dry-run
+> ```
+
+### Upgrading Legacy 3+1 Split Installations (External AdGuard Home)
+
+Because `dns` is now gated under `profiles: ["agh"]`, restarting a legacy 3+1 stack without `--profile agh` will leave port `:53` unserved unless migrated. Confirm with `[NEED_HUMAN]` which path to take:
+- **Path A (Keep external AdGuard Home)**: Keep `GATEWAY_BUILTIN_DNS_ENABLED=0` and `AGH_URL` in `.env.stack`, and always include `--profile agh`:
+  ```bash
+  docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh up -d
+  ```
+- **Path B (Consolidate to 2-container built-in `:53` DNS)**:
+  1. Stop and remove legacy `dns` container (`docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh stop dns && docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh rm -f dns`);
+  2. Set `GATEWAY_BUILTIN_DNS_ENABLED=1`, clear `AGH_URL=`, remove any explicit `GATEWAY_DNS_PORT=1053` in `.env.stack`, and start default 2-container `gateway` + `panel`;
+  3. Reconcile saved panel DNS provider / AGH settings in Web UI (`secrets/runtime_settings.json` and `secrets/agh.env`), then verify `dig +short +time=2 @127.0.0.1 www.baidu.com`.
+
+### Lossless Migration: AIO (`docker-compose.aio.yml`) -> 2-Container Split (`docker-compose.stack.yml`)
+
+`[NEED_HUMAN]` Confirm brief cutover window (tens of seconds while switching containers and releasing `:53` / `:7895` / `:8080`), then execute:
+
+1. Back up `./data`, `./secrets`, and `.env.aio`:
+   ```bash
+   tar -czf policygate-aio-backup-$(date +%Y%m%d).tar.gz ./data ./secrets .env.aio
+   ```
+2. Prepare `.env.stack` matching existing network mode/interfaces and create `./secrets/gateway-ctl.token` (`0600`):
+   ```bash
+   cp -n .env.stack.example .env.stack
+   if [ ! -f ./secrets/gateway-ctl.token ]; then
+     openssl rand -hex 32 > ./secrets/gateway-ctl.token
+     chmod 600 ./secrets/gateway-ctl.token
+   fi
+   ```
+   **Clash API reachability check**: Default `clash_api` listens on `127.0.0.1:9095` only, which a Linux bridge `panel` cannot reach via `host.docker.internal`. Either run `panel` on `network_mode: host` (with `cap_drop: [ALL]`, `ADMIN_TOKEN`, and `GATEWAY_API_URL=http://127.0.0.1:9095`) or switch `clash_api` to a protected bridge/LAN listener with a strong secret and matching `GATEWAY_API_URL`.
+3. Stop AIO and launch the 2-container split stack preserving `./data` and `./secrets`:
+   ```bash
+   docker compose -f docker-compose.aio.yml --env-file .env.aio down
+   docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   ```
+4. Verify `curl -fsS http://127.0.0.1:8080/health`, confirm **System Settings** displays the `分离部署` badge, and test Clash API connectivity. If **Publish** shows gateway out-of-sync, click **Reapply** (or call `POST /api/publish/reapply?sha=<live_commit_sha>` with the current live SHA from `GET /api/status`) to push the existing live artifact atomically.
+
+---
+
+## Workflow 4: Per-Router Integration Playbooks
+
+Consult the matching detailed guide before proposing any router change:
+- Master illustrated overview: `docs/NETWORKING-GUIDE.md`
+- UniFi (UCG / UDM / Gateway): `docs/routers/unifi.md`
+- iKuai: `docs/routers/ikuai.md`
+- OpenWrt: `docs/routers/openwrt.md`
+- MikroTik RouterOS (v7): `docs/routers/routeros.md`
+- OPNsense / pfSense: `docs/routers/opnsense.md`
+- Consumer Routers (ASUS / TP-Link / Xiaomi / Huawei): `docs/routers/consumer-router.md`
+
+Standard 5-stage rollout contract for EVERY router:
+1. **`[NEED_HUMAN]` Backup**: Export/backup current router configuration (and record current DHCP options & IPv6 RA/DHCPv6 settings) before editing anything.
+2. **Verify host static routing & PolicyGate `.env.stack` alignment**: For `side_router`, configure the PolicyGate host itself with a static IP and default gateway fixed to the main router (`192.168.1.1`) before changing LAN DHCP (a MAC reservation alone still inherits LAN Option 3!). Match `GATEWAY_NETWORK_MODE`, `GATEWAY_LAN_IP` (`192.168.1.2`), `GATEWAY_TRANSIT_IFACE`, `GATEWAY_PBR_GW` / `PBR_PEER_IP` (`10.0.0.1`), and `GATEWAY_BUILTIN_DNS_ENABLED=1`.
+3. **`[NEED_HUMAN]` Single-device canary**: Apply side-router or PBR rule to ONLY 1 test host (`192.168.1.100`), keeping DNS changes scoped ONLY to that canary device before touching LAN-wide DHCP Option 6. Exclude PolicyGate itself (`192.168.1.2`) and verify Exclude NAT + LAN-ingress mangle & FastTrack exclusion (RouterOS) + non-destructive inverted-local PBR ordering (OPNsense) + IPv6 RA closure when `GATEWAY_ENABLE_IPV6=0`.
+4. **`[AUTO]` 3-command verification**:
+   ```bash
+   dig +short +time=2 @192.168.1.2 www.baidu.com
+   curl -I --max-time 5 https://www.baidu.com
+   curl -I --max-time 5 https://www.google.com
+   ```
+   Confirm real client source IP (`192.168.1.100`) appears in PolicyGate Connections / DNS query log.
+5. **`[NEED_HUMAN]` Full cutover or complete rollback**: Expand scope only after canary passes; always provide the complete rollback from the matching `docs/routers/*.md` guide (disable PBR or restore DHCP gateway; if DHCP Option 6 pointed solely to a stopped PolicyGate, restore working DNS on the router, renew client lease, and confirm with `dig +short www.baidu.com`).
+
+---
+
+## Workflow 5: Non-Destructive Triage (`[AUTO]` Read-Only)
+
+When diagnosing outages, DNS errors, or routing issues, run read-only probes first without restarting `gateway`:
+
+```bash
+# 1. Container health & recent logs (read-only)
+docker ps -a --filter name=policygate
+docker logs --tail=60 policygate-gateway 2>&1 || true
+docker logs --tail=60 policygate-panel 2>&1 || true
+
+# 2. Control plane & dataplane status (read-only)
+curl -fsS http://127.0.0.1:8080/health || echo "panel health unreachable"
+docker exec policygate-gateway /usr/local/libexec/policygate-dataplane.sh status 2>&1 || true
+
+# 3. DNS & local proxy probes (read-only)
+ss -lunpt 2>/dev/null | grep -E ':(53|1053|7890|7895|8080|9095)\b' || true
+dig +time=2 @127.0.0.1 www.baidu.com
+dig +time=2 -p 1053 @127.0.0.1 www.baidu.com
+curl -I --max-time 5 -x http://127.0.0.1:7890 https://www.google.com || true
+
+# 4. Panel 5-point chain diagnostics (when unauthenticated on loopback)
+curl -fsS -X POST http://127.0.0.1:8080/api/diagnostics/run || true
+```
+
+If an outage requires restoring connectivity immediately, instruct the human on the complete bypass first: disable the PBR rule on the main router (or restore DHCP gateway to `192.168.1.1` for side-router), AND if LAN DHCP Option 6 pointed solely to an unreachable PolicyGate, restore the main router/ISP DNS, renew client leases, and confirm with a normal hostname lookup (`dig +short www.baidu.com`), then investigate root cause from captured logs.

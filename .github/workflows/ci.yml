@@ -60,6 +60,8 @@ jobs:
           docker compose -f docker-compose.aio.yml config -q
           docker compose --env-file .env.aio.example -f docker-compose.aio.yml config -q
           docker compose -f docker-compose.stack.yml config -q
+          docker compose --env-file .env.stack.example -f docker-compose.stack.yml config -q
+          docker compose --env-file .env.stack.example -f docker-compose.stack.yml --profile agh config -q
           docker compose -f docker-compose.yml config -q
       - name: Check shell syntax by shebang
         run: |
@@ -72,6 +74,7 @@ jobs:
             done
           ' sh {} +
       - run: python3 .github/hygiene.py
+      - run: python3 .github/docs_sync_check.py
 
   docker-build-smoke:
     if: github.ref_type != 'tag'

@@ -45,12 +45,10 @@ export const DNS_PROVIDER_OPTIONS: {
 ];
 
 export const BUILTIN_QUERYLOG_STATUS_OPTIONS = [
-  { value: "all", label: "全部状态" },
-  { value: "rewritten", label: "已重写" },
-  { value: "forwarded", label: "已转发" },
-  { value: "cached", label: "缓存命中" },
-  { value: "nxdomain", label: "NXDOMAIN" },
-  { value: "error", label: "错误" },
+  { value: "all", label: "全部" },
+  { value: "rewritten", label: "自定义重写" },
+  { value: "fallback", label: "备用上游" },
+  { value: "error", label: "失败" },
 ] as const;
 
 export const ADGUARD_QUERYLOG_STATUS_OPTIONS = [

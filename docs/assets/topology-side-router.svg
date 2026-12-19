@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" width="820" height="310" role="img" aria-label="PolicyGate 单网口旁路由拓扑图">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <style>
+      .t-title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-h { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .t-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .t-mono { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; }
+      .t-blue { fill: #1d4ed8; }
+      .t-green { fill: #047857; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="818" height="308" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="30" class="t-title">模式二：单网口旁路由（side_router）—— 单张 LAN 网卡实现全屋透明代理</text>
+
+  <!-- LAN Clients -->
+  <rect x="26" y="66" width="188" height="106" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="120" y="94" text-anchor="middle" class="t-h">局域网终端</text>
+  <text x="120" y="116" text-anchor="middle" class="t-mono">192.168.1.100</text>
+  <text x="120" y="138" text-anchor="middle" class="t-mono t-blue">GW: 192.168.1.2</text>
+  <text x="120" y="156" text-anchor="middle" class="t-mono t-blue">DNS: 192.168.1.2</text>
+
+  <!-- PolicyGate Side Router -->
+  <rect x="282" y="52" width="246" height="136" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.7"/>
+  <text x="405" y="78" text-anchor="middle" class="t-h t-blue">PolicyGate 旁路由（gateway）</text>
+  <text x="405" y="98" text-anchor="middle" class="t-mono">LAN eth0: 192.168.1.2</text>
+  <rect x="298" y="110" width="214" height="28" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="405" y="128" text-anchor="middle" class="t-sub">内置 DNS :53 → sing-box :1053</text>
+  <rect x="298" y="146" width="214" height="28" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+  <text x="405" y="164" text-anchor="middle" class="t-sub">TProxy :7895 · send_redirects=0</text>
+
+  <line x1="214" y1="119" x2="276" y2="119" stroke="#2563eb" stroke-width="2.1" marker-end="url(#arrow-blue)"/>
+  <text x="245" y="108" text-anchor="middle" class="t-sub t-blue">全流量</text>
+
+  <!-- Main Router -->
+  <rect x="606" y="66" width="188" height="106" rx="11" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+  <text x="700" y="96" text-anchor="middle" class="t-h">主路由 → 宽带出口</text>
+  <text x="700" y="118" text-anchor="middle" class="t-mono">192.168.1.1</text>
+  <text x="700" y="142" text-anchor="middle" class="t-sub t-green">直连与海外加密隧道</text>
+  <text x="700" y="159" text-anchor="middle" class="t-sub t-green">统一经主路由 WAN 出网</text>
+
+  <line x1="528" y1="98" x2="600" y2="98" stroke="#059669" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <text x="564" y="88" text-anchor="middle" class="t-sub t-green">国内直连</text>
+
+  <line x1="528" y1="138" x2="600" y2="138" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <text x="564" y="154" text-anchor="middle" class="t-sub t-blue">海外代理</text>
+
+  <!-- Bottom Notes -->
+  <rect x="26" y="212" width="768" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="44" y="236" class="t-h">部署要点与回滚</text>
+  <text x="44" y="257" class="t-sub">1. 宿主机自身默认网关指向主路由 192.168.1.1，并设置 ip_forward=1、rp_filter=0、send_redirects=0。</text>
+  <text x="44" y="276" class="t-sub">2. 支持先在 1 台终端手动指定网关/DNS 灰度验证；关闭主路由 IPv6 RA 可避免绕行；断网时改回网关 192.168.1.1 即可恢复。</text>
+</svg>
