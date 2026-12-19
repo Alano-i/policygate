@@ -127,7 +127,7 @@ func (j job) regions() []group {
 		var head, tail []string
 		for _, n := range j.nodes {
 			t := n.s("tag")
-			if n.s("detour") == id || !filter(t) {
+			if !filter(t) {
 				continue
 			}
 			if prefer(t) {

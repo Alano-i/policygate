@@ -224,13 +224,17 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			}
 			res["policy"] = p
 			res["raw_yaml"] = raw
-			nodes := nodeparser.All(s)
-			compiled := Compile(p, nodes)
+			inventory, errNodes := nodeparser.SnapshotWithSources(s)
+			compiled := compile(p, &inventory)
+			if errNodes != nil {
+				compiled.bad("节点读取失败")
+				compiled.OK = false
+			}
 			res["compile"] = compiled
 			res["download_detour_options"] = compiled.downloadOptions
 			res["has_live"] = err == nil
 			fp := api.S(manifest, "nodes_fingerprint")
-			res["dirty"] = remoteChanged || raw != string(live) || fp != "" && fp != nodeparser.Fingerprint(nodes)
+			res["dirty"] = remoteChanged || raw != string(live) || fp != "" && fp != nodeparser.Fingerprint(inventory.Nodes)
 			res["route_meta"], res["conflicts"] = analyze(p)
 			return res, nil
 		})
@@ -557,7 +561,12 @@ func probe(r *http.Request, b api.M, f rulesets.Fetcher) (api.M, *api.Failure) {
 
 // ForPublish promotes blocking conflicts while preserving draft diagnostics.
 func ForPublish(p api.M, nodes []api.M) Result {
-	c := Compile(p, nodes)
+	return ForPublishInventory(p, nodeparser.Inventory{Nodes: nodes})
+}
+
+// ForPublishInventory preserves final tag provenance throughout preflight.
+func ForPublishInventory(p api.M, inventory nodeparser.Inventory) Result {
+	c := compile(p, &inventory)
 	_, issues := analyze(p)
 	for _, m := range issues {
 		if m["severity"] == "error" {

@@ -62,8 +62,8 @@ func (s *Service) compile() *batch {
 	return s.compilePolicy(s.Policy())
 }
 func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
-	nodes, err := nodeparser.Snapshot(s.State)
-	c := compiler.ForPublish(p, nodes)
+	inventory, err := nodeparser.SnapshotWithSources(s.State)
+	c := compiler.ForPublishInventory(p, inventory)
 	if err != nil {
 		c.Errors = append(c.Errors, "节点读取失败")
 		c.OK = false
@@ -74,7 +74,7 @@ func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
 	}
 	snapshot := s.Kernel.Resolve(false, false)
 	return &batch{
-		nodes:  nodes,
+		nodes:  inventory.Nodes,
 		raw:    raw,
 		policy: p,
 		result: c,

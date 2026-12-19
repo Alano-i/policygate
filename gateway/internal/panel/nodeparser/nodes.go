@@ -98,31 +98,43 @@ func Records(s *api.State) []api.M {
 	s.Nodes.Lock()
 	defer s.Nodes.Unlock()
 	a, _ := manual(s)
-	records, _ := mergeRecords(s, a)
+	records, _, _ := mergeRecords(s, a)
 	return records
 }
 
 // Snapshot fails closed on damaged secret files. Never publish an incomplete
 // set of nodes just because a JSON document could not be decoded.
 func Snapshot(s *api.State) ([]api.M, error) {
+	inventory, err := SnapshotWithSources(s)
+	return inventory.Nodes, err
+}
+
+// Inventory keeps provenance outside the outbounds, so the renderer and
+// fingerprints see exactly the same fields as before.
+type Inventory struct {
+	Nodes      []api.M
+	Subscribed map[string]bool
+}
+
+func SnapshotWithSources(s *api.State) (Inventory, error) {
 	s.Nodes.Lock()
 	defer s.Nodes.Unlock()
 	a, e := manual(s)
 	if e != nil {
-		return nil, e
+		return Inventory{}, e
 	}
 	return merge(s, a)
 }
 
-func merge(s *api.State, a []api.M) ([]api.M, error) {
-	records, err := mergeRecords(s, a)
+func merge(s *api.State, a []api.M) (Inventory, error) {
+	records, subscribed, err := mergeRecords(s, a)
 	if err != nil {
-		return nil, err
+		return Inventory{}, err
 	}
-	out := make([]api.M, 0, len(records))
+	out := Inventory{Nodes: make([]api.M, 0, len(records)), Subscribed: subscribed}
 	for _, n := range records {
 		if n["enabled"] != false {
-			out = append(out, api.Obj(n["outbound"]))
+			out.Nodes = append(out.Nodes, api.Obj(n["outbound"]))
 		}
 	}
 	return out, nil
@@ -130,10 +142,11 @@ func merge(s *api.State, a []api.M) ([]api.M, error) {
 
 // Assign tags once for both publishing and reporting. Only enabled nodes
 // reserve names, and each source resolves its own detours.
-func mergeRecords(s *api.State, a []api.M) ([]api.M, error) {
+func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 	out := []api.M{}
 	seen := map[string]bool{}
-	add := func(nodes []api.M) {
+	subscribed := map[string]bool{}
+	add := func(nodes []api.M, external bool) {
 		mapping := map[string]string{}
 		start := len(out)
 		for _, n := range nodes {
@@ -155,6 +168,9 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, error) {
 				tag = fmt.Sprintf("%s #%d", base, i)
 			}
 			seen[tag] = true
+			if external {
+				subscribed[tag] = true
+			}
 			if mapping[base] == "" {
 				mapping[base] = tag
 			}
@@ -167,12 +183,12 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, error) {
 			}
 		}
 	}
-	add(a)
+	add(a, false)
 	s.Subs.RLock()
 	defer s.Subs.RUnlock()
 	subs, err := ReadList(s.SecretsDir, "subscriptions.json", "subscriptions")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return out, err
+		return out, subscribed, err
 	}
 	var cacheErr error
 	for _, sub := range subs {
@@ -192,11 +208,12 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, error) {
 		}
 		tags := api.Unique(append([]string{"sub:" + SubscriptionSlug(name, id)}, api.Strings(sub["tags"])...))
 		for i, o := range obs {
+			NormalizeSubscriptionDetour(o)
 			obs[i] = api.M{"outbound": o, "enabled": true, "tier": tier, "tags": slices.Clone(tags)}
 		}
-		add(obs)
+		add(obs, true)
 	}
-	return out, cacheErr
+	return out, subscribed, cacheErr
 }
 
 func Compat(o api.M) api.M {
@@ -237,6 +254,10 @@ func Match(region api.M, obs []api.M, client string) []string {
 }
 
 func Regions(p api.M, obs []api.M) ([]api.M, map[string][]string) {
+	return regions(p, obs, nil)
+}
+
+func regions(p api.M, obs []api.M, surge map[string]bool) ([]api.M, map[string][]string) {
 	preview := []api.M{}
 	by := map[string][]string{}
 	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
@@ -246,7 +267,11 @@ func Regions(p api.M, obs []api.M) ([]api.M, map[string][]string) {
 		for _, t := range all {
 			by[t] = append(by[t], name)
 		}
-		preview = append(preview, api.M{"name": name, "filter": api.S(r, "filter"), "prefer": api.S(r, "prefer"), "matched_all": all, "matched_surge": Match(r, obs, "surge")})
+		compatible := Match(r, obs, "surge")
+		if surge != nil {
+			compatible = slices.DeleteFunc(compatible, func(tag string) bool { return !surge[tag] })
+		}
+		preview = append(preview, api.M{"name": name, "filter": api.S(r, "filter"), "prefer": api.S(r, "prefer"), "matched_all": all, "matched_surge": compatible})
 	}
 	return preview, by
 }
@@ -267,6 +292,7 @@ func Mask(o api.M, regions []string) api.M {
 	}
 	return api.M{
 		"tag":                        api.S(o, "tag"),
+		"detour":                     api.S(o, "detour"),
 		"type":                       api.S(o, "type"),
 		"server":                     api.S(o, "server"),
 		"server_port":                api.Int(o["server_port"]),
@@ -295,7 +321,7 @@ func Mask(o api.M, regions []string) api.M {
 	}
 }
 
-func Register(m *http.ServeMux, s *api.State) {
+func Register(m *http.ServeMux, s *api.State, analyze detourAnalyzer) {
 	for _, path := range []string{
 		"GET /api/nodes",
 		"POST /api/nodes",
@@ -324,6 +350,7 @@ func Register(m *http.ServeMux, s *api.State) {
 			if id != "" && idx < 0 {
 				return api.Fail(404, "节点不存在")
 			}
+			before := slices.Clone(a)
 			switch {
 			case strings.HasSuffix(path, "/import-uri"):
 				raw := api.S(b, "uris")
@@ -366,11 +393,15 @@ func Register(m *http.ServeMux, s *api.State) {
 				if _, ok := b["enabled"].(bool); !ok {
 					return api.Fail(422, "enabled 必须为布尔值")
 				}
+				a[idx] = maps.Clone(a[idx])
 				a[idx]["enabled"] = b["enabled"]
 			case r.Method != "GET":
 				var old api.M
 				if id != "" {
 					old = api.Obj(a[idx]["outbound"])
+				}
+				if _, issue := nodeDetour(b, old); issue != "" {
+					return api.Bad(issue)
 				}
 				o := Build(b, old)
 				if o == nil {
@@ -385,22 +416,22 @@ func Register(m *http.ServeMux, s *api.State) {
 					a[idx] = n
 				}
 			}
-			if r.Method != "GET" && save(s, a) != nil {
-				return api.Fail(500, "节点保存失败")
-			}
 			merged, err := merge(s, a)
 			if err != nil {
 				return api.Fail(500, "订阅缓存读取失败")
 			}
-			preview, by := Regions(p, merged)
-			masked := []api.M{}
-			for _, n := range a {
-				o := api.Obj(n["outbound"])
-				v := Mask(o, by[api.S(o, "tag")])
-				maps.Copy(v, api.Copy(n, "id", "note", "tier", "tags", "enabled"))
-				masked = append(masked, v)
+			view := nodeView(a, merged, analyze(p, merged.Nodes))
+			if r.Method != "GET" {
+				if issue := view.checkChanges(s, p, before, a, api.Or(id, api.S(res, "created_id")), analyze); issue != "" {
+					return api.Bad(issue)
+				}
+				if save(s, a) != nil {
+					return api.Fail(500, "节点保存失败")
+				}
 			}
-			res["nodes"] = masked
+			preview, by := regions(p, merged.Nodes, view.Surge)
+			res["nodes"] = view.mask(a, by)
+			res["detour_options"] = view.options
 			res["regions_preview"] = preview
 			return res, nil
 		})

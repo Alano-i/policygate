@@ -39,20 +39,28 @@ type DownloadOptions struct {
 // ResolveDownloadTargets uses the same eligible nodes and pruned group graph
 // as sing-box. The caller supplies a merged snapshot of enabled outbounds.
 func ResolveDownloadTargets(config map[string]any, proxies []map[string]any) DownloadOptions {
-	options := DownloadOptions{Groups: []string{}, Nodes: []string{}}
+	j := snapshotJob(config, proxies)
+	j.resolveSingbox()
+	regions, groups, _ := j.groups()
+	return j.downloadOptions(regions, groups)
+}
+
+func snapshotJob(config map[string]any, proxies []map[string]any) job {
 	graphConfig := map[string]any{"regions": config["regions"], "groups": config["groups"]}
 	raw, err := json.Marshal(map[string]any{"config": graphConfig, "proxies": proxies})
 	if err != nil {
-		return options
+		return job{}
 	}
 	value, err := decode(json.NewDecoder(bytes.NewReader(raw)), 0)
 	if err != nil {
-		return options
+		return job{}
 	}
 	input := asObj(value)
-	j := job{target: "singbox", cfg: input.sub("config"), nodes: input.objects("proxies"), meta: newObj()}
-	j.resolveSingbox()
-	regions, groups, _ := j.groups()
+	return job{target: "singbox", cfg: input.sub("config"), nodes: input.objects("proxies"), meta: newObj()}
+}
+
+func (j job) downloadOptions(regions, groups []group) DownloadOptions {
+	options := DownloadOptions{Groups: []string{}, Nodes: []string{}}
 	ordered := []string{}
 	seen := names("", direct, "DIRECT", "REJECT", auto, manual, "GLOBAL", helper)
 	for _, g := range append(regions, groups...) {

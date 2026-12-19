@@ -8,6 +8,8 @@ export interface ConfirmDialogProps {
   targetName?: string;
   description: string;
   confirmLabel?: string;
+  tone?: "danger" | "warning";
+  confirmVariant?: "danger" | "primary";
   cancelLabel?: string;
   busy?: boolean;
   onConfirm: () => void | Promise<void>;
@@ -20,6 +22,8 @@ export function ConfirmDialog({
   targetName,
   description,
   confirmLabel = "确认删除",
+  tone = "danger",
+  confirmVariant = "danger",
   cancelLabel = "取消",
   busy = false,
   onConfirm,
@@ -60,7 +64,9 @@ export function ConfirmDialog({
           <div className="flex items-center gap-2 min-w-0">
             <span
               className="w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0"
-              style={{ background: "var(--critical-soft)", color: "var(--critical-ink)" }}
+              style={tone === "warning"
+                ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                : { background: "var(--critical-soft)", color: "var(--critical-ink)" }}
             >
               <AlertTriangle size={15} />
             </span>
@@ -106,7 +112,7 @@ export function ConfirmDialog({
             </button>
             <button
               type="button"
-              className="pp-btn pp-btn-danger text-xs"
+              className={`pp-btn ${confirmVariant === "primary" ? "pp-btn-primary" : "pp-btn-danger"} text-xs`}
               disabled={busy}
               onClick={() => void onConfirm()}
             >

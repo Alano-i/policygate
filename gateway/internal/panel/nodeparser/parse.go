@@ -284,7 +284,6 @@ func Clash(p api.M) api.M {
 	m["ws_path"] = api.Or(api.S(ws, "path"), api.S(p, "ws-path"))
 	grpc := api.Obj(api.Default(p["grpc-opts"], p["grpc_opts"]))
 	m["grpc_service_name"] = api.Or(api.S(grpc, "grpc-service-name"), api.S(grpc, "service-name"), api.S(grpc, "grpc_service_name"), api.S(grpc, "service_name"))
-	m["detour"] = api.Default(p["dialer-proxy"], p["dialer_proxy"])
 	m["udp_relay_mode"] = api.Default(p["udp-relay-mode"], p["udp_relay_mode"])
 	m["congestion_control"] = api.Default(p["congestion-controller"], p["congestion_control"])
 	m["disable_sni"] = yes(api.Default(p["disable-sni"], p["disable_sni"]))
@@ -293,6 +292,11 @@ func Clash(p api.M) api.M {
 		m["plugin_opts"] = pluginOptions(plugin, api.Default(p["plugin-opts"], p["plugin_opts"]))
 	}
 	o := Build(m, nil)
+	if o == nil {
+		return nil
+	}
+	o["detour"] = api.Default(p["dialer-proxy"], p["dialer_proxy"])
+	NormalizeSubscriptionDetour(o)
 	if tr := api.Obj(o["transport"]); tr["type"] == "ws" {
 		if h := api.Obj(ws["headers"]); len(h) > 0 {
 			tr["headers"] = h
@@ -348,6 +352,10 @@ func Build(m, old api.M) api.M {
 	port := api.Int(m["server_port"])
 	tag, host := api.S(m, "tag"), api.S(m, "server")
 	if tag == "" || host == "" || port < 1 || port > 65535 || strings.ContainsAny(tag+host, "\r\n\x00") {
+		return nil
+	}
+	via, issue := nodeDetour(m, old)
+	if issue != "" {
 		return nil
 	}
 	if t != api.S(old, "type") {
@@ -474,8 +482,6 @@ func Build(m, old api.M) api.M {
 			o["transport"] = tr
 		}
 	}
-	if d := api.Str(api.Default(m["detour"], old["detour"])); !strings.ContainsAny(d, ",=\r\n") && !slices.Contains([]string{"direct", "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block", "🎯 全球直连"}, strings.ToLower(d)) {
-		put(o, "detour", d)
-	}
+	put(o, "detour", via)
 	return o
 }

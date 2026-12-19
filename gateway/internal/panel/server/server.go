@@ -89,7 +89,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		})
 	}
 	state := &api.State{PolicyStore: st, Config: cfg, Settings: rt}
-	nodeparser.Register(m, state)
+	nodeparser.Register(m, state, compiler.NodeDetours)
 	drivers := &gwdriver.Manager{State: state}
 	if len(core) > 0 {
 		drivers.Local = core[0]

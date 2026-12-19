@@ -53,7 +53,7 @@ func resolveDNS(servers, route, dns obj, outbounds []obj) any {
 		}
 	}
 	for _, n := range outbounds {
-		if domainHost(n.s("server")) {
+		if !n.truth("detour") && domainHost(n.s("server")) {
 			v := resolver
 			if n.truth("domain_resolver") {
 				v = n.get("domain_resolver")

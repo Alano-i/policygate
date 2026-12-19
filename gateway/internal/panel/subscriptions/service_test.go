@@ -57,6 +57,53 @@ func TestMetadataShape(t *testing.T) {
 	}
 }
 
+func TestSubscriptionDetourImport(t *testing.T) {
+	for _, via := range []string{"DIRECT", "direct", "🎯 全球直连", "REJECT", "BLOCK", "🚫 拦截", "GLOBAL", "a,b", "x=y", "第三方分组", "self"} {
+		for _, key := range []string{"dialer-proxy", "dialer_proxy", "detour"} {
+			n := api.M{"type": "trojan", "server": "192.0.2.1", "password": "fixture", key: via}
+			root := "proxies"
+			if key == "detour" {
+				root = "outbounds"
+				n["tag"], n["server_port"] = "self", 443
+			} else {
+				n["name"], n["port"] = "self", 443
+			}
+			body, _ := json.Marshal(api.M{root: []api.M{n}})
+			nodes, _, err := parse(string(body), nil)
+			if err != nil || len(nodes) != 1 {
+				t.Fatalf("%s=%s lost node: %v", key, via, err)
+			}
+			d, exists := nodes[0]["detour"]
+			if via == "第三方分组" || via == "self" {
+				if d != via {
+					t.Fatalf("%s=%s lost dependency before preflight", key, via)
+				}
+			} else if exists {
+				t.Fatalf("reserved %s=%s survived import", key, via)
+			}
+		}
+	}
+}
+
+func TestSyncAutoPublishDetourError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "trojan://fixture@192.0.2.1:443#hk")
+	}))
+	defer server.Close()
+	const first = "节点「US」的前置中转「HK」不存在"
+	s := &service{State: fixture(t), publish: func(context.Context, string) api.M {
+		return api.M{"passed": false, "errors": []string{first, "another error"}}
+	}}
+	sub := api.M{"id": "feed", "url": server.URL, "auto_publish": true}
+	if err := store.WriteJSON(filepath.Join(s.SecretsDir, "subscriptions.json"), []api.M{sub}); err != nil {
+		t.Fatal(err)
+	}
+	result := s.sync(context.Background(), sub)
+	if result["ok"] != true || result["auto_published"] != false || result["auto_publish_error"] != first {
+		t.Fatal("sync must expose the first validation error", result)
+	}
+}
+
 func TestConcurrentSync(t *testing.T) {
 	s := fixture(t)
 	started, release := make(chan struct{}), make(chan struct{})

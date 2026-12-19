@@ -45,6 +45,7 @@ import type {
   VPSTestResponse,
 } from "../types";
 import { formatGB, quotaColor } from "../utils/format";
+import { detourBadge, detourChoices, detourPreview, detourReferences } from "../utils/nodeDetour";
 
 interface NodesManagerProps {
   data: NodesResponse;
@@ -121,6 +122,7 @@ const EMPTY_VPS_FORM: VpsFormState = {
 
 interface NodeFormState {
   tag: string;
+  detour: string;
   type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls";
   server: string;
   server_port: number;
@@ -148,6 +150,7 @@ interface NodeFormState {
 
 const EMPTY_FORM: NodeFormState = {
   tag: "",
+  detour: "",
   type: "trojan",
   server: "",
   server_port: 443,
@@ -256,6 +259,15 @@ export function NodesManager({
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<NodeFormState>(EMPTY_FORM);
+  const [formError, setFormError] = useState("");
+  const editing = data.nodes.find((node) => node.id === editingId);
+  const choices = useMemo(
+    () => detourChoices(data.detour_options, form.tag, editing?.effective_tag || editing?.tag),
+    [data.detour_options, form.tag, editing]
+  );
+  const selected = choices.flatMap(({ items }) => items).find((item) => item.tag === form.detour);
+  const preview = detourPreview(form.tag, form.detour, selected);
+  const dependents = pendingDelete?.kind === "node" ? detourReferences(data.nodes, pendingDelete.node) : [];
 
   // Subscription links (masked by default)
   const [subLinks, setSubLinks] = useState<SubscriptionLinksResponse | null>(null);
@@ -414,7 +426,9 @@ export function NodesManager({
       if (onRefreshNodes) await onRefreshNodes();
 
       if (res.sync_result) {
-        if (res.sync_result.ok) {
+        if (res.sync_result.auto_publish_error) {
+          flash("warn", `订阅已保存并同步，但自动发布失败：${res.sync_result.auto_publish_error}`);
+        } else if (res.sync_result.ok) {
           flash(
             "ok",
             `订阅「${res.subscription?.name || subForm.name}」已保存并同步 ${res.subscription?.enabled_count ?? 0} 个有效节点` +
@@ -479,12 +493,13 @@ export function NodesManager({
       const res = await api.syncSubscription(s.id);
       setSubscriptions(res.subscriptions || []);
       if (onRefreshNodes) await onRefreshNodes();
-      if (res.ok) {
+      if (res.auto_publish_error) {
+        flash("warn", `订阅「${s.name}」已同步，但自动发布失败：${res.auto_publish_error}`);
+      } else if (res.ok) {
         flash(
           "ok",
           `同步「${s.name}」成功：有效 ${res.subscription.enabled_count} 个节点` +
-            (res.changed ? "（检测到节点变更，请前往「预演与发布」生效）" : "（节点无变化）") +
-            (res.auto_published ? " · 已自动发布" : "")
+            (res.auto_published ? " · 已自动发布" : res.changed ? "（检测到节点变更，请前往「预演与发布」生效）" : "（节点无变化）")
         );
       } else {
         flash("error", `同步「${s.name}」失败：${res.error || "未知错误"}`);
@@ -505,7 +520,11 @@ export function NodesManager({
       const results = res.results || [];
       const okCount = results.filter((r) => r.ok).length;
       const failCount = results.length - okCount;
-      if (failCount === 0) {
+      const failedPublish = results.find((r) => r.auto_publish_error);
+      if (failedPublish) {
+        flash(failCount ? "error" : "warn",
+          `同步完成：成功 ${okCount} 个，失败 ${failCount} 个。「${failedPublish.subscription.name}」自动发布失败：${failedPublish.auto_publish_error}`);
+      } else if (failCount === 0) {
         flash("ok", `全部订阅同步完成（成功 ${okCount} 个）`);
       } else {
         flash("error", `同步完成：成功 ${okCount} 个，失败 ${failCount} 个`);
@@ -689,14 +708,17 @@ export function NodesManager({
 
   const openCreate = () => {
     setEditingId(null);
+    setFormError("");
     setForm(EMPTY_FORM);
     setShowForm(true);
   };
 
   const openEdit = (n: MaskedNode) => {
     setEditingId(n.id);
+    setFormError("");
     setForm({
       tag: n.tag,
+      detour: n.detour || "",
       type: n.type,
       server: n.server,
       server_port: n.server_port,
@@ -726,10 +748,12 @@ export function NodesManager({
 
   const handleSaveForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError("");
     setBusy(true);
     try {
-      const payload: Record<string, unknown> = {
+      const payload = {
         tag: form.tag,
+        detour: form.detour,
         type: form.type,
         server: form.server,
         server_port: Number(form.server_port),
@@ -765,13 +789,18 @@ export function NodesManager({
       setShowForm(false);
       flash("ok", editingId ? "节点已更新" : "节点已创建");
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      setFormError(ex instanceof Error ? ex.message : String(ex));
     } finally {
       setBusy(false);
     }
   };
 
   const handleToggle = async (n: MaskedNode) => {
+    const refs = detourReferences(data.nodes, n);
+    if (refs.length) {
+      flash("error", `请先修改「${refs.map((item) => item.effective_tag || item.tag).join("」「")}」的前置中转，再停用此节点。`);
+      return;
+    }
     setBusy(true);
     try {
       onUpdated(await api.toggleNode(n.id, !n.enabled));
@@ -1199,6 +1228,7 @@ export function NodesManager({
                   }}
                 >
                   {displayedManualNodes.map((n, nIdx) => {
+                    const badge = detourBadge(n);
                     const isPlaceholder = nodeDrag?.draggedId === n.id;
                     const moveFlashClass = getFlashClass(n.id);
                     return (
@@ -1290,7 +1320,18 @@ export function NodesManager({
                       </td>
                       <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-medium">{n.tag}</span>
+                          <span className="font-medium">{n.effective_tag || n.tag}</span>
+                          {badge && (
+                            <span
+                              className="max-w-[13rem] truncate rounded-md px-1.5 py-0.5 text-[11px]"
+                              title={badge.title}
+                              style={badge.invalid
+                                ? { color: "var(--warning-ink)", background: "var(--warning-soft)" }
+                                : { color: "var(--accent)", background: "var(--accent-soft)" }}
+                            >
+                              {badge.text}
+                            </span>
+                          )}
                           {n.tier === "premium" && (
                             <span
                               className="px-1.5 py-0 rounded text-[10px] font-semibold"
@@ -2108,7 +2149,7 @@ export function NodesManager({
         onClose={() => setShowForm(false)}
         maxWidth="max-w-2xl"
       >
-        <form onSubmit={handleSaveForm} className="space-y-3 text-xs">
+        <form onSubmit={handleSaveForm} onChange={() => setFormError("")} className="space-y-3 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block mb-1 font-medium">节点名称 (tag)</label>
@@ -2156,6 +2197,35 @@ export function NodesManager({
                 max={65535}
                 required
               />
+            </div>
+            <div className="min-w-0 sm:col-span-2">
+              <label className="block mb-1 font-medium" htmlFor="node-detour">前置中转（链式代理，可选）</label>
+              <select
+                id="node-detour"
+                className="pp-input w-full truncate"
+                value={form.detour}
+                onChange={(e) => setForm({ ...form, detour: e.target.value })}
+              >
+                <option value="">不使用中转</option>
+                {form.detour && !selected && (
+                  <option value={form.detour} disabled>{form.detour}（中转不可用）</option>
+                )}
+                {choices.map(({ label, items }) => (
+                  <optgroup label={label} key={label}>
+                    {items.map((item) => <option key={item.tag} value={item.tag}>{item.tag}</option>)}
+                  </optgroup>
+                ))}
+              </select>
+              {preview && (
+                <div
+                  aria-live="polite"
+                  className="mt-2 rounded-lg px-3 py-2 text-[11px] leading-relaxed [overflow-wrap:anywhere]"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {preview.path}
+                  {preview.hint && <div style={{ color: "var(--warning-ink)" }}>{preview.hint}</div>}
+                </div>
+              )}
             </div>
             {(form.type === "trojan" || form.type === "shadowsocks" || form.type === "hysteria2" || form.type === "anytls" || form.type === "tuic") && (
               <div>
@@ -2350,6 +2420,12 @@ export function NodesManager({
             />
           </div>
 
+          {formError && (
+            <div role="alert" className="rounded-lg px-3 py-2 leading-relaxed [overflow-wrap:anywhere]"
+              style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
+              {formError}
+            </div>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" className="pp-btn" onClick={() => setShowForm(false)}>
               取消
@@ -2569,28 +2645,35 @@ export function NodesManager({
             ? "确认删除外部订阅"
             : pendingDelete?.kind === "vps"
             ? "确认删除 VPS 流量监控"
-            : "确认删除自建节点"
+            : dependents.length ? "此节点正在用作前置中转" : "确认删除自建节点"
         }
         targetName={
           pendingDelete?.kind === "sub"
             ? pendingDelete.sub.name
             : pendingDelete?.kind === "vps"
             ? pendingDelete.monitor.name
-            : pendingDelete?.node.tag
+            : pendingDelete?.node.effective_tag || pendingDelete?.node.tag
         }
         description={
           pendingDelete?.kind === "sub"
             ? "将移除该外部订阅及其本地缓存节点，后续发布后从三端配置中生效。"
             : pendingDelete?.kind === "vps"
             ? "将删除该 VPS 配额监控条目及本地保存的凭据，不影响节点本身。"
+            : dependents.length
+            ? `落地节点「${dependents.map((node) => node.effective_tag || node.tag).join("」「")}」正在使用此中转。请先修改这些节点的前置中转，再删除此节点。`
             : "删除后该自建节点将从节点列表中移除，需在「预演与发布」发布后同步至线上。"
         }
-        confirmLabel="确认删除"
+        confirmLabel={dependents.length ? "修改中转" : "确认删除"}
+        tone={dependents.length ? "warning" : "danger"}
+        confirmVariant={dependents.length ? "primary" : "danger"}
         busy={busy}
         onCancel={() => setPendingDelete(null)}
         onConfirm={() => {
           if (!pendingDelete) return;
-          if (pendingDelete.kind === "sub") {
+          if (dependents.length) {
+            setPendingDelete(null);
+            openEdit(dependents[0]);
+          } else if (pendingDelete.kind === "sub") {
             void confirmDeleteSub(pendingDelete.sub);
           } else if (pendingDelete.kind === "vps") {
             void confirmDeleteVps(pendingDelete.monitor);

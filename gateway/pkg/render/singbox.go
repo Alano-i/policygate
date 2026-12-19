@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func (j *job) resolveSingbox() {
+func (j *job) resolveSingbox() map[string]string {
 	var active []obj
 	for _, n := range j.nodes {
 		if n.truth("_tls_pin_sha256") && !n.sub("tls").yes("insecure") {
@@ -21,7 +21,20 @@ func (j *job) resolveSingbox() {
 		active = append(active, n)
 	}
 	j.nodes = active
-	j.resolve()
+	problems := j.resolve()
+	for _, n := range j.nodes {
+		if n.trim("detour") != "" {
+			// The upstream outbound owns the socket and DNS lookup. Remove
+			// direct dial options before adapting legacy resolver settings.
+			n.del("domain_resolver", "default_domain_resolver", "domain_strategy",
+				"bind_interface", "inet4_bind_address", "inet6_bind_address",
+				"bind_address_no_port", "routing_mark", "reuse_addr", "netns",
+				"connect_timeout", "tcp_fast_open", "tcp_multi_path",
+				"disable_tcp_keep_alive", "tcp_keep_alive", "tcp_keep_alive_interval",
+				"udp_fragment", "network_strategy", "network_type", "fallback_network_type", "fallback_delay")
+		}
+	}
+	return problems
 }
 
 func (j job) outbounds() []obj {

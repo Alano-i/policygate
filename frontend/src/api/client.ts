@@ -321,12 +321,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ uris }),
     }),
-  createNode: (payload: Record<string, unknown>) =>
+  createNode: (payload: Record<string, unknown> & { detour?: string }) =>
     req<NodesResponse>("/api/nodes", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateNode: (id: string, payload: Record<string, unknown>) =>
+  updateNode: (id: string, payload: Record<string, unknown> & { detour?: string }) =>
     req<NodesResponse>(`/api/nodes/${id}`, {
       method: "PUT",
       body: JSON.stringify(payload),

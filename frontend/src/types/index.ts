@@ -347,9 +347,23 @@ export interface ProbeRulesetResponse {
   suggested_surge_list: string | null;
 }
 
+export interface DetourOption {
+  tag: string;
+  surge: boolean;
+}
+
+export interface DetourOptions {
+  manual: DetourOption[];
+  groups: DetourOption[];
+  subscriptions: DetourOption[];
+}
+
 export interface MaskedNode {
   id: string;
   tag: string;
+  effective_tag?: string;
+  detour?: string;
+  detour_status?: { valid: boolean; surge: boolean; message: string };
   type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls";
   proto_label: string;
   server: string;
@@ -395,6 +409,7 @@ export interface RegionPreview {
 
 export interface NodesResponse {
   nodes: MaskedNode[];
+  detour_options?: DetourOptions;
   regions_preview: RegionPreview[];
   devices: Record<string, DeviceConfig>;
   subscription: {

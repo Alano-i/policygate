@@ -1,6 +1,10 @@
 package render
 
-import "strings"
+import (
+	"fmt"
+	"maps"
+	"strings"
+)
 
 type graph map[string][]string
 
@@ -66,6 +70,16 @@ func detour(raw string) string {
 	return s
 }
 
+// NodeDetourTarget excludes system policies and names that cannot be
+// represented as a single underlying-proxy value.
+func NodeDetourTarget(tag string) bool {
+	switch strings.ToLower(tag) {
+	case "", "global", "compatible", "pass", "🚫 拦截", helper:
+		return false
+	}
+	return detour(tag) == tag
+}
+
 type proxyRef struct {
 	name, via string
 	hasRaw    bool
@@ -93,7 +107,7 @@ func (j job) overlayProxies() []proxyRef {
 	return refs
 }
 
-func (j job) invalidDetours() (set, set) {
+func (j job) invalidDetours() (map[string]string, set) {
 	valid := names()
 	ground := names("DIRECT", "REJECT", "REJECT-DROP", "REJECT-TINYGIF", "REJECT-NO-DROP", direct, "COMPATIBLE")
 	edges := graph{helper: {"DIRECT"}}
@@ -162,11 +176,18 @@ func (j job) invalidDetours() (set, set) {
 	}
 	propagate(ground, parents)
 	comp := components(edges)
-	main, overlay := names(), names()
+	main, overlay := map[string]string{}, names()
 	for i, n := range refs {
 		if comp[n.name] == comp[n.via] || !ground[n.name] || i < mainCount && !valid[n.via] {
 			if i < mainCount {
-				main.add(n.name)
+				switch {
+				case n.name == n.via:
+					main[n.name] = fmt.Sprintf("节点「%s」不能将自身设为前置中转", n.name)
+				case comp[n.name] == comp[n.via]:
+					main[n.name] = fmt.Sprintf("节点「%s」经「%s」中转形成循环依赖，请改选中转节点或调整分组成员、地区过滤词", n.name, n.via)
+				default:
+					main[n.name] = fmt.Sprintf("节点「%s」的前置中转「%s」不存在、已禁用或没有可用出口", n.name, n.via)
+				}
 			} else {
 				overlay.add(n.name)
 			}
@@ -176,14 +197,23 @@ func (j job) invalidDetours() (set, set) {
 }
 
 // Removing a proxy can empty a region, invalidating further detours.
-func (j *job) resolve() {
+func (j *job) resolve() map[string]string {
 	var active []obj
+	problems := map[string]string{}
 	check := false
 	for _, n := range j.nodes {
 		if j.target == "clash" && !clashCompatible(n) || j.target == "surge" && !surgeCompatible(n) {
 			continue
 		}
-		if d := detour(n.trim("detour")); d != "" {
+		d := n.trim("detour")
+		_, isString := n.get("detour").(string)
+		if n.has("detour") && !isString || d != "" && !NodeDetourTarget(d) {
+			problems[n.s("tag")] = fmt.Sprintf("节点「%s」的前置中转必须是有效的节点或分组名称，不能使用系统保留项", n.s("tag"))
+			// Preserve legacy omission at render time. The compiler still
+			// rejects explicit manual selections via the diagnostic above.
+			d = ""
+		}
+		if d != "" {
 			n.set("detour", d)
 			check = true
 		} else {
@@ -198,16 +228,17 @@ func (j *job) resolve() {
 		}
 	}
 	if !check {
-		return
+		return problems
 	}
 	for {
 		bad, invalid := j.invalidDetours()
 		if len(bad) == 0 && len(invalid) == 0 {
-			return
+			return problems
 		}
+		maps.Copy(problems, bad)
 		kept := j.nodes[:0]
 		for _, n := range j.nodes {
-			if !n.truth("detour") || !bad[n.s("tag")] {
+			if !n.truth("detour") || bad[n.s("tag")] == "" {
 				kept = append(kept, n)
 			}
 		}

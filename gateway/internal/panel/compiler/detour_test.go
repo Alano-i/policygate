@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/pkg/render"
 )
 
@@ -17,18 +18,19 @@ func TestDownloadTargets(t *testing.T) {
 		"scenes":  []any{api.M{"name": "media", "options": []any{"west"}}, api.M{"name": "unusable", "options": []any{"empty"}}},
 	}
 	nodes := []api.M{{"type": "trojan", "tag": "edge-1"}, {"type": "trojan", "tag": "broken", "detour": "absent"}}
+	inventory := &nodeparser.Inventory{Nodes: nodes, Subscribed: map[string]bool{"broken": true}}
 	if r := Compile(p); !r.OK || api.Obj(r.Rules["settings"])["ruleset_download_detour"] != "" || len(settings) != 0 {
 		t.Fatal("missing default or mutated draft")
 	}
 	for _, v := range []any{"REJECT", "missing", "broken", "empty", "unusable", 123, true, nil} {
 		settings["ruleset_download_detour"] = v
-		if r := Compile(p, nodes); r.OK || !strings.Contains(strings.Join(r.Errors, " "), "settings.ruleset_download_detour") {
+		if r := compile(p, inventory); r.OK || !strings.Contains(strings.Join(r.Errors, " "), "settings.ruleset_download_detour") {
 			t.Errorf("accepted %v", v)
 		}
 	}
 	for _, v := range []string{"", "DIRECT", direct, manual, auto, "west", "media", "edge-1"} {
 		settings["ruleset_download_detour"] = v
-		r := Compile(p, nodes)
+		r := compile(p, inventory)
 		warnings := strings.Join(r.Warnings, " ")
 		if !r.OK || api.Obj(r.Rules["settings"])["ruleset_download_detour"] != v || strings.Contains(warnings, "冷启动") != (v == "edge-1") || v == "media" && strings.Contains(warnings, "media") {
 			t.Errorf("%q: %v %v", v, r.Errors, r.Warnings)
@@ -61,14 +63,18 @@ func TestSelectableDownloadOptions(t *testing.T) {
 		{"tag": "pinned", "type": "hysteria2", "_tls_pin_sha256": "fixture"},
 		{"tag": "edge #2", "type": "http"},
 	}
-	resolved := Compile(p, nodes)
+	inventory := &nodeparser.Inventory{Nodes: nodes, Subscribed: map[string]bool{"broken": true}}
+	resolved := compile(p, inventory)
 	opts := resolved.downloadOptions
+	if !strings.Contains(strings.Join(resolved.Warnings, " "), "外部订阅") {
+		t.Fatal("missing warning for broken subscription node")
+	}
 	if !resolved.OK || !slices.Equal(opts.Groups, []string{auto, primary, manual, "west", "media", "GLOBAL", "🍃 延迟辅助"}) || !slices.Equal(opts.Nodes, []string{"edge", "edge #2"}) {
 		t.Fatalf("unexpected options %+v: %v", opts, resolved.Errors)
 	}
 	for _, tag := range slices.Concat(opts.Groups, opts.Nodes) {
 		settings["ruleset_download_detour"] = tag
-		r := Compile(p, nodes)
+		r := compile(p, inventory)
 		node := slices.Contains(opts.Nodes, tag)
 		valid, single := render.DownloadTarget(r.Rules, nodes, tag)
 		if !valid || single != node || !r.OK || strings.Contains(strings.Join(r.Warnings, " "), "冷启动") != node {
@@ -77,7 +83,7 @@ func TestSelectableDownloadOptions(t *testing.T) {
 	}
 	for _, tag := range []string{"empty", "unreachable", "parent", "broken", "pinned"} {
 		settings["ruleset_download_detour"] = tag
-		if Compile(p, nodes).OK {
+		if compile(p, inventory).OK {
 			t.Errorf("pruned target %q passed", tag)
 		}
 	}

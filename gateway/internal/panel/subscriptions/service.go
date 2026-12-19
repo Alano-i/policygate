@@ -81,6 +81,7 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 					continue
 				}
 				if nodeparser.Compat(o)["singbox"] == true && api.S(o, "server") != "" && api.Int(o["server_port"]) > 0 {
+					nodeparser.NormalizeSubscriptionDetour(o)
 					a = append(a, o)
 				} else {
 					skipped++
@@ -254,6 +255,9 @@ func (s *service) sync(ctx context.Context, sub api.M) api.M {
 		result["auto_published"] = res["applied"] == true
 		if res["passed"] != true {
 			result["auto_publish_error"] = "发布校验失败"
+			if details := api.Strings(res["errors"]); len(details) > 0 && details[0] != "" {
+				result["auto_publish_error"] = details[0]
+			}
 		}
 	}
 	return result
