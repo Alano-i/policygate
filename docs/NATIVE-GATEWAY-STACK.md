@@ -130,7 +130,7 @@ flowchart TB
   使用覆盖文件时，`panel` 将直接监听宿主 `:8080`，端口映射中的回环限制不再生效。启动前设置 `ADMIN_TOKEN` 并限制防火墙访问。
   ```bash
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack config -q
-  # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+  # 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d
   # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
   ```
@@ -149,7 +149,7 @@ openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gatewa
 
 ```bash
 docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
-# 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+# 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
 # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 ```
@@ -306,21 +306,21 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 ### 常用升级与回滚命令
 
-GHCR 用 PolicyGate 发布标签（示例 `2.0.0`，升级时换成目标版本）。`--target-tag` 沿用 `GATEWAY_IMAGE` 的仓库，未设置时使用 `ghcr.io/jsl9208/policygate-gateway`。也可用 `--image ghcr.io/jsl9208/policygate-gateway:2.0.0` 指定完整引用。`singbox-*` 是下方自定义构建的本地标签，需配合 `--skip-pull`。
+GHCR 用 PolicyGate 发布标签（示例 `2.0.1`，升级时换成目标版本）。`--target-tag` 沿用 `GATEWAY_IMAGE` 的仓库，未设置时使用 `ghcr.io/jsl9208/policygate-gateway`。也可用 `--image ghcr.io/jsl9208/policygate-gateway:2.0.1` 指定完整引用。`singbox-*` 是下方自定义构建的本地标签，需配合 `--skip-pull`。
 
 ```bash
 # 1. 仅做升级前只读预检（不改容器、不中断转发）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag 2.0.0 \
+  --target-tag 2.0.1 \
   --dry-run
 
 # 2. 执行网关内核安全升级（仅重建 gateway，不触碰 panel 与 dns）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag 2.0.0
+  --target-tag 2.0.1
 
 # 3. 手动回退使用快照中记录的路径和顺序
 ./scripts/upgrade-gateway.sh \
@@ -332,7 +332,7 @@ GHCR 用 PolicyGate 发布标签（示例 `2.0.0`，升级时换成目标版本�
 若非特权 LXC 启用了覆盖文件（如 `docker-compose.lxc-override.yml`），可重复追加 `--override-file`（或 `-f`）一并完成升级与回滚；预检默认 `--preflight-network auto` 在遇到 Docker 29 非特权 LXC `ip_unprivileged_port_start` 限制时会自动以无特权 `--network host` 重试只读校验：
 
 ```bash
-./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag 2.0.0
+./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag 2.0.1
 ```
 
 如需在本地构建自定义版本的 `sing-box` 网关镜像（例如跟进官方最新 Release）：
@@ -399,7 +399,7 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
   docker compose -f docker-compose.stack.yml --env-file .env.stack restart panel
   ```
   确认测试机业务连接未中断、DNS 解析无失败，且 `policygate-gateway` 未重启。
-- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.0.0 --dry-run`，确认返回码 `0`。
+- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.0.1 --dry-run`，确认返回码 `0`。
 - [ ] **24 小时稳定性观察**：检查 `docker stats policygate-gateway` 内存稳定、`gateway-ctl` `/v1/healthz` 中 `singbox.restarts == 0`。
 
 ### 阶段 D：切流与 10 秒紧急回退预案

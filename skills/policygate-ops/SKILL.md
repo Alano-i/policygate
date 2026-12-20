@@ -74,7 +74,7 @@ Choose the deployment architecture with the user:
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
    docker compose -f docker-compose.stack.yml --env-file .env.stack config --services
-   # Default GHCR 2.0.0 images, no compilation (~17 s in the ARM64 drill).
+   # Default GHCR 2.0.1 images, no compilation (~17 s in the ARM64 drill).
    docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
    # Local source build instead: docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    curl -fsS http://127.0.0.1:8080/health
@@ -91,7 +91,7 @@ umask 077
 mkdir -p ./data ./secrets && chmod 700 ./secrets
 cp -n .env.aio.example .env.aio
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-# Default GHCR 2.0.0 images, no compilation (~17 s in the ARM64 drill).
+# Default GHCR 2.0.1 images, no compilation (~17 s in the ARM64 drill).
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 # Local source build instead: docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 docker exec policygate policygate healthcheck
@@ -120,10 +120,10 @@ Verify `curl -fsS http://127.0.0.1:8080/health` returns `{"status":"ok"}` and `d
 
 > `[NEED_HUMAN]` Gate: Upgrading or restarting the `gateway` data-plane container DOES briefly interrupt active traffic. Always confirm a maintenance window and run read-only preflight with an explicit target tag first:
 > ```bash
-> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.0.0 --dry-run
+> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.0.1 --dry-run
 > ```
 
-Use a published PolicyGate release tag such as `2.0.0` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
+Use a published PolicyGate release tag such as `2.0.1` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
 
 ### Upgrading Legacy 3+1 Split Installations (External AdGuard Home)
 
@@ -156,7 +156,7 @@ Because `dns` is now gated under `profiles: ["agh"]`, restarting a legacy 3+1 st
    **Clash API reachability check**: Default `clash_api` listens on `127.0.0.1:9095` only, which a Linux bridge `panel` cannot reach via `host.docker.internal`. Either run `panel` on `network_mode: host` (with `cap_drop: [ALL]`, `ADMIN_TOKEN`, and `GATEWAY_API_URL=http://127.0.0.1:9095`) or switch `clash_api` to a protected bridge/LAN listener with a strong secret and matching `GATEWAY_API_URL`.
 3. Stop AIO and launch the 2-container split stack preserving `./data` and `./secrets`:
    ```bash
-   # Default GHCR 2.0.0 images, no compilation (~17 s in the ARM64 drill).
+   # Default GHCR 2.0.1 images, no compilation (~17 s in the ARM64 drill).
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q &&
    docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
    docker compose -f docker-compose.aio.yml --env-file .env.aio down &&

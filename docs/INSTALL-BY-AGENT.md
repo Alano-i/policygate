@@ -157,7 +157,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    cp -n .env.aio.example .env.aio
    # 按 Phase 0 写入非敏感参数（首次启动保持 GATEWAY_NETWORK_MODE=none）
    docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-   # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   # 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
    docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
    # 如需本地源码构建，改用：docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
    ```
@@ -198,7 +198,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
    docker compose -f docker-compose.stack.yml --env-file .env.stack config --services   # 确认默认仅 gateway 与 panel
-   # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   # 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
    docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
    # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    ```
@@ -230,7 +230,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
 1. **初始化目录并启动**：
    ```bash
    mkdir -p ./data ./secrets && chmod 700 ./secrets
-   # 默认用 GHCR 2.0.0 面板镜像，免编译。
+   # 默认用 GHCR 2.0.1 面板镜像，免编译。
    docker compose config -q && docker compose up -d
    # 如需本地源码构建，改用：docker compose up -d --build
    ```

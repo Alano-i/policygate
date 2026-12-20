@@ -854,7 +854,7 @@ openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gatewa
   },
   {
     title: "3. 切换容器（短暂窗口，数据无损）",
-    detail: "默认拉取 GHCR 2.0.0 预构建镜像，无需编译（ARM64 实测约 17 秒）。本地源码构建可在 up -d 后加 --build。停止单容器 AIO 释放 :53 / :8080 / :7895 端口，立即拉起双容器分离栈（gateway + panel），保留原有 ./data 与 ./secrets。",
+    detail: "默认拉取 GHCR 2.0.1 预构建镜像，无需编译（ARM64 实测约 17 秒）。本地源码构建可在 up -d 后加 --build。停止单容器 AIO 释放 :53 / :8080 / :7895 端口，立即拉起双容器分离栈（gateway + panel），保留原有 ./data 与 ./secrets。",
     cmd: `docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
 docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d`,

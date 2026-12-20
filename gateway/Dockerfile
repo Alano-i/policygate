@@ -7,7 +7,7 @@ COPY gateway/cmd/policygate ./cmd/policygate
 COPY gateway/internal ./internal
 COPY gateway/pkg ./pkg
 ARG TARGETARCH
-ARG AGENT_VERSION=2.0.0
+ARG AGENT_VERSION=2.0.1
 ARG POLICYGATE_VERSION=${AGENT_VERSION}
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath \

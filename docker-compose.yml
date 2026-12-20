@@ -4,9 +4,9 @@ services:
       context: .
       target: panel
       args:
-        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.1}"
         INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
-    image: "${PANEL_IMAGE:-ghcr.io/jsl9208/policygate-panel:${POLICYGATE_VERSION:-2.0.0}}"
+    image: "${PANEL_IMAGE:-ghcr.io/jsl9208/policygate-panel:${POLICYGATE_VERSION:-2.0.1}}"
     container_name: policygate
     restart: unless-stopped
     ports:

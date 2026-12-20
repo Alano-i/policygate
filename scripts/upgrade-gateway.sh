@@ -40,7 +40,7 @@ Usage:
   scripts/upgrade-gateway.sh --rollback [options]
 
 Options:
-  --target-tag <tag>                Target gateway image tag (e.g. 2.0.0)
+  --target-tag <tag>                Target gateway image tag (e.g. 2.0.1)
   --rollback                        Roll back gateway to the snapshot recorded in state file
   --image <ref>                     Tagged image or repository with --target-tag (default: GATEWAY_IMAGE or ghcr.io/jsl9208/policygate-gateway)
   -f, --compose-file <path>         Docker Compose file path (repeatable; default: docker-compose.stack.yml)
