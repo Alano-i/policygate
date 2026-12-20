@@ -23,7 +23,7 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 
 > 新手与进阶组网选型、6 大主流路由器（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）分步图解及断网 3 分钟离线自救，请参阅 [**图文组网与排障手册**](docs/NETWORKING-GUIDE.md)。
 
-发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.0` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。下文的 Compose 命令仍从源码构建。
+发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.0` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。Compose 默认使用这些预构建镜像。用 `POLICYGATE_VERSION` 统一选版本，或用 `GATEWAY_IMAGE`、`PANEL_IMAGE`、`AIO_IMAGE` 指定含标签的完整镜像引用。旧版分开填写仓库和标签的用户请合并为 `GATEWAY_IMAGE=仓库:标签`，该变量优先于 `GATEWAY_IMAGE_TAG`。
 
 默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。前端在构建阶段编译。需要本地 Mihomo 校验时，在对应环境文件中设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。AIO 与独立网关默认使用经 SHA256 校验的官方 sing-box 1.14.9 静态 musl 构建。
 
@@ -38,7 +38,9 @@ umask 077
 mkdir -p data secrets
 cp -n .env.aio.example .env.aio
 # 编辑 .env.aio，设置 ADMIN_TOKEN 和客户端可达的 SUB_BASE_URL
-docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
+# 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
+# 如需本地源码构建，改用：docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 ```
 
@@ -64,15 +66,18 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
    cp -n .env.stack.example .env.stack
    openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
    # 将 .env.aio 中的网络模式、网卡与 ADMIN_TOKEN 对齐写入 .env.stack 后切换容器：
-   docker compose -f docker-compose.aio.yml --env-file .env.aio down
-   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
+   docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+   # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    ```
    详细步骤（含 Clash API 可达监听核对与验证清单）见 [图文组网手册·双容器迁移](docs/NETWORKING-GUIDE.md#34-单容器-aio-无损迁移至双容器分离部署) 与 [手动安装指南](docs/INSTALL-MANUAL.md)。
 
 ## 从 v1.x 原地升级
 
 1. 停止旧面板写入，完整备份 `./data`（包括 `.git` 和 SQLite WAL）、`./secrets`、环境文件和已有命名卷。保留原挂载路径、管理员令牌和项目名。
-2. 更新源码后，外部网关沿用 `docker-compose.yml` 并执行 `docker compose up -d --build`。自定义 Compose 的 `build` 下必须显式指定 `target: panel`，省略目标会构建 AIO。分离栈只更新面板的命令见[升级步骤](docs/INSTALL-MANUAL.md#原地升级)。
+2. 更新源码后，外部网关沿用 `docker-compose.yml` 并执行 `docker compose pull && docker compose up -d`（本地源码构建用 `docker compose up -d --build`）。自定义 Compose 的 `build` 下必须显式指定 `target: panel`，省略目标会构建 AIO。分离栈只更新面板的命令见[升级步骤](docs/INSTALL-MANUAL.md#原地升级)。
 3. 首次启动自动从 `/data/.git` 导入 `/data/history/`，原提交 SHA 可查阅和回滚。已有 `/secrets/singbox-momo-overlay.json` 继续使用，无需改名。先检查版本、统计和原订阅，不必重新发布。
 
 ## 主动异常通知与 VPS 配额护航

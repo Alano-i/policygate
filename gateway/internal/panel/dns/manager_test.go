@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -134,5 +135,37 @@ func TestFormatUpstreamInvalidError(t *testing.T) {
 				t.Fatalf("fallback error must not append raw English msg: %q", got)
 			}
 		})
+	}
+}
+
+func TestAutoDNSProviderSummary(t *testing.T) {
+	t.Setenv("AGH_URL", "")
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.M{"enabled": true})
+	}))
+	defer gw.Close()
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, Runtime: config.Runtime{
+		DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlURL: gw.URL, GatewayCtlToken: "test-token",
+	}}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	mgr := &Manager{Manager: &gwdriver.Manager{State: state}}
+	ctx := context.Background()
+	if got := mgr.EffectiveProvider(ctx); got != "" {
+		t.Fatalf("unprobed remote gateway reported %q", got)
+	}
+	if got := mgr.choose(ctx, true).effective; got != "builtin" {
+		t.Fatalf("auto resolved to %q", got)
+	}
+	if got := mgr.EffectiveProvider(ctx); got != "builtin" {
+		t.Fatalf("summary resolved to %q", got)
+	}
+	gw.Close()
+	mgr.choose(ctx, true)
+	if got := mgr.EffectiveProvider(ctx); got != "builtin" {
+		t.Fatalf("failed probe replaced last successful observation with %q", got)
 	}
 }

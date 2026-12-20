@@ -1,5 +1,5 @@
 # 先复制 .env.stack.example 至 .env.stack，按安装手册生成控制令牌并核对网络参数。
-# docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+# docker compose -f docker-compose.stack.yml --env-file .env.stack up -d  # add --build for local sources
 # gateway 只读取数据面白名单，切勿挂载整个 .env.stack。
 services:
   gateway:
@@ -10,7 +10,7 @@ services:
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
         SINGBOX_SHA256: "${SINGBOX_SHA256:-}"
         POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
-    image: "${GATEWAY_IMAGE:-policygate-gateway}:${GATEWAY_IMAGE_TAG:-singbox-${SINGBOX_VERSION:-1.14.9}}"
+    image: "${GATEWAY_IMAGE:-ghcr.io/jsl9208/policygate-gateway:${GATEWAY_IMAGE_TAG:-${POLICYGATE_VERSION:-2.0.0}}}"
     container_name: policygate-gateway
     restart: unless-stopped
     network_mode: host
@@ -94,7 +94,7 @@ services:
       args:
         POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
         INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
-    image: "${PANEL_IMAGE:-policygate-panel:${POLICYGATE_VERSION:-2.0.0}}"
+    image: "${PANEL_IMAGE:-ghcr.io/jsl9208/policygate-panel:${POLICYGATE_VERSION:-2.0.0}}"
     container_name: policygate-panel
     restart: unless-stopped
     networks:

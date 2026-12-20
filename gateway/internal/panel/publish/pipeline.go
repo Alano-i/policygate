@@ -42,7 +42,7 @@ type Service struct {
 	Controller     GatewayController
 	Remote         RemoteAccessHook
 	Drivers        *gwdriver.Manager
-	Features       func() api.M
+	Features       func(context.Context) api.M
 	busy           *atomic.Bool
 	generation     uint64
 	target, driver string

@@ -33,7 +33,7 @@ PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在�
      target: panel
    ```
 
-3. 独立面板执行 `docker compose up -d --build policygate`。双容器分离栈无断流仅重建面板时，**务必保留 `--env-file .env.stack` 及部署时的全部 `-f` 覆盖文件**（防止丢失 `ADMIN_TOKEN`、端口绑定与目标镜像标签）：
+3. 独立面板执行 `docker compose pull policygate && docker compose up -d policygate`（本地源码构建用 `docker compose up -d --build policygate`）。双容器分离栈无断流仅重建面板时，**务必保留 `--env-file .env.stack` 及部署时的全部 `-f` 覆盖文件**（防止丢失 `ADMIN_TOKEN`、端口绑定与目标镜像标签）：
    ```bash
    # 拉取 GHCR 预构建镜像并无断流重建控制面（或在 .env.stack 中预先配置 PANEL_IMAGE）：
    PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
@@ -61,7 +61,9 @@ mkdir -p data secrets && chmod 700 secrets
 cp -n .env.aio.example .env.aio
 # 在本地设置 SUB_BASE_URL（以及远程/局域网直连所需的 ADMIN_TOKEN）
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
+# 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
+# 如需本地源码构建，改用：docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 ```
 
 启动后在宿主机验证就绪探针、双常驻进程（`policygate --role=aio` 与官方 `sing-box 1.14.9` 静态 musl）、`:53` 监听与本机解析：
@@ -73,7 +75,13 @@ docker exec policygate policygate healthcheck
 # curl -fsS "http://<PANEL_BIND_IP>:<POLICYGATE_PORT>/health?ready=1" && echo ""
 docker top policygate
 docker exec policygate sing-box version
-ss -lunpt 2>/dev/null | grep ':53 ' || true
+if command -v ss >/dev/null 2>&1 && ports=$(ss -lntu); then
+  printf '%s\n' "$ports" | grep ':53 ' || true
+elif command -v netstat >/dev/null 2>&1 && ports=$(netstat -lntu); then
+  printf '%s\n' "$ports" | grep ':53 ' || true
+else
+  echo "ss/netstat unavailable; verify ports manually" >&2
+fi
 dig +short +time=2 @127.0.0.1 example.com || nslookup example.com 127.0.0.1
 ```
 
@@ -132,7 +140,7 @@ dig +short +time=2 @127.0.0.1 example.com || nslookup example.com 127.0.0.1
 
 ### 第 2 步：编辑 `.env.stack` 并启动双容器分离栈
 
-根据网络拓扑修改 `.env.stack`（默认开启内置 `:53` DNS，`GATEWAY_BUILTIN_DNS_ENABLED=1`、`AGH_URL=`）：
+首次启动保留 `GATEWAY_NETWORK_MODE=none`，核对拓扑后再修改 `.env.stack`（默认开启内置 `:53` DNS，`GATEWAY_BUILTIN_DNS_ENABLED=1`、`AGH_URL=`）：
 - **`pbr_return` 模式（推荐）**：设置 `GATEWAY_NETWORK_MODE=pbr_return`、`GATEWAY_LAN_IFACE=eth0`、`GATEWAY_LAN_IP=192.168.1.2`、`GATEWAY_TRANSIT_IFACE=eth0.90`、`GATEWAY_PBR_GW=10.0.0.1`、`SUB_BASE_URL=http://192.168.1.2:8080`。
 - **`side_router` 模式（单网卡旁路由）**：设置 `GATEWAY_NETWORK_MODE=side_router`、`GATEWAY_LAN_IFACE=eth0`、`GATEWAY_LAN_IP=192.168.1.2`，留空 `GATEWAY_TRANSIT_IFACE` 与 `GATEWAY_PBR_GW`。
 - **（可选）启用外接 AdGuard Home**：在 `.env.stack` 设 `GATEWAY_BUILTIN_DNS_ENABLED=0`、`GATEWAY_DNS_PORT=1053`、`AGH_URL=http://host.docker.internal:3000`，启动时追加 `--profile agh`。
@@ -142,7 +150,9 @@ dig +short +time=2 @127.0.0.1 example.com || nslookup example.com 127.0.0.1
 ```bash
 docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
 docker compose -f docker-compose.stack.yml --env-file .env.stack config --services   # 默认仅输出 gateway 和 panel
-docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+# 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+# 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 docker compose -f docker-compose.stack.yml --env-file .env.stack ps
 PORT="${POLICYGATE_PORT:-8080}"
 curl -fsS "http://127.0.0.1:${PORT##*:}/health"
@@ -171,8 +181,11 @@ cp -n .env.stack.example .env.stack
 openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
 
 # 3. 停用 AIO 并拉起双容器分离栈（默认 Clash API 仅监听 127.0.0.1:9095，桥接 panel 无法经 host.docker.internal 触达回环；请按图文组网手册 3.4 节选择让 panel 同走 host 网络或配置受保护的 Clash API 监听与强密钥）
-docker compose -f docker-compose.aio.yml --env-file .env.aio down
-docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+# 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
+docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
+docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+# 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 ```
 
 切换完成后打开 **「系统设置」** 确认显示 **`分离部署`** 徽标并点击 **「测试 Clash API」** 验收连通性；如提示网关未同步，在 **「预演与发布」** 点击 **「重新下发」** 即可同步原有线上版本。
@@ -194,7 +207,9 @@ umask 077
 mkdir -p data secrets
 cp -n .env.example .env
 # 编辑 .env 后启动
-docker compose up -d --build
+# 默认用 GHCR 2.0.0 面板镜像，免编译。
+docker compose up -d
+# 如需本地源码构建，改用：docker compose up -d --build
 ```
 
 > **端口或挂载自定义说明**：

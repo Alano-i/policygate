@@ -231,7 +231,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		"remote_access_locked":   s.AdminLocked(),
 	}
 	if s.Features != nil {
-		maps.Copy(features, s.Features())
+		maps.Copy(features, s.Features(r.Context()))
 	}
 	if r.Pattern == "GET /api/features" {
 		return features, nil

@@ -13,6 +13,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { api, type AuthStatus } from "./api/client";
+import { guideDnsProvider } from "./utils/networkingGuideData";
 import { NetworkingGuideModal, type GuideTabId } from "./components/NetworkingGuideModal";
 import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
@@ -582,7 +583,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         deploymentMode={status?.features?.deployment_mode}
         embeddedGateway={status?.embedded_gateway ?? status?.features?.embedded_gateway}
         subBaseUrl={status?.features?.sub_base_url}
-        dnsProvider={status?.features?.dns_provider}
+        dnsProvider={guideDnsProvider(status?.features)}
         aghConfigured={status?.features?.agh_configured}
         initialTab={guideInitialTab}
       />

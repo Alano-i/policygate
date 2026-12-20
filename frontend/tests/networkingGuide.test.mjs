@@ -13,12 +13,19 @@ import {
   ZERO_DROP_PANEL_UPGRADE_CMD,
   deriveGuideNetworkInfo,
   formatDnsSummary,
+  guideDnsProvider,
   isPrivateIpv4,
   mapDeploymentToGuideMode,
   renderGuideTemplate,
 } from "../src/utils/networkingGuideData.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+test("guide displays the effective DNS engine and supports older panels", () => {
+  const dnsProvider = guideDnsProvider({ dns_provider: "auto", effective_dns_provider: "builtin" });
+  assert.equal(formatDnsSummary({ dnsProvider }), "内置 DNS (:53)");
+  assert.equal(guideDnsProvider({ dns_provider: "auto" }), "auto");
+});
 
 test("private IPv4 detection, transit overlap guard, and fallback network info work cleanly offline", () => {
   assert.equal(isPrivateIpv4("192.168.1.2"), true);

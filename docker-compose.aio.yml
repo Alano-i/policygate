@@ -1,5 +1,5 @@
 # Copy .env.aio.example to .env.aio, then run
-# docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build
+# docker compose --env-file .env.aio -f docker-compose.aio.yml up -d  # add --build for local sources
 # Reserve TCP and UDP 53 on the host and restrict DNS to trusted clients.
 services:
   policygate:
@@ -10,7 +10,7 @@ services:
         POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
         INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
-    image: policygate:v2-aio
+    image: "${AIO_IMAGE:-ghcr.io/jsl9208/policygate:${POLICYGATE_VERSION:-2.0.0}}"
     container_name: policygate
     restart: unless-stopped
     network_mode: host

@@ -19,7 +19,7 @@ COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.stack.yml}"
 COMPOSE_FILES=()
 RESOLVED_COMPOSE_FILES=()
 ENV_FILE="${ENV_FILE:-.env}"
-IMAGE_REPO="${GATEWAY_IMAGE:-}"
+IMAGE_REPO=""
 TARGET_TAG=""
 STATE_VOLUME="${GATEWAY_STATE_VOLUME:-}"
 CONFIG_PATH="/var/lib/policygate-gateway/config.json"
@@ -35,13 +35,14 @@ usage() {
   cat <<'EOF'
 Usage:
   scripts/upgrade-gateway.sh --target-tag <tag> [options]
+  scripts/upgrade-gateway.sh --image <repository:tag> [options]
   scripts/upgrade-gateway.sh <tag> [options]
   scripts/upgrade-gateway.sh --rollback [options]
 
 Options:
-  --target-tag <tag>                Target gateway image tag (e.g. singbox-1.14.9)
+  --target-tag <tag>                Target gateway image tag (e.g. 2.0.0)
   --rollback                        Roll back gateway to the snapshot recorded in state file
-  --image <repo>                    Gateway image repository (default: GATEWAY_IMAGE from env file or policygate-gateway)
+  --image <ref>                     Tagged image or repository with --target-tag (default: GATEWAY_IMAGE or ghcr.io/jsl9208/policygate-gateway)
   -f, --compose-file <path>         Docker Compose file path (repeatable; default: docker-compose.stack.yml)
   --override-file <path>            Additional Compose override file path (repeatable; e.g. docker-compose.lxc-override.yml)
   --env-file <path>                 Compose env file path (default: .env)
@@ -492,11 +493,20 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
+# A port in a registry address is not an image tag.
 if [[ -z "$IMAGE_REPO" ]]; then
-  IMAGE_REPO="$(read_env_var "$ENV_FILE" "GATEWAY_IMAGE")"
+  IMAGE_REPO="${GATEWAY_IMAGE:-$(read_env_var "$ENV_FILE" "GATEWAY_IMAGE")}"
+  IMAGE_REPO="${IMAGE_REPO:-ghcr.io/jsl9208/policygate-gateway}"
+  IMAGE_REPO="${IMAGE_REPO%@*}"
+elif [[ "${IMAGE_REPO##*/}" == *:* ]]; then
+  if [[ -n "$TARGET_TAG" && "$TARGET_TAG" != "${IMAGE_REPO##*:}" ]]; then
+    log_err "Conflicting --image and --target-tag."
+    exit 2
+  fi
+  TARGET_TAG="${IMAGE_REPO##*:}"
 fi
-if [[ -z "$IMAGE_REPO" ]]; then
-  IMAGE_REPO="policygate-gateway"
+if [[ "${IMAGE_REPO##*/}" == *:* ]]; then
+  IMAGE_REPO="${IMAGE_REPO%:*}"
 fi
 
 # Use the env file consistently for both config rendering and recreation.
@@ -511,7 +521,7 @@ if (( ROLLBACK_MODE == 1 )); then
 fi
 
 if [[ -z "$TARGET_TAG" ]]; then
-  log_err "Either --target-tag <tag> or --rollback is required."
+  log_err "Supply --target-tag <tag>, --image <repository:tag> or --rollback."
   exit 2
 fi
 TARGET_FULL_IMAGE="${IMAGE_REPO}:${TARGET_TAG}"
@@ -524,7 +534,7 @@ if (( DRY_RUN == 0 )); then
   PROJECT="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$CID")"
   [[ -n "$OLD_REF" && -n "$OLD_ID" && -n "$PROJECT" ]] || { log_err "Cannot identify running deployment."; exit 1; }
   # Reject a pinned override before even pulling a mutable tag.
-  GATEWAY_IMAGE="$IMAGE_REPO" GATEWAY_IMAGE_TAG="$TARGET_TAG" verify_rendered_image "$TARGET_FULL_IMAGE"
+  GATEWAY_IMAGE="$TARGET_FULL_IMAGE" GATEWAY_IMAGE_TAG="$TARGET_TAG" verify_rendered_image "$TARGET_FULL_IMAGE"
   # A forgotten override changes more than the image. Require the actual
   # deployment's ordered inputs before saving a rollback snapshot.
   DEPLOYED_FILES="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$CID")"
@@ -549,7 +559,7 @@ fi
 save_snapshot
 trap abort_rollout EXIT
 trap 'exit 1' INT TERM
-write_env_var "$ENV_FILE" GATEWAY_IMAGE "$IMAGE_REPO"
+write_env_var "$ENV_FILE" GATEWAY_IMAGE "$TARGET_FULL_IMAGE"
 write_env_var "$ENV_FILE" GATEWAY_IMAGE_TAG "$TARGET_TAG"
 verify_rendered_image "$TARGET_FULL_IMAGE"
 [[ "$(docker image inspect --format '{{.Id}}' "$TARGET_FULL_IMAGE")" == "$TARGET_ID" ]] || { log_err "Target tag moved after preflight."; exit 1; }

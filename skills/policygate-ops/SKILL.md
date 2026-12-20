@@ -28,7 +28,13 @@ lsmod 2>/dev/null | grep -E 'nf_tables|nft_tproxy|nf_tproxy_ipv4|nf_conntrack' |
 ip -4 -o addr show
 ip -4 route show default
 sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter net.ipv4.conf.all.send_redirects 2>/dev/null || true
-ss -lunpt 2>/dev/null | grep -E ':(53|1053|3000|7890|7895|8080|9095)\b' || echo "Ports free"
+if command -v ss >/dev/null 2>&1 && ports=$(ss -lntu); then
+  printf '%s\n' "$ports" | grep -E ':(53|1053|3000|7890|7895|8080|9095)[[:space:]]' || true
+elif command -v netstat >/dev/null 2>&1 && ports=$(netstat -lntu); then
+  printf '%s\n' "$ports" | grep -E ':(53|1053|3000|7890|7895|8080|9095)[[:space:]]' || true
+else
+  echo "ss/netstat unavailable; verify ports manually" >&2
+fi
 docker ps -a --filter name=policygate --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
 ```
 
@@ -68,7 +74,9 @@ Choose the deployment architecture with the user:
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
    docker compose -f docker-compose.stack.yml --env-file .env.stack config --services
-   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   # Default GHCR 2.0.0 images, no compilation (~17 s in the ARM64 drill).
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+   # Local source build instead: docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    curl -fsS http://127.0.0.1:8080/health
    ```
    - Optional external AdGuard Home: set `GATEWAY_BUILTIN_DNS_ENABLED=0`, `GATEWAY_DNS_PORT=1053`, `AGH_URL=http://host.docker.internal:3000` and append `--profile agh`.
@@ -83,7 +91,9 @@ umask 077
 mkdir -p ./data ./secrets && chmod 700 ./secrets
 cp -n .env.aio.example .env.aio
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
+# Default GHCR 2.0.0 images, no compilation (~17 s in the ARM64 drill).
+docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
+# Local source build instead: docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 docker exec policygate policygate healthcheck
 ```
 
@@ -110,8 +120,10 @@ Verify `curl -fsS http://127.0.0.1:8080/health` returns `{"status":"ok"}` and `d
 
 > `[NEED_HUMAN]` Gate: Upgrading or restarting the `gateway` data-plane container DOES briefly interrupt active traffic. Always confirm a maintenance window and run read-only preflight with an explicit target tag first:
 > ```bash
-> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag singbox-1.14.9 --dry-run
+> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.0.0 --dry-run
 > ```
+
+Use a published PolicyGate release tag such as `2.0.0` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
 
 ### Upgrading Legacy 3+1 Split Installations (External AdGuard Home)
 
@@ -144,9 +156,12 @@ Because `dns` is now gated under `profiles: ["agh"]`, restarting a legacy 3+1 st
    **Clash API reachability check**: Default `clash_api` listens on `127.0.0.1:9095` only, which a Linux bridge `panel` cannot reach via `host.docker.internal`. Either run `panel` on `network_mode: host` (with `cap_drop: [ALL]`, `ADMIN_TOKEN`, and `GATEWAY_API_URL=http://127.0.0.1:9095`) or switch `clash_api` to a protected bridge/LAN listener with a strong secret and matching `GATEWAY_API_URL`.
 3. Stop AIO and launch the 2-container split stack preserving `./data` and `./secrets`:
    ```bash
-   docker compose -f docker-compose.aio.yml --env-file .env.aio down
-   docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
-   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   # Default GHCR 2.0.0 images, no compilation (~17 s in the ARM64 drill).
+   docker compose -f docker-compose.stack.yml --env-file .env.stack config -q &&
+   docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
+   docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+   # Local source build instead: docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    ```
 4. Verify `curl -fsS http://127.0.0.1:8080/health`, confirm **System Settings** displays the `分离部署` badge, and test Clash API connectivity. If **Publish** shows gateway out-of-sync, click **Reapply** (or call `POST /api/publish/reapply?sha=<live_commit_sha>` with the current live SHA from `GET /api/status`) to push the existing live artifact atomically.
 
@@ -193,7 +208,13 @@ curl -fsS http://127.0.0.1:8080/health || echo "panel health unreachable"
 docker exec policygate-gateway /usr/local/libexec/policygate-dataplane.sh status 2>&1 || true
 
 # 3. DNS & local proxy probes (read-only)
-ss -lunpt 2>/dev/null | grep -E ':(53|1053|7890|7895|8080|9095)\b' || true
+if command -v ss >/dev/null 2>&1 && ports=$(ss -lntu); then
+  printf '%s\n' "$ports" | grep -E ':(53|1053|7890|7895|8080|9095)[[:space:]]' || true
+elif command -v netstat >/dev/null 2>&1 && ports=$(netstat -lntu); then
+  printf '%s\n' "$ports" | grep -E ':(53|1053|7890|7895|8080|9095)[[:space:]]' || true
+else
+  echo "ss/netstat unavailable; verify ports manually" >&2
+fi
 dig +time=2 @127.0.0.1 www.baidu.com
 dig +time=2 -p 1053 @127.0.0.1 www.baidu.com
 curl -I --max-time 5 -x http://127.0.0.1:7890 https://www.google.com || true

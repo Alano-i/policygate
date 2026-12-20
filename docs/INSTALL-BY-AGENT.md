@@ -83,7 +83,13 @@ Agent 根据 Phase 0 获得的路径，在宿主机执行**纯只读**预检（�
    ```bash
    PORT="${POLICYGATE_PORT:-8080}"
    PORT="${PORT##*:}"
-   ss -ltnp 2>/dev/null | grep ":${PORT} " || lsof -iTCP:"${PORT}" -sTCP:LISTEN 2>/dev/null || echo "Port ${PORT} is free"
+   if command -v ss >/dev/null 2>&1 && ports=$(ss -lntu); then
+     printf '%s\n' "$ports" | grep ":${PORT}[[:space:]]" || true
+   elif command -v netstat >/dev/null 2>&1 && ports=$(netstat -lntu); then
+     printf '%s\n' "$ports" | grep ":${PORT}[[:space:]]" || true
+   else
+     echo "ss/netstat unavailable; verify ports manually" >&2
+   fi
    ```
 3. **AIO 和方式一的只读预检**：
    ```bash
@@ -91,7 +97,13 @@ Agent 根据 Phase 0 获得的路径，在宿主机执行**纯只读**预检（�
    lsmod 2>/dev/null | grep -E 'nf_tables|nft_tproxy|nf_tproxy_ipv4|nf_conntrack' || true
    ip -4 -o addr show
    sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter net.ipv4.conf.all.send_redirects 2>/dev/null || true
-   ss -lunpt 2>/dev/null | grep -E ':(53|1053|3000|7890|7895|9095)\b' || echo "Dataplane ports free"
+   if command -v ss >/dev/null 2>&1 && ports=$(ss -lntu); then
+     printf '%s\n' "$ports" | grep -E ':(53|1053|3000|7890|7895|9095)[[:space:]]' || true
+   elif command -v netstat >/dev/null 2>&1 && ports=$(netstat -lntu); then
+     printf '%s\n' "$ports" | grep -E ':(53|1053|3000|7890|7895|9095)[[:space:]]' || true
+   else
+     echo "ss/netstat unavailable; verify ports manually" >&2
+   fi
    ```
    > 若宿主机 `:53` 被 `systemd-resolved` 占用，或 `ip_forward=0` / `send_redirects=1`（`side_router` 模式必须为 `0`），记录阻塞项并在变更前经用户确认处理（详见 [原生网关栈指南·第 2.1 节](NATIVE-GATEWAY-STACK.md#21-宿主机前置条件)）。
 4. **方式二（对接已有外部网关）专属只读预检**：
@@ -104,7 +116,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
 
 ---
 
-## Phase 2 `[AUTO]` — 准备目录、构建启动与接口冒烟
+## Phase 2 `[AUTO]` — 准备目录、启动与接口冒烟
 
 ### 已有 v1.x 部署
 
@@ -138,14 +150,16 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
 > - **方式 A（推荐，保持 `PANEL_BIND_IP=127.0.0.1`）**：在操作端执行 `ssh -L 8080:127.0.0.1:8080 <host>` 转发后，在本机浏览器访问 `http://127.0.0.1:8080`。注意：仅绑定 `127.0.0.1` 时局域网客户端也无法直接访问该地址拉取 `/sub` 订阅，如需向局域网提供订阅须配合反向代理/转发，或改用方式 B 绑定局域网 IP。
 > - **方式 B（`[NEED_HUMAN]` 局域网直连）**：由用户在宿主机 `.env.aio` 自行设置强随机 `ADMIN_TOKEN`（禁止粘贴到聊天中）并将 `PANEL_BIND_IP=<LAN_IP>`（或 `0.0.0.0`）配合防火墙限源，再从局域网浏览器打开 `http://<LAN_IP>:8080` 登录。
 
-1. **初始化目录、构建并启动**（`--build` 会拉取基础镜像与 GitHub 官方 `sing-box` Release 并校验 SHA256；若拉取超时或失败，先检查 Docker 代理或镜像加速配置）：
+1. **初始化目录并启动**（`--build` 会拉取基础镜像与 GitHub 官方 `sing-box` Release 并校验 SHA256；若拉取超时或失败，先检查 Docker 代理或镜像加速配置）：
    ```bash
    umask 077
    mkdir -p data secrets && chmod 700 secrets
    cp -n .env.aio.example .env.aio
    # 按 Phase 0 写入非敏感参数（首次启动保持 GATEWAY_NETWORK_MODE=none）
    docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-   docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
+   # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
+   # 如需本地源码构建，改用：docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
    ```
 2. **AIO 启动验收（就绪探针、双进程、`:53` 监听与本机解析）**：
    ```bash
@@ -157,7 +171,13 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    docker top policygate
    docker exec policygate sing-box version
    # 确认宿主机 TCP/UDP :53 监听与本机解析（未禁用内置 DNS 时）
-   ss -lunpt 2>/dev/null | grep ':53 ' || true
+   if command -v ss >/dev/null 2>&1 && ports=$(ss -lntu); then
+     printf '%s\n' "$ports" | grep ':53 ' || true
+   elif command -v netstat >/dev/null 2>&1 && ports=$(netstat -lntu); then
+     printf '%s\n' "$ports" | grep ':53 ' || true
+   else
+     echo "ss/netstat unavailable; verify ports manually" >&2
+   fi
    dig +short +time=2 @127.0.0.1 example.com || nslookup example.com 127.0.0.1
    ```
    确认 `policygate healthcheck` 返回 0、`sing-box version` 为 `1.14.9`，且 `docker top policygate` 仅显示 `policygate --role=aio` 与 `sing-box` 两个常驻进程。
@@ -174,11 +194,13 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    cp -n .env.stack.example .env.stack
    ```
    根据 Phase 0 确认的非敏感网络参数（`SUB_BASE_URL`、`GATEWAY_NETWORK_MODE`、`GATEWAY_LAN_IFACE`、`GATEWAY_LAN_SUBNET`、`GATEWAY_LAN_IP`、`GATEWAY_TRANSIT_IFACE`、`GATEWAY_PBR_GW`、`GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS`、`POLICYGATE_PORT`）写入 `.env.stack`（不改动受追踪的 `docker-compose.stack.yml`）。默认开启内置 `:53` DNS（`GATEWAY_BUILTIN_DNS_ENABLED=1`、`AGH_URL=`）；仅在需要外接 AdGuard Home 时设置 `GATEWAY_BUILTIN_DNS_ENABLED=0`、`GATEWAY_DNS_PORT=1053`、`AGH_URL=http://host.docker.internal:3000` 并追加 `--profile agh`。
-2. `[NEED_HUMAN]` 若启用透明转发，先展示宿主路由和防火墙变更及回滚命令，获确认后再**校验并构建启动双容器分离栈**：
+2. `[NEED_HUMAN]` 若启用透明转发，先展示宿主路由和防火墙变更及回滚命令，获确认后再**校验并启动双容器分离栈**：
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
    docker compose -f docker-compose.stack.yml --env-file .env.stack config --services   # 确认默认仅 gateway 与 panel
-   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+   # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+   # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    ```
    > 如用户明确启用外接 AdGuard Home 或容器归因探针，分别追加 `--profile agh` / `--profile conn-agent`。
 3. **验证权限边界、健康检查与无断流升级能力**：
@@ -192,7 +214,7 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
    docker compose -f docker-compose.stack.yml --env-file .env.stack ps
    docker inspect --format 'panel: Privileged={{.HostConfig.Privileged}} CapDrop={{.HostConfig.CapDrop}} CapAdd={{.HostConfig.CapAdd}}' policygate-panel
    ```
-   > **日常控制面零断流升级**（务必保留 `--env-file .env.stack` 与任何自定义 `-f` 覆盖文件；拉取预构建镜像需配合 `PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag>` 或预先写入 `.env.stack`，本地源码构建用 `--build`）：
+   > **日常控制面零断流升级**（务必保留 `--env-file .env.stack` 与任何自定义 `-f` 覆盖文件；指定其他版本可用 `PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag>` 或预先写入 `.env.stack`，本地源码构建用 `--build`）：
    > ```bash
    > PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
    >   docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
@@ -208,7 +230,9 @@ Agent 向用户汇报 Phase 1 预检摘要；若 AIO 或方式一需修改宿主
 1. **初始化目录并启动**：
    ```bash
    mkdir -p ./data ./secrets && chmod 700 ./secrets
-   docker compose config -q && docker compose up -d --build
+   # 默认用 GHCR 2.0.0 面板镜像，免编译。
+   docker compose config -q && docker compose up -d
+   # 如需本地源码构建，改用：docker compose up -d --build
    ```
    > 需修改端口或挂载时使用 `.env`（`POLICYGATE_PORT=...`）或未追踪的 `docker-compose.override.yml`（替换 `ports:` 使用 `ports: !override`），切勿编辑 `docker-compose.yml`。
 2. **等待健康检查通过**：

@@ -6,7 +6,7 @@ services:
       args:
         POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.0}"
         INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
-    image: policygate:latest
+    image: "${PANEL_IMAGE:-ghcr.io/jsl9208/policygate-panel:${POLICYGATE_VERSION:-2.0.0}}"
     container_name: policygate
     restart: unless-stopped
     ports:

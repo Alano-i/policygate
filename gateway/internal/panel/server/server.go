@@ -116,8 +116,11 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	resolver.Register(m)
 	prefs := &settings.Service{Devices: registry, Reconnect: collector.Reconnect, Manager: drivers, Kernel: kernel, AGHConfigured: func() bool { return resolver.URL() != "" }}
 	prefs.Register(m)
-	pub := &publish.Service{State: state, Kernel: kernel, Drivers: drivers, Features: func() api.M {
+	pub := &publish.Service{State: state, Kernel: kernel, Drivers: drivers, Features: func(ctx context.Context) api.M {
 		f := prefs.Features()
+		if provider := resolver.EffectiveProvider(ctx); provider != "" {
+			f["effective_dns_provider"] = provider
+		}
 		f["vps_monitors_count"] = len(monitors.List())
 		return f
 	}}

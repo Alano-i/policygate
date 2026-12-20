@@ -669,6 +669,7 @@ export interface FeatureFlags {
   deployment_mode?: DeploymentMode;
   gateway_driver?: GatewayDriverKind;
   dns_provider?: DnsProvider;
+  effective_dns_provider?: EffectiveDnsProvider;
   embedded_gateway?: boolean;
   iptv_enabled: boolean;
   unifi_configured: boolean;

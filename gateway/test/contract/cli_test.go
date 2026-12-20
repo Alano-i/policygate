@@ -62,7 +62,7 @@ esac
 			write(t, filepath.Join(v.data, "config.json"), `{"outbounds":[]}`)
 			cmd := exec.Command(binary, "--role=aio")
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "SINGBOX_BIN=" + fake, "DATA_DIR=" + v.data, "SECRETS_DIR=" + v.secrets, "PANEL_LISTEN=" + addr,
-				"GATEWAY_BUILTIN_DNS_LISTEN=127.0.0.1:0", "GATEWAY_BUILTIN_DNS_REWRITES_PATH=" + filepath.Join(v.data, "dns-rewrites.json"), "GATEWAY_NETWORK_MODE=none", "GATEWAY_CTL_STABILITY_MS=0", "GATEWAY_CTL_SOCKET=" + socket, "GATEWAY_CONFIG_PATH=" + filepath.Join(v.data, "config.json")}
+				"GATEWAY_API_URL=http://127.0.0.1:9095", "GATEWAY_BUILTIN_DNS_LISTEN=127.0.0.1:0", "GATEWAY_BUILTIN_DNS_REWRITES_PATH=" + filepath.Join(v.data, "dns-rewrites.json"), "GATEWAY_NETWORK_MODE=none", "GATEWAY_CTL_STABILITY_MS=0", "GATEWAY_CTL_SOCKET=" + socket, "GATEWAY_CONFIG_PATH=" + filepath.Join(v.data, "config.json")}
 			cmd.Stderr = os.Stderr
 			must(t, cmd.Start())
 			defer cmd.Process.Kill()
@@ -82,6 +82,9 @@ esac
 			}
 			s := &instance{volume: v, url: "http://" + addr}
 			status := call(t, s, "GET", "status", nil)
+			setup := call(t, s, "GET", "setup/status", nil)
+			check(t, setup, "needs_setup", true)
+			check(t, setup, "auto_detected_existing", false)
 			driver := status["gateway"].(object)
 			check(t, driver, "driver_name", "native_agent")
 			check(t, driver, "is_uds_transport", true)
@@ -107,5 +110,43 @@ esac
 				t.Fatal("socket was not cleaned up")
 			}
 		})
+	}
+}
+
+func TestGatewayUpgradeImage(t *testing.T) {
+	dir := t.TempDir()
+	docker := filepath.Join(dir, "docker")
+	write(t, docker, `#!/bin/sh
+case "$1" in
+  image) echo "$5" > "$IMAGE_LOG"; echo sha256:test ;;
+  run) exit 0 ;;
+  *) exit 1 ;;
+esac
+`)
+	must(t, os.Chmod(docker, 0700))
+	for _, tc := range []struct {
+		current string
+		args    []string
+		want    string
+	}{
+		{"", []string{"--target-tag", "2.0.1"}, "ghcr.io/jsl9208/policygate-gateway:2.0.1"},
+		{"registry.example:5000/gw:old", []string{"--target-tag", "new"}, "registry.example:5000/gw:new"},
+		{"", []string{"--image", "policygate-gateway:local"}, "policygate-gateway:local"},
+		{"", []string{"--image", "sandbox", "--target-tag", "local"}, "sandbox:local"},
+	} {
+		env := filepath.Join(dir, ".env")
+		write(t, env, "GATEWAY_IMAGE="+tc.current+"\n")
+		log := filepath.Join(dir, "image")
+		args := []string{"../../../scripts/upgrade-gateway.sh", "--env-file", env, "--state-volume", dir, "--skip-pull", "--dry-run"}
+		cmd := exec.Command("bash", append(args, tc.args...)...)
+		cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "IMAGE_LOG=" + log}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		got, err := os.ReadFile(log)
+		must(t, err)
+		if strings.TrimSpace(string(got)) != tc.want {
+			t.Fatalf("%v: got %q, want %q", tc.args, got, tc.want)
+		}
 	}
 }

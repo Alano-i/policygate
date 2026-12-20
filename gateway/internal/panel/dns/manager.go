@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"policygate/gateway/internal/panel/api"
@@ -17,8 +18,14 @@ import (
 	"policygate/gateway/internal/panel/gwdriver"
 )
 
+type remoteDNSStatus struct {
+	endpoint string
+	enabled  bool
+}
+
 type Manager struct {
 	*gwdriver.Manager
+	remoteDNS      atomic.Pointer[remoteDNSStatus]
 	ResolveDevice  func(string) (string, string)
 	DeviceSnapshot func() func(string) (string, string)
 }
@@ -127,12 +134,35 @@ type provider struct {
 }
 
 func (m *Manager) choose(ctx context.Context, all bool) provider {
-	p := provider{driver: m.Current(), configured: m.Runtime().DNSProvider, agh: m.load()}
-	if (all || p.configured == "builtin" || p.configured == "auto" && p.agh.base == "") && p.driver.Metadata()["driver_name"] == "native_agent" {
-		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		if data, e := p.driver.Call(probe, "GET", "/v1/dns/status", nil); e == nil {
-			p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "fallback_upstreams", "upstreams_source", "max_fallback_upstreams", "primary_degraded", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
+	return m.resolve(ctx, all, false)
+}
+
+func (m *Manager) resolve(ctx context.Context, all, summary bool) provider {
+	rt := m.Runtime()
+	p := provider{driver: m.ForCurrent(rt), configured: rt.DNSProvider, agh: m.load()}
+	if summary && p.configured != "auto" {
+		p.effective = p.configured
+		return p
+	}
+	meta := p.driver.Metadata()
+	if (all || p.configured == "builtin" || p.configured == "auto" && p.agh.base == "") && meta["driver_name"] == "native_agent" {
+		// Status and features must never initiate a remote connection.
+		remote := meta["is_uds_transport"] != true && rt.GatewayCtlURL != ""
+		if summary && remote {
+			last := m.remoteDNS.Load()
+			if last == nil || last.endpoint != rt.GatewayCtlURL {
+				return p // No observation yet. Leave the effective provider unknown.
+			}
+			p.status = api.M{"enabled": last.enabled}
+		} else {
+			probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if data, e := p.driver.Call(probe, "GET", "/v1/dns/status", nil); e == nil {
+				p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "fallback_upstreams", "upstreams_source", "max_fallback_upstreams", "primary_degraded", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
+				if remote {
+					m.remoteDNS.Store(&remoteDNSStatus{rt.GatewayCtlURL, p.status["enabled"] == true})
+				}
+			}
 		}
 	}
 	p.effective = p.configured
@@ -147,6 +177,10 @@ func (m *Manager) choose(ctx context.Context, all bool) provider {
 		}
 	}
 	return p
+}
+
+func (m *Manager) EffectiveProvider(ctx context.Context) string {
+	return m.resolve(ctx, false, true).effective
 }
 
 func (m *Manager) configuration(r *http.Request, b api.M) (api.M, *api.Failure) {

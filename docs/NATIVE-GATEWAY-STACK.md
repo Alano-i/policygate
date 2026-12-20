@@ -50,8 +50,8 @@ flowchart TB
 
 | 容器 | 镜像 | 网络模式 | Capabilities / 权限 | 持久化与运行时卷 | 安全边界 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`gateway`** *(默认)* | `policygate-gateway:singbox-<ver>`（`target: gateway`，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；默认内置 Go DNS 监听 `:53`；轮换期间可同时读取新旧令牌 |
-| **`panel`** *(默认)* | `policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 无网络特权、无 `host` 网络、无 Docker Socket |
+| **`gateway`** *(默认)* | `ghcr.io/jsl9208/policygate-gateway:<ver>`（`target: gateway`，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；默认内置 Go DNS 监听 `:53`；轮换期间可同时读取新旧令牌 |
+| **`panel`** *(默认)* | `ghcr.io/jsl9208/policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 无网络特权、无 `host` 网络、无 Docker Socket |
 | **`dns`** *(可选 `--profile agh`)* | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW`；启用时须设 `GATEWAY_BUILTIN_DNS_ENABLED=0` |
 | **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
 
@@ -130,7 +130,9 @@ flowchart TB
   使用覆盖文件时，`panel` 将直接监听宿主 `:8080`，端口映射中的回环限制不再生效。启动前设置 `ADMIN_TOKEN` 并限制防火墙访问。
   ```bash
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack config -q
-  docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
+  # 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+  docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d
+  # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
   ```
 
 ### 2.2 初始化并启动
@@ -143,11 +145,13 @@ mkdir -p ./data ./secrets && chmod 700 ./secrets
 openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
 ```
 
-编辑 `.env.stack` 填入你的局域网参数（详见下方双模式配置表），然后启动：
+首次启动保留 `GATEWAY_NETWORK_MODE=none`，在 `.env.stack` 核对局域网参数（详见下方双模式配置表），然后启动：
 
 ```bash
 docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
-docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+# 默认用 GHCR 2.0.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
+# 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 ```
 
 如需在同一台宿主机启用 `+1` 容器流量归因探针：
@@ -302,19 +306,21 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 ### 常用升级与回滚命令
 
+GHCR 用 PolicyGate 发布标签（示例 `2.0.0`，升级时换成目标版本）。`--target-tag` 沿用 `GATEWAY_IMAGE` 的仓库，未设置时使用 `ghcr.io/jsl9208/policygate-gateway`。也可用 `--image ghcr.io/jsl9208/policygate-gateway:2.0.0` 指定完整引用。`singbox-*` 是下方自定义构建的本地标签，需配合 `--skip-pull`。
+
 ```bash
 # 1. 仅做升级前只读预检（不改容器、不中断转发）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag singbox-1.14.10 \
+  --target-tag 2.0.0 \
   --dry-run
 
 # 2. 执行网关内核安全升级（仅重建 gateway，不触碰 panel 与 dns）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag singbox-1.14.10
+  --target-tag 2.0.0
 
 # 3. 手动回退使用快照中记录的路径和顺序
 ./scripts/upgrade-gateway.sh \
@@ -326,7 +332,7 @@ check_info ./secrets/gateway-ctl.token  # 401
 若非特权 LXC 启用了覆盖文件（如 `docker-compose.lxc-override.yml`），可重复追加 `--override-file`（或 `-f`）一并完成升级与回滚；预检默认 `--preflight-network auto` 在遇到 Docker 29 非特权 LXC `ip_unprivileged_port_start` 限制时会自动以无特权 `--network host` 重试只读校验：
 
 ```bash
-./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag singbox-1.14.9 --skip-pull
+./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag 2.0.0
 ```
 
 如需在本地构建自定义版本的 `sing-box` 网关镜像（例如跟进官方最新 Release）：
@@ -341,7 +347,7 @@ docker build --target gateway \
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag singbox-1.14.10 \
+  --image policygate-gateway:singbox-1.14.10 \
   --skip-pull
 ```
 
@@ -393,7 +399,7 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
   docker compose -f docker-compose.stack.yml --env-file .env.stack restart panel
   ```
   确认测试机业务连接未中断、DNS 解析无失败，且 `policygate-gateway` 未重启。
-- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag singbox-1.14.9 --dry-run --skip-pull`（或指定回滚版本 `singbox-1.12.25`），确认返回码 `0`。
+- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.0.0 --dry-run`，确认返回码 `0`。
 - [ ] **24 小时稳定性观察**：检查 `docker stats policygate-gateway` 内存稳定、`gateway-ctl` `/v1/healthz` 中 `singbox.restarts == 0`。
 
 ### 阶段 D：切流与 10 秒紧急回退预案

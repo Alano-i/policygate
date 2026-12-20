@@ -58,7 +58,10 @@ func (s *Service) Setup() api.M {
 		}
 	}
 	completed := v.SetupCompleted != nil && *v.SetupCompleted
-	existing := (v.SetupCompleted == nil || completed) && (err == nil || s.Config.MomoAPIURL != "" || anyNodes)
+	agh := s.AGHConfigured != nil && s.AGHConfigured()
+	// Stack and AIO supply a native API endpoint even on an empty volume.
+	legacyAPI := v.GatewayDriver != "native_agent" && s.Config.MomoAPIURL != ""
+	existing := (v.SetupCompleted == nil || completed) && (err == nil || legacyAPI || anyNodes || v.RouterSSH != "" || agh)
 	return api.M{
 		"setup_completed":        completed,
 		"auto_detected_existing": existing,
@@ -68,7 +71,7 @@ func (s *Service) Setup() api.M {
 		"has_live_policy":        err == nil,
 		"has_nodes_or_subs":      anyNodes,
 		"gateway_configured":     v.GatewayAPIURL != "" || v.GatewayDriver == "native_agent",
-		"agh_configured":         s.AGHConfigured != nil && s.AGHConfigured(),
+		"agh_configured":         agh,
 		"ssh_configured":         v.RouterSSH != "",
 	}
 }

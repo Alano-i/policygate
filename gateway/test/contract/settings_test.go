@@ -259,6 +259,30 @@ func localServices(t *testing.T) string {
 	t.Cleanup(server.Close)
 	return server.URL
 }
+func TestExistingSetupSignals(t *testing.T) {
+	for _, env := range []string{"ROUTER_SSH=root@router.example", "AGH_URL=http://dns.example", "GATEWAY_API_URL=http://router.example:9095"} {
+		s := start(t, seed(t), "GATEWAY_DRIVER=legacy_ssh", env)
+		check(t, call(t, s, "GET", "setup/status", nil), "needs_setup", false)
+	}
+}
+
+func TestNativeSetupDetection(t *testing.T) {
+	v := seed(t)
+	s := start(t, v, "GATEWAY_DRIVER=native_agent", "GATEWAY_API_URL=http://host.docker.internal:9095")
+	status := func() object { return call(t, s, "GET", "setup/status", nil) }
+	cold := status()
+	check(t, cold, "gateway_configured", true)
+	check(t, cold, "auto_detected_existing", false)
+	check(t, cold, "needs_setup", true)
+	nodes := filepath.Join(v.secrets, "nodes.json")
+	write(t, nodes, `{"nodes":[{"enabled":true}]}`)
+	check(t, status(), "needs_setup", false)
+	must(t, os.Remove(nodes))
+	check(t, status(), "needs_setup", true)
+	call(t, s, "POST", "setup/complete", object{"gateway_driver": "native_agent"})
+	check(t, status(), "needs_setup", false)
+}
+
 func TestCT06SettingsDNS(t *testing.T) {
 	v := seed(t)
 	var degraded atomic.Bool
@@ -295,6 +319,7 @@ func TestCT06SettingsDNS(t *testing.T) {
 	if !strings.Contains(res.body, `"gateway_reloaded":true`) {
 		t.Fatal("control activation failed")
 	}
+	check(t, get("setup/status"), "needs_setup", false)
 	sha := get("status")["live"].(object)["commit_sha"].(string)
 	check(t, post("publish/reapply?sha="+sha, object{}), "ok", true)
 	s.expect(t, 409, "POST", "/api/publish/reapply?sha=old", "{}")
@@ -341,6 +366,10 @@ func TestCT06SettingsDNS(t *testing.T) {
 	}
 	mode("singbox-overlay.json", 0600)
 	mode("runtime_settings.json", 0600)
+	for _, features := range []object{get("features"), get("status")["features"].(object)} {
+		check(t, features, "dns_provider", "auto")
+		check(t, features, "effective_dns_provider", "builtin")
+	}
 	cfg := get("dns/config")
 	check(t, cfg, "effective_provider", "builtin")
 	builtinStatus := cfg["builtin_status"].(object)
