@@ -1,36 +1,6 @@
-# ==============================================================================
-# PolicyGate 2-Container Split Gateway Stack (gateway + panel; optional agh / conn-agent)
-# ==============================================================================
-# Architecture & availability guarantees:
-#   1. Data plane (`gateway` with built-in TCP/UDP :53 DNS) has ZERO `depends_on: panel`.
-#      Upgrading or recreating `panel` (preserving `--env-file .env.stack` and any custom `-f`
-#      override files) never interrupts active forwarding or DNS:
-#        # Prebuilt GHCR image (or set PANEL_IMAGE in .env.stack):
-#        PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
-#          docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
-#        PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
-#          docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps --force-recreate panel
-#        # Or local source rebuild:
-#        docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build --no-deps --force-recreate panel
-#   2. Least-privilege isolation:
-#      - `panel` runs on an isolated bridge network with `cap_drop: [ALL]` and
-#        `no-new-privileges:true` (zero network capabilities).
-#      - `gateway` drops all capabilities except NET_ADMIN, NET_RAW, NET_BIND_SERVICE
-#        (NEVER `privileged: true`).
-#      - Optional `dns` (AdGuard Home, `--profile agh`) holds only NET_BIND_SERVICE
-#        and DAC_OVERRIDE.
-#   3. Zero SSH: `panel` controls `gateway` via shared Unix Domain Socket
-#      (`/run/policygate/gateway-ctl.sock`) with Bearer token authentication.
-#
-# Quick start (2-container default: gateway + panel):
-#   cp .env.stack.example .env.stack
-#   mkdir -p ./data ./secrets && openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
-#   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
-#
-# Optional external AdGuard Home (`--profile agh`, set GATEWAY_BUILTIN_DNS_ENABLED=0):
-#   docker compose -f docker-compose.stack.yml --env-file .env.stack --profile agh up -d --build
-# ==============================================================================
-
+# 先复制 .env.stack.example 至 .env.stack，按安装手册生成控制令牌并核对网络参数。
+# docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+# gateway 只读取数据面白名单，切勿挂载整个 .env.stack。
 services:
   gateway:
     build:
@@ -58,6 +28,9 @@ services:
     # devices:
     #   - /dev/net/tun:/dev/net/tun
     stop_grace_period: 30s
+    env_file:
+      - path: ./compose/dataplane.env
+        required: false
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       GATEWAY_CTL_SOCKET: /run/policygate/gateway-ctl.sock
@@ -79,17 +52,7 @@ services:
       # Leave unset so the dataplane automatically targets built-in :53 DNS (or legacy 1053 when disabled).
       GATEWAY_DNS_PORT: "${GATEWAY_DNS_PORT:-}"
       GATEWAY_BUILTIN_DNS_ENABLED: "${GATEWAY_BUILTIN_DNS_ENABLED:-1}"
-      GATEWAY_BUILTIN_DNS_LISTEN: "${GATEWAY_BUILTIN_DNS_LISTEN:-:53}"
-      GATEWAY_BUILTIN_DNS_UPSTREAM: "${GATEWAY_BUILTIN_DNS_UPSTREAM:-127.0.0.1:1053}"
       GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS: "${GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS:-}"
-      GATEWAY_BUILTIN_DNS_REWRITES_PATH: "${GATEWAY_BUILTIN_DNS_REWRITES_PATH:-/var/lib/policygate-gateway/dns-rewrites.json}"
-      GATEWAY_BUILTIN_DNS_LOG_CAPACITY: "${GATEWAY_BUILTIN_DNS_LOG_CAPACITY:-10000}"
-      GATEWAY_BUILTIN_DNS_UPSTREAM_TIMEOUT_MS: "${GATEWAY_BUILTIN_DNS_UPSTREAM_TIMEOUT_MS:-4000}"
-      GATEWAY_TPROXY_PORT: "${GATEWAY_TPROXY_PORT:-7895}"
-      GATEWAY_DNS_BYPASS_IPS: "${GATEWAY_DNS_BYPASS_IPS:-}"
-      GATEWAY_INTERCEPT_EXT_DNS: "${GATEWAY_INTERCEPT_EXT_DNS:-1}"
-      GATEWAY_BYPASS_CIDRS: "${GATEWAY_BYPASS_CIDRS:-}"
-      GATEWAY_TUN_IFACE: "${GATEWAY_TUN_IFACE:-tun0}"
       GATEWAY_ENABLE_IPV6: "${GATEWAY_ENABLE_IPV6:-0}"
     volumes:
       - gateway-state:/var/lib/policygate-gateway
@@ -142,6 +105,9 @@ services:
       - "${PANEL_BIND_IP:-127.0.0.1}:${POLICYGATE_PORT:-${PANEL_PORT:-8080}}:8080"
     cap_drop:
       - ALL
+    env_file:
+      - path: ./compose/panel.env
+        required: false
     security_opt:
       - no-new-privileges:true
     environment:
@@ -157,26 +123,8 @@ services:
       GATEWAY_API_URL: "${GATEWAY_API_URL:-http://host.docker.internal:9095}"
       DNS_PROVIDER: "${DNS_PROVIDER:-auto}"
       AGH_URL: "${AGH_URL:-}"
-      AGH_TIMEOUT_SECONDS: "${AGH_TIMEOUT_SECONDS:-5}"
       SUB_FETCH_PROXY: "${SUB_FETCH_PROXY:-}"
-      SUB_AUTO_REFRESH: "${SUB_AUTO_REFRESH:-1}"
-      GITHUB_PROXY_PREFIX: "${GITHUB_PROXY_PREFIX:-}"
-      AUTO_WARMUP_RULESETS: "${AUTO_WARMUP_RULESETS:-1}"
-      RULESET_AUTO_REFRESH: "${RULESET_AUTO_REFRESH:-1}"
-      RULESET_REFRESH_TIME: "${RULESET_REFRESH_TIME:-04:30}"
-      TRAFFIC_COLLECTOR_ENABLED: "${TRAFFIC_COLLECTOR_ENABLED:-1}"
-      CONN_AGENTS: "${CONN_AGENTS:-}"
       ADMIN_AUTH_TOKEN: "${ADMIN_TOKEN:-${ADMIN_AUTH_TOKEN:-}}"
-      LEGACY_SUB_PREFIX: "${LEGACY_SUB_PREFIX:-}"
-      DELAY_TEST_URL: "${DELAY_TEST_URL:-}"
-      DIRECT_DELAY_TEST_URL: "${DIRECT_DELAY_TEST_URL:-}"
-      DIAG_DOMESTIC_DOMAIN: "${DIAG_DOMESTIC_DOMAIN:-www.baidu.com}"
-      DIAG_OVERSEAS_DOMAIN: "${DIAG_OVERSEAS_DOMAIN:-www.google.com}"
-      DIAG_DNS_SERVER: "${DIAG_DNS_SERVER:-}"
-      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-1}"
-      IPTV_MSD: "${IPTV_MSD:-}"
-      IPTV_SOURCE_URL: "${IPTV_SOURCE_URL:-}"
-      IPTV_PLAYLIST_NAME: "${IPTV_PLAYLIST_NAME:-playlist.m3u}"
     volumes:
       - ./data:/data
       - ./secrets:/secrets

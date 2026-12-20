@@ -2,6 +2,10 @@
 
 ## 部署方式
 
+独立面板默认读取 `.env`。AIO 不会自动读取 `.env.aio`，每次启动或重建都要显式传入 `--env-file .env.aio`（使用自定义文件时改为 `--env-file ./custom.env`），否则管理员令牌和网络设置可能未生效。分离栈同样需要传入 `--env-file .env.stack`，切勿将整个文件挂载给网关。
+
+面板业务参数优先在「初始化引导」或「系统设置」中配置。单独复制 Compose 文件也能解析基础配置。若要透传旧版环境变量，请一并复制仓库中的 `compose/` 白名单目录。仅复制独立面板 YAML 时，请将管理员令牌写入同目录的 `.env`。
+
 PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在宿主机执行。默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。需要本地 Mihomo 校验时设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。
 
 | 选择 | Compose 文件 | 权限和运行方式 |
@@ -181,7 +185,7 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 
 #### 第 1 步：拉取仓库并直接启动控制面容器
 
-独立面板默认发布到全部宿主地址。启动前请限制防火墙来源，并在本地 `.env` 设置 `ADMIN_AUTH_TOKEN`。仅供本机访问时可用 `POLICYGATE_PORT=127.0.0.1:8080`。
+独立面板默认发布到全部宿主地址。启动前请限制防火墙来源，并在本地 `.env` 设置 `ADMIN_TOKEN`（兼容旧名 `ADMIN_AUTH_TOKEN`）。仅供本机访问时可用 `POLICYGATE_PORT=127.0.0.1:8080`。
 
 ```bash
 git clone https://github.com/jsl9208/policygate.git policygate

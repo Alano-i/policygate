@@ -17,37 +17,16 @@ services:
     env_file:
       - path: .env
         required: false
+      - path: ./compose/panel.env
+        required: false
+      - path: ./compose/standalone.env
+        required: false
+    # 其余业务参数（订阅、节点、DNS、诊断、通知等）均在网页「系统设置」免重启配置，如需环境变量兜底可直接写入 .env。
     environment:
       DATA_DIR: /data
       SECRETS_DIR: /secrets
       TZ: "${TZ:-Asia/Shanghai}"
-      SUB_BASE_URL: "${SUB_BASE_URL:-}"
-      GATEWAY_API_URL: "${GATEWAY_API_URL:-}"
       GATEWAY_DRIVER: "${GATEWAY_DRIVER:-legacy_ssh}"
-      ROUTER_SSH: "${ROUTER_SSH:-}"
-      GATEWAY_RELOAD_CMD: "${GATEWAY_RELOAD_CMD:-}"
-      GATEWAY_LOCAL_CHECK_URL: "${GATEWAY_LOCAL_CHECK_URL:-}"
-      SUB_FETCH_PROXY: "${SUB_FETCH_PROXY:-}"
-      SUB_AUTO_REFRESH: "${SUB_AUTO_REFRESH:-1}"
-      GITHUB_PROXY_PREFIX: "${GITHUB_PROXY_PREFIX:-}"
-      AUTO_WARMUP_RULESETS: "${AUTO_WARMUP_RULESETS:-1}"
-      RULESET_AUTO_REFRESH: "${RULESET_AUTO_REFRESH:-1}"
-      RULESET_REFRESH_TIME: "${RULESET_REFRESH_TIME:-04:30}"
-      TRAFFIC_COLLECTOR_ENABLED: "${TRAFFIC_COLLECTOR_ENABLED:-1}"
-      CONN_AGENTS: "${CONN_AGENTS:-}"
-      ADMIN_AUTH_TOKEN: "${ADMIN_AUTH_TOKEN:-}"
-      LEGACY_SUB_PREFIX: "${LEGACY_SUB_PREFIX:-}"
-      AGH_URL: "${AGH_URL:-}"
-      AGH_TIMEOUT_SECONDS: "${AGH_TIMEOUT_SECONDS:-5}"
-      DELAY_TEST_URL: "${DELAY_TEST_URL:-}"
-      DIRECT_DELAY_TEST_URL: "${DIRECT_DELAY_TEST_URL:-}"
-      DIAG_DOMESTIC_DOMAIN: "${DIAG_DOMESTIC_DOMAIN:-}"
-      DIAG_OVERSEAS_DOMAIN: "${DIAG_OVERSEAS_DOMAIN:-}"
-      DIAG_DNS_SERVER: "${DIAG_DNS_SERVER:-}"
-      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-}"
-      IPTV_MSD: "${IPTV_MSD:-}"
-      IPTV_SOURCE_URL: "${IPTV_SOURCE_URL:-}"
-      IPTV_PLAYLIST_NAME: "${IPTV_PLAYLIST_NAME:-playlist.m3u}"
     volumes:
       - ./data:/data
       - ./secrets:/secrets
