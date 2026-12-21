@@ -99,8 +99,9 @@ flowchart LR
    浏览器访问 `http://192.168.1.50:8080`。
 4. **（可选）接入 Docker 容器归属探针 `conn-agent`**：
    - 参考 [`extras/conn-agent/README.md`](../extras/conn-agent/README.md) 在 Docker 宿主机启动 `conn-agent`，并在 `.env` 中设置 `CONN_AGENTS`。
-5. **（可选）接入 UniFi 设备名同步**：
-   - 复制 [`examples/unifi.env.example`](../examples/unifi.env.example) 为 `./secrets/unifi.env`（`chmod 600`），流量大盘会自动将局域网 IP 映射为 UniFi 设备名称。
+5. **（可选）接入 UniFi API 联动（设备名同步 + DDNS 公网 IP）**：
+   - 启动 PolicyGate 后，直接前往网页端 **「系统设置 → 外部订阅代理与可选集成 → UniFi 设备名称同步」**，填入 UniFi 地址（如 `https://192.168.1.1`）与只读 Integration API Key，点击 **「测试 UniFi」→「保存 UniFi」** 即可热生效（免重启容器），同时赋能实时连接、流量大盘、DNS 查询日志、设备中心 4 个页面及 DDNS WAN 口 IP 读取；完整步骤见 [`docs/routers/unifi.md`](routers/unifi.md)。
+   - 老版本通过 [`examples/unifi.env.example`](../examples/unifi.env.example) / `./secrets/unifi.env` 配置仍保留兼容。
 
 ---
 

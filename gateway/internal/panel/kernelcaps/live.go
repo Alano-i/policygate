@@ -41,7 +41,35 @@ func (k *Resolver) RecordClash(gen uint64, raw string) {
 	k.record(gen, api.M{"source": "clash_api_version", "detected_version": match[1], "tags_known": false, "tags": []string{}})
 }
 
+// Network returns only a recent native probe for the current settings. Keep
+// addresses in memory and out of the persisted kernel and capabilities data.
+func (k *Resolver) Network() api.M {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.networkGeneration != k.Settings.Generation() || time.Now().After(k.networkUntil) {
+		return nil
+	}
+	return k.network
+}
+
+func (k *Resolver) clearNetwork(gen uint64) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if gen == k.networkGeneration {
+		k.network = nil
+	}
+}
+
 func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
+	if driver == "native_agent" {
+		k.mu.Lock()
+		if gen == k.Settings.Generation() {
+			k.network = api.Copy(api.Obj(info["network_topology"]), "network_mode", "lan_iface", "lan_ip", "lan_subnet", "lan_gateway_ip", "transit_iface", "transit_ip", "transit_subnet", "pbr_gw")
+			k.networkGeneration = gen
+			k.networkUntil = time.Now().Add(time.Minute)
+		}
+		k.mu.Unlock()
+	}
 	v := api.Obj(info["singbox"])
 	p := api.Copy(info, "network_mode", "proxy_engine")
 	p["source"] = driver + "_live"
@@ -110,19 +138,26 @@ func (k *Resolver) live(refresh, allowProbe bool) {
 	rt := k.Runtime()
 	d := k.Drivers.ForCurrent(rt)
 	if rt.DeploymentMode == "client_only" || !allowProbe && !fastLocal(d) {
+		if rt.GatewayDriver == "native_agent" && rt.GatewayCtlSocket != "" {
+			k.clearNetwork(gen)
+		}
 		return
 	}
 	var old api.M
-	if !refresh && store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == k.key(rt) && (old["source"] == rt.GatewayDriver+"_live" || rt.RouterSSH == "" && rt.GatewayDriver == "legacy_ssh" && old["source"] == "clash_api_version") && !expiredProbe(old) {
+	if !refresh && store.ReadJSON(k.DataDir, file, &old) == nil && old["cache_key"] == k.key(rt) && (old["source"] == rt.GatewayDriver+"_live" || rt.RouterSSH == "" && rt.GatewayDriver == "legacy_ssh" && old["source"] == "clash_api_version") && !expiredProbe(old) &&
+		!(rt.GatewayDriver == "native_agent" && k.Network() == nil) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if d.Metadata()["control_available"] == true {
-		if info, e := d.Call(ctx, "GET", "/v1/info", nil); e == nil && api.S(api.Obj(info["singbox"]), "version") != "" {
+		if info, e := d.Call(ctx, "GET", "/v1/info", nil); e == nil && (rt.GatewayDriver == "native_agent" || api.S(api.Obj(info["singbox"]), "version") != "") {
 			k.RecordInfo(gen, info, rt.GatewayDriver)
 			return
 		}
+	}
+	if rt.GatewayDriver == "native_agent" {
+		k.clearNetwork(gen)
 	}
 	if allowProbe && rt.GatewayDriver == "legacy_ssh" && gwdriver.ValidURL(rt.GatewayAPIURL) {
 		r, e := http.NewRequestWithContext(ctx, "GET", rt.GatewayAPIURL+"/version", nil)

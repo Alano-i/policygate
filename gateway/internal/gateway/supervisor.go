@@ -79,8 +79,8 @@ type Supervisor struct {
 	commitSHA        string
 	activeGeneration string
 	appliedAt        string
-	raListeners           []ManagedInboundSummary
-	allListeners          []ManagedInboundSummary
+	raListeners      []ManagedInboundSummary
+	allListeners     []ManagedInboundSummary
 	// Committed status fields are updated ONLY after startup or restartAndProbe succeeds,
 	// so /v1/remote-access/status never exposes an unprobed candidate generation/SHA.
 	committedSHA256       string
@@ -96,13 +96,13 @@ type Supervisor struct {
 	runningConfigSHA256       string
 	applyInProgress           bool
 	raErrorCode               string
-	revokedUsers        map[string]string
-	overlay             ConfigOverlaySummary
-	clashInfo           clashAPIInfo
-	lastApply           *LastApplyStatus
-	versionInfo         SingBoxVersionInfo
-	certManager         *CertManager
-	lkgMetaWriteFn      func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
+	revokedUsers              map[string]string
+	overlay                   ConfigOverlaySummary
+	clashInfo                 clashAPIInfo
+	lastApply                 *LastApplyStatus
+	versionInfo               SingBoxVersionInfo
+	certManager               *CertManager
+	lkgMetaWriteFn            func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
 }
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {
@@ -685,7 +685,8 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 	}
 	hints.DHCPLeaseFilesReady = dhcpLeaseFilesReady(activePath)
 	hints.RulesetSeeds = rulesetSeeds(filepath.Join(filepath.Dir(s.cfg.ConfigPath), "rulesets"))
-	hints.LANPrefix = lanPrefix(s.cfg)
+	topology := networkTopology(s.cfg)
+	hints.LANPrefix = topology.LANSubnet
 	verInfo.Runtime = &hints
 
 	lkgAvailable := false
@@ -694,11 +695,12 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 	}
 
 	return map[string]any{
-		"agent_version": agentVersion,
-		"arch":          arch,
-		"network_mode":  s.cfg.NetworkMode,
-		"proxy_engine":  s.cfg.ProxyEngine,
-		"singbox":       verInfo,
+		"network_topology": topology,
+		"agent_version":    agentVersion,
+		"arch":             arch,
+		"network_mode":     s.cfg.NetworkMode,
+		"proxy_engine":     s.cfg.ProxyEngine,
+		"singbox":          verInfo,
 		"active_config": ActiveConfigInfo{
 			Path:         activePath,
 			SHA256:       activeSHA,

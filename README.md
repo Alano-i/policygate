@@ -21,7 +21,7 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 | **AIO 单容器** | [`docker-compose.aio.yml`](docker-compose.aio.yml) | `--role=aio`（约 120 MB），单容器双进程（PolicyGate + sing-box 1.14.9），内置 Go DNS 监听 TCP/UDP `:53`。 | 单机最简体验，进程内控制无需网关令牌；重启容器会短暂中断转发和 DNS。 |
 | **推荐：双容器分离部署（stack）** | [`docker-compose.stack.yml`](docker-compose.stack.yml) | 默认仅启动 `gateway`（内置 `:53` DNS + TProxy）与 `panel`（约 24 MB，`cap_drop: [ALL]`），UDS + 令牌通信；外接 AdGuard Home（`--profile agh`）与 `conn-agent`（`--profile conn-agent`）按需开启。 | 生产推荐；支持 `pbr_return` 与 `side_router`，**单独升级 `panel` 期间全屋转发与 DNS 零中断**。 |
 
-> 新手与进阶组网选型、6 大主流路由器（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）分步图解及断网 3 分钟离线自救，请参阅 [**图文组网与排障手册**](docs/NETWORKING-GUIDE.md)。
+> 新手与进阶组网选型、6 大主流路由器（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）分步图解及断网 3 分钟离线自救，请参阅 [**图文组网与排障手册**](docs/NETWORKING-GUIDE.md)。六大路由器均完整支持数据面组网，其中 **UniFi** 额外内置只读 API 联动（实时连接 / 流量大盘 / DNS 查询日志 / 设备中心 4 页自动同步设备名 + DDNS 直读主路由 WAN 口 IP，可在面板「系统设置」热配生效，详见 [UniFi 配置指南](docs/routers/unifi.md)）。
 
 发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.1` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。Compose 默认使用这些预构建镜像。用 `POLICYGATE_VERSION` 统一选版本，或用 `GATEWAY_IMAGE`、`PANEL_IMAGE`、`AIO_IMAGE` 指定含标签的完整镜像引用。旧版分开填写仓库和标签的用户请合并为 `GATEWAY_IMAGE=仓库:标签`，该变量优先于 `GATEWAY_IMAGE_TAG`。
 

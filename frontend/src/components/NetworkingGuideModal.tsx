@@ -5,28 +5,36 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
+  Info,
   LifeBuoy,
   Network,
   RotateCcw,
   Router,
   ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
-import type { DeploymentMode, DnsProvider } from "../types";
+import type { DeploymentMode, DnsProvider, GatewayNetworkInfo } from "../types";
 import { copyToClipboard } from "../utils/settingsMeta";
 import {
   AIO_TO_SPLIT_MIGRATION_STEPS,
   OFFLINE_TRIAGE_CARDS,
+  ROUTER_CAPABILITY_BANNER,
   ROUTER_GUIDES,
   TOPOLOGY_MODES,
   ZERO_DROP_PANEL_BUILD_UPGRADE_CMD,
   ZERO_DROP_PANEL_UPGRADE_CMD,
+  applyGuideNetworkOverrides,
   deriveGuideNetworkInfo,
   formatDnsSummary,
   mapDeploymentToGuideMode,
   renderGuideTemplate,
+  type GuideNetworkConflict,
   type GuideNetworkMode,
   type RouterPlatformId,
 } from "../utils/networkingGuideData";
@@ -37,6 +45,8 @@ export interface NetworkingGuideModalProps {
   onClose: () => void;
   deploymentMode?: DeploymentMode | string | null;
   embeddedGateway?: boolean | null;
+  offline?: boolean;
+  gatewayNetwork?: GatewayNetworkInfo;
   subBaseUrl?: string | null;
   dnsProvider?: DnsProvider | string | null;
   aghConfigured?: boolean;
@@ -87,11 +97,38 @@ function CopyCommandBlock({
         </button>
       </div>
       <pre
-        className="m-0 p-3 text-[11.5px] leading-relaxed mono overflow-x-auto whitespace-pre"
+        className="p-3 text-[11.5px] leading-relaxed mono overflow-x-auto whitespace-pre"
         style={{ color: "var(--text-primary)" }}
       >
         <code>{code}</code>
       </pre>
+    </div>
+  );
+}
+
+function ConflictAlertBanner({ conflicts }: { conflicts: GuideNetworkConflict[] }) {
+  if (conflicts.length === 0) return null;
+  const hasError = conflicts.some((c) => c.level === "error");
+  return (
+    <div
+      role="alert"
+      className="rounded-lg px-3 py-2 space-y-1 text-[11.5px] leading-relaxed"
+      style={{
+        background: hasError ? "var(--critical-soft)" : "var(--warning-soft)",
+        border: `1px solid ${hasError ? "var(--critical)" : "var(--warning)"}`,
+        color: hasError ? "var(--critical-ink)" : "var(--warning-ink)",
+      }}
+    >
+      {conflicts.map((c, idx) => (
+        <div key={idx} className="flex items-start gap-1.5">
+          <AlertTriangle
+            size={13}
+            className="shrink-0 mt-0.5"
+            style={{ color: c.level === "error" ? "var(--critical)" : "var(--warning)" }}
+          />
+          <span className="min-w-0 break-words font-medium">{c.message}</span>
+        </div>
+      ))}
     </div>
   );
 }
@@ -101,6 +138,8 @@ export function NetworkingGuideModal({
   onClose,
   deploymentMode,
   embeddedGateway,
+  offline,
+  gatewayNetwork,
   subBaseUrl,
   dnsProvider,
   aghConfigured,
@@ -118,11 +157,17 @@ export function NetworkingGuideModal({
   );
   const [selectedRouterId, setSelectedRouterId] = useState<RouterPlatformId>("unifi");
   const [variantByRouter, setVariantByRouter] = useState<Record<string, number>>({});
+  const [envExpanded, setEnvExpanded] = useState(false);
+  const [customExpanded, setCustomExpanded] = useState(false);
+  const [lanGwInput, setLanGwInput] = useState("");
+  const [gwIpInput, setGwIpInput] = useState("");
+  const [transitInput, setTransitInput] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
+    setEnvExpanded(false);
     if (activeRuntimeMode) {
       setSelectedMode(activeRuntimeMode);
     }
@@ -145,11 +190,34 @@ export function NetworkingGuideModal({
     };
   }, [open, onClose]);
 
-  const net = useMemo(() => {
+  const baseNet = useMemo(() => {
+    if (offline) return deriveGuideNetworkInfo();
     const windowHostname =
       typeof window !== "undefined" ? window.location.hostname : "";
-    return deriveGuideNetworkInfo({ windowHostname, subBaseUrl });
-  }, [subBaseUrl]);
+    return deriveGuideNetworkInfo({ windowHostname, subBaseUrl, gatewayNetwork });
+  }, [offline, subBaseUrl, gatewayNetwork]);
+
+  const baseAllLive =
+    baseNet.lanSource === "live" &&
+    baseNet.lanGatewaySource === "live" &&
+    baseNet.transitSource === "live";
+
+  const { net, fieldErrors, conflicts, hasCustomOverrides } = useMemo(
+    () =>
+      applyGuideNetworkOverrides(
+        baseNet,
+        baseAllLive
+          ? {}
+          : {
+              lanGatewayIp: lanGwInput,
+              gatewayIp: gwIpInput,
+              transitSubnet: transitInput,
+            }
+      ),
+    [baseNet, baseAllLive, lanGwInput, gwIpInput, transitInput]
+  );
+
+  const hasConflictError = conflicts.some((c) => c.level === "error");
 
   const dnsSummary = useMemo(
     () => formatDnsSummary({ dnsProvider, aghConfigured }),
@@ -172,6 +240,10 @@ export function NetworkingGuideModal({
   );
   const selectedVariant = selectedRouter.variants[variantIndex] || selectedRouter.variants[0];
 
+  useEffect(() => {
+    setEnvExpanded(false);
+  }, [selectedRouterId, variantIndex]);
+
   const handleCopy = (key: string, text: string) => {
     void copyToClipboard(text).then(() => {
       setCopiedKey(key);
@@ -182,6 +254,15 @@ export function NetworkingGuideModal({
   };
 
   if (!open) return null;
+
+  const sources = { live: "实测", host: "当前地址", inferred: "推算", example: "示例" };
+  const lanLabel = !baseAllLive && gwIpInput.trim() && !fieldErrors.gatewayIp ? "自定义" : sources[net.lanSource];
+  const routerLabel = !baseAllLive && lanGwInput.trim() && !fieldErrors.lanGatewayIp ? "自定义"
+    : net.lanGatewayIp !== baseNet.lanGatewayIp ? "推算" : sources[net.lanGatewaySource];
+  const transitLabel = !baseAllLive && transitInput.trim() && !fieldErrors.transitSubnet ? "自定义" : sources[net.transitSource];
+  const allLive = lanLabel === "实测" && routerLabel === "实测" && transitLabel === "实测"
+    && net.lanIface === gatewayNetwork?.lan_iface && net.transitIface === gatewayNetwork?.transit_iface
+    && net.transitGatewayIp === gatewayNetwork?.transit_ip && net.transitRouterIp === gatewayNetwork?.pbr_gw;
 
   const dialog = (
     <div
@@ -203,7 +284,7 @@ export function NetworkingGuideModal({
           <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
               <BookOpen size={17} style={{ color: "var(--accent)" }} className="shrink-0" />
-              <h2 id={titleId} className="font-semibold text-[15px] sm:text-base m-0">
+              <h2 id={titleId} className="font-semibold text-[15px] sm:text-base">
                 组网与排障手册
               </h2>
               <span
@@ -224,17 +305,64 @@ export function NetworkingGuideModal({
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2 flex-wrap text-[11px]" style={{ color: "var(--text-muted)" }}>
+            <div className="flex items-center gap-x-2 gap-y-1 flex-wrap text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {allLive && (
+                <span className="rounded px-1.5 py-0.5 font-medium" style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}>实测</span>
+              )}
               <span>
-                目标网关 IP：<span className="mono font-medium" style={{ color: "var(--text-secondary)" }}>{net.gatewayIp}</span>
-                {net.detectedFromHost
-                  ? "（识别自当前地址；主路由与网段为推断示例）"
-                  : net.transitOverlapFallback
-                  ? "（示例值，避免与中转网段 10.0.0.0/24 冲突）"
-                  : "（示例）"}
+                网关 <span className="mono" style={{ color: "var(--text-secondary)" }}>{net.gatewayIp}</span>
+                {!allLive && `（${lanLabel}）`}
+                {" "}{net.lanIface}{net.lanSource === "live" && net.lanIface !== gatewayNetwork?.lan_iface && "（示例）"}
+              </span>
+              <span>主路由 <span className="mono" style={{ color: "var(--text-secondary)" }}>{net.lanGatewayIp}</span>
+                {!allLive && `（${routerLabel}）`}
+              </span>
+              <span>
+                中转 <span className="mono" style={{ color: "var(--text-secondary)" }}>{net.transitSubnet}</span>
+                {!allLive && `（${transitLabel}）`}
+                {" "}{net.transitIface}{net.transitSource === "live" && net.transitIface !== gatewayNetwork?.transit_iface && "（示例）"}
+                {net.transitOverlapFallback && !transitInput.trim() && (
+                  <span className="ml-1" style={{ color: "var(--text-muted)" }}>（已自动避让主网）</span>
+                )}
               </span>
               <span>·</span>
               <span>DNS：{dnsSummary}</span>
+              {!baseAllLive && (
+                <button
+                  type="button"
+                  aria-expanded={customExpanded}
+                  onClick={() => setCustomExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer transition"
+                  style={{
+                    background: customExpanded || hasCustomOverrides ? "var(--accent-soft)" : "var(--surface-2)",
+                    color: customExpanded || hasCustomOverrides ? "var(--accent)" : "var(--text-secondary)",
+                    border: `1px solid ${customExpanded || hasCustomOverrides ? "var(--accent)" : "var(--border)"}`,
+                  }}
+                >
+                  <SlidersHorizontal size={11} className="shrink-0" />
+                  <span>按规划预览</span>
+                  {hasCustomOverrides && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: "var(--accent)" }}
+                      aria-label="已自定义"
+                    />
+                  )}
+                </button>
+              )}
+              {!baseAllLive && conflicts.length > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-semibold"
+                  style={{
+                    background: hasConflictError ? "var(--critical-soft)" : "var(--warning-soft)",
+                    color: hasConflictError ? "var(--critical-ink)" : "var(--warning-ink)",
+                    border: `1px solid ${hasConflictError ? "var(--critical)" : "var(--warning)"}`,
+                  }}
+                >
+                  <AlertTriangle size={11} className="shrink-0" />
+                  网段冲突
+                </span>
+              )}
             </div>
           </div>
 
@@ -247,6 +375,132 @@ export function NetworkingGuideModal({
             <X size={16} />
           </button>
         </div>
+
+        {/* Collapsible Custom Subnet Bar */}
+        {!baseAllLive && customExpanded && (
+          <div
+            className="px-4 sm:px-5 py-3 space-y-2.5 shrink-0"
+            style={{ background: "var(--surface-2)", borderBottom: "1px solid var(--border)" }}
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <label className="block space-y-1 min-w-0">
+                <span className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                  主路由 LAN IP
+                </span>
+                <input
+                  type="text"
+                  value={lanGwInput}
+                  onChange={(e) => setLanGwInput(e.target.value)}
+                  placeholder={baseNet.lanGatewayIp}
+                  aria-label="主路由 LAN IP"
+                  aria-invalid={Boolean(fieldErrors.lanGatewayIp)}
+                  className="w-full rounded-lg px-2.5 py-1.5 text-xs mono outline-none transition"
+                  style={{
+                    background: "var(--surface-1)",
+                    color: "var(--text-primary)",
+                    border: `1px solid ${fieldErrors.lanGatewayIp ? "var(--critical)" : "var(--border)"}`,
+                  }}
+                />
+                <span
+                  className="block text-[10.5px] leading-snug"
+                  style={{ color: fieldErrors.lanGatewayIp ? "var(--critical-ink)" : "var(--text-muted)" }}
+                >
+                  {fieldErrors.lanGatewayIp ||
+                    (baseNet.lanGatewaySource === "live"
+                      ? "来自网关实测（仅改手册预览）"
+                      : "非 .1 如 .254 可填实际地址")}
+                </span>
+              </label>
+
+              <label className="block space-y-1 min-w-0">
+                <span className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                  PolicyGate 宿主机 IP
+                </span>
+                <input
+                  type="text"
+                  value={gwIpInput}
+                  onChange={(e) => setGwIpInput(e.target.value)}
+                  placeholder={baseNet.gatewayIp}
+                  aria-label="PolicyGate 宿主机 IP"
+                  aria-invalid={Boolean(fieldErrors.gatewayIp)}
+                  className="w-full rounded-lg px-2.5 py-1.5 text-xs mono outline-none transition"
+                  style={{
+                    background: "var(--surface-1)",
+                    color: "var(--text-primary)",
+                    border: `1px solid ${fieldErrors.gatewayIp ? "var(--critical)" : "var(--border)"}`,
+                  }}
+                />
+                <span
+                  className="block text-[10.5px] leading-snug"
+                  style={{ color: fieldErrors.gatewayIp ? "var(--critical-ink)" : "var(--text-muted)" }}
+                >
+                  {fieldErrors.gatewayIp ||
+                    (baseNet.lanSource === "live"
+                      ? "来自网关实测（仅改手册预览）"
+                      : baseNet.detectedFromHost
+                        ? "识别自当前访问地址，可按规划填入"
+                        : "默认示例，可填入规划宿主机 IP")}
+                </span>
+              </label>
+
+              <label className="block space-y-1 min-w-0">
+                <span className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                  中转 VLAN 网段
+                </span>
+                <input
+                  type="text"
+                  value={transitInput}
+                  onChange={(e) => setTransitInput(e.target.value)}
+                  placeholder={baseNet.transitSubnet}
+                  aria-label="中转 VLAN 网段"
+                  aria-invalid={Boolean(fieldErrors.transitSubnet)}
+                  className="w-full rounded-lg px-2.5 py-1.5 text-xs mono outline-none transition"
+                  style={{
+                    background: "var(--surface-1)",
+                    color: "var(--text-primary)",
+                    border: `1px solid ${fieldErrors.transitSubnet ? "var(--critical)" : "var(--border)"}`,
+                  }}
+                />
+                <span
+                  className="block text-[10.5px] leading-snug"
+                  style={{ color: fieldErrors.transitSubnet ? "var(--critical-ink)" : "var(--text-muted)" }}
+                >
+                  {fieldErrors.transitSubnet ||
+                    (baseNet.transitSource === "live"
+                      ? "来自网关实测（仅改手册预览）"
+                      : "任选未占用的私网段，避开现有 LAN/VLAN")}
+                </span>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                仅替换手册图解与步骤预览，不会修改实际运行中的网络或网关配置。
+              </span>
+              {hasCustomOverrides && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLanGwInput("");
+                    setGwIpInput("");
+                    setTransitInput("");
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer transition"
+                  style={{
+                    background: "var(--surface-1)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <RotateCcw size={11} />
+                  恢复默认
+                </button>
+              )}
+            </div>
+
+            <ConflictAlertBanner conflicts={conflicts} />
+          </div>
+        )}
 
         {/* Top Tabs */}
         <div
@@ -358,7 +612,7 @@ export function NetworkingGuideModal({
                           </span>
                         </div>
                       </div>
-                      <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                         {renderGuideTemplate(m.summary, net)}
                       </p>
                     </button>
@@ -389,7 +643,7 @@ export function NetworkingGuideModal({
                   <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--good-ink)" }}>
                     <CheckCircle2 size={14} /> 优势
                   </div>
-                  <ul className="m-0 pl-4 space-y-1 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                  <ul className="list-disc pl-4 space-y-1 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
                     {selectedModeSpec.pros.map((item, idx) => (
                       <li key={idx}>{renderGuideTemplate(item, net)}</li>
                     ))}
@@ -403,7 +657,7 @@ export function NetworkingGuideModal({
                   <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--warning-ink)" }}>
                     <AlertTriangle size={14} /> 注意事项
                   </div>
-                  <ul className="m-0 pl-4 space-y-1 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                  <ul className="list-disc pl-4 space-y-1 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
                     {selectedModeSpec.cons.map((item, idx) => (
                       <li key={idx}>{renderGuideTemplate(item, net)}</li>
                     ))}
@@ -461,6 +715,19 @@ export function NetworkingGuideModal({
                 })}
               </div>
 
+              {/* Capability Matrix 1-Line Note */}
+              <div
+                className="rounded-lg px-3 py-2 text-[11px] leading-relaxed flex items-start gap-2"
+                style={{
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--border)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <Info size={13} className="shrink-0 mt-0.5" style={{ color: "var(--accent)" }} />
+                <span className="min-w-0 break-words">{ROUTER_CAPABILITY_BANNER}</span>
+              </div>
+
               {/* Router header + sub-mode toggle */}
               <div
                 className="rounded-xl p-3.5 space-y-3"
@@ -468,8 +735,8 @@ export function NetworkingGuideModal({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <h3 className="text-sm font-semibold m-0">{selectedRouter.name}</h3>
-                    <p className="text-[11.5px] m-0 mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                    <h3 className="text-sm font-semibold">{selectedRouter.name}</h3>
+                    <p className="text-[11.5px] mt-0.5" style={{ color: "var(--text-secondary)" }}>
                       {selectedRouter.tagline}
                     </p>
                   </div>
@@ -505,24 +772,19 @@ export function NetworkingGuideModal({
                 {/* Mini Diagram */}
                 <RouterMiniDiagramSvg kind={selectedVariant.diagramKind} net={net} />
 
-                <p className="text-xs m-0" style={{ color: "var(--text-secondary)" }}>
+                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   {renderGuideTemplate(selectedVariant.summary, net)}
                 </p>
-              </div>
 
-              {/* PolicyGate-side .env parameters */}
-              <CopyCommandBlock
-                label="PolicyGate 宿主机匹配参数（.env.stack / .env.aio）"
-                code={renderGuideTemplate(selectedVariant.envSnippet, net)}
-                copiedKey={copiedKey}
-                itemKey={`env-${selectedRouter.id}-${selectedVariant.id}`}
-                onCopy={handleCopy}
-              />
+                {!baseAllLive && selectedVariant.id === "pbr_return" && conflicts.length > 0 && (
+                  <ConflictAlertBanner conflicts={conflicts} />
+                )}
+              </div>
 
               {/* Numbered Steps */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold">路由器端配置步骤</div>
-                <ol className="m-0 pl-0 list-none space-y-2">
+                <ol className="pl-0 list-none space-y-2">
                   {selectedVariant.steps.map((step, i) => (
                     <li
                       key={i}
@@ -542,10 +804,10 @@ export function NetworkingGuideModal({
                             className="inline-block px-2 py-0.5 rounded text-[10.5px] mono break-all"
                             style={{ background: "var(--surface-2)", color: "var(--accent)" }}
                           >
-                            {step.menuPath}
+                            {renderGuideTemplate(step.menuPath, net)}
                           </div>
                         )}
-                        <p className="text-[11.5px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                        <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                           {renderGuideTemplate(step.detail, net)}
                         </p>
                       </div>
@@ -592,7 +854,7 @@ export function NetworkingGuideModal({
                   <div className="font-semibold flex items-center gap-1.5">
                     <AlertTriangle size={14} className="shrink-0" /> 常见避坑提示
                   </div>
-                  <p className="m-0 text-[11.5px] leading-relaxed">
+                  <p className="text-[11.5px] leading-relaxed">
                     {renderGuideTemplate(selectedVariant.pitfall, net)}
                   </p>
                 </div>
@@ -608,10 +870,122 @@ export function NetworkingGuideModal({
                   <div className="font-semibold flex items-center gap-1.5">
                     <RotateCcw size={14} className="shrink-0" /> 一步紧急回滚
                   </div>
-                  <p className="m-0 text-[11.5px] leading-relaxed">
+                  <p className="text-[11.5px] leading-relaxed">
                     {renderGuideTemplate(selectedVariant.rollback, net)}
                   </p>
                 </div>
+              </div>
+
+              {/* Optional API Integration Callout (UniFi) */}
+              {selectedRouter.apiIntegration && (
+                <div
+                  className="rounded-xl p-3.5 sm:p-4 space-y-2.5"
+                  style={{
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--accent)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div
+                      className="text-xs font-semibold flex items-center gap-1.5"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <Sparkles size={14} className="shrink-0" />
+                      <span>{selectedRouter.apiIntegration.title}</span>
+                    </div>
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      {selectedRouter.apiIntegration.badge}
+                    </span>
+                  </div>
+
+                  <ul
+                    className="list-disc pl-4 space-y-1 text-[11.5px] leading-relaxed"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {selectedRouter.apiIntegration.benefits.map((b, idx) => (
+                      <li key={idx}>{renderGuideTemplate(b, net)}</li>
+                    ))}
+                  </ul>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                    <div
+                      className="rounded-lg p-2.5 space-y-1 min-w-0"
+                      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                    >
+                      <div className="font-semibold" style={{ color: "var(--text-secondary)" }}>
+                        1. UniFi 控制台创建只读密钥
+                      </div>
+                      <div className="mono break-words" style={{ color: "var(--accent)" }}>
+                        {selectedRouter.apiIntegration.unifiMenuPath}
+                      </div>
+                    </div>
+                    <div
+                      className="rounded-lg p-2.5 space-y-1 min-w-0"
+                      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                    >
+                      <div className="font-semibold" style={{ color: "var(--text-secondary)" }}>
+                        2. PolicyGate 网页热配置
+                      </div>
+                      <div className="break-words" style={{ color: "var(--text-primary)" }}>
+                        {selectedRouter.apiIntegration.policygatePath}
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                    {renderGuideTemplate(selectedRouter.apiIntegration.note, net)}
+                  </p>
+                </div>
+              )}
+
+              {/* Collapsible PolicyGate-side .env parameters (bottom, collapsed by default) */}
+              <div
+                className="rounded-xl overflow-hidden"
+                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+              >
+                <button
+                  type="button"
+                  aria-expanded={envExpanded}
+                  onClick={() => setEnvExpanded((prev) => !prev)}
+                  className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer transition"
+                  style={{
+                    background: "transparent",
+                    color: "var(--text-secondary)",
+                    border: "none",
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium min-w-0">
+                    {envExpanded ? (
+                      <ChevronDown size={14} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+                    ) : (
+                      <ChevronRight size={14} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+                    )}
+                    <span className="truncate">宿主机 .env 匹配参数（仅手动核对宿主机时展开）</span>
+                  </span>
+                  <span className="text-[11px] shrink-0" style={{ color: "var(--text-muted)" }}>
+                    {envExpanded ? "收起" : "展开"}
+                  </span>
+                </button>
+                {envExpanded && (
+                  <div
+                    className="px-3.5 pb-3.5 pt-2.5 space-y-2"
+                    style={{ borderTop: "1px solid var(--border)" }}
+                  >
+                    <CopyCommandBlock
+                      label="PolicyGate 宿主机匹配参数（.env.stack / .env.aio）"
+                      code={renderGuideTemplate(selectedVariant.envSnippet, net)}
+                      copiedKey={copiedKey}
+                      itemKey={`env-${selectedRouter.id}-${selectedVariant.id}`}
+                      onCopy={handleCopy}
+                    />
+                    <p className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                      TProxy、内置 DNS 与探针回源等项均已内置默认值，无需重复填写。
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -658,7 +1032,7 @@ export function NetworkingGuideModal({
                               : "控制面"}
                           </span>
                         </div>
-                        <p className="text-[11px] m-0" style={{ color: "var(--text-secondary)" }}>
+                        <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                           现象：{card.symptom}
                         </p>
                         <div className="space-y-1.5">
@@ -677,7 +1051,7 @@ export function NetworkingGuideModal({
                           <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
                             常见根因：
                           </div>
-                          <ul className="m-0 pl-4 space-y-0.5">
+                          <ul className="list-disc pl-4 space-y-0.5">
                             {card.causes.map((c, idx) => (
                               <li key={idx}>{renderGuideTemplate(c, net)}</li>
                             ))}
@@ -718,7 +1092,7 @@ export function NetworkingGuideModal({
                     分离部署
                   </span>
                 </div>
-                <p className="text-[11.5px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                   数据面 <code className="mono">gateway</code>（含内置 <code className="mono">:53</code> DNS）不依赖 <code className="mono">panel</code>。升级控制面时<strong>务必保留</strong> <code className="mono">--env-file .env.stack</code> 及原有自定义 <code className="mono">-f</code> 覆盖文件（避免丢失 <code className="mono">ADMIN_TOKEN</code>、端口绑定与镜像版本），全屋连接与 DNS 零中断：
                 </p>
                 <CopyCommandBlock
@@ -756,7 +1130,7 @@ export function NetworkingGuideModal({
                       style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                     >
                       <div className="text-xs font-semibold">{step.title}</div>
-                      <p className="text-[11.5px] m-0" style={{ color: "var(--text-secondary)" }}>
+                      <p className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
                         {step.detail}
                       </p>
                       {step.cmd && (

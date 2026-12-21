@@ -6,16 +6,25 @@ import { fileURLToPath } from "node:url";
 
 import {
   AIO_TO_SPLIT_MIGRATION_STEPS,
+  DEFAULT_TRANSIT_GATEWAY_IP,
+  DEFAULT_TRANSIT_ROUTER_IP,
+  DEFAULT_TRANSIT_SUBNET,
+  FALLBACK_TRANSIT_GATEWAY_IP,
+  FALLBACK_TRANSIT_ROUTER_IP,
+  FALLBACK_TRANSIT_SUBNET,
   OFFLINE_TRIAGE_CARDS,
   ROUTER_GUIDES,
   TOPOLOGY_MODES,
   ZERO_DROP_PANEL_BUILD_UPGRADE_CMD,
   ZERO_DROP_PANEL_UPGRADE_CMD,
+  applyGuideNetworkOverrides,
+  cidrsOverlap,
   deriveGuideNetworkInfo,
   formatDnsSummary,
   guideDnsProvider,
   isPrivateIpv4,
   mapDeploymentToGuideMode,
+  parseIpv4Cidr,
   renderGuideTemplate,
 } from "../src/utils/networkingGuideData.ts";
 
@@ -42,16 +51,35 @@ test("private IPv4 detection, transit overlap guard, and fallback network info w
   assert.equal(fallback.lanGatewayIp, "192.168.1.1");
   assert.equal(fallback.lanSubnet, "192.168.1.0/24");
   assert.equal(fallback.canaryIp, "192.168.1.100");
+  assert.equal(fallback.transitSubnet, DEFAULT_TRANSIT_SUBNET);
+  assert.equal(fallback.transitRouterIp, DEFAULT_TRANSIT_ROUTER_IP);
+  assert.equal(fallback.transitGatewayIp, DEFAULT_TRANSIT_GATEWAY_IP);
   assert.equal(fallback.detectedFromHost, false);
   assert.equal(fallback.transitOverlapFallback, false);
 
-  // Host IP inside default transit 10.0.0.0/24 must fall back to disjoint LAN & Transit examples.
-  const overlap = deriveGuideNetworkInfo({ windowHostname: "10.0.0.2", subBaseUrl: "" });
-  assert.equal(overlap.gatewayIp, "192.168.1.2");
-  assert.equal(overlap.lanSubnet, "192.168.1.0/24");
-  assert.equal(overlap.transitSubnet, "10.0.0.0/24");
+  // Real LAN in 10.0.0.x is preserved (no longer falls back to 192.168.1.2) and uses default 172.28.90.0/24 transit.
+  const tenLan = deriveGuideNetworkInfo({ windowHostname: "10.0.0.6", subBaseUrl: "" });
+  assert.equal(tenLan.gatewayIp, "10.0.0.6");
+  assert.equal(tenLan.lanGatewayIp, "10.0.0.1");
+  assert.equal(tenLan.lanSubnet, "10.0.0.0/24");
+  assert.equal(tenLan.canaryIp, "10.0.0.100");
+  assert.equal(tenLan.transitSubnet, "172.28.90.0/24");
+  assert.equal(tenLan.transitRouterIp, "172.28.90.1");
+  assert.equal(tenLan.transitGatewayIp, "172.28.90.2");
+  assert.equal(tenLan.detectedFromHost, true);
+  assert.equal(tenLan.transitOverlapFallback, false);
+
+  // Real LAN inside default transit 172.28.90.0/24 preserves real LAN and auto-shifts transit to 172.28.10.0/24.
+  const overlap = deriveGuideNetworkInfo({ windowHostname: "172.28.90.6", subBaseUrl: "" });
+  assert.equal(overlap.gatewayIp, "172.28.90.6");
+  assert.equal(overlap.lanGatewayIp, "172.28.90.1");
+  assert.equal(overlap.lanSubnet, "172.28.90.0/24");
+  assert.equal(overlap.canaryIp, "172.28.90.100");
+  assert.equal(overlap.transitSubnet, FALLBACK_TRANSIT_SUBNET);
+  assert.equal(overlap.transitRouterIp, FALLBACK_TRANSIT_ROUTER_IP);
+  assert.equal(overlap.transitGatewayIp, FALLBACK_TRANSIT_GATEWAY_IP);
   assert.notEqual(overlap.lanSubnet, overlap.transitSubnet);
-  assert.equal(overlap.detectedFromHost, false);
+  assert.equal(overlap.detectedFromHost, true);
   assert.equal(overlap.transitOverlapFallback, true);
 
   const fromHost = deriveGuideNetworkInfo({
@@ -96,7 +124,7 @@ test("deployment mode mapping, DNS summary, and template substitution preserve e
   );
   assert.equal(
     rendered,
-    "GW=192.168.10.50 LAN=192.168.10.1 NET=192.168.10.0/24 CANARY=192.168.10.100 TRANSIT=10.0.0.0/24"
+    "GW=192.168.10.50 LAN=192.168.10.1 NET=192.168.10.0/24 CANARY=192.168.10.100 TRANSIT=172.28.90.0/24"
   );
 
   assert.equal(formatDnsSummary({ dnsProvider: "builtin" }), "内置 DNS (:53)");
@@ -172,4 +200,181 @@ test("all 6 router guides, safe RouterOS mangle, upgrade commands with --env-fil
       `${path.basename(file)} must not reference external CDN/docs URLs`
     );
   }
+});
+
+test("parseIpv4Cidr, cidrsOverlap, and applyGuideNetworkOverrides handle custom subnets and conflict detection", () => {
+  const p24 = parseIpv4Cidr("172.28.10.0/24");
+  assert.ok(p24);
+  assert.equal(p24.cidr, "172.28.10.0/24");
+  assert.equal(p24.routerIp, "172.28.10.1");
+  assert.equal(p24.gatewayIp, "172.28.10.2");
+
+  const p30 = parseIpv4Cidr("172.28.10.4/30");
+  assert.ok(p30);
+  assert.equal(p30.cidr, "172.28.10.4/30");
+  assert.equal(p30.routerIp, "172.28.10.5");
+  assert.equal(p30.gatewayIp, "172.28.10.6");
+
+  // Reject invalid prefixes, public ranges, or ranges spilling outside RFC 1918.
+  assert.equal(parseIpv4Cidr("172.28.10.0/31"), null);
+  assert.equal(parseIpv4Cidr("172.28.10.0/7"), null);
+  assert.equal(parseIpv4Cidr("8.8.8.0/24"), null);
+  assert.equal(parseIpv4Cidr("172.16.0.0/8"), null);
+
+  assert.equal(cidrsOverlap("192.168.1.0/24", "192.168.1.0/24"), true);
+  assert.equal(cidrsOverlap("172.28.0.0/16", "172.28.90.0/24"), true);
+  assert.equal(cidrsOverlap("192.168.0.0/16", "192.168.1.0/24"), true);
+  assert.equal(cidrsOverlap("172.28.90.0/24", "172.28.10.0/24"), false);
+
+  const base = deriveGuideNetworkInfo({ windowHostname: "localhost" });
+
+  // Custom .254 router + custom /24 transit.
+  const custom = applyGuideNetworkOverrides(base, {
+    lanGatewayIp: "192.168.1.254",
+    transitSubnet: "172.28.10.0/24",
+  });
+  assert.equal(custom.hasCustomOverrides, true);
+  assert.deepEqual(custom.fieldErrors, {});
+  assert.deepEqual(custom.conflicts, []);
+  assert.equal(custom.net.lanGatewayIp, "192.168.1.254");
+  assert.equal(custom.net.transitSubnet, "172.28.10.0/24");
+  assert.equal(custom.net.transitRouterIp, "172.28.10.1");
+  assert.equal(custom.net.transitGatewayIp, "172.28.10.2");
+
+  // Custom /30 transit derives exact point-to-point endpoints.
+  const custom30 = applyGuideNetworkOverrides(base, {
+    transitSubnet: "172.28.10.0/30",
+  });
+  assert.equal(custom30.net.transitSubnet, "172.28.10.0/30");
+  assert.equal(custom30.net.transitRouterIp, "172.28.10.1");
+  assert.equal(custom30.net.transitGatewayIp, "172.28.10.2");
+
+  // Overriding gatewayIp without lanGatewayIp auto-derives /24 subnet, .1 (or .254 if host is .1), and canary.
+  const hostDot1 = applyGuideNetworkOverrides(base, {
+    gatewayIp: "192.168.10.1",
+  });
+  assert.equal(hostDot1.net.gatewayIp, "192.168.10.1");
+  assert.equal(hostDot1.net.lanSubnet, "192.168.10.0/24");
+  assert.equal(hostDot1.net.lanGatewayIp, "192.168.10.254");
+  assert.equal(hostDot1.net.canaryIp, "192.168.10.100");
+  assert.deepEqual(hostDot1.conflicts, []);
+
+  // Conflict: exact subnet overlap.
+  const sameSubnet = applyGuideNetworkOverrides(base, {
+    transitSubnet: "192.168.1.0/24",
+  });
+  assert.ok(sameSubnet.conflicts.some((c) => c.level === "error" && c.message.includes("重叠")));
+
+  // Conflict: supernet /16 contains LAN /24.
+  const supernetOverlap = applyGuideNetworkOverrides(base, {
+    transitSubnet: "192.168.0.0/16",
+  });
+  assert.ok(supernetOverlap.conflicts.some((c) => c.level === "error" && c.message.includes("重叠")));
+
+  // Conflict: lanGatewayIp === gatewayIp.
+  const sameIp = applyGuideNetworkOverrides(base, {
+    lanGatewayIp: "192.168.1.2",
+  });
+  assert.ok(sameIp.conflicts.some((c) => c.level === "error" && c.message.includes("不能同为")));
+
+  // Warning: lanGatewayIp outside current /24 lanSubnet.
+  const crossSubnet = applyGuideNetworkOverrides(base, {
+    lanGatewayIp: "192.168.10.1",
+  });
+  assert.ok(crossSubnet.conflicts.some((c) => c.level === "warning" && c.message.includes("不在同一")));
+
+  // Invalid inputs report fieldErrors without polluting rendered net values.
+  const invalid = applyGuideNetworkOverrides(base, {
+    lanGatewayIp: "not-an-ip",
+    gatewayIp: "8.8.8.8",
+    transitSubnet: "bad/cidr",
+  });
+  assert.ok(invalid.fieldErrors.lanGatewayIp);
+  assert.ok(invalid.fieldErrors.gatewayIp);
+  assert.ok(invalid.fieldErrors.transitSubnet);
+  assert.equal(invalid.net.gatewayIp, base.gatewayIp);
+  assert.equal(invalid.net.lanGatewayIp, base.lanGatewayIp);
+  assert.equal(invalid.net.transitSubnet, base.transitSubnet);
+  assert.equal(invalid.net.transitRouterIp, base.transitRouterIp);
+  assert.equal(invalid.net.transitGatewayIp, base.transitGatewayIp);
+});
+
+test("gateway PBR overrides the host, renders both interfaces and restores measured values", () => {
+  const base = deriveGuideNetworkInfo({ windowHostname: "10.0.0.5", gatewayNetwork: {
+    network_mode: "pbr_return", lan_ip: "192.168.1.37", lan_iface: "eth1",
+    lan_subnet: "192.168.1.0/25", lan_gateway_ip: "192.168.1.9",
+    transit_iface: "eth1.42", transit_ip: "172.28.10.7", transit_subnet: "172.28.10.0/26", pbr_gw: "172.28.10.6",
+  }});
+  assert.deepEqual([base.lanSource, base.lanGatewaySource, base.transitSource], ["live", "live", "live"]);
+  assert.equal(renderGuideTemplate("{{GW_IP}}/{{LAN_PREFIX}} {{LAN_IFACE}} {{LAN_GW}} {{TRANSIT_IFACE}} {{TRANSIT_PG}}/{{TRANSIT_PREFIX}} {{TRANSIT_GW}}", base),
+    "192.168.1.37/25 eth1 192.168.1.9 eth1.42 172.28.10.7/26 172.28.10.6");
+  assert.equal(applyGuideNetworkOverrides(base, { transitSubnet: "192.168.1.64/26" }).conflicts[0].level, "error");
+  assert.deepEqual(applyGuideNetworkOverrides(base, {}).net, base);
+});
+
+test("LAN-only gateway avoids overlapping examples and ignores public values", () => {
+  const lan = deriveGuideNetworkInfo({ gatewayNetwork: { lan_ip: "172.28.90.8", lan_gateway_ip: "172.28.90.9", pbr_gw: "8.8.8.8" } });
+  assert.deepEqual([lan.lanSource, lan.lanGatewaySource, lan.transitSource], ["live", "live", "example"]);
+  assert.equal(lan.transitSubnet, FALLBACK_TRANSIT_SUBNET);
+  const host = deriveGuideNetworkInfo({ windowHostname: "10.0.0.7" });
+  assert.deepEqual([host.lanSource, host.lanGatewaySource, host.transitSource], ["host", "inferred", "example"]);
+  const offline = deriveGuideNetworkInfo();
+  assert.deepEqual([offline.lanSource, offline.lanGatewaySource, offline.transitSource], ["example", "example", "example"]);
+  assert.equal(renderGuideTemplate("{{LAN_IFACE}} {{TRANSIT_IFACE}}", offline), "eth0 eth0.90");
+});
+
+test("side router SVG uses the selected LAN interface", () => {
+  const svg = fs.readFileSync(path.resolve(__dirname, "../src/components/NetworkingTopologySvg.tsx"), "utf8");
+  assert.doesNotMatch(svg, /\(eth0\)/);
+  assert.match(svg, /LAN: \{net.gatewayIp\} \(\{net.lanIface\}\)/);
+});
+
+test("LAN ignores other interfaces when using measured or host IPs", () => {
+  for (const lan_ip of [undefined, "192.168.1.37"]) {
+    for (const lan_gateway_ip of ["10.0.0.1", "192.168.1.37"]) {
+      const base = deriveGuideNetworkInfo({ windowHostname: "192.168.1.37",
+        gatewayNetwork: { lan_ip, lan_gateway_ip, lan_subnet: "10.0.0.0/16" } });
+      assert.equal(base.lanSubnet, "192.168.1.0/24");
+      assert.equal(base.lanGatewayIp, "192.168.1.1");
+      assert.equal(base.lanGatewaySource, "inferred");
+      assert.deepEqual(applyGuideNetworkOverrides(base).conflicts, []);
+    }
+  }
+});
+
+test("partial transit data is inferred and valid same-value overrides are custom", () => {
+  const full = { transit_subnet: "172.28.10.0/26", pbr_gw: "172.28.10.6", transit_ip: "172.28.10.7" };
+  for (const key of Object.keys(full)) {
+    for (const gatewayNetwork of [{ ...full, [key]: undefined }, { [key]: full[key] }]) {
+      assert.equal(deriveGuideNetworkInfo({ gatewayNetwork }).transitSource, "inferred");
+    }
+  }
+  const modal = fs.readFileSync(path.resolve(__dirname, "../src/components/NetworkingGuideModal.tsx"), "utf8");
+  assert.match(modal, /gwIpInput\.trim\(\) && !fieldErrors\.gatewayIp \? "自定义"/);
+  assert.match(modal, /lanGwInput\.trim\(\) && !fieldErrors\.lanGatewayIp \? "自定义"/);
+  assert.match(modal, /transitInput\.trim\(\) && !fieldErrors\.transitSubnet \? "自定义"/);
+});
+
+test("consumer single-device instructions use the effective LAN netmask", () => {
+  const variant = ROUTER_GUIDES.find(r => r.id === "consumer-router").variants.find(v => v.id === "single_device");
+  const detail = variant.steps.find(s => s.detail.includes("子网掩码")).detail;
+  const base = deriveGuideNetworkInfo({ gatewayNetwork: { lan_ip: "192.168.1.37", lan_subnet: "192.168.1.0/25" } });
+  assert.ok(renderGuideTemplate(detail, base).includes("子网掩码 255.255.255.128"));
+  const { net } = applyGuideNetworkOverrides(base, { gatewayIp: base.gatewayIp });
+  assert.ok(renderGuideTemplate(detail, net).includes("子网掩码 255.255.255.0"));
+});
+
+test("guide modal hides preview overrides when all base network fields are live and clarifies preview copy", () => {
+  const modal = fs.readFileSync(path.resolve(__dirname, "../src/components/NetworkingGuideModal.tsx"), "utf8");
+  assert.match(
+    modal,
+    /const baseAllLive =\s*baseNet\.lanSource === "live" &&\s*baseNet\.lanGatewaySource === "live" &&\s*baseNet\.transitSource === "live";/
+  );
+  assert.match(modal, /applyGuideNetworkOverrides\(\s*baseNet,\s*baseAllLive\s*\?\s*\{\}/);
+  assert.match(modal, /\{!baseAllLive && customExpanded && \(/);
+  assert.ok(modal.includes("按规划预览"));
+  assert.ok(modal.includes("仅替换手册图解与步骤预览，不会修改实际运行中的网络或网关配置。"));
+  assert.ok(modal.includes("来自网关实测（仅改手册预览）"));
+  assert.equal(modal.includes("可手动覆写"), false);
+  assert.equal(modal.includes("自定义网段"), false);
 });

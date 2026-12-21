@@ -698,7 +698,20 @@ export interface GatewaySync {
   error: string | null;
 }
 
-export interface SystemStatus {
+export interface GatewayNetworkInfo {
+  network_mode?: "none" | "side_router" | "pbr_return";
+  lan_iface?: string;
+  lan_ip?: string;
+  lan_subnet?: string;
+  lan_gateway_ip?: string;
+  transit_iface?: string;
+  transit_ip?: string;
+  transit_subnet?: string;
+  pbr_gw?: string;
+}
+
+export interface PanelStatus {
+  gateway_network?: GatewayNetworkInfo;
   settings_generation?: number;
   embedded_gateway?: boolean;
   gateway_out_of_sync?: boolean;
@@ -724,6 +737,8 @@ export interface SystemStatus {
   gateway_kernel?: GatewayKernelSummary | null;
   features?: FeatureFlags;
 }
+
+export type SystemStatus = PanelStatus;
 
 export interface IPTVStatus {
   enabled?: boolean;

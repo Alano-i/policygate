@@ -69,6 +69,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)
 	s.mux.HandleFunc("/v1/info", s.handleInfo)
+	s.mux.HandleFunc("/v1/status", s.handleInfo)
 	s.mux.HandleFunc("/v1/remote-access/status", s.handleRemoteAccessStatus)
 	s.mux.HandleFunc("/v1/remote-access/preflight", s.handleRemoteAccessPreflight)
 	s.mux.HandleFunc("/v1/remote-access/probe", s.handleRemoteAccessProbe)

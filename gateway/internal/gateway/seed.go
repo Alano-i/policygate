@@ -1,13 +1,9 @@
 package gateway
 
 import (
-	"context"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // Only advertise gateway-local regular files. Panel cache paths are not
@@ -31,20 +27,4 @@ func rulesetSeeds(dir string) map[string]string {
 		}
 	}
 	return seeds
-}
-
-func lanPrefix(cfg Config) string {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	iface, err := net.InterfaceByName(resolveLANIface(ctx, cfg))
-	if err != nil {
-		return ""
-	}
-	addrs, _ := iface.Addrs()
-	for _, a := range addrs {
-		if p, e := netip.ParsePrefix(a.String()); e == nil && p.Addr().Is4() && p.Addr().IsPrivate() && p.Bits() > 0 {
-			return p.Masked().String()
-		}
-	}
-	return ""
 }

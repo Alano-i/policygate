@@ -1,4 +1,4 @@
-import type { DeploymentMode, DnsProvider, FeatureFlags } from "../types";
+import type { DeploymentMode, DnsProvider, GatewayNetworkInfo, FeatureFlags } from "../types";
 
 export type GuideNetworkMode = "client_only" | "side_router" | "pbr_return";
 export type RouterPlatformId =
@@ -11,6 +11,11 @@ export type RouterPlatformId =
 export type RouterVariantId = "side_router" | "pbr_return" | "single_device" | "full_lan";
 
 export interface GuideNetworkInfo {
+  lanIface: string;
+  transitIface: string;
+  lanSource: "live" | "host" | "example";
+  lanGatewaySource: "live" | "inferred" | "example";
+  transitSource: "live" | "inferred" | "example";
   gatewayIp: string;
   lanGatewayIp: string;
   lanSubnet: string;
@@ -49,11 +54,21 @@ export interface RouterVariantSpec {
   rollback: string;
 }
 
+export interface RouterApiIntegrationSpec {
+  title: string;
+  badge: string;
+  unifiMenuPath: string;
+  policygatePath: string;
+  benefits: string[];
+  note: string;
+}
+
 export interface RouterGuideSpec {
   id: RouterPlatformId;
   name: string;
   shortName: string;
   tagline: string;
+  apiIntegration?: RouterApiIntegrationSpec;
   variants: RouterVariantSpec[];
 }
 
@@ -67,30 +82,121 @@ export interface TriageCardSpec {
   recovery: string;
 }
 
-const DEFAULT_GATEWAY_IP = "192.168.1.2";
-const DEFAULT_LAN_GATEWAY_IP = "192.168.1.1";
-const DEFAULT_LAN_SUBNET = "192.168.1.0/24";
-const DEFAULT_CANARY_IP = "192.168.1.100";
-const DEFAULT_TRANSIT_ROUTER_IP = "10.0.0.1";
-const DEFAULT_TRANSIT_GATEWAY_IP = "10.0.0.2";
-const DEFAULT_TRANSIT_SUBNET = "10.0.0.0/24";
+export interface GuideNetworkOverrides {
+  lanGatewayIp?: string;
+  gatewayIp?: string;
+  transitSubnet?: string;
+}
 
-export function isPrivateIpv4(host: string): boolean {
+export interface GuideNetworkConflict {
+  level: "error" | "warning";
+  message: string;
+}
+
+export interface GuideNetworkOverrideResult {
+  net: GuideNetworkInfo;
+  fieldErrors: Partial<Record<keyof GuideNetworkOverrides, string>>;
+  conflicts: GuideNetworkConflict[];
+  hasCustomOverrides: boolean;
+}
+
+export interface ParsedIpv4Cidr {
+  cidr: string;
+  network: string;
+  networkInt: number;
+  broadcastInt: number;
+  maskInt: number;
+  prefix: number;
+  routerIp: string;
+  gatewayIp: string;
+}
+
+export const DEFAULT_GATEWAY_IP = "192.168.1.2";
+export const DEFAULT_LAN_GATEWAY_IP = "192.168.1.1";
+export const DEFAULT_LAN_SUBNET = "192.168.1.0/24";
+export const DEFAULT_CANARY_IP = "192.168.1.100";
+export const DEFAULT_TRANSIT_ROUTER_IP = "172.28.90.1";
+export const DEFAULT_TRANSIT_GATEWAY_IP = "172.28.90.2";
+export const DEFAULT_TRANSIT_SUBNET = "172.28.90.0/24";
+export const FALLBACK_TRANSIT_ROUTER_IP = "172.28.10.1";
+export const FALLBACK_TRANSIT_GATEWAY_IP = "172.28.10.2";
+export const FALLBACK_TRANSIT_SUBNET = "172.28.10.0/24";
+
+function ipv4ToInt(host: string): number | null {
   const cleaned = (host || "").trim();
   const parts = cleaned.split(".");
-  if (parts.length !== 4) return false;
+  if (parts.length !== 4) return null;
   const nums = parts.map((p) => {
     if (!/^\d{1,3}$/.test(p)) return -1;
     if (p.length > 1 && p.startsWith("0")) return -1;
     const n = Number(p);
     return n >= 0 && n <= 255 ? n : -1;
   });
-  if (nums.some((n) => n < 0)) return false;
-  const [a, b] = nums;
+  if (nums.some((n) => n < 0)) return null;
+  return (((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]) >>> 0);
+}
+
+function intToIpv4(num: number): string {
+  return [
+    (num >>> 24) & 255,
+    (num >>> 16) & 255,
+    (num >>> 8) & 255,
+    num & 255,
+  ].join(".");
+}
+
+function isPrivateIpv4Int(num: number): boolean {
+  const a = (num >>> 24) & 255;
+  const b = (num >>> 16) & 255;
   if (a === 10) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   return false;
+}
+
+export function isPrivateIpv4(host: string): boolean {
+  const ipInt = ipv4ToInt(host);
+  return ipInt !== null && isPrivateIpv4Int(ipInt);
+}
+
+export function parseIpv4Cidr(cidr: string): ParsedIpv4Cidr | null {
+  const cleaned = (cidr || "").trim();
+  const parts = cleaned.split("/");
+  if (parts.length !== 2) return null;
+  const [ipPart, prefixPart] = parts;
+  if (!/^(?:[89]|[12]\d|30)$/.test(prefixPart)) return null;
+  const ipInt = ipv4ToInt(ipPart);
+  if (ipInt === null) return null;
+  const prefix = Number(prefixPart);
+  const maskInt = (0xffffffff << (32 - prefix)) >>> 0;
+  const networkInt = (ipInt & maskInt) >>> 0;
+  const broadcastInt = (networkInt | (~maskInt >>> 0)) >>> 0;
+  if (!isPrivateIpv4Int(networkInt) || !isPrivateIpv4Int(broadcastInt)) {
+    return null;
+  }
+  const network = intToIpv4(networkInt);
+  return {
+    cidr: `${network}/${prefix}`,
+    network,
+    networkInt,
+    broadcastInt,
+    maskInt,
+    prefix,
+    routerIp: intToIpv4((networkInt + 1) >>> 0),
+    gatewayIp: intToIpv4((networkInt + 2) >>> 0),
+  };
+}
+
+function containsIp(subnet: ParsedIpv4Cidr, ip: string): boolean {
+  const value = ipv4ToInt(ip);
+  return value !== null && value >= subnet.networkInt && value <= subnet.broadcastInt;
+}
+
+export function cidrsOverlap(cidrA: string, cidrB: string): boolean {
+  const a = parseIpv4Cidr(cidrA);
+  const b = parseIpv4Cidr(cidrB);
+  if (!a || !b) return false;
+  return a.networkInt <= b.broadcastInt && b.networkInt <= a.broadcastInt;
 }
 
 export function extractPrivateHostFromUrl(raw?: string | null): string {
@@ -103,61 +209,154 @@ export function extractPrivateHostFromUrl(raw?: string | null): string {
   }
 }
 
-function isInDefaultTransitSubnet(ip: string): boolean {
-  return ip.startsWith("10.0.0.");
+function guideIface(name: string | undefined, fallback: string): string {
+  return name && name !== "auto" && /^[a-zA-Z0-9_.-]{1,15}$/.test(name) ? name : fallback;
 }
 
 export function deriveGuideNetworkInfo(opts?: {
   windowHostname?: string | null;
   subBaseUrl?: string | null;
+  gatewayNetwork?: GatewayNetworkInfo | null;
 }): GuideNetworkInfo {
-  const fromSub = extractPrivateHostFromUrl(opts?.subBaseUrl);
-  const fromHost = isPrivateIpv4(opts?.windowHostname || "")
-    ? (opts?.windowHostname || "").trim()
-    : "";
-  const chosen = fromHost || fromSub;
-  if (!chosen) {
-    return {
-      gatewayIp: DEFAULT_GATEWAY_IP,
-      lanGatewayIp: DEFAULT_LAN_GATEWAY_IP,
-      lanSubnet: DEFAULT_LAN_SUBNET,
-      canaryIp: DEFAULT_CANARY_IP,
-      transitRouterIp: DEFAULT_TRANSIT_ROUTER_IP,
-      transitGatewayIp: DEFAULT_TRANSIT_GATEWAY_IP,
-      transitSubnet: DEFAULT_TRANSIT_SUBNET,
-      detectedFromHost: false,
-      transitOverlapFallback: false,
-    };
-  }
-  if (isInDefaultTransitSubnet(chosen)) {
-    // Keep LAN and Transit subnets strictly disjoint when panel host lands inside 10.0.0.0/24.
-    return {
-      gatewayIp: DEFAULT_GATEWAY_IP,
-      lanGatewayIp: DEFAULT_LAN_GATEWAY_IP,
-      lanSubnet: DEFAULT_LAN_SUBNET,
-      canaryIp: DEFAULT_CANARY_IP,
-      transitRouterIp: DEFAULT_TRANSIT_ROUTER_IP,
-      transitGatewayIp: DEFAULT_TRANSIT_GATEWAY_IP,
-      transitSubnet: DEFAULT_TRANSIT_SUBNET,
-      detectedFromHost: false,
-      transitOverlapFallback: true,
-    };
-  }
-  const octets = chosen.split(".");
-  const prefix = `${octets[0]}.${octets[1]}.${octets[2]}`;
-  const lanGatewayIp = octets[3] === "1" ? `${prefix}.254` : `${prefix}.1`;
-  const canaryIp =
-    octets[3] === "100" ? `${prefix}.101` : `${prefix}.100`;
+  const live = opts?.gatewayNetwork;
+  const privateIp = (ip?: string | null) => ip && isPrivateIpv4(ip) ? ip.trim() : "";
+  const host = privateIp(opts?.windowHostname) || extractPrivateHostFromUrl(opts?.subBaseUrl);
+  const lanIp = privateIp(live?.lan_ip);
+  const gatewayIp = lanIp || host || DEFAULT_GATEWAY_IP;
+  const prefix = gatewayIp.slice(0, gatewayIp.lastIndexOf("."));
+  const measuredLan = parseIpv4Cidr(live?.lan_subnet || "");
+  const lan = measuredLan && containsIp(measuredLan, gatewayIp) ? measuredLan : parseIpv4Cidr(`${prefix}.0/24`)!;
+  const router = privateIp(live?.lan_gateway_ip);
+  const measuredRouter = router && router !== gatewayIp && containsIp(lan, router) ? router : "";
+  const lanGatewayIp = measuredRouter || (gatewayIp === lan.routerIp
+    ? intToIpv4(lan.broadcastInt - 1) : lan.routerIp);
+  // Keep the sample client inside measured LANs with a non-/24 mask.
+  const canaryIp = [100, 101, 3, 4, 5].map(offset => lan.networkInt + offset)
+    .filter(ip => ip < lan.broadcastInt).map(intToIpv4)
+    .find(ip => ip !== gatewayIp && ip !== lanGatewayIp) || lan.gatewayIp;
+  const pbr = privateIp(live?.pbr_gw);
+  const transitIp = privateIp(live?.transit_ip);
+  const measuredTransit = parseIpv4Cidr(live?.transit_subnet || "");
+  const transit = measuredTransit || parseIpv4Cidr(`${pbr || transitIp}/24`);
+  const transitOverlapFallback = !transit && cidrsOverlap(lan.cidr, DEFAULT_TRANSIT_SUBNET);
+  const example = transitOverlapFallback ? FALLBACK_TRANSIT_SUBNET : DEFAULT_TRANSIT_SUBNET;
+  const segment = transit || parseIpv4Cidr(example)!;
+  const transitRouterIp = pbr || (transitIp === segment.routerIp ? segment.gatewayIp : segment.routerIp);
   return {
-    gatewayIp: chosen,
+    gatewayIp,
     lanGatewayIp,
-    lanSubnet: `${prefix}.0/24`,
+    lanSubnet: lan.cidr,
     canaryIp,
-    transitRouterIp: DEFAULT_TRANSIT_ROUTER_IP,
-    transitGatewayIp: DEFAULT_TRANSIT_GATEWAY_IP,
-    transitSubnet: DEFAULT_TRANSIT_SUBNET,
-    detectedFromHost: true,
-    transitOverlapFallback: false,
+    transitRouterIp,
+    transitGatewayIp: transitIp || (transitRouterIp === segment.gatewayIp ? segment.routerIp : segment.gatewayIp),
+    transitSubnet: segment.cidr,
+    lanIface: guideIface(live?.lan_iface, "eth0"),
+    transitIface: guideIface(live?.transit_iface, "eth0.90"),
+    lanSource: lanIp ? "live" : host ? "host" : "example",
+    lanGatewaySource: measuredRouter ? "live" : lanIp || host ? "inferred" : "example",
+    transitSource: measuredTransit && pbr && transitIp && pbr !== transitIp &&
+      containsIp(measuredTransit, pbr) && containsIp(measuredTransit, transitIp)
+      ? "live" : transit ? "inferred" : "example",
+    detectedFromHost: !lanIp && Boolean(host),
+    transitOverlapFallback,
+  };
+}
+
+export function applyGuideNetworkOverrides(
+  base: GuideNetworkInfo,
+  overrides?: GuideNetworkOverrides
+): GuideNetworkOverrideResult {
+  const rawLanGw = (overrides?.lanGatewayIp ?? "").trim();
+  const rawGw = (overrides?.gatewayIp ?? "").trim();
+  const rawTransit = (overrides?.transitSubnet ?? "").trim();
+  const hasCustomOverrides = Boolean(rawLanGw || rawGw || rawTransit);
+
+  const fieldErrors: Partial<Record<keyof GuideNetworkOverrides, string>> = {};
+  let gatewayIp = base.gatewayIp;
+  let lanGatewayIp = base.lanGatewayIp;
+  let lanSubnet = base.lanSubnet;
+  let canaryIp = base.canaryIp;
+  let transitRouterIp = base.transitRouterIp;
+  let transitGatewayIp = base.transitGatewayIp;
+  let transitSubnet = base.transitSubnet;
+  let transitOverlapFallback = base.transitOverlapFallback;
+
+  if (rawGw) {
+    if (isPrivateIpv4(rawGw)) {
+      gatewayIp = rawGw;
+      const octets = rawGw.split(".");
+      const prefix = `${octets[0]}.${octets[1]}.${octets[2]}`;
+      lanSubnet = `${prefix}.0/24`;
+      canaryIp = octets[3] === "100" ? `${prefix}.101` : `${prefix}.100`;
+      if (!rawLanGw) {
+        lanGatewayIp = octets[3] === "1" ? `${prefix}.254` : `${prefix}.1`;
+      }
+    } else {
+      fieldErrors.gatewayIp = "请输入合法私网 IPv4 地址（如 192.168.1.2）";
+    }
+  }
+
+  if (rawLanGw) {
+    if (isPrivateIpv4(rawLanGw)) {
+      lanGatewayIp = rawLanGw;
+    } else {
+      fieldErrors.lanGatewayIp = "请输入合法私网 IPv4 地址（如 192.168.1.1 或 192.168.1.254）";
+    }
+  }
+
+  if (rawTransit) {
+    const parsedTransit = parseIpv4Cidr(rawTransit);
+    if (parsedTransit) {
+      transitSubnet = parsedTransit.cidr;
+      transitRouterIp = parsedTransit.routerIp;
+      transitGatewayIp = parsedTransit.gatewayIp;
+      transitOverlapFallback = false;
+    } else {
+      fieldErrors.transitSubnet = "请输入合法私网 CIDR（掩码 /8~/30，如 172.28.90.0/24）";
+    }
+  }
+
+  const conflicts: GuideNetworkConflict[] = [];
+  if (cidrsOverlap(lanSubnet, transitSubnet)) {
+    conflicts.push({
+      level: "error",
+      message: `中转网段（${transitSubnet}）与当前主网（${lanSubnet}）重叠，请改用家里未占用的私网段。`,
+    });
+  }
+  if (lanGatewayIp === gatewayIp) {
+    conflicts.push({
+      level: "error",
+      message: `主路由 LAN IP 与 PolicyGate 宿主机 IP 不能同为 ${gatewayIp}，请核对地址。`,
+    });
+  }
+  const parsedLan = parseIpv4Cidr(lanSubnet);
+  const lanGwInt = ipv4ToInt(lanGatewayIp);
+  if (
+    parsedLan &&
+    lanGwInt !== null &&
+    (lanGwInt < parsedLan.networkInt || lanGwInt > parsedLan.broadcastInt)
+  ) {
+    conflicts.push({
+      level: "warning",
+      message: `主路由 IP（${lanGatewayIp}）与宿主机不在同一 ${lanSubnet} 网段，请核对掩码与地址。`,
+    });
+  }
+
+  return {
+    net: {
+      ...base,
+      gatewayIp,
+      lanGatewayIp,
+      lanSubnet,
+      canaryIp,
+      transitRouterIp,
+      transitGatewayIp,
+      transitSubnet,
+      transitOverlapFallback,
+    },
+    fieldErrors,
+    conflicts,
+    hasCustomOverrides,
   };
 }
 
@@ -170,6 +369,11 @@ export function mapDeploymentToGuideMode(mode?: DeploymentMode | string | null):
 
 export function renderGuideTemplate(text: string, net: GuideNetworkInfo): string {
   return text
+    .replace(/\{\{LAN_NETMASK\}\}/g, () => intToIpv4(parseIpv4Cidr(net.lanSubnet)!.maskInt))
+    .replace(/\{\{LAN_PREFIX\}\}/g, net.lanSubnet.split("/")[1])
+    .replace(/\{\{LAN_IFACE\}\}/g, net.lanIface)
+    .replace(/\{\{TRANSIT_IFACE\}\}/g, net.transitIface)
+    .replace(/\{\{TRANSIT_PREFIX\}\}/g, net.transitSubnet.split("/")[1])
     .replace(/\{\{GW_IP\}\}/g, net.gatewayIp)
     .replace(/\{\{LAN_GW\}\}/g, net.lanGatewayIp)
     .replace(/\{\{LAN_SUBNET\}\}/g, net.lanSubnet)
@@ -235,7 +439,7 @@ export const TOPOLOGY_MODES: TopologyModeSpec[] = [
       "旁路由停机时指向它的终端会断网，需将网关与 DNS 改回主路由 {{LAN_GW}} 并刷新租约",
     ],
     bestFor: "单网卡迷你主机 / 虚拟机 / 家用硬路由用户，希望快速实现透明网关。",
-    envHint: "GATEWAY_NETWORK_MODE=side_router · GATEWAY_LAN_IFACE=eth0 · GATEWAY_LAN_IP={{GW_IP}}",
+    envHint: "GATEWAY_NETWORK_MODE=side_router · GATEWAY_LAN_IFACE={{LAN_IFACE}} · GATEWAY_LAN_IP={{GW_IP}}",
   },
   {
     id: "pbr_return",
@@ -243,7 +447,7 @@ export const TOPOLOGY_MODES: TopologyModeSpec[] = [
     shortTitle: "多线策略路由 PBR",
     badge: "推荐生产",
     blastRadius: "最低（保留有效 DNS 时禁 PBR 即秒级直连；网关停机且为唯一 DNS 时需同步恢复主路由 DNS）",
-    summary: "终端默认网关仍留在主路由，由主路由经独立中转口/VLAN 将目标流量策略路由至 PolicyGate，且不做源地址伪装（Exclude NAT）。",
+    summary: "终端默认网关仍留在主路由，由主路由经独立中转口/VLAN 将目标流量策略路由至 PolicyGate，且不做源地址伪装（Exclude NAT）。中转网段（如 {{TRANSIT_SUBNET}}）可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段。",
     trafficPath: "终端 -> 主路由 ({{LAN_GW}}) -> 中转口 ({{TRANSIT_GW}} -> {{TRANSIT_PG}}) -> PolicyGate 对称回程。",
     pros: [
       "主路由仍是默认网关；在网关 DNS 仍在线或主路由保留有效 DNS 时，停用 PBR 规则即可秒级回退直连",
@@ -255,16 +459,30 @@ export const TOPOLOGY_MODES: TopologyModeSpec[] = [
       "若将全屋 DHCP Option 6 唯一指向 PolicyGate，网关停机回滚时须同步恢复主路由 DNS 并续租",
     ],
     bestFor: "UniFi、爱快、OpenWrt、RouterOS、OPNsense 等支持 PBR 的网络，追求高可用与可观测性。",
-    envHint: "GATEWAY_NETWORK_MODE=pbr_return · GATEWAY_TRANSIT_IFACE=eth0.90 · GATEWAY_PBR_GW={{TRANSIT_GW}}",
+    envHint: "GATEWAY_NETWORK_MODE=pbr_return · GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}} · GATEWAY_PBR_GW={{TRANSIT_GW}}",
   },
 ];
+
+export const ROUTER_CAPABILITY_BANNER =
+  "数据面组网（旁路由 / PBR）完整支持全部 6 类路由器；控制面 API 联动目前原生支持 UniFi（OpenWrt / 爱快只读设备表同步规划中，所有路由均可用手动设备别名 + conn-agent 容器归因）。";
 
 export const ROUTER_GUIDES: RouterGuideSpec[] = [
   {
     id: "unifi",
     name: "UniFi（UCG / UDM / Gateway）",
     shortName: "UniFi",
-    tagline: "支持 DHCP 单网口旁路由与独立中转 VLAN 策略路由（PBR + Exclude NAT）。",
+    tagline: "支持 DHCP 单网口旁路由与独立中转 VLAN 策略路由（PBR + Exclude NAT），并原生内置只读 API 联动。",
+    apiIntegration: {
+      title: "可选进阶：开启 UniFi API 联动",
+      badge: "只读 API · 热配置",
+      unifiMenuPath: "Settings -> Control Plane -> Integrations（创建只读 Integration API Key）",
+      policygatePath: "系统设置 -> 外部订阅代理与可选集成 -> UniFi 设备名称同步（或初始化引导第 3 步）",
+      benefits: [
+        "自动同步局域网设备别名、主机名、MAC 与在线状态，赋能「实时连接、流量大盘、DNS 查询日志、设备中心」4 个页面",
+        "远程接入（DDNS）可直接复用 UniFi API 读取主路由指定 WAN 口真实公网 IP，免重启热生效",
+      ],
+      note: "填入 https://{{LAN_GW}}、API Key 与 Site（默认 default），自签证书保持不勾选校验，点「测试 UniFi」通过后保存即可。",
+    },
     variants: [
       {
         id: "side_router",
@@ -272,17 +490,14 @@ export const ROUTER_GUIDES: RouterGuideSpec[] = [
         diagramKind: "side_router",
         summary: "先为宿主机配置静态网络（网关指主路由 {{LAN_GW}}），再将 LAN DHCP 网关与 DNS 指向 PolicyGate（{{GW_IP}}）。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "先在宿主机本机配置静态 IP（防网关自指环路）",
             menuPath: "宿主机 netplan / systemd-networkd + UniFi Fixed IP 预留",
-            detail: "在修改 LAN DHCP 前，先将 PolicyGate 宿主机设为静态 IP {{GW_IP}}/24（默认网关固定为 {{LAN_GW}}，DNS 为 {{LAN_GW}} 或 223.5.5.5），并开启 ip_forward=1、send_redirects=0。仅设 MAC 静态租约仍会下发 LAN 级网关指向自己！",
+            detail: "在修改 LAN DHCP 前，先将 PolicyGate 宿主机设为静态 IP {{GW_IP}}/{{LAN_PREFIX}}（默认网关固定为 {{LAN_GW}}，DNS 为 {{LAN_GW}} 或 223.5.5.5），并开启 ip_forward=1、send_redirects=0。仅设 MAC 静态租约仍会下发 LAN 级网关指向自己！",
           },
           {
             title: "调整 DHCP Gateway IP 与 DNS Server",
@@ -307,20 +522,16 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "pbr_return",
         summary: "新增独立中转 VLAN（{{TRANSIT_SUBNET}}），主路由保持默认网关并用 PBR + Exclude NAT 先对单台灰度机（{{CANARY_IP}}）引流至 {{TRANSIT_PG}}。",
         envSnippet: `GATEWAY_NETWORK_MODE=pbr_return
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
 GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_TRANSIT_IFACE=eth0.90
-GATEWAY_PBR_GW={{TRANSIT_GW}}
-PBR_PEER_IP={{TRANSIT_GW}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}}
+GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         steps: [
           {
             title: "创建独立中转 VLAN（如 VLAN 90）",
             menuPath: "Settings -> Networks -> New Virtual Network",
-            detail: "网段设为 {{TRANSIT_SUBNET}}（UniFi 网关 {{TRANSIT_GW}}），将该 VLAN 放行到连接 PolicyGate 宿主机的交换机端口；宿主机配置 eth0.90 静态地址 {{TRANSIT_PG}}/24（中转口不设默认网关）。",
+            detail: "网段设为 {{TRANSIT_SUBNET}}（UniFi 网关 {{TRANSIT_GW}}；中转网段可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段），将该 VLAN 放行到连接 PolicyGate 宿主机的交换机端口；宿主机配置 {{TRANSIT_IFACE}} 静态地址 {{TRANSIT_PG}}/{{TRANSIT_PREFIX}}（中转口不设默认网关）。",
           },
           {
             title: "新增策略路由（仅选 1 台测试设备灰度）",
@@ -353,17 +564,14 @@ dig +short +time=2 @{{GW_IP}} www.google.com`,
         diagramKind: "side_router",
         summary: "先在宿主机本机配置静态 IP（网关指爱快 {{LAN_GW}}），再在爱快 DHCP 服务端将网关与首选 DNS 指向 {{GW_IP}}。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "先在宿主机配置静态网络与静态预留",
             menuPath: "宿主机静态 IP + 网络设置 -> DHCP设置 -> DHCP静态分配",
-            detail: "修改 LAN DHCP 前，先将宿主机本机配置为静态 IP {{GW_IP}}/24（默认网关固定为 {{LAN_GW}}，DNS 为 {{LAN_GW}} 或 223.5.5.5），并在爱快登记静态绑定防止地址冲突。",
+            detail: "修改 LAN DHCP 前，先将宿主机本机配置为静态 IP {{GW_IP}}/{{LAN_PREFIX}}（默认网关固定为 {{LAN_GW}}，DNS 为 {{LAN_GW}} 或 223.5.5.5），并在爱快登记静态绑定防止地址冲突。",
           },
           {
             title: "修改 DHCP 下发网关与主 DNS",
@@ -388,20 +596,16 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "pbr_return",
         summary: "通过爱快独立中转网口/VLAN（{{TRANSIT_GW}} <-> {{TRANSIT_PG}}）与下一跳/端口分流，先将测试终端 {{CANARY_IP}} 引流至 PolicyGate。",
         envSnippet: `GATEWAY_NETWORK_MODE=pbr_return
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
 GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_TRANSIT_IFACE=eth0.90
-GATEWAY_PBR_GW={{TRANSIT_GW}}
-PBR_PEER_IP={{TRANSIT_GW}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}}
+GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         steps: [
           {
             title: "建立独立中转口或扩展 VLAN",
             menuPath: "网络设置 -> 内外网设置 -> 扩展网卡 / VLAN",
-            detail: "为中转接口分配 {{TRANSIT_GW}}/24，与 PolicyGate 的 {{TRANSIT_PG}}/24 同网段互通，且关闭该口多余的源 NAT 伪装。",
+            detail: "为中转接口分配 {{TRANSIT_GW}}/{{TRANSIT_PREFIX}}（中转网段 {{TRANSIT_SUBNET}} 可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段），与 PolicyGate 的 {{TRANSIT_PG}}/{{TRANSIT_PREFIX}} 同网段互通，且关闭该口多余的源 NAT 伪装。",
           },
           {
             title: "配置下一跳网关 / 端口分流（先单机灰度）",
@@ -434,17 +638,14 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "side_router",
         summary: "先确保宿主机静态指向主路由（或设 host-level DHCP 例外），再在 OpenWrt LAN DHCP 中增量下发选项 3 与 6 指向 {{GW_IP}}。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "先配置宿主机静态路由 + 清理旧代理残留",
             menuPath: "宿主机静态 IP & OpenWrt 系统 -> 启动项 / 防火墙",
-            detail: "务必先在 PolicyGate 宿主机本机配置静态 IP {{GW_IP}}/24（默认网关指向 {{LAN_GW}}，DNS 指向 {{LAN_GW}} 或 223.5.5.5；仅靠 OpenWrt MAC 静态租约仍会下发 LAN 级 Option 3 指向自己导致网关断网！），并停用 OpenWrt 上残留的旧代理插件与 53/789x 劫持规则。",
+            detail: "务必先在 PolicyGate 宿主机本机配置静态 IP {{GW_IP}}/{{LAN_PREFIX}}（默认网关指向 {{LAN_GW}}，DNS 指向 {{LAN_GW}} 或 223.5.5.5；仅靠 OpenWrt MAC 静态租约仍会下发 LAN 级 Option 3 指向自己导致网关断网！），并停用 OpenWrt 上残留的旧代理插件与 53/789x 劫持规则。",
           },
           {
             title: "记录原 IPv6/DHCP 选项并增量添加选项 3 与 6",
@@ -482,22 +683,18 @@ curl -I --max-time 5 https://www.google.com`,
         id: "pbr_return",
         label: "策略路由 PBR",
         diagramKind: "pbr_return",
-        summary: "OpenWrt 建立独立中转接口（{{TRANSIT_GW}}/24，关闭 Masquerade），通过 pbr 插件或 ip rule 先对灰度终端 {{CANARY_IP}} 引流至 {{TRANSIT_PG}}。",
+        summary: "OpenWrt 建立独立中转接口（{{TRANSIT_GW}}/{{TRANSIT_PREFIX}}，关闭 Masquerade），通过 pbr 插件或 ip rule 先对灰度终端 {{CANARY_IP}} 引流至 {{TRANSIT_PG}}。",
         envSnippet: `GATEWAY_NETWORK_MODE=pbr_return
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
 GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_TRANSIT_IFACE=eth0.90
-GATEWAY_PBR_GW={{TRANSIT_GW}}
-PBR_PEER_IP={{TRANSIT_GW}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}}
+GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         steps: [
           {
             title: "创建独立中转接口（不含 Masquerade）",
-            menuPath: "网络 -> 接口 -> 添加新接口（transit，静态 {{TRANSIT_GW}}/24）",
-            detail: "为中转口创建独立防火墙区域，允许必要的 LAN <-> transit 转发，并且不勾选 IP 动态伪装（保留真实终端 IP）。",
+            menuPath: "网络 -> 接口 -> 添加新接口（transit，静态 {{TRANSIT_GW}}/{{TRANSIT_PREFIX}}）",
+            detail: "为中转口创建独立防火墙区域（中转网段 {{TRANSIT_SUBNET}} 可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段），允许必要的 LAN <-> transit 转发，并且不勾选 IP 动态伪装（保留真实终端 IP）。",
           },
           {
             title: "用 pbr 或自定义路由表先引流 1 台测试终端",
@@ -532,17 +729,14 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "side_router",
         summary: "先在宿主机静态绑定默认网关 {{LAN_GW}}，再在 /ip dhcp-server network 中将 gateway 与 dns-server 指向 {{GW_IP}}。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "先在宿主机配置静态网络（网关指向 {{LAN_GW}}）",
             menuPath: "宿主机静态 IP（或 IP -> DHCP Server -> Leases 为宿主机单独设 dhcp-option）",
-            detail: "修改 LAN DHCP Network 前，务必先让 PolicyGate 宿主机固定使用 {{GW_IP}}/24 且默认网关指向 {{LAN_GW}}，切勿通过 DHCP 把自己设成自己的网关。",
+            detail: "修改 LAN DHCP Network 前，务必先让 PolicyGate 宿主机固定使用 {{GW_IP}}/{{LAN_PREFIX}} 且默认网关指向 {{LAN_GW}}，切勿通过 DHCP 把自己设成自己的网关。",
           },
           {
             title: "修改 DHCP Network 网关与 DNS",
@@ -568,20 +762,16 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "pbr_return",
         summary: "建立 /routing table + 仅限 LAN 入向的 mangle mark-routing，并在 FastTrack 规则前排除已标记连接。",
         envSnippet: `GATEWAY_NETWORK_MODE=pbr_return
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
 GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_TRANSIT_IFACE=eth0.90
-GATEWAY_PBR_GW={{TRANSIT_GW}}
-PBR_PEER_IP={{TRANSIT_GW}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}}
+GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         steps: [
           {
             title: "新建路由表、中转 VLAN 与默认路由",
             menuPath: "Routing -> Tables & IP -> Routes",
-            detail: "创建带 FIB 标志的路由表 to-policygate，并将默认路由指向中转口 {{TRANSIT_PG}}（确保中转口不在 WAN 接口列表，避免被 masquerade）。",
+            detail: "创建带 FIB 标志的路由表 to-policygate，并将默认路由指向中转口 {{TRANSIT_PG}}（中转网段 {{TRANSIT_SUBNET}} 可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段；确保中转口不在 WAN 接口列表，避免被 masquerade）。",
           },
           {
             title: "配置直连豁免与 LAN 入向 Mangle 标记（防回程环路）",
@@ -630,17 +820,14 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "side_router",
         summary: "先在宿主机静态配置默认网关 {{LAN_GW}}，再在 ISC/Kea DHCPv4 中将 LAN 网关与 DNS 指向 {{GW_IP}}。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "先在宿主机固定静态 IP 与主路由网关（防自指）",
             menuPath: "宿主机静态配置（勿仅靠 Static Mapping 而不覆盖网关）",
-            detail: "修改 LAN DHCP 前，先将 PolicyGate 宿主机本机配置静态 IP {{GW_IP}}/24（默认网关固定 {{LAN_GW}}，DNS 为 {{LAN_GW}} 或 223.5.5.5）；若改用 Static Mapping，须在该主机条目中显式指定 Gateway={{LAN_GW}} 与独立 DNS。",
+            detail: "修改 LAN DHCP 前，先将 PolicyGate 宿主机本机配置静态 IP {{GW_IP}}/{{LAN_PREFIX}}（默认网关固定 {{LAN_GW}}，DNS 为 {{LAN_GW}} 或 223.5.5.5）；若改用 Static Mapping，须在该主机条目中显式指定 Gateway={{LAN_GW}} 与独立 DNS。",
           },
           {
             title: "配置 DHCP Gateway 与 DNS Servers",
@@ -660,20 +847,16 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "pbr_return",
         summary: "通过独立中转接口添加 PolicyGate 网关，在现有隔离/拦截规则之下仅对非本地目标下发 Policy Routing，并排除 {{GW_IP}} 自身。",
         envSnippet: `GATEWAY_NETWORK_MODE=pbr_return
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
 GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_TRANSIT_IFACE=eth0.90
-GATEWAY_PBR_GW={{TRANSIT_GW}}
-PBR_PEER_IP={{TRANSIT_GW}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}}
+GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         steps: [
           {
             title: "新建中转接口与 PolicyGate 网关",
             menuPath: "System -> Gateways -> Configuration -> Add",
-            detail: "在中转接口（{{TRANSIT_GW}}/24，不勾 Upstream Gateway）上新增网关 PolicyGate_GW（IP {{TRANSIT_PG}}），Monitor IP 设为 {{TRANSIT_PG}} 或按需关闭网关动作防误切。",
+            detail: "在中转接口（{{TRANSIT_GW}}/{{TRANSIT_PREFIX}}，不勾 Upstream Gateway；中转网段 {{TRANSIT_SUBNET}} 可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段）上新增网关 PolicyGate_GW（IP {{TRANSIT_PG}}），Monitor IP 设为 {{TRANSIT_PG}} 或按需关闭网关动作防误切。",
           },
           {
             title: "在不破坏既有隔离规则的位置配置 LAN Policy Routing",
@@ -706,12 +889,9 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "consumer_canary",
         summary: "不改主路由任何设置，只在 1 台电脑或手机上手动将网关和 DNS 指向 {{GW_IP}}，零影响全屋。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "确认 PolicyGate 处于 side_router 模式",
@@ -720,7 +900,7 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
           {
             title: "在单台测试终端设置手动静态 IP",
             menuPath: "Wi-Fi / 以太网设置 -> 手动配置 IPv4",
-            detail: "IP 地址填网段空闲地址（如 {{CANARY_IP}}），子网掩码 255.255.255.0，路由器/网关填 {{GW_IP}}，DNS 仅填 {{GW_IP}}。",
+            detail: "IP 地址填网段空闲地址（如 {{CANARY_IP}}），子网掩码 {{LAN_NETMASK}}，路由器/网关填 {{GW_IP}}，DNS 仅填 {{GW_IP}}。",
           },
           {
             title: "关闭该终端或硬路由 IPv6（若未配 IPv6 代理）",
@@ -740,12 +920,9 @@ curl -I --max-time 5 https://www.google.com`,
         diagramKind: "side_router",
         summary: "支持自定义 DHCP 网关的路由（如华硕/梅林）可直接全屋接管；原厂锁定固件可关闭硬路由 DHCP 改由独立 DHCP-only 服务下发，或改用纯客户端订阅。",
         envSnippet: `GATEWAY_NETWORK_MODE=side_router
-GATEWAY_PROXY_ENGINE=tproxy
-GATEWAY_LAN_IFACE=eth0
+GATEWAY_LAN_IFACE={{LAN_IFACE}}
 GATEWAY_LAN_SUBNET={{LAN_SUBNET}}
-GATEWAY_LAN_IP={{GW_IP}}
-GATEWAY_BUILTIN_DNS_ENABLED=1
-GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29`,
+GATEWAY_LAN_IP={{GW_IP}}`,
         steps: [
           {
             title: "方案 A：支持修改 DHCP 网关的固件（如华硕 / 梅林）",

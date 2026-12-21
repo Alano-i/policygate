@@ -68,10 +68,13 @@ func probe(bin string) api.M {
 
 type Resolver struct {
 	*api.State
-	Drivers *gwdriver.Manager
-	mu      sync.Mutex
-	local   api.M
-	checked bool
+	Drivers           *gwdriver.Manager
+	mu                sync.Mutex
+	local             api.M
+	checked           bool
+	network           api.M
+	networkGeneration uint64
+	networkUntil      time.Time
 }
 
 func Register(m *http.ServeMux, s *api.State) *Resolver {

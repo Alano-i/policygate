@@ -10,6 +10,7 @@
 
 - **方案一：单网口旁路由（`side_router`）** — 无需新建 VLAN，仅改 DHCP Gateway IP 与 DNS Server，适合快速落地。
 - **方案二：独立中转口 / VLAN 多线策略路由 PBR（`pbr_return` · 推荐）** — 主路由保持默认网关，支持按单机灰度与低影响面回滚。
+- **可选进阶：[UniFi API 深度联动配置（设备名同步 + DDNS 公网 IP）](#unifi-api-深度联动配置设备名同步--ddns-公网-ip)** — 免重启网页热配只读 API Key，自动同步全网设备名并在 DDNS 中直读主路由 WAN 口公网 IP。
 
 ![UniFi PBR 对称回程拓扑](../assets/topology-pbr-return.svg)
 
@@ -93,6 +94,38 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
    - **全屋放量**：确认灰度无误后，进入 `Settings → Networks → Default → DHCP Service Management → DHCP DNS Server`，设为 `192.168.1.2`（终端默认网关仍保持 Auto `192.168.1.1`）。
 5. **主路由 WAN/中转健康探针对齐**：
    - PolicyGate 的 `policygate-dataplane.sh` 会自动依据 `PBR_PEER_IP`（默认等于 `GATEWAY_PBR_GW`，即 `10.0.0.1`）对中转口来自主路由的 `:53` 探针放行并 DNAT 到本机 DNS，同时在 `DOCKER-USER` 放行转发与 ICMP 探针；若 UniFi 健康探针源地址与 `GATEWAY_PBR_GW` 不同，请显式在 `.env.stack` 中对齐 `PBR_PEER_IP`。
+
+---
+
+## UniFi API 深度联动配置（设备名同步 + DDNS 公网 IP）
+
+完成上述任一数据面组网后，可进一步启用 PolicyGate 内置的 **UniFi 本地只读 API 联动**，无需安装额外插件即可打通控制面信息：
+
+### 开启后解锁的能力
+
+1. **全网设备名自动同步（赋能 4 个页面）**：自动拉取局域网全部终端在 UniFi 中的自定义别名、主机名、MAC、在线状态、所属网络/VLAN 及有线/无线连接类型，直接赋能 **实时连接、流量大盘、DNS 查询日志、设备中心** 4 个页面，彻底告别裸 IP。
+2. **远程接入（DDNS）直读主路由 WAN 口真实公网 IP**：启用 UniFi 联动后，在面板 **「系统设置 → 远程接入（回家入站）」** 托管模式 DDNS 中会自动解锁 **「已对接的 UniFi 网关 WAN 口」** 选项，可点击 **「刷新 WAN 口」** 选择在线公网接口（如 `wan1` / `wan2`），直接由主路由本地 API 读取真实公网 IP，无需完全依赖外部公网探测源。
+
+### 第 1 步 · 在 UniFi Network 创建只读 Integration API Key
+
+1. 登录 UniFi Network 控制台，进入 **`Settings → Control Plane → Integrations`**。
+2. 创建一个新的 **Integration API Key**（仅需读取网络客户端与网关设备信息，**无需写权限**，也无需向 PolicyGate 提供 UniFi 管理员账号或密码）。
+3. 复制生成的 API Key（PolicyGate 仅通过 `X-API-Key` 请求头调用本地只读接口，安全隔离）。
+
+### 第 2 步 · 在 PolicyGate 网页热配置并一键测试
+
+- **日常配置入口**：打开 PolicyGate 面板 **「系统设置 → 外部订阅代理与可选集成 → UniFi 设备名称同步」**。
+- **首次引导入口**：在 **「初始化引导 → 第 3 步（DNS 与可选集成）」** 展开 **「更多可选集成（UniFi 设备名称同步 · Docker 容器归属探针）」**。
+
+按界面字段填写并测试：
+
+1. **UniFi 地址**：填入本地控制台地址，例如 `https://192.168.1.1`。
+2. **UniFi API Key**：粘贴第 1 步创建的只读 API Key。
+3. **Site**：默认 `default`（多站点部署时填写对应站点名）。
+4. **校验 UniFi HTTPS 证书**：UniFi 本地控制台使用自签证书时，**保持不勾选**；仅在已配置受信任 CA 证书时勾选。
+5. 点击 **「测试 UniFi」**（引导页为 **「测试 UniFi 连接」**），确认返回 `连接正常：获取到 N 台客户端记录` 后点击 **「保存 UniFi」** 即可立即生效。
+
+> **免重启与兼容说明**：保存后立即热生效，**无需重启容器**。老版本通过 `./secrets/unifi.env` 或环境变量配置的方式仍保留兼容，新部署推荐直接在网页「系统设置」完成热配置与在线测试。
 
 ---
 

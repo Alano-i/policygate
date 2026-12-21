@@ -4,6 +4,8 @@
 
 > **示例地址约定**：本文及 `docs/routers/` 统一采用 RFC 1918 示例地址：主路由 `192.168.1.1`、局域网网段 `192.168.1.0/24`、PolicyGate 宿主机 `192.168.1.2`、单机测试终端 `192.168.1.100`、中转 VLAN 网段 `10.0.0.0/24`（主路由侧 `10.0.0.1`，PolicyGate 侧 `10.0.0.2`）。实际部署时请替换为你的真实网段，并确保 LAN 与中转网段互不重叠。
 
+面板内的组网手册优先显示网关最近上报的地址和网卡。未配置中转时，手册用 `172.28.90.0/24` 举例，与主网重叠时改用 `172.28.10.0/24`。请核对标有「推算」或「示例」的值。展开「自定义网段」可临时修改，点「恢复默认」回到当前基线。登录页只显示示例。
+
 ---
 
 ## 1. 三种组网模式对比与选型
@@ -34,23 +36,23 @@
 
 ![多线策略路由 PBR 拓扑图](assets/topology-pbr-return.svg)
 
-- **图例说明**：所有终端的默认网关依然留在主路由 `192.168.1.1`（灰度阶段仅在测试终端手动指向 DNS `192.168.1.2`，确认稳定后再按需调整全屋 DHCP DNS）。主路由通过独立中转 VLAN（如 VLAN 90，`10.0.0.1` ↔ `10.0.0.2`）配合 **PBR + Exclude NAT** 将需要代理分流的流量送到 PolicyGate；PolicyGate 的 `policygate_pbr` 自动打标（`0x1000` / `table 90`）保证对称回程，网关自身出网经 LAN 口走主路由默认 WAN。
+- **图例说明**：所有终端的默认网关依然留在主路由 `192.168.1.1`（灰度阶段仅在测试终端手动指向 DNS `192.168.1.2`，确认稳定后再按需调整全屋 DHCP DNS）。主路由通过独立中转 VLAN（如 VLAN 90，`10.0.0.1` ↔ `10.0.0.2`；中转网段可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段）配合 **PBR + Exclude NAT** 将需要代理分流的流量送到 PolicyGate；PolicyGate 的 `policygate_pbr` 自动打标（`0x1000` / `table 90`）保证对称回程，网关自身出网经 LAN 口走主路由默认 WAN。
 - **核心收益与回退前提**：既具备全屋透明代理与 RealIP 真实终端统计，又保留了主路由默认网关的兜底能力——在仅停流/保留有效 DNS（或配置了备用解析 / 主路由代转发）时，停用 PBR 规则即可秒级回退直连；若全屋 DHCP Option 6 唯一指向已停机的 PolicyGate，回滚时须同步恢复主路由 DNS 下发并让终端续租。
 
 ---
 
-## 2. 六大主流路由器分步配置索引
+## 2. 六大路由器支持能力对比与分步索引
 
-每份路由器手册均包含：**拓扑简图、PolicyGate 侧匹配 `.env` 参数、UI 菜单路径 / CLI 命令、3 条验收命令、平台专属避坑项与完整回滚方案**。
+**数据面组网**（单网口旁路由 / 多线 PBR）在以下六大主流路由器平台**全部完整支持**；每份手册均包含拓扑简图、PolicyGate 侧匹配 `.env` 参数、UI 菜单路径 / CLI 命令、3 条验收命令、平台专属避坑项与完整回滚方案。
 
-| 路由器平台 | 支持方案 | 图文配置手册 |
-| :--- | :--- | :--- |
-| **UniFi（UCG / UDM / Gateway）** | 单网口旁路由 · 中转 VLAN 多线 PBR（含 Exclude NAT 与探针对齐） | [docs/routers/unifi.md](routers/unifi.md) |
-| **爱快（iKuai）** | DHCP 旁路由 · 下一跳/端口策略分流 PBR | [docs/routers/ikuai.md](routers/ikuai.md) |
-| **OpenWrt** | LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单 | [docs/routers/openwrt.md](routers/openwrt.md) |
-| **MikroTik RouterOS（v7）** | DHCP 旁路由 · `/routing table` + LAN 入向 mangle PBR（含 FastTrack 排除） | [docs/routers/routeros.md](routers/routeros.md) |
-| **OPNsense / pfSense** | ISC/Kea DHCP 旁路由 · Gateways + 保隔离 LAN Policy Routing + Outbound NAT | [docs/routers/opnsense.md](routers/opnsense.md) |
-| **普通家用硬路由（华硕 / TP-Link / 小米 / 华为等）** | 单设备零影响灰度 · 华硕/梅林全屋旁路由 · 原厂锁机替代方案 | [docs/routers/consumer-router.md](routers/consumer-router.md) |
+| 路由器平台 | 数据面组网（旁路由 / PBR） | 控制面 API 深度联动 | 图文配置手册 |
+| :--- | :--- | :--- | :--- |
+| **UniFi（UCG / UDM / Gateway）** | ✅ 完整支持（单网口旁路由 · 中转 VLAN 多线 PBR，含 Exclude NAT 与探针对齐） | ✅ **原生内置 API 联动**（设备名/MAC/在线状态自动同步 + DDNS 读取 WAN 口 IP，网页「系统设置」热配） | [docs/routers/unifi.md](routers/unifi.md) |
+| **爱快（iKuai）** | ✅ 完整支持（DHCP 旁路由 · 下一跳/端口策略分流 PBR） | 🗓️ 只读设备表自动同步近期规划中（当前可用网页手动设备别名 + `conn-agent` 容器归因） | [docs/routers/ikuai.md](routers/ikuai.md) |
+| **OpenWrt** | ✅ 完整支持（LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单） | 🗓️ 只读设备表自动同步近期规划中（当前可用网页手动设备别名 + `conn-agent` 容器归因） | [docs/routers/openwrt.md](routers/openwrt.md) |
+| **MikroTik RouterOS（v7）** | ✅ 完整支持（DHCP 旁路由 · `/routing table` + LAN 入向 mangle PBR，含 FastTrack 排除） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/routeros.md](routers/routeros.md) |
+| **OPNsense / pfSense** | ✅ 完整支持（ISC/Kea DHCP 旁路由 · Gateways + 保隔离 LAN Policy Routing + Outbound NAT） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/opnsense.md](routers/opnsense.md) |
+| **普通家用硬路由（华硕 / TP-Link / 小米 / 华为等）** | ✅ 完整支持（单设备零影响灰度 · 华硕/梅林全屋旁路由 · 原厂锁机替代方案） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/consumer-router.md](routers/consumer-router.md) |
 
 > **上线黄金法则（切忌一步全屋切流）**：无论采用哪种路由器，首次接管请务必先**备份路由器配置** → 仅对 **1 台测试终端**（如 `192.168.1.100`）配置旁路由或 PBR 与 DNS 灰度（暂不动全屋 DHCP Option 6） → 完成国内直连、海外出站与 DNS 三项验收 → 再放量至全屋。
 

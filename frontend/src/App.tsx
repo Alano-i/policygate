@@ -82,7 +82,7 @@ export function App() {
         <div className="mt-4 flex gap-2 flex-wrap justify-center">
           <button className="pp-btn" onClick={() => location.reload()}>重试</button>
           <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
-          <NetworkingGuideModal open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
+          <NetworkingGuideModal offline open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
         </div>
       )}
     </main>
@@ -125,6 +125,7 @@ export function App() {
         </div>
       </form>
       <NetworkingGuideModal
+        offline
         open={loginGuideOpen}
         onClose={() => setLoginGuideOpen(false)}
         initialTab="rescue"
@@ -579,6 +580,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
       <NetworkingGuideModal
         open={guideOpen}
+        gatewayNetwork={status?.gateway_network}
         onClose={() => setGuideOpen(false)}
         deploymentMode={status?.features?.deployment_mode}
         embeddedGateway={status?.embedded_gateway ?? status?.features?.embedded_gateway}

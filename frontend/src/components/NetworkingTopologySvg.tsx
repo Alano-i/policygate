@@ -290,8 +290,8 @@ export function NetworkingTopologySvg({ mode, net }: TopologyDiagramProps) {
         <text x="364" y="54" textAnchor="middle" fontSize="13.5" fontWeight="700" fill="var(--accent)">
           PolicyGate 旁路由
         </text>
-        <text x="364" y="73" textAnchor="middle" fontSize="11" fill="var(--text-primary)" style={{ fontFamily: MONO }}>
-          LAN: {net.gatewayIp} (eth0)
+        <text x="364" y="73" textAnchor="middle" fontSize="10.5" fill="var(--text-primary)" style={{ fontFamily: MONO }}>
+          LAN: {net.gatewayIp} ({net.lanIface})
         </text>
         <rect x="272" y="84" width="184" height="26" rx="6" fill="var(--surface-1)" stroke="var(--border)" />
         <text x="364" y="101" textAnchor="middle" fontSize="10.5" fill="var(--text-primary)">

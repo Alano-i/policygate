@@ -250,6 +250,11 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	if s.Drivers != nil {
 		maps.Copy(api.Obj(res["gateway"]), s.Drivers.Current().Metadata())
 	}
+	if rt.GatewayDriver == "native_agent" && rt.DeploymentMode != "client_only" && s.Controller != nil {
+		if network := s.Kernel.Network(); len(network) > 0 {
+			res["gateway_network"] = network
+		}
+	}
 	res["embedded_gateway"] = s.Config.Embedded
 	res["gateway_kernel"] = kernel
 	res["settings_generation"] = s.Settings.Generation()
