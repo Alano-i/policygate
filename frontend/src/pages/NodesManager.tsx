@@ -51,6 +51,7 @@ import type {
 } from "../types";
 import { formatGB, quotaColor } from "../utils/format";
 import { detourBadge, detourChoices, detourPreview, detourReferences } from "../utils/nodeDetour";
+import { formatServerEndpoint, maskNodeLabel, maskServerEndpoint, maskSni } from "../utils/serverMask";
 
 interface NodesManagerProps {
   data: NodesResponse;
@@ -279,6 +280,9 @@ export function NodesManager({
   const [revealed, setRevealed] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState("");
 
+  // Node server & SNI visibility (always semi-masked on mount, never persisted)
+  const [showServers, setShowServers] = useState(false);
+
   // Optional IPTV module
   const [iptvStatus, setIptvStatus] = useState<IPTVStatus | null>(null);
   const [refreshingIptv, setRefreshingIptv] = useState(false);
@@ -310,12 +314,15 @@ export function NodesManager({
 
   const exitAction = (node: MaskedNode | SubscriptionNodePreview) => {
     const name = ("probe_tag" in node && node.probe_tag) || node.effective_tag || node.tag;
+    const accessibleName = showServers
+      ? name
+      : maskNodeLabel(name, node.server, "sni" in node ? node.sni : undefined);
     const reason = exitReason || (!("enabled" in node) && previewSub?.enabled === false ? "请先启用该订阅" : "");
     const cached = Object.prototype.hasOwnProperty.call(exitResults, name) && exitResults[name];
     const label = cached && !reason ? exitBadge(cached) : "";
     return (
       <span title={reason || "出口体检"} className="inline-flex align-middle">
-        <button type="button" disabled={!!reason} aria-label={`出口体检 ${name}`}
+        <button type="button" disabled={!!reason} aria-label={`出口体检 ${accessibleName}`}
           className="pp-btn !px-1.5 !py-1 !text-[11px] !gap-1 min-h-6"
           style={label ? { color: "var(--accent)", background: "var(--accent-soft)", borderColor: "transparent" } : undefined}
           onClick={() => setExitNode({ name, protocol: node.proto_label, detour: node.detour })}>
@@ -1253,13 +1260,47 @@ export function NodesManager({
           {/* Nodes Table */}
           <div className="pp-card overflow-hidden">
             <div className="pg-node-list overflow-x-auto">
+              {data.nodes.length > 0 && (
+                <div className="pg-node-mobile-bar">
+                  <span className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                    服务器地址
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowServers((prev) => !prev)}
+                    aria-pressed={showServers}
+                    aria-label={showServers ? "隐藏服务器地址" : "显示服务器地址"}
+                    title={showServers ? "点击隐藏服务器地址" : "点击显示服务器地址"}
+                    data-testid="toggle-server-visibility-mobile-manual"
+                    className="pp-btn !py-1 !px-2 text-[11px]"
+                  >
+                    {showServers ? <EyeOff size={12} /> : <Eye size={12} />}
+                    <span>{showServers ? "隐藏地址" : "显示地址"}</span>
+                  </button>
+                </div>
+              )}
               <table className="pg-node-manual w-full min-w-[880px] text-left border-collapse text-[13px]">
                 <thead>
                   <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
                     <th className="pg-desktop-only py-2.5 pl-2.5 pr-1 w-8 text-xs font-semibold whitespace-nowrap" aria-label="排序" />
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">节点名称</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">协议</th>
-                    <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">服务器</th>
+                    <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>服务器</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowServers((prev) => !prev)}
+                          aria-pressed={showServers}
+                          aria-label={showServers ? "隐藏服务器地址" : "显示服务器地址"}
+                          title={showServers ? "点击隐藏服务器地址" : "点击显示服务器地址"}
+                          data-testid="toggle-server-visibility-manual"
+                          className="pg-header-eye-btn"
+                        >
+                          {showServers ? <EyeOff size={13} /> : <Eye size={13} />}
+                        </button>
+                      </span>
+                    </th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">命中地区</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">客户端兼容</th>
                     <th className="py-2.5 px-3 text-xs font-semibold whitespace-nowrap">状态</th>
@@ -1282,6 +1323,8 @@ export function NodesManager({
                     const badge = detourBadge(n);
                     const isPlaceholder = nodeDrag?.draggedId === n.id;
                     const moveFlashClass = getFlashClass(n.id);
+                    const rawTag = n.effective_tag || n.tag;
+                    const displayTag = showServers ? rawTag : maskNodeLabel(rawTag, n.server, n.sni);
                     return (
                     <tr
                       key={n.id}
@@ -1371,7 +1414,7 @@ export function NodesManager({
                       </td>
                       <td className={`py-2.5 px-3 ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-medium">{n.effective_tag || n.tag}</span>
+                          <span className="font-medium">{displayTag}</span>
                           {exitAction(n)}
                           {badge && (
                             <span
@@ -1449,13 +1492,15 @@ export function NodesManager({
                       <td className={`py-2.5 px-3 whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <span className="pp-chip mono text-[11px]">{n.proto_label}</span>
                       </td>
-                      <td className={`py-2.5 px-3 mono text-xs whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
+                      <td className={`py-2.5 px-3 mono tabular-nums text-xs whitespace-nowrap ${isPlaceholder ? "opacity-25 select-none" : ""}`}>
                         <div>
-                          {n.server}:{n.server_port}
+                          {showServers
+                            ? formatServerEndpoint(n.server, n.server_port)
+                            : maskServerEndpoint(n.server, n.server_port)}
                         </div>
                         {n.sni && (
                           <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                            sni: {n.sni}
+                            sni: {showServers ? n.sni : maskSni(n.sni)}
                           </div>
                         )}
                       </td>
@@ -1503,7 +1548,7 @@ export function NodesManager({
                               disabled={busy || nIdx === 0}
                               onClick={() => void handleStepNodeOrder(n.id, nIdx, -1)}
                               title="上移节点"
-                              aria-label={`上移节点 ${n.tag}`}
+                              aria-label={`上移节点 ${displayTag}`}
                             >
                               <ArrowUp size={13} />
                             </button>
@@ -1513,7 +1558,7 @@ export function NodesManager({
                               disabled={busy || nIdx >= displayedManualNodes.length - 1}
                               onClick={() => void handleStepNodeOrder(n.id, nIdx, 1)}
                               title="下移节点"
-                              aria-label={`下移节点 ${n.tag}`}
+                              aria-label={`下移节点 ${displayTag}`}
                             >
                               <ArrowDown size={13} />
                             </button>
@@ -2103,6 +2148,23 @@ export function NodesManager({
             </div>
           ) : (
             <div className="pg-node-list max-h-[440px] overflow-auto rounded-lg" style={{ border: "1px solid var(--border)" }}>
+              <div className="pg-node-mobile-bar">
+                <span className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                  服务器地址
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowServers((prev) => !prev)}
+                  aria-pressed={showServers}
+                  aria-label={showServers ? "隐藏服务器地址" : "显示服务器地址"}
+                  title={showServers ? "点击隐藏服务器地址" : "点击显示服务器地址"}
+                  data-testid="toggle-server-visibility-mobile-sub"
+                  className="pp-btn !py-1 !px-2 text-[11px]"
+                >
+                  {showServers ? <EyeOff size={12} /> : <Eye size={12} />}
+                  <span>{showServers ? "隐藏地址" : "显示地址"}</span>
+                </button>
+              </div>
               <table className="pg-node-feed w-full table-fixed min-w-[800px] text-left border-collapse text-xs">
                 <colgroup>
                   <col className="w-[24%]" />
@@ -2115,17 +2177,39 @@ export function NodesManager({
                   <tr style={{ background: "var(--surface-2)", borderBottom: "1px solid var(--border)", color: "var(--text-secondary)" }}>
                     <th className="py-2 px-3 font-semibold whitespace-nowrap">节点名称</th>
                     <th className="py-2 px-3 font-semibold whitespace-nowrap">协议</th>
-                    <th className="py-2 px-3 font-semibold whitespace-nowrap">地址</th>
+                    <th className="py-2 px-3 font-semibold whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>地址</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowServers((prev) => !prev)}
+                          aria-pressed={showServers}
+                          aria-label={showServers ? "隐藏服务器地址" : "显示服务器地址"}
+                          title={showServers ? "点击隐藏服务器地址" : "点击显示服务器地址"}
+                          data-testid="toggle-server-visibility-sub"
+                          className="pg-header-eye-btn"
+                        >
+                          {showServers ? <EyeOff size={13} /> : <Eye size={13} />}
+                        </button>
+                      </span>
+                    </th>
                     <th className="py-2 px-3 font-semibold whitespace-nowrap">命中地区</th>
                     <th className="py-2 px-3 font-semibold whitespace-nowrap">三端兼容</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredPreviewNodes.map((n, i) => (
+                  {filteredPreviewNodes.map((n, i) => {
+                    const displayEndpoint = showServers
+                      ? formatServerEndpoint(n.server, n.server_port)
+                      : maskServerEndpoint(n.server, n.server_port);
+                    const rawTag = n.effective_tag || n.tag;
+                    const displayTag = showServers ? rawTag : maskNodeLabel(rawTag, n.server);
+                    const displayTitle = showServers ? n.tag : maskNodeLabel(n.tag, n.server);
+                    return (
                     <tr key={`${n.tag}-${i}`} style={{ borderBottom: "1px solid var(--grid)" }}>
                       <td className="py-2 px-3 align-middle min-w-0 font-medium">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="truncate" title={n.tag}>{n.effective_tag || n.tag}</span>
+                          <span className="truncate" title={displayTitle}>{displayTag}</span>
                           {exitAction(n)}
                         </div>
                       </td>
@@ -2133,11 +2217,11 @@ export function NodesManager({
                         <span className="pp-chip mono text-[10px]">{n.proto_label}</span>
                       </td>
                       <td
-                        className="py-2 px-3 align-middle min-w-0 mono text-[11px]"
+                        className="py-2 px-3 align-middle min-w-0 mono tabular-nums text-[11px]"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        <span className="block truncate" title={`${n.server}:${n.server_port}`}>
-                          {n.server}:{n.server_port}
+                        <span className="block truncate" title={displayEndpoint}>
+                          {displayEndpoint}
                         </span>
                       </td>
                       <td className="py-2 px-3 align-middle min-w-0">
@@ -2161,7 +2245,8 @@ export function NodesManager({
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -451,8 +451,49 @@ samp {
   container: nodes / inline-size;
 }
 
+.pg-header-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.pg-header-eye-btn:hover,
+.pg-header-eye-btn:focus-visible {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.pg-header-eye-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent);
+}
+
+.pg-node-mobile-bar {
+  display: none;
+}
+
 /* Keep the node name and probe control together when the table cannot fit. */
 @container nodes (max-width: 930px) {
+  .pg-node-list .pg-node-mobile-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+  }
   .pg-node-list table, .pg-node-list tbody {
     display: block;
     min-width: 0;
