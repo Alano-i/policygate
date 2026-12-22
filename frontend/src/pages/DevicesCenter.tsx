@@ -21,7 +21,7 @@ function Identity({ device: d }: { device: Device }) {
   const info = [d.mac, d.vendor, d.container_host, d.network, d.vlan && `VLAN ${d.vlan}`,
     d.wired === undefined ? "" : d.wired ? "有线" : "无线"].filter(Boolean).join(" · ");
   return (
-    <div className="flex gap-2 items-center min-w-0">
+    <div className="device-identity flex gap-2 items-center min-w-0">
       <span className="device-icon">
         <Icon size={17} />
         <i data-online={d.online} title={d.online ? "在线" : "空闲"} />
@@ -121,7 +121,7 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
     return (
       <article key={[d.ip, d.mac, d.container_host, d.name].join("|")} className="device-row" data-boost={!!b}>
         <Identity device={d} />
-        <div className="min-w-0 space-y-1 text-xs break-words">
+        <div className="device-policy min-w-0 space-y-1 text-xs break-words">
           {b ? <>
             <button className="device-route" disabled={disabled || d.shared_ip} onClick={() => open(d)}
               title="更改临时出口或备注">{badge.label}</button>
@@ -130,7 +130,7 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
             {b.note && <p className="text-[var(--text-secondary)] break-all">{b.note}</p>}
           </> : <span className={badge.kind === "fixed" ? "font-medium" : "text-[var(--text-secondary)]"}>{badge.label}</span>}
         </div>
-        <div className="min-w-0 space-y-1 text-xs">
+        <div className="device-traffic min-w-0 text-xs flex flex-wrap items-center gap-x-3 gap-y-1.5 lg:block lg:space-y-1">
           <button className="device-connections" disabled={!d.connections} onClick={() => onConnections(d.ip)}>
             <Activity size={12} /> {d.connections} 条连接
           </button>
@@ -138,9 +138,9 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
             <span className="inline-flex items-center gap-0.5"><ArrowDown size={12} color="var(--good-ink)" />{formatBytes(d.download)}</span>
             <span className="inline-flex items-center gap-0.5"><ArrowUp size={12} color="var(--accent)" />{formatBytes(d.upload)}</span>
           </div>
-          {d.top_outbound && <p className="text-[var(--text-secondary)] truncate" title={d.top_outbound}>{d.top_outbound}</p>}
+          {d.top_outbound && <p className="min-w-0 text-[var(--text-secondary)] truncate" title={d.top_outbound}>{d.top_outbound}</p>}
         </div>
-        <div className="flex gap-1.5 items-center justify-end text-xs">
+        <div className="device-actions flex gap-1.5 items-center justify-end text-xs">
           {d.shared_ip ? <span className="text-[var(--text-secondary)]">跟随宿主机</span> : b ? <>
             <button className="pp-btn" disabled={disabled} title={scope || d.ip}
               onClick={() => void change(() => api.updateBoost(b.id, { extend_minutes: 60 }), "已续期，剩余时长最多 24 小时")}>+1h 续期</button>

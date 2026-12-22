@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { countdown, routeBadge, validDeviceIP, visibleDevices } from "../src/utils/deviceCenter.ts";
 import { buildRouteUrl, parseRoute } from "../src/utils/router.ts";
 
@@ -48,4 +49,16 @@ test("boost takes precedence while fixed policy stays searchable", () => {
   }
   assert.deepEqual(visibleDevices(all, "boost", "default", "192.168"), []);
   assert.deepEqual(all, [idle, container, boosted]);
+});
+
+test("mobile device card uses semantic 3-row layout without 145px traffic clamp", () => {
+  const css = fs.readFileSync(new URL("../src/pages/DevicesCenter.css", import.meta.url), "utf8");
+  const tsx = fs.readFileSync(new URL("../src/pages/DevicesCenter.tsx", import.meta.url), "utf8");
+  for (const cls of ["device-identity", "device-policy", "device-traffic", "device-actions"]) {
+    assert.ok(tsx.includes(cls), `DevicesCenter.tsx missing ${cls}`);
+    assert.ok(css.includes(`.${cls}`), `DevicesCenter.css missing .${cls}`);
+  }
+  assert.doesNotMatch(css, /:nth-child\(3\)|max-width:\s*145px/);
+  assert.match(css, /@media\s*\(max-width:\s*520px\)[\s\S]*\.device-row\[data-boost="true"\]\s*\.device-policy/);
+  assert.match(css, /@media\s*\(max-width:\s*520px\)[\s\S]*\.device-row\[data-boost="true"\]\s*\.device-actions/);
 });
