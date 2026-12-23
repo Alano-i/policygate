@@ -159,9 +159,11 @@ export function sourceBadgeMeta(source?: SettingSource): { label: string; bg: st
   return { label: "默认值", bg: "var(--chip)", fg: "var(--text-muted)" };
 }
 
-export async function copyToClipboard(text: string): Promise<void> {
+// navigator.clipboard is missing on plain-HTTP LAN addresses, so fall back to execCommand.
+export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
+    return true;
   } catch {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -169,8 +171,9 @@ export async function copyToClipboard(text: string): Promise<void> {
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand("copy");
+    const ok = document.execCommand("copy");
     document.body.removeChild(ta);
+    return ok;
   }
 }
 

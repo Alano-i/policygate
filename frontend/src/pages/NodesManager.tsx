@@ -54,6 +54,7 @@ import type {
 import { formatGB, quotaColor, VPS_PROVIDER_LABELS } from "../utils/format";
 import { detourBadge, detourChoices, detourPreview, detourReferences } from "../utils/nodeDetour";
 import { formatServerEndpoint, maskNodeLabel, maskServerEndpoint, maskSni } from "../utils/serverMask";
+import { copyToClipboard } from "../utils/settingsMeta";
 
 interface NodesManagerProps {
   data: NodesResponse;
@@ -998,11 +999,10 @@ export function NodesManager({
   };
 
   const copyText = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
+    if (await copyToClipboard(url)) {
       setCopiedUrl(url);
       window.setTimeout(() => setCopiedUrl(""), 2000);
-    } catch {
+    } else {
       flash("error", "复制失败，请手动选中复制");
     }
   };

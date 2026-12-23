@@ -5,6 +5,7 @@ import { api, ApiError } from "../api/client";
 import type { ExitProbeResult, ServiceProbeResult } from "../types";
 import { asnLabel, availability, countryPill, downloadRate, serviceBadge } from "../utils/exitProbe";
 import { formatBytes } from "../utils/format";
+import { copyToClipboard } from "../utils/settingsMeta";
 
 interface Props {
   name: string;
@@ -42,12 +43,7 @@ function ExitIdentity({ data }: { data: ExitProbeResult }) {
   const location = [...new Set([data.country, data.region, data.city].filter(Boolean))].join(" · ");
   const network = [...new Set([asnLabel(data.asn), data.org, data.isp].filter(Boolean))].join(" · ");
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(data.ip);
-      setCopied("已复制");
-    } catch {
-      setCopied("请手动复制");
-    }
+    setCopied((await copyToClipboard(data.ip)) ? "已复制" : "请手动复制");
   }
   return (
     <section className="pp-card p-4 space-y-3">
