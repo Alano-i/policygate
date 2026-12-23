@@ -38,6 +38,7 @@ func (s *Service) Register(m *http.ServeMux) {
 		"PUT /api/vps/monitors/{monitor_id}",
 		"DELETE /api/vps/monitors/{monitor_id}",
 		"POST /api/vps/monitors/{monitor_id}/fuse-drill",
+		"POST /api/vps/monitors/{monitor_id}/fuse-clear",
 		"POST /api/vps/test",
 		"POST /api/vps/refresh",
 	} {
@@ -314,6 +315,12 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 			return M{"ok": false, "error": err.Error()}, nil
 		}
 		return M{"ok": true}, nil
+	}
+	if strings.HasSuffix(r.URL.Path, "/fuse-clear") {
+		if _, failure := s.fuseClear(id); failure != nil {
+			return nil, failure
+		}
+		return M{"ok": true, "monitors": s.List()}, nil
 	}
 	test := r.URL.Path == "/api/vps/test"
 	create := r.Method == "POST" && !test

@@ -319,6 +319,7 @@ export function NodesManager({
   // VPS Traffic Quota Monitors (KiwiVM / SolusVM / Aliyun CDT)
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
   const [refreshingVps, setRefreshingVps] = useState(false);
+  const [clearingFuseId, setClearingFuseId] = useState<string | null>(null);
   const [drillingFuseId, setDrillingFuseId] = useState<string | null>(null);
   const [refreshingVpsId, setRefreshingVpsId] = useState<string | null>(null);
   const [showVpsModal, setShowVpsModal] = useState(false);
@@ -729,6 +730,22 @@ export function NodesManager({
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setDrillingFuseId(null);
+    }
+  };
+
+  const handleClearFuse = async (m: VPSMonitor) => {
+    if (!window.confirm(
+      "此操作不会调用阿里云删除安全组规则，仅清除面板本地熔断状态并关闭该监控的自动熔断开关。\n\n仅当您已在阿里云控制台手动清理规则（或密钥/实例已失效）时使用，确认继续？",
+    )) return;
+    setClearingFuseId(m.id);
+    try {
+      const res = await api.clearVpsFuse(m.id);
+      setVpsMonitors(res.monitors);
+      flash("ok", `${m.name} 本地熔断状态已清除，自动熔断已关闭`);
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setClearingFuseId(null);
     }
   };
 
@@ -1772,7 +1789,7 @@ export function NodesManager({
                         </div>
                       )}
 
-                      {m.fuse?.enabled && (
+                      {(m.fuse?.enabled || m.fuse?.tripped) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <span
                             className="inline-flex items-center gap-1"
@@ -1791,15 +1808,27 @@ export function NodesManager({
                               {m.fuse.error && `（${m.fuse.error}）`}
                             </span>
                           </span>
-                          <button
-                            type="button"
-                            className="pp-btn !py-0.5 !px-2 text-[11px]"
-                            disabled={drillingFuseId === m.id}
-                            onClick={() => void handleDrillFuse(m)}
-                            title="添加并立即删除一组只针对测试地址的规则，不影响真实访问"
-                          >
-                            {drillingFuseId === m.id ? "演练中..." : "演练"}
-                          </button>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              className="pp-btn !py-0.5 !px-2 text-[11px]"
+                              disabled={drillingFuseId === m.id}
+                              onClick={() => void handleDrillFuse(m)}
+                              title="添加并立即删除一组只针对测试地址的规则，不影响真实访问"
+                            >
+                              {drillingFuseId === m.id ? "演练中..." : "演练"}
+                            </button>
+                            {m.fuse.tripped && (
+                              <button
+                                type="button"
+                                className="pp-btn !py-0.5 !px-2 text-[11px]"
+                                disabled={clearingFuseId === m.id}
+                                onClick={() => void handleClearFuse(m)}
+                              >
+                                {clearingFuseId === m.id ? "清除中..." : "强制清除"}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
 

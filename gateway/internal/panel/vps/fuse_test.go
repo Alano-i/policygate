@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -17,15 +18,17 @@ import (
 
 // fakeCloud keeps one security group and the CDT counter.
 type fakeCloud struct {
-	used   float64
-	rules  []M
-	next   int
-	writes int
-	deny   string // action answered with a permission fault
-	ignore bool   // accept writes without applying them
+	used     float64
+	rules    []M
+	next     int
+	writes   int
+	requests int
+	deny     string // action answered with a permission fault
+	ignore   bool   // accept writes without applying them
 }
 
 func (f *fakeCloud) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.requests++
 	raw, _ := io.ReadAll(r.Body)
 	q, _ := url.ParseQuery(string(raw))
 	action, status := q.Get("Action"), 200
@@ -226,6 +229,65 @@ func TestCDTFuse(t *testing.T) {
 	if _, f := call("DELETE", "/hk", nil); f != nil || len(cloud.rules) != 3 {
 		t.Fatal("delete", f)
 	}
+}
+
+func TestFuseClear(t *testing.T) {
+	old := providerClient.Transport
+	t.Cleanup(func() { providerClient.Transport = old })
+	cloud := &fakeCloud{used: 195, rules: []M{{"Policy": "Accept"}}}
+	providerClient.Transport = cloud
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{State: &api.State{PolicyStore: st}}
+	s.Config.AdminToken = "fixture"
+	mux := http.NewServeMux()
+	s.Register(mux)
+	request := func(method, path, body string, status int) M {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(method, "/api/vps/monitors"+path, strings.NewReader(body)))
+		var out M
+		if w.Code != status || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+		return out
+	}
+	request("POST", "/hk/fuse-clear", "", 404)
+	request("POST", "", `{"name":"hk","provider":"aliyun_cdt","api_key":"ak-fixture-id","api_hash":"ak-fixture-secret","fuse_enabled":true,"fuse_region":"cn-hongkong","fuse_instance_id":"i-abcdefgh12345678"}`, 200)
+	s.CheckFuses(context.Background())
+	cloud.deny = "RevokeSecurityGroup"
+	request("DELETE", "/hk", "", 400)
+	states, err := s.fuseLoad()
+	if err != nil || !states["hk"].Tripped {
+		t.Fatal("expected tripped fuse", states, err)
+	}
+	tripped := states["hk"]
+	tripped.Error = "permission denied"
+	if err := s.fuseSave("hk", &tripped); err != nil {
+		t.Fatal(err)
+	}
+	before := cloud.requests
+	out := request("POST", "/hk/fuse-clear", "", 200)
+	fuse := api.Obj(api.Obj(api.Arr(out["monitors"])[0])["fuse"])
+	if out["ok"] != true || fuse["enabled"] != false || fuse["tripped"] != false || fuse["error"] != "" {
+		t.Fatal(out)
+	}
+	s.CheckFuses(context.Background())
+	states, err = s.fuseLoad()
+	if err != nil || len(states) != 0 || cloud.requests != before {
+		t.Fatal("unexpected fuse state or cloud request", states, err, cloud.requests-before)
+	}
+	resume, ok := s.PauseFuses()
+	if !ok {
+		t.Fatal("restore blocked after clear")
+	}
+	resume()
+	request("POST", "/hk/fuse-clear", "", 200)
+	request("DELETE", "/hk", "", 200)
+	request("POST", "", `{"name":"hk","provider":"kiwivm","veid":"123","api_key":"fixture","enabled":false}`, 200)
+	request("POST", "/hk/fuse-clear", "", 400)
 }
 
 func TestFuseReset(t *testing.T) {

@@ -91,6 +91,7 @@ import type {
   UniFiSettingsResponse,
   UniFiSyncResponse,
   UniFiTestResponse,
+  VPSMonitor,
   VPSMonitorsResponse,
   VPSTestResponse,
 } from "../types";
@@ -505,6 +506,8 @@ export const api = {
     }),
   drillVpsFuse: (id: string) =>
     req<{ ok: boolean; error?: string }>(`/api/vps/monitors/${encodeURIComponent(id)}/fuse-drill`, { method: "POST" }),
+  clearVpsFuse: (id: string) =>
+    req<{ ok: boolean; monitors: VPSMonitor[] }>(`/api/vps/monitors/${encodeURIComponent(id)}/fuse-clear`, { method: "POST" }),
   testVpsMonitor: (payload: Record<string, unknown>) =>
     req<VPSTestResponse>("/api/vps/test", {
       method: "POST",

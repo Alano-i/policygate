@@ -457,6 +457,42 @@ func (s *Service) fuseBeforeEdit(ctx context.Context, old, next M) *api.Failure 
 	return nil
 }
 
+func (s *Service) fuseClear(id string) (M, *api.Failure) {
+	s.fuseMu.Lock()
+	defer s.fuseMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, _, err := s.load()
+	if err != nil {
+		return api.Fail(500, "读取失败")
+	}
+	m := find(rows, id)
+	if m == nil {
+		return api.Fail(404, "VPS 监控项不存在")
+	}
+	if m["provider"] != cdtProvider {
+		return api.Bad("该监控项不支持阿里云熔断")
+	}
+	states, err := s.fuseLoad()
+	if err != nil {
+		return api.Fail(500, "熔断状态读取失败")
+	}
+	// Disable first so a fresh CDT reading cannot immediately trip the fuse again.
+	if m["fuse_enabled"] == true {
+		m["fuse_enabled"], m["updated_at"] = false, api.Now()
+		if store.WriteJSON(filepath.Join(s.SecretsDir, monitorsFile), M{"monitors": rows}) != nil {
+			return api.Fail(500, "关闭自动熔断失败")
+		}
+	}
+	if s.fuseSave(id, nil) != nil {
+		return api.Fail(500, "清除熔断状态失败")
+	}
+	if states[id].Tripped {
+		s.fuseEmit(m, "vps_fuse_release", "info", "阿里云熔断已强制清除", "仅清除了本地熔断状态并关闭自动熔断开关，请确认已在阿里云控制台清理安全组规则")
+	}
+	return nil, nil
+}
+
 // fuseDrill proves write access by adding and removing the same rules for a
 // documentation-only source (RFC 5737), which affects no real traffic.
 func (s *Service) fuseDrill(ctx context.Context, id string) error {
