@@ -87,6 +87,14 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if _, monitors := req.Bundle.Files["secrets/vps_monitors.json"]; monitors && req.Secrets && s.PauseFuses != nil {
+		resume, ok := s.PauseFuses()
+		if !ok {
+			fail(409, "有阿里云熔断尚未解除，请先关闭对应监控的熔断开关再恢复")
+			return
+		}
+		defer resume()
+	}
 	n, e := s.restore(req.Bundle, req.Secrets, req.Preserve)
 	if e != nil {
 		fail(500, "恢复失败，请检查配置与目录权限")

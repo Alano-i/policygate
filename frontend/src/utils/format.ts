@@ -1,3 +1,5 @@
+import type { VPSProvider } from "../types";
+
 /** Shared formatting helpers for bytes, speeds, delays, and durations. */
 
 export function formatBytes(bytes: number | null | undefined, decimals = 1): string {
@@ -60,3 +62,9 @@ export function buildRuntimeLogsWsUrl(level = "info"): string {
   const qs = new URLSearchParams({ level }).toString();
   return `${proto}//${window.location.host}/api/runtime/logs/ws?${qs}`;
 }
+
+export const VPS_PROVIDER_LABELS: Record<VPSProvider, string> = {
+  kiwivm: "KiwiVM",
+  solusvm: "SolusVM",
+  aliyun_cdt: "阿里云 CDT",
+};

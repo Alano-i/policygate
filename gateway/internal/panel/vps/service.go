@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/notify"
 	"policygate/gateway/internal/panel/store"
 )
 
@@ -25,7 +26,9 @@ const cacheFile = "cache/vps_usage_cache.json"
 
 type Service struct {
 	*api.State
-	mu sync.Mutex
+	Alerts *notify.Engine
+	mu     sync.Mutex
+	fuseMu sync.Mutex // serialize cloud writes with edits; always taken before mu
 }
 
 func (s *Service) Register(m *http.ServeMux) {
@@ -34,6 +37,7 @@ func (s *Service) Register(m *http.ServeMux) {
 		"POST /api/vps/monitors",
 		"PUT /api/vps/monitors/{monitor_id}",
 		"DELETE /api/vps/monitors/{monitor_id}",
+		"POST /api/vps/monitors/{monitor_id}/fuse-drill",
 		"POST /api/vps/test",
 		"POST /api/vps/refresh",
 	} {
@@ -102,6 +106,9 @@ func view(m, c M) M {
 		out[k] = clean(m, api.S(m, k))
 	}
 	out["provider"] = api.Or(api.S(m, "provider"), "kiwivm")
+	if out["provider"] == cdtProvider {
+		out["cdt_scope"], out["quota_gb"] = m["cdt_scope"], m["quota_gb"]
+	}
 	for _, k := range []string{"api_key", "api_hash"} {
 		key := api.S(m, k)
 		out["has_"+k] = key != ""
@@ -155,8 +162,12 @@ func (s *Service) List() []M {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, cache, _ := s.load()
+	states, err := s.fuseLoad()
 	for i, m := range rows {
 		rows[i] = view(m, api.Obj(cache[api.S(m, "id")]))
+		if rows[i]["provider"] == cdtProvider {
+			rows[i]["fuse"] = fuseView(m, states, err)
+		}
 	}
 	return rows
 }
@@ -257,6 +268,11 @@ func validate(m M) string {
 		if api.S(m, "api_hash") == "" {
 			return "SolusVM 监控必须填写 API Hash"
 		}
+	} else if m["provider"] == cdtProvider {
+		if api.S(m, "api_key") == "" || api.S(m, "api_hash") == "" {
+			return "阿里云 CDT 监控必须填写 AccessKey ID 与 AccessKey Secret"
+		}
+		return validateFuse(m)
 	} else {
 		if api.S(m, "veid") == "" {
 			return "BandwagonHost KiwiVM 监控必须填写 VEID"
@@ -290,6 +306,15 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		}
 		return M{"monitors": s.List()}, nil
 	}
+	if strings.HasSuffix(r.URL.Path, "/fuse-drill") {
+		if find(s.List(), id) == nil {
+			return api.Fail(404, "VPS 监控项不存在")
+		}
+		if err := s.fuseDrill(r.Context(), id); err != nil {
+			return M{"ok": false, "error": err.Error()}, nil
+		}
+		return M{"ok": true}, nil
+	}
 	test := r.URL.Path == "/api/vps/test"
 	create := r.Method == "POST" && !test
 	var invalid api.Validation
@@ -302,8 +327,40 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 	if !test && (create || b["node_name"] != nil) {
 		invalid.String(b, "node_name", false, 0, 0)
 	}
-	if value, present := b["provider"]; present && (create || test || value != nil) && value != "kiwivm" && value != "solusvm" {
-		invalid.Add("literal_error", "Input should be 'kiwivm' or 'solusvm'", "body", "provider")
+	if value, present := b["provider"]; present && (create || test || value != nil) && value != "kiwivm" && value != "solusvm" && value != cdtProvider {
+		invalid.Add("literal_error", "Input should be 'kiwivm', 'solusvm' or 'aliyun_cdt'", "body", "provider")
+	}
+	if value := b["cdt_scope"]; value != nil && value != cdtOverseas && value != cdtMainland {
+		invalid.Add("literal_error", "Input should be 'overseas' or 'mainland'", "body", "cdt_scope")
+	}
+	if value := b["quota_gb"]; value != nil {
+		n, e := strconv.ParseFloat(fmt.Sprint(value), 64)
+		switch {
+		case e != nil:
+			invalid.Add("float_parsing", "Input should be a valid number, unable to parse string as a number", "body", "quota_gb")
+		case !(n >= 1 && n <= cdtMaxGB):
+			invalid.Add("value_error", "月额度应在 1 到 1048576 GB 之间", "body", "quota_gb")
+		default:
+			b["quota_gb"] = n
+		}
+	}
+	for _, k := range []string{"fuse_region", "fuse_instance_id"} {
+		if b[k] != nil {
+			invalid.String(b, k, false, 0, 100)
+		}
+	}
+	if value := b["fuse_enabled"]; value != nil {
+		if _, ok := value.(bool); !ok {
+			invalid.Add("bool_type", "Input should be a valid boolean", "body", "fuse_enabled")
+		}
+	}
+	if value := b["fuse_threshold_pct"]; value != nil {
+		n, e := strconv.ParseFloat(fmt.Sprint(value), 64)
+		if e != nil || !(n >= 1 && n <= 100) {
+			invalid.Add("value_error", "熔断阈值应在 1 到 100 之间", "body", "fuse_threshold_pct")
+		} else {
+			b["fuse_threshold_pct"] = n
+		}
 	}
 	for _, k := range []string{"veid", "api_key", "api_hash", "api_host"} {
 		if create && k == "api_key" {
@@ -341,7 +398,11 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 	if test {
 		id = api.S(b, "id")
 	}
-	rec, failure := s.edit(id, b, create, test, r.Method == "DELETE")
+	if !test {
+		s.fuseMu.Lock()
+		defer s.fuseMu.Unlock()
+	}
+	rec, failure := s.edit(r.Context(), id, b, create, test, r.Method == "DELETE")
 	if failure != nil {
 		return nil, failure
 	}
@@ -356,7 +417,8 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		return M{"ok": true, "monitors": s.List()}, nil
 	}
 	id = api.S(rec, "id")
-	if create && rec["enabled"] != false {
+	// Editing a CDT scope or allowance drops the cached usage; fetch it again.
+	if (create || rec["provider"] == cdtProvider) && rec["enabled"] != false {
 		if s.Refresh(r.Context(), id, true) != nil {
 			return api.Fail(500, "刷新失败")
 		}
@@ -365,7 +427,7 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 	return M{"monitor": find(list, id), "monitors": list}, nil
 }
 
-func (s *Service) edit(id string, b M, create, test, remove bool) (M, *api.Failure) {
+func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove bool) (M, *api.Failure) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, cache, err := s.load()
@@ -384,7 +446,23 @@ func (s *Service) edit(id string, b M, create, test, remove bool) (M, *api.Failu
 		return api.Fail(404, fmt.Sprintf("'监控项 %s 不存在'", id))
 	}
 	save := func() error { return store.WriteJSON(filepath.Join(s.SecretsDir, monitorsFile), M{"monitors": rows}) }
+	// Cloud calls must not block readers. The caller's fuseMu keeps other edits
+	// out, so only the cache can have moved on.
+	lift := func(next M) *api.Failure {
+		s.mu.Unlock()
+		f := s.fuseBeforeEdit(ctx, old, next)
+		s.mu.Lock()
+		if f == nil {
+			if _, cache, err = s.load(); err != nil {
+				_, f = api.Fail(500, "读取失败")
+			}
+		}
+		return f
+	}
 	if remove {
+		if f := lift(nil); f != nil {
+			return nil, f
+		}
 		rows = slices.DeleteFunc(rows, func(v M) bool { return v["id"] == id })
 		delete(cache, id)
 		if save() != nil || store.WriteJSON(filepath.Join(s.DataDir, cacheFile), cache) != nil {
@@ -419,10 +497,21 @@ func (s *Service) edit(id string, b M, create, test, remove bool) (M, *api.Failu
 		if value := api.S(b, k); value != "" {
 			m[k] = value
 		} else if changed {
-			if k == "api_key" || newProvider == "solusvm" {
+			if k == "api_key" || newProvider != "kiwivm" {
 				return api.Bad("更换提供商或 API Host 需显式输入密钥")
 			}
 			m[k] = ""
+		}
+	}
+	if newProvider == cdtProvider {
+		for _, k := range []string{"cdt_scope", "quota_gb", "fuse_enabled", "fuse_region", "fuse_instance_id", "fuse_threshold_pct"} {
+			if b[k] != nil {
+				m[k] = b[k]
+			}
+		}
+		m["cdt_scope"] = api.Or(api.S(m, "cdt_scope"), cdtOverseas)
+		if number(m["quota_gb"]) <= 0 {
+			m["quota_gb"] = cdtDefaultGB(api.S(m, "cdt_scope"))
 		}
 	}
 	if test {
@@ -437,9 +526,14 @@ func (s *Service) edit(id string, b M, create, test, remove bool) (M, *api.Failu
 	if msg := validate(m); msg != "" {
 		return api.Bad(msg)
 	}
+	if old != nil {
+		if f := lift(m); f != nil {
+			return nil, f
+		}
+	}
 	// A previous account's fresh cache must not drive a new account's guard.
 	// Invalidate before saving the replacement so a crash also fails closed.
-	if cache[id] != nil && (create || changed || m["veid"] != old["veid"] || m["api_key"] != old["api_key"] || m["api_hash"] != old["api_hash"]) {
+	if cache[id] != nil && (create || changed || m["veid"] != old["veid"] || m["api_key"] != old["api_key"] || m["api_hash"] != old["api_hash"] || m["cdt_scope"] != old["cdt_scope"] || m["quota_gb"] != old["quota_gb"]) {
 		delete(cache, id)
 		if store.WriteJSON(filepath.Join(s.DataDir, cacheFile), cache) != nil {
 			return api.Fail(500, "用量缓存清理失败")

@@ -2,6 +2,7 @@ package vps
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -205,7 +206,7 @@ func TestGuardDoesNotInheritUsage(t *testing.T) {
 	if err = store.WriteJSON(filepath.Join(st.DataDir, cacheFile), M{"example": M{"fetched_at_ts": time.Now().Unix(), "usage": M{"used_pct": 95}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, f := s.edit("example", M{"veid": "b"}, false, false, false); f != nil {
+	if _, f := s.edit(context.Background(), "example", M{"veid": "b"}, false, false, false); f != nil {
 		t.Fatal(f)
 	}
 	if m := s.List()[0]; m["usage"] != nil || m["stale"] != true {

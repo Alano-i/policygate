@@ -146,8 +146,9 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	center.Register(m)
 	alerts := notify.New(state)
 	alerts.Register(m)
-	snapshots := &backup.Service{State: state, Version: gateway.Version, Begin: pub.BeginRestore, ReloadNotifications: alerts.Reload, Reconnect: collector.Reconnect}
+	snapshots := &backup.Service{State: state, Version: gateway.Version, Begin: pub.BeginRestore, PauseFuses: monitors.PauseFuses, ReloadNotifications: alerts.Reload, Reconnect: collector.Reconnect}
 	snapshots.Register(m)
+	monitors.Alerts = alerts
 	guard := vps.NewGuard(monitors, alerts)
 	guard.Register(m)
 	subs := subscriptions.Register(m, state, pub.Auto)
@@ -182,6 +183,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	})
 	p.launch(func() { alerts.Run(ctx) })
 	p.launch(func() { loop(ctx, 15*time.Second, 5*time.Minute, func() { guard.Check(ctx) }) })
+	p.launch(func() { loop(ctx, 20*time.Second, 5*time.Minute, func() { monitors.CheckFuses(ctx) }) })
 	p.launch(func() { loop(ctx, time.Minute, 5*time.Minute, func() { alerts.CheckGateway(ctx) }) })
 	if cfg.SubAutoRefresh {
 		p.launch(func() { loop(ctx, time.Minute, 5*time.Minute, func() { subs.RefreshDue(ctx) }) })

@@ -17,6 +17,7 @@ type Service struct {
 	Version string
 	// Uses the same exclusion as publish, reapply and device overrides.
 	Begin               func() (release func(), ok bool)
+	PauseFuses          func() (release func(), ok bool)
 	ReloadNotifications func() error
 	Reconnect           func()
 	write               func(string, []byte, fs.FileMode) error

@@ -46,10 +46,12 @@ import type {
   NodesResponse,
   SubscriptionLinksResponse,
   SubscriptionNodePreview,
+  CDTScope,
   VPSMonitor,
+  VPSProvider,
   VPSTestResponse,
 } from "../types";
-import { formatGB, quotaColor } from "../utils/format";
+import { formatGB, quotaColor, VPS_PROVIDER_LABELS } from "../utils/format";
 import { detourBadge, detourChoices, detourPreview, detourReferences } from "../utils/nodeDetour";
 import { formatServerEndpoint, maskNodeLabel, maskServerEndpoint, maskSni } from "../utils/serverMask";
 
@@ -105,14 +107,23 @@ const EMPTY_SUB_FORM: SubFormState = {
 interface VpsFormState {
   name: string;
   node_name: string;
-  provider: "kiwivm" | "solusvm";
+  provider: VPSProvider;
   veid: string;
   api_key: string;
   api_hash: string;
   api_host: string;
+  cdt_scope: CDTScope;
+  quota_gb: number;
+  fuse_enabled: boolean;
+  fuse_region: string;
+  fuse_instance_id: string;
+  fuse_threshold_pct: number;
   warn_threshold_pct: number;
   enabled: boolean;
 }
+
+// Free monthly outbound allowance; the two region pools are independent.
+const CDT_FREE_GB: Record<CDTScope, number> = { overseas: 200, mainland: 20 };
 
 const EMPTY_VPS_FORM: VpsFormState = {
   name: "",
@@ -122,9 +133,27 @@ const EMPTY_VPS_FORM: VpsFormState = {
   api_key: "",
   api_hash: "",
   api_host: "",
+  cdt_scope: "overseas",
+  quota_gb: CDT_FREE_GB.overseas,
+  fuse_enabled: false,
+  fuse_region: "",
+  fuse_instance_id: "",
+  fuse_threshold_pct: 95,
   warn_threshold_pct: 80,
   enabled: true,
 };
+
+const cdtPayload = (f: VpsFormState) =>
+  f.provider === "aliyun_cdt"
+    ? {
+        cdt_scope: f.cdt_scope,
+        quota_gb: f.quota_gb,
+        fuse_enabled: f.fuse_enabled,
+        fuse_region: f.fuse_region.trim(),
+        fuse_instance_id: f.fuse_instance_id.trim(),
+        fuse_threshold_pct: f.fuse_threshold_pct || 95,
+      }
+    : {};
 
 interface NodeFormState {
   tag: string;
@@ -287,9 +316,10 @@ export function NodesManager({
   const [iptvStatus, setIptvStatus] = useState<IPTVStatus | null>(null);
   const [refreshingIptv, setRefreshingIptv] = useState(false);
 
-  // VPS Traffic Quota Monitors (KiwiVM / SolusVM)
+  // VPS Traffic Quota Monitors (KiwiVM / SolusVM / Aliyun CDT)
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
   const [refreshingVps, setRefreshingVps] = useState(false);
+  const [drillingFuseId, setDrillingFuseId] = useState<string | null>(null);
   const [refreshingVpsId, setRefreshingVpsId] = useState<string | null>(null);
   const [showVpsModal, setShowVpsModal] = useState(false);
   const [editingVpsId, setEditingVpsId] = useState<string | null>(null);
@@ -625,6 +655,12 @@ export function NodesManager({
       api_key: "",
       api_hash: "",
       api_host: m.api_host || "",
+      cdt_scope: m.cdt_scope || "overseas",
+      quota_gb: m.quota_gb || CDT_FREE_GB[m.cdt_scope || "overseas"],
+      fuse_enabled: m.fuse?.enabled ?? false,
+      fuse_region: m.fuse?.region || "",
+      fuse_instance_id: m.fuse?.instance_id || "",
+      fuse_threshold_pct: m.fuse?.threshold_pct || 95,
       warn_threshold_pct: m.warn_threshold_pct || 80,
       enabled: m.enabled,
     });
@@ -643,6 +679,7 @@ export function NodesManager({
         api_key: vpsForm.api_key.trim(),
         api_hash: vpsForm.api_hash.trim(),
         api_host: vpsForm.api_host.trim(),
+        ...cdtPayload(vpsForm),
       });
       setVpsTestRes(res);
     } catch (ex) {
@@ -664,6 +701,7 @@ export function NodesManager({
         api_host: vpsForm.api_host.trim(),
         warn_threshold_pct: Number(vpsForm.warn_threshold_pct) || 80,
         enabled: vpsForm.enabled,
+        ...cdtPayload(vpsForm),
       };
       if (vpsForm.api_key.trim()) payload.api_key = vpsForm.api_key.trim();
       if (vpsForm.api_hash.trim()) payload.api_hash = vpsForm.api_hash.trim();
@@ -678,6 +716,19 @@ export function NodesManager({
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSavingVps(false);
+    }
+  };
+
+  const handleDrillFuse = async (m: VPSMonitor) => {
+    setDrillingFuseId(m.id);
+    try {
+      const res = await api.drillVpsFuse(m.id);
+      if (res.ok) flash("ok", `${m.name} 熔断演练通过：规则可以正常添加和删除`);
+      else flash("error", `熔断演练失败：${res.error || "未知错误"}`);
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setDrillingFuseId(null);
     }
   };
 
@@ -1591,7 +1642,7 @@ export function NodesManager({
             </div>
           </div>
 
-          {/* VPS Traffic Quota Monitor Card (KiwiVM / SolusVM) */}
+          {/* VPS Traffic Quota Monitor Card (KiwiVM / SolusVM / Aliyun CDT) */}
           <div className="pp-card p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold m-0 flex items-center gap-1.5">
@@ -1619,7 +1670,7 @@ export function NodesManager({
                 className="rounded-lg p-5 text-center text-xs space-y-2"
                 style={{ background: "var(--surface-2)", border: "1px dashed var(--border)", color: "var(--text-muted)" }}
               >
-                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）与 SolusVM 控制面板 API。</div>
+                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API 与阿里云 CDT（AccessKey）。</div>
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1647,12 +1698,17 @@ export function NodesManager({
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-semibold text-[13px]">{m.name}</span>
-                            <span className="pp-chip text-[10px] uppercase">{m.provider}</span>
+                            <span className="pp-chip text-[10px]">{VPS_PROVIDER_LABELS[m.provider] ?? m.provider}</span>
                             {m.node_name && <span className="pp-chip pp-chip-scene text-[10px]">{m.node_name}</span>}
                             {!m.enabled && <span className="pp-chip text-[10px]">已停用</span>}
                           </div>
                           <div className="mono text-[11px] mt-0.5" style={{ color: "var(--text-muted)" }}>
-                            {m.provider === "kiwivm" ? `VEID: ${m.veid}` : m.api_host} · Key: {m.api_key_masked || "-"} · 告警阈值{" "}
+                            {m.provider === "kiwivm"
+                              ? `VEID: ${m.veid}`
+                              : m.provider === "aliyun_cdt"
+                              ? `月额度 ${m.quota_gb} GB`
+                              : m.api_host}{" "}
+                            · Key: {m.api_key_masked || "-"} · 告警阈值{" "}
                             {m.warn_threshold_pct}%
                           </div>
                         </div>
@@ -1713,6 +1769,37 @@ export function NodesManager({
                       ) : (
                         <div className="text-[11px]" style={{ color: m.last_error ? "var(--critical-ink)" : "var(--text-muted)" }}>
                           {m.last_error ? `获取失败：${m.last_error}` : "暂无用量数据"}
+                        </div>
+                      )}
+
+                      {m.fuse?.enabled && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span
+                            className="inline-flex items-center gap-1"
+                            style={{
+                              color:
+                                m.fuse.tripped || m.fuse.error ? "var(--critical-ink)" : "var(--text-secondary)",
+                            }}
+                          >
+                            <Shield size={11} className="shrink-0" />
+                            <span>
+                              {m.fuse.tripped
+                                ? m.fuse.error
+                                  ? "熔断状态待确认，请检查安全组"
+                                  : "已熔断：外部 IPv4 访问已阻断，仅留 SSH 22"
+                                : `熔断待命：达到 ${m.fuse.threshold_pct}% 时阻断外部 IPv4 访问`}
+                              {m.fuse.error && `（${m.fuse.error}）`}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="pp-btn !py-0.5 !px-2 text-[11px]"
+                            disabled={drillingFuseId === m.id}
+                            onClick={() => void handleDrillFuse(m)}
+                            title="添加并立即删除一组只针对测试地址的规则，不影响真实访问"
+                          >
+                            {drillingFuseId === m.id ? "演练中..." : "演练"}
+                          </button>
                         </div>
                       )}
 
@@ -2603,12 +2690,13 @@ export function NodesManager({
                 onChange={(e) =>
                   setVpsForm({
                     ...vpsForm,
-                    provider: e.target.value as "kiwivm" | "solusvm",
+                    provider: e.target.value as VPSProvider,
                   })
                 }
               >
                 <option value="kiwivm">KiwiVM API</option>
                 <option value="solusvm">SolusVM API</option>
+                <option value="aliyun_cdt">阿里云 CDT</option>
               </select>
             </div>
             <div>
@@ -2662,6 +2750,123 @@ export function NodesManager({
                     onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
                     required={!editingVpsId}
                   />
+                </div>
+              </>
+            ) : vpsForm.provider === "aliyun_cdt" ? (
+              <>
+                <div>
+                  <label className="block mb-1 font-medium">统计区域</label>
+                  <select
+                    className="pp-input w-full"
+                    value={vpsForm.cdt_scope}
+                    onChange={(e) => {
+                      const scope = e.target.value as CDTScope;
+                      // Follow the free allowance unless the user typed their own.
+                      const untouched = vpsForm.quota_gb === CDT_FREE_GB[vpsForm.cdt_scope];
+                      setVpsForm({
+                        ...vpsForm,
+                        cdt_scope: scope,
+                        quota_gb: untouched ? CDT_FREE_GB[scope] : vpsForm.quota_gb,
+                      });
+                    }}
+                  >
+                    <option value="overseas">非中国内地（含香港）</option>
+                    <option value="mainland">中国内地</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">月额度 (GB)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1048576}
+                    step="any"
+                    className="pp-input w-full mono"
+                    value={vpsForm.quota_gb || ""}
+                    onChange={(e) => setVpsForm({ ...vpsForm, quota_gb: Number(e.target.value) })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    AccessKey ID {editingVpsId ? "（留空保持不变）" : ""}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    className="pp-input w-full mono"
+                    value={vpsForm.api_key}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
+                    required={!editingVpsId}
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    AccessKey Secret {editingVpsId ? "（留空保持不变）" : ""}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    className="pp-input w-full mono"
+                    value={vpsForm.api_hash}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_hash: e.target.value })}
+                    required={!editingVpsId}
+                  />
+                </div>
+                <p className="sm:col-span-2 m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  统计该账号在所选区域的全部公网出站流量，每月 1 日重置。建议使用专用 RAM 子账号密钥；只看用量给只读权限即可。
+                </p>
+                <div
+                  className="sm:col-span-2 rounded-lg p-3 space-y-3"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                >
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={vpsForm.fuse_enabled}
+                      onChange={(e) => setVpsForm({ ...vpsForm, fuse_enabled: e.target.checked })}
+                    />
+                    超额自动熔断
+                  </label>
+                  {vpsForm.fuse_enabled && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block mb-1 font-medium">实例地域</label>
+                        <input
+                          className="pp-input w-full mono"
+                          placeholder={vpsForm.cdt_scope === "mainland" ? "cn-chengdu" : "cn-hongkong"}
+                          value={vpsForm.fuse_region}
+                          onChange={(e) => setVpsForm({ ...vpsForm, fuse_region: e.target.value })}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block mb-1 font-medium">熔断阈值 (%)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          className="pp-input w-full mono"
+                          value={vpsForm.fuse_threshold_pct || ""}
+                          onChange={(e) => setVpsForm({ ...vpsForm, fuse_threshold_pct: Number(e.target.value) })}
+                          required
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block mb-1 font-medium">实例 ID</label>
+                        <input
+                          className="pp-input w-full mono"
+                          placeholder="i-..."
+                          value={vpsForm.fuse_instance_id}
+                          onChange={(e) => setVpsForm({ ...vpsForm, fuse_instance_id: e.target.value })}
+                          required
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <p className="m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    默认关闭。达到阈值后阻断外部 IPv4 访问该实例，只保留 SSH 22 端口（IPv6 不受影响）；重置后自动恢复，关闭此开关会立即恢复。不拦截实例主动向外发送的流量。同一安全组内的其他实例也会受影响。密钥需有修改安全组的权限。
+                  </p>
                 </div>
               </>
             ) : (

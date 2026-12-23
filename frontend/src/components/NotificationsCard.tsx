@@ -9,6 +9,7 @@ import { useToast } from "./ToastProvider";
 
 const eventOrder = [
   "vps_quota_warn", "vps_quota_offload", "vps_quota_restore",
+  "vps_fuse_trip", "vps_fuse_release", "vps_fuse_failed",
   "sub_sync_failed", "cert_expiring", "gateway_health",
 ];
 const muted = { color: "var(--text-muted)" };

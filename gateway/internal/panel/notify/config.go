@@ -35,7 +35,7 @@ func defaults() M {
 		"feishu":           M{"enabled": false, "webhook_url": "", "secret": ""},
 		"bark":             M{"enabled": false, "server_url": "https://api.day.app", "device_key": "", "group": "PolicyGate"},
 		"webhook":          M{"enabled": false, "url": "", "auth_header": "", "use_proxy": false},
-		"events":           M{"vps_quota_warn": true, "vps_quota_offload": true, "vps_quota_restore": true, "sub_sync_failed": true, "cert_expiring": true, "gateway_health": true},
+		"events":           M{"vps_quota_warn": true, "vps_quota_offload": true, "vps_quota_restore": true, "vps_fuse_trip": true, "vps_fuse_release": true, "vps_fuse_failed": true, "sub_sync_failed": true, "cert_expiring": true, "gateway_health": true},
 		"cooldown_minutes": 30,
 	}
 }

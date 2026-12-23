@@ -187,8 +187,9 @@ func solus(data []byte, m M) (M, error) {
 func fetch(ctx context.Context, m M) (M, error) {
 	key, hash, id := api.S(m, "api_key"), api.S(m, "api_hash"), api.S(m, "veid")
 	base, name, parse := kiwiURL, "KiwiVM", kiwi
+	provider := api.Or(api.S(m, "provider"), "kiwivm")
 	q := url.Values{"veid": {id}, "api_key": {key}}
-	switch api.Or(api.S(m, "provider"), "kiwivm") {
+	switch provider {
 	case "solusvm":
 		h := host(api.S(m, "api_host"))
 		if h == "" {
@@ -199,6 +200,11 @@ func fetch(ctx context.Context, m M) (M, error) {
 		}
 		base, name, parse = "https://"+h+"/api/client/command.php", "SolusVM", solus
 		q = url.Values{"key": {key}, "hash": {hash}, "action": {"info"}, "bw": {"true"}}
+	case cdtProvider:
+		if key == "" || hash == "" {
+			return nil, errors.New("阿里云 CDT 监控需要提供 AccessKey ID 与 AccessKey Secret")
+		}
+		name, parse = "阿里云 CDT", cdt
 	case "kiwivm":
 		if key == "" || id == "" {
 			return nil, errors.New("KiwiVM 监控需要提供 VEID 与 API Key")
@@ -207,6 +213,9 @@ func fetch(ctx context.Context, m M) (M, error) {
 		return nil, errors.New("不支持的 VPS 监控类型")
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", base+"?"+q.Encode(), nil)
+	if provider == cdtProvider {
+		req, err = cdtRequest(ctx, key, hash)
+	}
 	if err != nil {
 		return nil, errors.New("请求 " + name + " 失败")
 	}
@@ -215,10 +224,16 @@ func fetch(ctx context.Context, m M) (M, error) {
 		return nil, errors.New("请求 " + name + " 失败")
 	}
 	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
 	if resp.StatusCode != 200 {
+		// Alibaba Cloud reports credential and permission faults in 4xx bodies.
+		if provider == cdtProvider {
+			if e := cdtFault(data, m); e != nil {
+				return nil, e
+			}
+		}
 		return nil, fmt.Errorf("%s HTTP %d", name, resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
 	if err != nil || len(data) > 2<<20 {
 		return nil, errors.New(name + " 返回数据格式异常")
 	}

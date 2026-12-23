@@ -962,10 +962,13 @@ export interface ClashConnectionsSnapshot {
   connections: ClashConnectionItem[] | null;
 }
 
-// ---------------- VPS Quota Monitor (KiwiVM / SolusVM) ----------------
+// ---------------- VPS Quota Monitor (KiwiVM / SolusVM / Aliyun CDT) ----------------
+
+export type VPSProvider = "kiwivm" | "solusvm" | "aliyun_cdt";
+export type CDTScope = "overseas" | "mainland";
 
 export interface VPSUsageSnapshot {
-  provider: "kiwivm" | "solusvm";
+  provider: VPSProvider;
   plan_bytes: number;
   raw_used_bytes: number;
   used_bytes: number;
@@ -983,13 +986,26 @@ export interface VPSUsageSnapshot {
   fetched_at: string;
 }
 
+export interface VPSFuse {
+  enabled: boolean;
+  region: string;
+  instance_id: string;
+  threshold_pct: number;
+  tripped: boolean;
+  since: string;
+  error: string;
+}
+
 export interface VPSMonitor {
   id: string;
   name: string;
   node_name: string;
-  provider: "kiwivm" | "solusvm";
+  provider: VPSProvider;
   veid: string;
   api_host: string;
+  cdt_scope?: CDTScope;
+  quota_gb?: number;
+  fuse?: VPSFuse;
   has_api_key: boolean;
   api_key_masked: string;
   has_api_hash: boolean;

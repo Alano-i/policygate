@@ -7,6 +7,7 @@ export type Channel = keyof typeof channelNames;
 export const channels = Object.keys(channelNames) as Channel[];
 export const eventNames: Record<string, string> = {
   vps_quota_warn: "VPS 配额预警", vps_quota_offload: "配额护航降级", vps_quota_restore: "原出口恢复",
+  vps_fuse_trip: "阿里云流量熔断", vps_fuse_release: "阿里云熔断解除", vps_fuse_failed: "阿里云熔断异常",
   sub_sync_failed: "订阅同步或发布失败", cert_expiring: "证书到期或续签异常", gateway_health: "网关健康异常",
   test: "测试通知",
 };

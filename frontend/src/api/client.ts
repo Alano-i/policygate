@@ -482,7 +482,7 @@ export const api = {
   restoreGuard: (id: string) =>
     req<Evaluation>(`/api/quota-guard/rules/${encodeURIComponent(id)}/restore`, { method: "POST" }),
 
-  // VPS Traffic Quota Monitor (KiwiVM / SolusVM)
+  // VPS Traffic Quota Monitor (KiwiVM / SolusVM / Aliyun CDT)
   listVpsMonitors: () => req<VPSMonitorsResponse>("/api/vps/monitors"),
   createVpsMonitor: (payload: Record<string, unknown>) =>
     req<VPSMonitorsResponse>("/api/vps/monitors", {
@@ -503,6 +503,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(monitor_id ? { monitor_id } : {}),
     }),
+  drillVpsFuse: (id: string) =>
+    req<{ ok: boolean; error?: string }>(`/api/vps/monitors/${encodeURIComponent(id)}/fuse-drill`, { method: "POST" }),
   testVpsMonitor: (payload: Record<string, unknown>) =>
     req<VPSTestResponse>("/api/vps/test", {
       method: "POST",
