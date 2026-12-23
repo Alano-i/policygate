@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Code2,
   Copy,
   KeyRound,
   MinusCircle,
@@ -13,6 +14,14 @@ import {
   XCircle,
 } from "lucide-react";
 import { SmoothCollapse } from "./SmoothCollapse";
+import {
+  buildDiagnosticView,
+  formatDiagnosticSummary,
+  formatDiagnosticTitle,
+  hasDiagnosticDetails,
+  type DiagnosticTone,
+} from "../utils/diagnosticsView";
+import { copyToClipboard } from "../utils/settingsMeta";
 import type {
   DiagnosticCheckItem,
   DiagnosticCheckStatus,
@@ -53,6 +62,21 @@ interface ChainDiagnosticsPanelProps {
   error: string;
   onRerun: () => void;
   onClose?: () => void;
+}
+
+function tonePalette(tone?: DiagnosticTone) {
+  switch (tone) {
+    case "good":
+      return { dot: "var(--good)", text: "var(--good-ink)", chipBg: "var(--good-soft)" };
+    case "warning":
+      return { dot: "var(--warning)", text: "var(--warning-ink)", chipBg: "var(--warning-soft)" };
+    case "critical":
+      return { dot: "var(--critical)", text: "var(--critical-ink)", chipBg: "var(--critical-soft)" };
+    case "accent":
+      return { dot: "var(--accent)", text: "var(--accent)", chipBg: "var(--accent-soft)" };
+    default:
+      return { dot: "var(--text-muted)", text: "var(--text-secondary)", chipBg: "var(--chip)" };
+  }
 }
 
 function checkStatusMeta(status: DiagnosticCheckStatus) {
@@ -119,8 +143,8 @@ function formatReportText(res: DiagnosticsRunResponse): string {
   ];
   for (const item of res.checks) {
     lines.push(
-      `## [${statusMap[item.status] || item.status}] ${item.title} (${item.latency_ms} ms)`,
-      `摘要：${item.summary}`,
+      `## [${statusMap[item.status] || item.status}] ${formatDiagnosticTitle(item)} (${item.latency_ms} ms)`,
+      `摘要：${formatDiagnosticSummary(item)}`,
       `详情：${JSON.stringify(item.details)}`,
       ``
     );
@@ -235,23 +259,39 @@ function RemoteAccessCachedSummaryRow({ summary }: { summary: DiagnosticsRemoteA
 
 function CheckCard({ item }: { item: DiagnosticCheckItem }) {
   const [expanded, setExpanded] = useState(item.status === "error" || item.status === "warn");
+  const [showRaw, setShowRaw] = useState(false);
+  const [copiedRaw, setCopiedRaw] = useState(false);
   const meta = checkStatusMeta(item.status);
-  const hasDetails = item.details && Object.keys(item.details).length > 0;
+  const hasDetails = hasDiagnosticDetails(item);
+  const summaryText = formatDiagnosticSummary(item);
+  const view = hasDetails ? buildDiagnosticView(item) : null;
+
+  const handleCopyRawJson = async () => {
+    const raw = JSON.stringify(item.details, null, 2);
+    const ok = await copyToClipboard(raw);
+    if (ok) {
+      setCopiedRaw(true);
+      window.setTimeout(() => setCopiedRaw(false), 1800);
+    }
+  };
 
   return (
     <div
-      className="rounded-xl p-3"
+      className="rounded-xl p-3 min-w-0"
       style={{
         background: "var(--surface-2)",
         border: `1px solid ${item.status === "ok" || item.status === "skipped" ? "var(--border)" : meta.border}`,
       }}
+      data-testid={`diag-check-${item.id}`}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-start gap-2 min-w-0 flex-1">
           <span className="mt-0.5 shrink-0">{meta.icon}</span>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-semibold text-[13px]">{item.title}</span>
+              <span className="font-semibold text-[13px]" data-testid={`diag-title-${item.id}`}>
+                {formatDiagnosticTitle(item)}
+              </span>
               <span
                 className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                 style={{ background: meta.bg, color: meta.fg }}
@@ -262,8 +302,12 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
                 {item.latency_ms} ms
               </span>
             </div>
-            <div className="text-xs mt-1 leading-snug" style={{ color: "var(--text-secondary)" }}>
-              {item.summary}
+            <div
+              className="text-xs mt-1 leading-relaxed break-words"
+              style={{ color: "var(--text-secondary)" }}
+              data-testid={`diag-summary-${item.id}`}
+            >
+              {summaryText}
             </div>
           </div>
         </div>
@@ -283,19 +327,173 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
         )}
       </div>
 
-      {hasDetails && (
+      {hasDetails && view && (
         <SmoothCollapse open={expanded} lazy>
-          <div className="pt-2">
-            <pre
-              className="m-0 p-2.5 rounded-lg mono text-[11px] overflow-x-auto leading-relaxed"
+          <div className="pt-2.5">
+            <div
+              className="rounded-lg p-2.5 space-y-2.5 min-w-0"
               style={{
                 background: "var(--surface-1)",
                 border: "1px solid var(--grid)",
-                color: "var(--text-secondary)",
               }}
             >
-              {JSON.stringify(item.details, null, 2)}
-            </pre>
+              {view.metaChips.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {view.metaChips.map((chip, idx) => {
+                    const palette = tonePalette(chip.tone);
+                    return (
+                      <span
+                        key={`${chip.label}-${idx}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] max-w-full"
+                        style={{ background: palette.chipBg }}
+                      >
+                        <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                          {chip.label}
+                        </span>
+                        <span className="font-medium truncate" style={{ color: palette.text }} title={chip.value}>
+                          {chip.value}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {view.entries.length > 0 && (
+                <div className="space-y-1.5">
+                  {view.entriesTitle && (
+                    <div className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+                      {view.entriesTitle}
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    {view.entries.map((entry) => {
+                      const palette = tonePalette(entry.tone);
+                      return (
+                        <div
+                          key={entry.id}
+                          className="rounded-md px-2.5 py-1.5 flex items-start justify-between gap-2.5 min-w-0"
+                          style={{ background: "var(--surface-2)" }}
+                        >
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <span
+                              className="w-2 h-2 rounded-full mt-1.5 shrink-0"
+                              style={{ background: palette.dot }}
+                              aria-hidden="true"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="text-xs font-medium leading-snug break-words"
+                                style={{ color: "var(--text-primary)" }}
+                              >
+                                {entry.title}
+                              </div>
+                              {entry.subtitle && (
+                                <div
+                                  className="mono text-[11px] leading-snug break-words [overflow-wrap:anywhere] mt-0.5"
+                                  style={{ color: "var(--text-muted)" }}
+                                  title={entry.subtitle}
+                                >
+                                  {entry.subtitle}
+                                </div>
+                              )}
+                              {entry.detail && (
+                                <div
+                                  className="text-[11px] leading-snug mt-0.5"
+                                  style={{ color: "var(--warning-ink)" }}
+                                >
+                                  {entry.detail}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold shrink-0 text-right max-w-[46%] break-words leading-snug ${
+                              entry.mono ? "mono" : ""
+                            }`}
+                            style={{ color: palette.text }}
+                          >
+                            {entry.statusText}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {view.rows.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+                  {view.rows.map((row, idx) => {
+                    const palette = row.tone ? tonePalette(row.tone) : null;
+                    return (
+                      <div
+                        key={`${row.label}-${idx}`}
+                        className="flex items-baseline justify-between gap-2 min-w-0 py-0.5"
+                      >
+                        <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                          {row.label}
+                        </span>
+                        <span
+                          className={`text-right break-words [overflow-wrap:anywhere] min-w-0 font-medium ${row.mono ? "mono" : ""}`}
+                          style={{ color: palette ? palette.text : "var(--text-primary)" }}
+                          title={row.value}
+                        >
+                          {row.value}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {view.emptyNote && (
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  {view.emptyNote}
+                </div>
+              )}
+
+              <div
+                className="pt-2 flex flex-wrap items-center justify-end gap-3"
+                style={{ borderTop: "1px solid var(--grid)" }}
+              >
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 text-[11px] cursor-pointer hover:underline bg-transparent border-0 p-0"
+                  style={{ color: "var(--text-muted)" }}
+                  aria-expanded={showRaw}
+                  data-testid={`diag-toggle-raw-${item.id}`}
+                  onClick={() => setShowRaw((v) => !v)}
+                >
+                  <Code2 size={11} />
+                  {showRaw ? "收起原始数据" : "查看原始数据"}
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 text-[11px] cursor-pointer hover:underline bg-transparent border-0 p-0"
+                  style={{ color: copiedRaw ? "var(--good-ink)" : "var(--text-muted)" }}
+                  data-testid={`diag-copy-raw-${item.id}`}
+                  onClick={() => void handleCopyRawJson()}
+                >
+                  {copiedRaw ? <Check size={11} /> : <Copy size={11} />}
+                  {copiedRaw ? "已复制" : "复制原始 JSON"}
+                </button>
+              </div>
+
+              {showRaw && (
+                <pre
+                  className="p-2.5 rounded-lg mono text-[11px] overflow-x-auto leading-relaxed"
+                  style={{
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--grid)",
+                    color: "var(--text-secondary)",
+                  }}
+                  data-testid={`diag-raw-json-${item.id}`}
+                >
+                  {JSON.stringify(item.details, null, 2)}
+                </pre>
+              )}
+            </div>
           </div>
         </SmoothCollapse>
       )}
@@ -315,18 +513,11 @@ export function ChainDiagnosticsPanel({
   const handleCopyReport = async () => {
     if (!result) return;
     const text = formatReportText(result);
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
     }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
   };
 
   const ov = result ? overallMeta(result.status) : null;
@@ -394,7 +585,7 @@ export function ChainDiagnosticsPanel({
           className="rounded-xl p-5 text-center text-xs"
           style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
         >
-          正在并发检测 AdGuard Home、RealIP DNS、代理核心链路、对称回程及 conn-agent 节点...
+          正在并发检测 DNS 服务、RealIP 纯净度、代理核心链路、对称回程及容器探针节点...
         </div>
       )}
 
@@ -413,7 +604,7 @@ export function ChainDiagnosticsPanel({
 
       {result && (
         <div className="space-y-2.5">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 items-start">
             {result.checks.map((item) => (
               <CheckCard key={item.id} item={item} />
             ))}
