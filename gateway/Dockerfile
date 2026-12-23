@@ -22,6 +22,13 @@ ARG SINGBOX_VERSION=1.14.9
 ARG SINGBOX_SHA256
 RUN sh /tmp/fetch-singbox.sh
 
+FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS nexttrace-fetcher
+ARG TARGETARCH
+ARG INCLUDE_NEXTTRACE=1
+ARG NEXTTRACE_VERSION=1.7.7
+COPY gateway/nexttrace-checksums.txt gateway/scripts/fetch-nexttrace.sh /tmp/
+RUN sh /tmp/fetch-nexttrace.sh
+
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates tzdata && \
     ln -s /usr/local/bin/policygate /usr/local/bin/policygate-render
@@ -42,6 +49,7 @@ ENV POLICYGATE_ROLE=gateway GATEWAY_NETWORK_MODE=none GATEWAY_PROXY_ENGINE=tprox
 EXPOSE 1053/udp 1053/tcp 7890 7895 9095
 
 FROM gateway-base AS gateway
+COPY --from=nexttrace-fetcher /out/ /usr/local/
 COPY --from=gateway-kernel /out-sing-box /usr/local/bin/sing-box
 RUN sing-box check -c /etc/policygate-gateway/bootstrap-config.json
 HEALTHCHECK --interval=15s --timeout=4s --start-period=5s --retries=3 \

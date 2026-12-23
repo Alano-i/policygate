@@ -50,6 +50,8 @@ import type {
   ManagedVerifyProviderRequest,
   ManagedVerifyProviderResponse,
   ExitProbeResult,
+  RouteTraceResult,
+  TraceNode,
   NodeExitProbeCache,
   NodesResponse,
   OverlayPreset,
@@ -360,6 +362,12 @@ export const api = {
     }),
 
   // Nodes
+  traceRoute: (input: (TraceNode & { refresh: boolean } | { target: string; port?: number }) & {
+    protocol: RouteTraceResult["protocol"]; disable_geoip: boolean; max_hops?: number;
+  }, signal: AbortSignal) =>
+    req<RouteTraceResult>("tag" in input ? "/api/nodes/trace" : "/api/diagnostics/trace", {
+      method: "POST", headers: { "X-PolicyGate-CSRF": "1" }, body: JSON.stringify(input), signal,
+    }),
   getNodeExitProbeCache: () => req<NodeExitProbeCache>("/api/nodes/probe-exit/cache"),
   probeNodeExit: (nodeName: string, includeSpeedtest = false, signal?: AbortSignal) =>
     req<ExitProbeResult>("/api/nodes/probe-exit", {

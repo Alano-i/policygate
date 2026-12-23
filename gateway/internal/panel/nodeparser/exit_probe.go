@@ -31,22 +31,28 @@ func disabledProbeTags(records, active []api.M) map[int]string {
 }
 
 func ProbeSnapshot(s *api.State, target string) ([]api.M, error) {
+	inv, err := ProbeInventory(s, target)
+	return inv.Nodes, err
+}
+
+func ProbeInventory(s *api.State, target string) (Inventory, error) {
 	s.Nodes.Lock()
 	defer s.Nodes.Unlock()
 	records, err := manual(s)
 	if err != nil {
-		return nil, err
+		return Inventory{}, err
 	}
 	inv, err := merge(s, records)
 	if err != nil {
-		return nil, err
+		return Inventory{}, err
 	}
 	for i, name := range disabledProbeTags(records, inv.Nodes) {
 		if name == target {
 			o := maps.Clone(api.Obj(records[i]["outbound"]))
 			o["tag"] = name
-			return append(inv.Nodes, o), nil
+			inv.Nodes = append(inv.Nodes, o)
+			break
 		}
 	}
-	return inv.Nodes, nil
+	return inv, nil
 }

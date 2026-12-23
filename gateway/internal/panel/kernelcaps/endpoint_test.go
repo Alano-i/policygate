@@ -2,6 +2,7 @@ package kernelcaps
 
 import (
 	"testing"
+	"time"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
@@ -35,5 +36,32 @@ func TestGatewayOnlyFeatures(t *testing.T) {
 		if f["tailscale_endpoint"] != tc.endpoint || f["ruleset_initial_path"] != tc.initial {
 			t.Fatal(tc, f)
 		}
+	}
+}
+
+func TestRemoteNextTraceCache(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newResolver := func(driver, url string) *Resolver {
+		cfg := config.Settings{SecretsDir: st.SecretsDir, Runtime: config.Runtime{GatewayDriver: driver, GatewayCtlURL: url}}
+		return &Resolver{State: &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}}
+	}
+	const endpoint = "http://gateway.example.org"
+	k := newResolver("native_agent", endpoint)
+	k.RecordInfo(k.Settings.Generation(), api.M{"singbox": api.M{"version": "1.14.9"}, "nexttrace": api.M{"available": true}}, "native_agent")
+	if !k.NextTraceAvailable() {
+		t.Fatal("missing live feature")
+	}
+	k.networkUntil = time.Now().Add(-time.Second)
+	if k.Network() != nil || !k.NextTraceAvailable() {
+		t.Fatal("expired snapshot lost feature")
+	}
+	if !newResolver("native_agent", endpoint).NextTraceAvailable() {
+		t.Fatal("restart lost feature")
+	}
+	if newResolver("native_agent", "http://other.example.org").NextTraceAvailable() || newResolver("legacy_ssh", endpoint).NextTraceAvailable() {
+		t.Fatal("feature leaked across gateways")
 	}
 }

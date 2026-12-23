@@ -39,6 +39,7 @@ import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep } from "../utils/uiHelpers";
 import type {
   ExitProbeResult,
+  TraceNode,
   ExternalSubscription,
   FeatureFlags,
   IPTVStatus,
@@ -332,7 +333,7 @@ export function NodesManager({
 
   const [exitResults, setExitResults] = useState<Record<string, ExitProbeResult>>({});
   const [exitReason, setExitReason] = useState("");
-  const [exitNode, setExitNode] = useState<{ name: string; protocol: string; detour?: string } | null>(null);
+  const [exitNode, setExitNode] = useState<{ name: string; displayName: string; source: TraceNode["source"]; protocol: string; detour?: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -349,7 +350,8 @@ export function NodesManager({
     const accessibleName = showServers
       ? name
       : maskNodeLabel(name, node.server, "sni" in node ? node.sni : undefined);
-    const reason = exitReason || (!("enabled" in node) && previewSub?.enabled === false ? "请先启用该订阅" : "");
+    const disabledFeed = !("enabled" in node) && previewSub?.enabled === false;
+    const reason = disabledFeed ? "请先启用该订阅" : features?.nexttrace_available ? "" : exitReason;
     const cached = Object.prototype.hasOwnProperty.call(exitResults, name) && exitResults[name];
     const label = cached && !reason ? exitBadge(cached) : "";
     return (
@@ -357,7 +359,10 @@ export function NodesManager({
         <button type="button" disabled={!!reason} aria-label={`出口体检 ${accessibleName}`}
           className="pp-btn !px-1.5 !py-1 !text-[11px] !gap-1 min-h-6"
           style={label ? { color: "var(--accent)", background: "var(--accent-soft)", borderColor: "transparent" } : undefined}
-          onClick={() => setExitNode({ name, protocol: node.proto_label, detour: node.detour })}>
+          onClick={() => setExitNode({
+            name, displayName: accessibleName, source: "enabled" in node ? "manual" : "subscription",
+            protocol: node.proto_label, detour: node.detour,
+          })}>
           <Globe2 size={13} /> {label}
         </button>
       </span>
@@ -1314,7 +1319,10 @@ export function NodesManager({
       )}
       {exitNode && (
         <NodeExitProbeDrawer
+          key={`${exitNode.source}:${exitNode.name}`}
           {...exitNode}
+          traceAvailable={features?.nexttrace_available}
+          maskTarget={!showServers}
           reason={exitReason}
           result={Object.prototype.hasOwnProperty.call(exitResults, exitNode.name) ? exitResults[exitNode.name] : undefined}
           onClose={() => setExitNode(null)}

@@ -368,6 +368,35 @@ export interface ServiceProbeResult {
   latency_ms: number;
 }
 
+export interface RouteHop {
+  ttl: number;
+  ip?: string;
+  hostname?: string;
+  rtt_ms?: number;
+  asn?: string;
+  country?: string;
+  province?: string;
+  city?: string;
+  isp?: string;
+  owner?: string;
+}
+
+export interface RouteTraceResult {
+  target: string;
+  resolved_ip: string;
+  protocol: "icmp" | "tcp" | "udp";
+  port?: number;
+  reached: boolean;
+  geo_degraded: boolean;
+  backbone_tags: string[];
+  hops: RouteHop[];
+}
+
+export interface TraceNode {
+  source: "manual" | "subscription";
+  tag: string;
+}
+
 export interface ExitProbeResult {
   ok: boolean;
   ip: string;
@@ -666,6 +695,7 @@ export interface GatewayMetadata {
 }
 
 export interface FeatureFlags {
+  nexttrace_available?: boolean;
   deployment_mode?: DeploymentMode;
   gateway_driver?: GatewayDriverKind;
   dns_provider?: DnsProvider;

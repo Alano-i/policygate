@@ -73,6 +73,7 @@ type Resolver struct {
 	local             api.M
 	checked           bool
 	network           api.M
+	nextTrace         bool
 	networkGeneration uint64
 	networkUntil      time.Time
 }

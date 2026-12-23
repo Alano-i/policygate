@@ -38,6 +38,13 @@ FROM --platform=$BUILDPLATFORM singbox-fetcher AS aio-kernel
 ARG SINGBOX_VERSION=1.14.9
 RUN sh /tmp/fetch-singbox.sh
 
+FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS nexttrace-fetcher
+ARG TARGETARCH
+ARG INCLUDE_NEXTTRACE=1
+ARG NEXTTRACE_VERSION=1.7.7
+COPY gateway/nexttrace-checksums.txt gateway/scripts/fetch-nexttrace.sh /tmp/
+RUN sh /tmp/fetch-nexttrace.sh
+
 # Select a build stage so default builds never pull the optional validator.
 FROM scratch AS mihomo-0
 WORKDIR /out
@@ -75,12 +82,14 @@ ENV POLICYGATE_ROLE=gateway GATEWAY_NETWORK_MODE=none GATEWAY_PROXY_ENGINE=tprox
 EXPOSE 1053/udp 1053/tcp 7890 7895 9095
 
 FROM gateway-base AS gateway
+COPY --from=nexttrace-fetcher /out/ /usr/local/
 COPY --from=gateway-kernel /out-sing-box /usr/local/bin/sing-box
 HEALTHCHECK --interval=15s --timeout=4s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/gateway-ctl", "-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/gateway-ctl"]
 
 FROM gateway-base AS aio
+COPY --from=nexttrace-fetcher /out/ /usr/local/
 COPY --from=aio-kernel /out-sing-box /usr/local/bin/sing-box
 COPY --from=mihomo-optional /out/ /usr/local/bin/
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist

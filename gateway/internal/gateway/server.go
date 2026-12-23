@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"policygate/gateway/internal/routetrace"
 )
 
 // Server wires all /v1/* HTTP/UDS endpoints for gateway-ctl.
@@ -23,6 +25,7 @@ type Server struct {
 	dataplane    *DataplaneHook
 	auth         *AuthMiddleware
 	wanProber    *WANProber
+	routeTrace   *routetrace.Runner
 	agentVersion string
 	mux          *http.ServeMux
 }
@@ -36,6 +39,7 @@ func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *Dataplan
 		dataplane:    dataplane,
 		auth:         NewAuthMiddleware(cfg.Tokens()),
 		wanProber:    NewWANProber(cfg),
+		routeTrace:   routetrace.NewRunner(),
 		agentVersion: agentVersion,
 		mux:          http.NewServeMux(),
 	}
@@ -65,6 +69,7 @@ func (s *Server) Handler(kind transportKind) http.Handler {
 func (s *Server) registerRoutes() {
 	s.registerDNSRoutes()
 	s.mux.HandleFunc("/v1/probe/exit", s.handleExitProbe)
+	s.mux.HandleFunc("/v1/probe/trace", s.handleRouteTrace)
 	s.mux.HandleFunc("/v1/readyz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/health", s.handleHealthz)
@@ -112,6 +117,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	info := s.supervisor.InfoSnapshot(s.agentVersion, runtime.GOARCH)
 	info["exit_probe_supported"] = s.exitProbeSupported()
+	info["nexttrace"] = s.routeTrace.Info
 	writeJSON(w, http.StatusOK, info)
 }
 

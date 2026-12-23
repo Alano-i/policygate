@@ -210,6 +210,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	features := api.M{
 		"gateway_kernel":         kernel,
+		"nexttrace_available":    s.Config.AdminToken != "" && rt.GatewayDriver == "native_agent" && rt.DeploymentMode != "client_only" && s.Kernel.NextTraceAvailable(),
 		"deployment_mode":        rt.DeploymentMode,
 		"gateway_driver":         rt.GatewayDriver,
 		"dns_provider":           rt.DNSProvider,

@@ -25,6 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, recheckSession } from "../api/client";
+import { RouteTraceCard } from "../components/RouteTraceCard";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
@@ -218,6 +219,7 @@ export function Overview({
     };
   }, []);
 
+  const [traceAvailable, setTraceAvailable] = useState(features?.nexttrace_available === true);
   const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
   const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
@@ -240,6 +242,7 @@ export function Overview({
         void api.getFeatures().then((latest) => {
           if (mountedRef.current && generation === overviewGeneration.current) {
             setGatewayKernel(latest.gateway_kernel ?? null);
+            setTraceAvailable(latest.nexttrace_available === true);
           }
         }).catch(() => {
           if (mountedRef.current && generation === overviewGeneration.current) {
@@ -1218,6 +1221,8 @@ export function Overview({
           onClose={() => setShowDiagnostics(false)}
         />
       )}
+
+      {traceAvailable && !isClientOnly && <RouteTraceCard />}
 
       {/* AdGuard Home DNS Summary Card */}
       <div

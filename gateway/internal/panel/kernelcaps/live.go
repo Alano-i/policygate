@@ -46,10 +46,29 @@ func (k *Resolver) RecordClash(gen uint64, raw string) {
 func (k *Resolver) Network() api.M {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.networkGeneration != k.Settings.Generation() || time.Now().After(k.networkUntil) {
+	if !k.networkFresh() {
 		return nil
 	}
 	return k.network
+}
+
+// Caller holds k.mu.
+func (k *Resolver) networkFresh() bool {
+	return k.networkGeneration == k.Settings.Generation() && time.Now().Before(k.networkUntil)
+}
+
+func (k *Resolver) NextTraceAvailable() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.networkFresh() {
+		return k.nextTrace
+	}
+	// Remote agents are not probed on ordinary feature reads.
+	rt := k.Runtime()
+	var cached api.M
+	return rt.GatewayDriver == "native_agent" && rt.DeploymentMode != "client_only" &&
+		store.ReadJSON(k.DataDir, file, &cached) == nil && cached["cache_key"] == k.key(rt) &&
+		cached["nexttrace_available"] == true
 }
 
 func (k *Resolver) clearNetwork(gen uint64) {
@@ -57,14 +76,17 @@ func (k *Resolver) clearNetwork(gen uint64) {
 	defer k.mu.Unlock()
 	if gen == k.networkGeneration {
 		k.network = nil
+		k.nextTrace = false
 	}
 }
 
 func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
+	available := driver == "native_agent" && api.Obj(info["nexttrace"])["available"] == true
 	if driver == "native_agent" {
 		k.mu.Lock()
 		if gen == k.Settings.Generation() {
 			k.network = api.Copy(api.Obj(info["network_topology"]), "network_mode", "lan_iface", "lan_ip", "lan_subnet", "lan_gateway_ip", "transit_iface", "transit_ip", "transit_subnet", "pbr_gw")
+			k.nextTrace = available
 			k.networkGeneration = gen
 			k.networkUntil = time.Now().Add(time.Minute)
 		}
@@ -72,6 +94,7 @@ func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
 	}
 	v := api.Obj(info["singbox"])
 	p := api.Copy(info, "network_mode", "proxy_engine")
+	p["nexttrace_available"] = available
 	p["source"] = driver + "_live"
 	p["detected_version"] = v["version"]
 	p["tags"] = api.Strings(v["tags"])

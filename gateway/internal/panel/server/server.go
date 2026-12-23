@@ -98,6 +98,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		drivers.Local = core[0]
 	}
 	registerExitProbe(m, drivers)
+	registerRouteTrace(m, drivers)
 	idx := rulesets.Register(m, state, drivers)
 	kernel := kernelcaps.Register(m, state)
 	kernel.Drivers = drivers

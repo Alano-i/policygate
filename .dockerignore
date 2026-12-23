@@ -16,9 +16,11 @@ frontend/.env*
 !gateway/pkg/**
 !gateway/scripts/
 !gateway/scripts/fetch-singbox.sh
+!gateway/scripts/fetch-nexttrace.sh
 !gateway/scripts/policygate-dataplane.sh
 !gateway/bootstrap-config.json
 !gateway/singbox-checksums.txt
+!gateway/nexttrace-checksums.txt
 **/*_test.go
 **/testdata/
 **/.DS_Store

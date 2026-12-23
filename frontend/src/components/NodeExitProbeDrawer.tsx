@@ -2,13 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Activity, AlertCircle, Check, Copy, Download, Globe2, Loader2, Route, X } from "lucide-react";
 import { api, ApiError } from "../api/client";
-import type { ExitProbeResult, ServiceProbeResult } from "../types";
+import { RouteTraceForm } from "./RouteTraceCard";
+import type { ExitProbeResult, ServiceProbeResult, TraceNode } from "../types";
 import { asnLabel, availability, countryPill, downloadRate, serviceBadge } from "../utils/exitProbe";
 import { formatBytes } from "../utils/format";
 import { copyToClipboard } from "../utils/settingsMeta";
 
 interface Props {
   name: string;
+  displayName: string;
+  source: TraceNode["source"];
+  traceAvailable?: boolean;
+  maskTarget: boolean;
   protocol: string;
   detour?: string;
   result?: ExitProbeResult;
@@ -81,7 +86,11 @@ function ExitIdentity({ data }: { data: ExitProbeResult }) {
   );
 }
 
-export function NodeExitProbeDrawer({ name, protocol, detour, result, reason, onClose, onResult }: Props) {
+export function NodeExitProbeDrawer({
+  name, displayName, source, traceAvailable, maskTarget, protocol, detour, result, reason, onClose, onResult,
+}: Props) {
+  const [routeTab, setRouteTab] = useState(!!reason && !!traceAvailable);
+  const tracing = traceAvailable && routeTab;
   const dialog = useRef<HTMLDialogElement>(null);
   const request = useRef<AbortController>();
   const [loading, setLoading] = useState(false);
@@ -132,13 +141,23 @@ export function NodeExitProbeDrawer({ name, protocol, detour, result, reason, on
             <button type="button" aria-label="关闭出口体检" onClick={onClose} className="pp-btn !p-1.5"><X size={16} /></button>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            <strong className="text-base max-h-16 overflow-y-auto">{name}</strong>
+            <strong className="text-base max-h-16 overflow-y-auto">{displayName}</strong>
             <span className="pp-chip mono">{protocol}</span>
-            {detour && <span className="rounded-md px-2 py-1 bg-[var(--accent-soft)] text-[var(--accent)] max-h-14 overflow-y-auto">
+            {detour && !tracing && <span className="rounded-md px-2 py-1 bg-[var(--accent-soft)] text-[var(--accent)] max-h-14 overflow-y-auto">
               经由 {detour} 中转
             </span>}
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
+          {traceAvailable && (
+            <div role="group" aria-label="体检项目" className="grid grid-cols-2 gap-1 rounded-lg p-1 bg-[var(--surface-2)]">
+              {["出口与解锁", "去程路由"].map((label, i) => (
+                <button type="button" key={label} aria-pressed={routeTab === (i === 1)} onClick={() => setRouteTab(i === 1)}
+                  className="cursor-pointer py-2 rounded-md font-medium text-[13px] text-[var(--text-secondary)] aria-pressed:bg-[var(--surface-1)] aria-pressed:text-[var(--accent)] aria-pressed:shadow-sm">
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div hidden={tracing} className="flex items-center gap-2 flex-wrap">
             <button type="button" className="pp-btn pp-btn-primary" disabled={disabled} onClick={() => run(false)}>
               {loading ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
               {result ? "重新体检" : "开始体检"}
@@ -148,7 +167,12 @@ export function NodeExitProbeDrawer({ name, protocol, detour, result, reason, on
             </button>
           </div>
         </header>
-        <div className="space-y-3.5 p-4 sm:p-5 overflow-y-auto overscroll-contain" aria-busy={loading}>
+        {tracing && (
+          <div className="p-4 sm:p-5 overflow-y-auto overscroll-contain">
+            <RouteTraceForm key={`${source}:${name}`} node={{ tag: name, source }} maskTarget={maskTarget} />
+          </div>
+        )}
+        <div hidden={tracing} className="space-y-3.5 p-4 sm:p-5 overflow-y-auto overscroll-contain" aria-busy={loading}>
           {(reason || error) && (
             <div role="alert" className="rounded-xl p-3 flex items-start gap-2 text-[var(--warning-ink)] bg-[var(--warning-soft)]">
               <AlertCircle size={15} className="shrink-0" /> {reason || error}

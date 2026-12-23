@@ -18,6 +18,7 @@ import (
 	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/routetrace"
 )
 
 type GatewayValidator interface {
@@ -206,6 +207,23 @@ func (d *NativeAgentDriver) Call(ctx context.Context, method, path string, b api
 }
 
 func controlResult(path string, resp *http.Response, err error, secrets ...string) (api.M, error) {
+	if path == "/v1/probe/trace" && err == nil && resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		switch resp.StatusCode {
+		case 400, 413:
+			return nil, routetrace.ErrInvalid
+		case 422:
+			return nil, routetrace.ErrResolve
+		case 404, 501:
+			return nil, routetrace.ErrUnsupported
+		case 429:
+			return nil, routetrace.ErrBusy
+		case 504:
+			return nil, routetrace.ErrTimeout
+		default:
+			return nil, routetrace.ErrProbe
+		}
+	}
 	if path == "/v1/probe/exit" && err == nil && resp.StatusCode >= 400 {
 		defer resp.Body.Close()
 		switch resp.StatusCode {

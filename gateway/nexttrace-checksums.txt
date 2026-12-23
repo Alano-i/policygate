@@ -1,0 +1,4 @@
+# Official nxtrace/NTrace-core v1.7.7 release SHA256 checksums
+# Verified against https://github.com/nxtrace/NTrace-core/releases/tag/v1.7.7
+2393463421e154f1f28c193d8108941d07783e941e69a2e950cca37f5b18df25  nexttrace-tiny_linux_amd64
+dd79d0147cce68e607ea77054e02c8d5de472fc86d8bb6be5fa5e1e32356eb69  nexttrace-tiny_linux_arm64
