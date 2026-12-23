@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatRTT, latencyBar, hopNetwork, traceHopAddress, traceSummary } from "../src/utils/routeTrace.ts";
+import { formatRTT, latencyBar, hopNetwork, maskTraceText, traceHopAddress, traceSummary } from "../src/utils/routeTrace.ts";
 
 test("RTT distinguishes missing hops from very fast replies", () => {
   assert.equal(formatRTT(undefined), "—");
@@ -43,4 +43,34 @@ test("masked trace normalizes PTR names and hides embedded targets", () => {
     assert.equal(masked.ip, ip);
     assert.doesNotMatch(masked.hostname, /node\.example\.org|203\.0\.113\.50/i);
   }
+});
+
+test("maskTraceText redacts target IPs and domains embedded in abnormal ASN or network labels", () => {
+  const target = "Node.Example.ORG.";
+  const resolvedIp = "203.0.113.88";
+
+  // Normal numeric ASN stays intact
+  assert.equal(maskTraceText("AS4809", target, resolvedIp, true), "AS4809");
+
+  // Abnormal upstream ASN containing resolved IP or target domain is masked
+  const maskedIpAsn = maskTraceText("AS203.0.113.88", target, resolvedIp, true);
+  assert.doesNotMatch(maskedIpAsn, /203\.0\.113\.88/);
+  assert.match(maskedIpAsn, /^AS203\..*\.88$/);
+
+  const maskedHostAsn = maskTraceText("ASnode.example.org", target, resolvedIp, true);
+  assert.doesNotMatch(maskedHostAsn, /node\.example\.org/i);
+
+  // Network metadata containing resolved IP or target domain is masked when maskTarget is enabled
+  const rawNetwork = hopNetwork({
+    country: "美国",
+    city: "洛杉矶",
+    isp: "edge-203.0.113.88 (NODE.EXAMPLE.ORG)",
+  });
+  const maskedNetwork = maskTraceText(rawNetwork, target, resolvedIp, true);
+  assert.doesNotMatch(maskedNetwork, /203\.0\.113\.88|node\.example\.org/i);
+  assert.match(maskedNetwork, /美国 · 洛杉矶/);
+
+  // Unmasked mode returns text verbatim
+  assert.equal(maskTraceText("AS203.0.113.88", target, resolvedIp, false), "AS203.0.113.88");
+  assert.equal(maskTraceText(rawNetwork, target, resolvedIp, false), rawNetwork);
 });

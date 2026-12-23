@@ -3,6 +3,7 @@ package routetrace
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -20,7 +21,7 @@ func TestNextTrace177(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, missingGeo, err := parse(raw, netip.MustParseAddr("127.0.0.1"))
-	if err != nil || !r.Reached || missingGeo || len(r.Hops) != 1 || r.Hops[0].RTTMs != 0.068792 || r.Hops[0].Hostname != "localhost" {
+	if err != nil || !r.Reached || missingGeo || len(r.Hops) != 1 || r.Hops[0].RTTMs != 0.068792 || r.Hops[0].Hostname != "localhost" || r.Hops[0].Lat != nil || r.Hops[0].Lng != nil {
 		t.Fatalf("%+v %v", r, err)
 	}
 }
@@ -33,7 +34,7 @@ func TestNextTrace177Offline(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, missingGeo, err := parse(raw, netip.MustParseAddr("1.1.1.1"))
-	if err != nil || !result.Reached || !missingGeo || result.Hops[0].Country != "" {
+	if err != nil || !result.Reached || !missingGeo || result.Hops[0].Country != "" || result.Hops[0].Lat != nil || result.Hops[0].Lng != nil {
 		t.Fatalf("%+v %v", result, err)
 	}
 }
@@ -170,7 +171,7 @@ echo '{"Hops":[[{"Success":true,"Address":{"IP":"8.8.8.8"},"TTL":1,"RTT":1250000
 	q := DefaultRequest()
 	dest := netip.MustParseAddr("1.1.1.1")
 	args := strings.Join(q.args(dest, false, true), " ")
-	if !strings.Contains(args, "--fwmark 0x200 -- 1.1.1.1") || strings.Contains(args, "-p ") {
+	if !strings.Contains(args, " -M ") || !strings.Contains(args, "--fwmark 0x200 -- 1.1.1.1") || strings.Contains(args, "-p ") {
 		t.Error(args)
 	}
 	q.Protocol = "udp"
@@ -189,6 +190,73 @@ func TestCN2Path(t *testing.T) {
 		r, _, err := parse([]byte(`{"Hops":[`+tc.hops+`]}`), netip.MustParseAddr("8.8.8.8"))
 		if err != nil || strings.Join(r.BackboneTags, ",") != tc.want {
 			t.Errorf("%v %v", r.BackboneTags, err)
+		}
+	}
+}
+
+func TestHopCoordinates(t *testing.T) {
+	raw := `{"Hops":[
+ [{"Success":true,"TTL":1,"Address":{"IP":"198.51.100.1"},"RTT":1000000,"Geo":{"country":"中国","city":"上海","lat":31.2304,"lng":121.4737}}],
+ [{"Success":true,"TTL":2,"Address":{"IP":"198.51.100.2"},"RTT":2000000,"Geo":{"country":"美国","city":"洛杉矶","lat":34.0522,"lng":-118.2437}}],
+ [{"Success":true,"TTL":3,"Address":{"IP":"198.51.100.3"},"RTT":3000000,"Geo":{"country":"英国","city":"伦敦","lat":51.5074,"lng":0}}],
+ [{"Success":true,"TTL":4,"Address":{"IP":"198.51.100.4"},"RTT":4000000,"Geo":{"country":"私网","lat":0,"lng":0}}],
+ [{"Success":true,"TTL":5,"Address":{"IP":"198.51.100.5"},"RTT":5000000,"Geo":{"country":"越界纬","lat":91,"lng":120}}],
+ [{"Success":true,"TTL":6,"Address":{"IP":"198.51.100.6"},"RTT":6000000,"Geo":{"country":"越界经","lat":30,"lng":-181}}],
+ [{"Success":true,"TTL":7,"Address":{"IP":"198.51.100.7"},"RTT":7000000,"Geo":{"country":"缺经度","lat":35.6762}}],
+ [{"Success":true,"TTL":8,"Address":{"IP":"198.51.100.8"},"RTT":8000000,"Geo":{"country":"网络故障","lat":31.23,"lng":121.47,"source":"timeout"}}],
+ [{"Success":true,"TTL":9,"Address":{"IP":"198.51.100.9"},"RTT":9000000,"Geo":null}]
+ ]}`
+	r, _, err := parse([]byte(raw), netip.MustParseAddr("198.51.100.9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Hops) != 9 {
+		t.Fatalf("got %d hops", len(r.Hops))
+	}
+	wantValid := map[int][2]float64{
+		0: {31.2304, 121.4737},
+		1: {34.0522, -118.2437},
+		2: {51.5074, 0},
+	}
+	for i, h := range r.Hops {
+		encoded, err := json.Marshal(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(encoded, &m); err != nil {
+			t.Fatal(err)
+		}
+		if want, ok := wantValid[i]; ok {
+			if h.Lat == nil || h.Lng == nil || *h.Lat != want[0] || *h.Lng != want[1] {
+				t.Errorf("hop %d coords = (%v, %v), want %v", i+1, h.Lat, h.Lng, want)
+			}
+			if _, hasLat := m["lat"]; !hasLat {
+				t.Errorf("hop %d missing lat in json: %s", i+1, encoded)
+			}
+			if _, hasLng := m["lng"]; !hasLng {
+				t.Errorf("hop %d missing lng in json: %s", i+1, encoded)
+			}
+		} else {
+			if h.Lat != nil || h.Lng != nil {
+				t.Errorf("hop %d expected nil coords, got (%v, %v)", i+1, h.Lat, h.Lng)
+			}
+			if _, hasLat := m["lat"]; hasLat {
+				t.Errorf("hop %d unexpectedly serialized lat: %s", i+1, encoded)
+			}
+			if _, hasLng := m["lng"]; hasLng {
+				t.Errorf("hop %d unexpectedly serialized lng: %s", i+1, encoded)
+			}
+		}
+	}
+
+	nan, posInf, negInf, zero, valid := math.NaN(), math.Inf(1), math.Inf(-1), 0.0, 12.34
+	for _, pair := range [][2]*float64{
+		{&nan, &valid}, {&valid, &nan}, {&posInf, &valid}, {&valid, &negInf},
+		{&zero, &zero}, {nil, &valid}, {&valid, nil},
+	} {
+		if _, _, ok := validCoords(pair[0], pair[1]); ok {
+			t.Errorf("validCoords accepted invalid pair (%v, %v)", pair[0], pair[1])
 		}
 	}
 }

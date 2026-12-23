@@ -31,6 +31,17 @@ function normalizeHost(value: string) {
   return value.trim().replace(/\.$/, "").toLowerCase();
 }
 
+export function maskTraceText(
+  text: string,
+  target?: string,
+  resolvedIp?: string,
+  maskTarget = false,
+) {
+  if (!maskTarget || !text) return text;
+  const normalizedTarget = target ? normalizeHost(target) : undefined;
+  return maskNodeLabel(text, normalizedTarget, resolvedIp);
+}
+
 export function traceHopAddress(hop: RouteHop, result: RouteTraceResult, maskTarget: boolean) {
   const { ip, hostname } = hop;
   if (!maskTarget) return { ip, hostname };

@@ -169,7 +169,7 @@ export function NodeExitProbeDrawer({
         </header>
         {tracing && (
           <div className="p-4 sm:p-5 overflow-y-auto overscroll-contain">
-            <RouteTraceForm key={`${source}:${name}`} node={{ tag: name, source }} maskTarget={maskTarget} />
+            <RouteTraceForm key={`${source}:${name}`} node={{ tag: name, source }} maskTarget={maskTarget} compact />
           </div>
         )}
         <div hidden={tracing} className="space-y-3.5 p-4 sm:p-5 overflow-y-auto overscroll-contain" aria-busy={loading}>

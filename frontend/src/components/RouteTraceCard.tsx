@@ -4,7 +4,7 @@ import { api, ApiError } from "../api/client";
 import type { RouteTraceResult, TraceNode } from "../types";
 import { RouteTraceView } from "./RouteTraceView";
 
-export function RouteTraceForm({ node, maskTarget }: { node?: TraceNode; maskTarget?: boolean }) {
+export function RouteTraceForm({ node, maskTarget, compact }: { node?: TraceNode; maskTarget?: boolean; compact?: boolean }) {
   const [target, setTarget] = useState("");
   const [protocol, setProtocol] = useState<"tcp" | "icmp">(node ? "tcp" : "icmp");
   const [port, setPort] = useState("443");
@@ -71,7 +71,7 @@ export function RouteTraceForm({ node, maskTarget }: { node?: TraceNode; maskTar
       </form>
       {error && <p role="alert" className="text-[var(--warning-ink)]">{error}</p>}
       {loading && <p role="status" className="text-[var(--text-secondary)]">正在从网关探测沿途跳点，最多需要 25 秒。</p>}
-      {result && !loading && !error && <RouteTraceView result={result} maskTarget={maskTarget} />}
+      {result && !loading && !error && <RouteTraceView result={result} maskTarget={maskTarget} compact={compact ?? Boolean(node)} />}
       {node && !result && !loading && !error && (
         <p className="text-[var(--text-secondary)] leading-relaxed">从网关直连节点服务器。结果缓存 5 分钟，重新追踪会刷新缓存。</p>
       )}

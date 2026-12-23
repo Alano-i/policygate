@@ -3,6 +3,7 @@ package routetrace
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/netip"
 	"strings"
 	"time"
@@ -20,16 +21,18 @@ type RouteTraceResult struct {
 }
 
 type Hop struct {
-	TTL      int     `json:"ttl"`
-	IP       string  `json:"ip,omitempty"`
-	Hostname string  `json:"hostname,omitempty"`
-	RTTMs    float64 `json:"rtt_ms"`
-	ASN      string  `json:"asn,omitempty"`
-	Country  string  `json:"country,omitempty"`
-	Province string  `json:"province,omitempty"`
-	City     string  `json:"city,omitempty"`
-	ISP      string  `json:"isp,omitempty"`
-	Owner    string  `json:"owner,omitempty"`
+	TTL      int      `json:"ttl"`
+	IP       string   `json:"ip,omitempty"`
+	Hostname string   `json:"hostname,omitempty"`
+	RTTMs    float64  `json:"rtt_ms"`
+	ASN      string   `json:"asn,omitempty"`
+	Country  string   `json:"country,omitempty"`
+	Province string   `json:"province,omitempty"`
+	City     string   `json:"city,omitempty"`
+	ISP      string   `json:"isp,omitempty"`
+	Owner    string   `json:"owner,omitempty"`
+	Lat      *float64 `json:"lat,omitempty"`
+	Lng      *float64 `json:"lng,omitempty"`
 }
 
 // v1.7.7 marshals trace.Result directly. The outer index is TTL-1, and
@@ -40,7 +43,28 @@ type sample struct {
 	Hostname string
 	TTL      int
 	RTT      time.Duration
-	Geo      struct{ Asnumber, Country, Prov, City, Isp, Owner, Source string }
+	Geo      struct {
+		Asnumber, Country, Prov, City, Isp, Owner, Source string
+		Lat                                               *float64 `json:"lat"`
+		Lng                                               *float64 `json:"lng"`
+	}
+}
+
+func validCoords(lat, lng *float64) (float64, float64, bool) {
+	if lat == nil || lng == nil {
+		return 0, 0, false
+	}
+	la, lo := *lat, *lng
+	if math.IsNaN(la) || math.IsInf(la, 0) || math.IsNaN(lo) || math.IsInf(lo, 0) {
+		return 0, 0, false
+	}
+	if la < -90 || la > 90 || lo < -180 || lo > 180 {
+		return 0, 0, false
+	}
+	if la == 0 && lo == 0 {
+		return 0, 0, false
+	}
+	return la, lo, true
 }
 
 var carriers = map[string]string{
@@ -83,8 +107,9 @@ func parse(raw []byte, dest netip.Addr) (RouteTraceResult, bool, error) {
 				g = sample{}.Geo
 			}
 			asn := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(g.Asnumber)), "AS")
+			lat, lng, hasCoords := validCoords(g.Lat, g.Lng)
 			located := g.Country != "" || g.Prov != "" || g.City != "" || g.Isp != "" || g.Owner != ""
-			if asn != "" || located {
+			if asn != "" || located || hasCoords {
 				hasGeo = true
 			}
 			tag := carriers[asn]
@@ -124,6 +149,10 @@ func parse(raw []byte, dest netip.Addr) (RouteTraceResult, bool, error) {
 			if located {
 				hop.Country, hop.Province, hop.City = g.Country, g.Prov, g.City
 				hop.ISP, hop.Owner = g.Isp, g.Owner
+			}
+			if hasCoords {
+				la, lo := lat, lng
+				hop.Lat, hop.Lng = &la, &lo
 			}
 		}
 		result.Hops = append(result.Hops, hop)

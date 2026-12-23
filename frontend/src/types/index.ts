@@ -379,6 +379,8 @@ export interface RouteHop {
   city?: string;
   isp?: string;
   owner?: string;
+  lat?: number;
+  lng?: number;
 }
 
 export interface RouteTraceResult {
