@@ -69,7 +69,13 @@ func TestRedactor(t *testing.T) {
 	if err := store.WriteJSON(filepath.Join(dir, "nodes.json"), map[string]any{"nodes": []any{map[string]string{"uuid": "node-value"}}}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.WriteJSON(filepath.Join(dir, "session_state.json"), map[string]any{"epoch": 1, "secret": "session-value"}); err != nil {
+		t.Fatal(err)
+	}
 	redact := cfg.CollectSecrets(map[string]any{"password": "input-value"})
+	if strings.Contains(redact("session-value pg_session=cookie-value"), "-value") {
+		t.Fatal("session redaction missed sensitive text")
+	}
 	raw := "admin-value service-value node-value input-value ?token=query-value https://user:proxy-value@example.org/ Bearer bearer-value -----BEGIN " + "PRIVATE KEY-----\npem-value\n-----END PRIVATE KEY-----"
 	if strings.Contains(redact(raw), "-value") {
 		t.Fatal("redaction missed sensitive text")

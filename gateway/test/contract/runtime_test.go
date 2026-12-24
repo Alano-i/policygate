@@ -143,6 +143,18 @@ func TestCT05Runtime(t *testing.T) {
 		}
 	}
 	wsCheck(t, s, streams[0]+"?fail=1", bearer, 1011, "Upstream gateway Clash WS unavailable")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(s.url, "http")+streams[0], &websocket.DialOptions{HTTPHeader: session})
+	must(t, err)
+	defer c.CloseNow()
+	_, _, err = c.Read(ctx)
+	must(t, err)
+	request(200, "POST", "auth/logout", `{"all":true}`)
+	if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatal("revoked WebSocket remained connected")
+	}
+	wsCheck(t, s, streams[0], session, 1008, "Admin authentication required")
 	mock.Close()
 	request(502, "GET", "clash/version", "")
 	request(200, "PUT", "settings", `{"gateway_api_url":""}`)

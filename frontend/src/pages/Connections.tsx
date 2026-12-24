@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { validDeviceIP } from "../utils/deviceCenter";
-import { api } from "../api/client";
+import { api, recheckSession } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ConnectionInspectorDrawer } from "../components/ConnectionInspectorDrawer";
 import { SmoothCollapse, SmoothCollapseRow } from "../components/SmoothCollapse";
@@ -818,8 +818,9 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
           // ignore malformed WS frames
         }
       };
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (closedByCleanup) return;
+        if (event.code === 1008) void recheckSession().catch(() => {});
         setWsConnected(false);
         retryTimer = window.setTimeout(connect, 2500);
       };

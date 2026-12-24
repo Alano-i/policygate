@@ -159,18 +159,80 @@ function formatIfMatch(expectedRevision: number | string): string {
   return `"${cleaned}"`;
 }
 
-// A rejected WebSocket handshake does not expose the HTTP status to the browser.
-export async function recheckSession() {
-  const status = await api.authStatus();
-  if (status.auth_required && !status.authenticated) {
-    window.dispatchEvent(new Event("policygate:unauthorized"));
+type AuthChange = "login" | "logout";
+const authChannelName = "policygate-auth";
+let channel: BroadcastChannel | undefined;
+let authGeneration = 0;
+let pendingCheck: Promise<void> | undefined;
+
+// Responses sent before a login or logout must not lock the new session.
+function resetChecks() {
+  authGeneration++;
+  pendingCheck = undefined;
+}
+
+export function subscribeAuthChanges(onChange: (change: AuthChange) => void) {
+  function receive(value: unknown) {
+    if (value === "login" || value === "logout") {
+      resetChecks();
+      onChange(value);
+    }
+  }
+  try {
+    const subscription = new window.BroadcastChannel(authChannelName);
+    channel = subscription;
+    subscription.onmessage = (event) => receive(event.data);
+    return () => {
+      subscription.close();
+      channel = undefined;
+    };
+  } catch {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === authChannelName) receive(event.newValue);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }
 }
 
+function announceAuthChange(change: AuthChange) {
+  resetChecks();
+  if (channel) {
+    channel.postMessage(change);
+    return;
+  }
+  try {
+    window.localStorage.setItem(authChannelName, change);
+    window.localStorage.removeItem(authChannelName);
+  } catch {
+    // Storage may also be unavailable in a restricted browsing context.
+  }
+}
+
+function sessionExpired() {
+  window.dispatchEvent(new CustomEvent("policygate:unauthorized", { detail: { reason: "expired" } }));
+}
+
+// Concurrent WebSocket closures and unmarked 401s share one status request.
+export function recheckSession(): Promise<void> {
+  if (pendingCheck) return pendingCheck;
+  const generation = authGeneration;
+  pendingCheck = api.authStatus().then((status) => {
+    if (generation === authGeneration && status?.auth_required === true && status.authenticated === false) {
+      sessionExpired();
+    }
+  }).finally(() => {
+    if (generation === authGeneration) pendingCheck = undefined;
+  });
+  return pendingCheck;
+}
+
 async function adminFetch(path: string, init: RequestInit) {
+  const generation = authGeneration;
   const res = await fetch(path, { ...init, credentials: "same-origin" });
-  if (res.status === 401 && !path.startsWith("/api/auth/")) {
-    window.dispatchEvent(new Event("policygate:unauthorized"));
+  if (res.status === 401 && !path.startsWith("/api/auth/") && generation === authGeneration) {
+    if (res.headers.get("X-PolicyGate-Auth") === "required") sessionExpired();
+    else void recheckSession().catch(() => {});
   }
   return res;
 }
@@ -225,8 +287,8 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
       }
     }
   } catch {
-    msg = (await res.text()) || `HTTP ${res.status}`;
-    detailText = msg;
+    // A proxy may return HTML. Keep the HTTP status without re-reading or
+    // displaying the response body already consumed by json().
   }
 
   return new ApiError(msg, {
@@ -306,8 +368,20 @@ export const api = {
   restoreSnapshot: (body: string) =>
     req<{ ok: true; restored_files: number; needs_publish: true }>("/api/backup/restore", snapshotPost(body)),
   authStatus: () => req<AuthStatus>("/api/auth/status"),
-  login: (token: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) }),
-  logout: () => req("/api/auth/logout", { method: "POST" }),
+  login: async (token: string) => {
+    await req("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) });
+    const status = await api.authStatus();
+    if (status.authenticated) announceAuthChange("login");
+    return status;
+  },
+  logout: async (options?: { all?: boolean }) => {
+    const result = await req<{ ok: boolean; revoked_all?: boolean }>("/api/auth/logout", {
+      method: "POST",
+      body: options?.all ? JSON.stringify({ all: true }) : undefined,
+    });
+    if (!result?.ok || (options?.all && !result.revoked_all)) throw new Error("面板未确认退出操作");
+    announceAuthChange("logout");
+  },
   getStatus: () => req<SystemStatus>("/api/status"),
   getFeatures: () => req<FeatureFlags>("/api/features"),
   getGatewayCapabilities: (refresh = false) =>

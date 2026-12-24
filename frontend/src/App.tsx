@@ -12,7 +12,7 @@ import {
   Shield,
   TrendingUp,
 } from "lucide-react";
-import { api, type AuthStatus } from "./api/client";
+import { api, subscribeAuthChanges, type AuthStatus } from "./api/client";
 import { guideDnsProvider } from "./utils/networkingGuideData";
 import { NetworkingGuideModal, type GuideTabId } from "./components/NetworkingGuideModal";
 import { SetupWizard } from "./components/SetupWizard";
@@ -59,23 +59,49 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
 ];
 
 export function App() {
+  const logoutBusyRef = useRef(false);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loginGuideOpen, setLoginGuideOpen] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    const lock = () => setAuth({ auth_required: true, authenticated: false });
-    window.addEventListener("policygate:unauthorized", lock);
-    api.authStatus().then((status) => {
-      if (active) setAuth(status);
-    }).catch(() => { if (active) setError("无法获取登录状态"); });
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      api.authStatus().then((status) => {
+        if (current !== revision) return;
+        setError("");
+        setAuth(status);
+      }).catch(() => {
+        if (current === revision) setError("无法获取登录状态");
+      });
+    };
+    const unsubscribe = subscribeAuthChanges((change) => {
+      if (change === "login") {
+        refresh();
+      } else {
+        revision++;
+        setError("");
+        setAuth((previous) => previous?.auth_required === false ? previous : { auth_required: true, authenticated: false });
+      }
+    });
+    refresh();
     return () => {
-      active = false;
-      window.removeEventListener("policygate:unauthorized", lock);
+      revision++;
+      unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    if (!auth?.auth_required || !auth.authenticated) return;
+    const lock = () => {
+      setError("管理员会话已过期，请重新登录");
+      setAuth({ auth_required: true, authenticated: false });
+    };
+    window.addEventListener("policygate:unauthorized", lock);
+    return () => window.removeEventListener("policygate:unauthorized", lock);
+  }, [auth]);
 
   if (!auth) return (
     <main className="p-8 text-center text-sm">
@@ -98,9 +124,7 @@ export function App() {
         setBusy(true);
         setError("");
         try {
-          await api.login(String(new FormData(form).get("token")));
-          form.reset();
-          const status = await api.authStatus();
+          const status = await api.login(String(new FormData(form).get("token")));
           if (!status.authenticated) setError("登录失败，请检查浏览器是否允许 Cookie");
           setAuth(status);
         } catch (ex) {
@@ -113,11 +137,12 @@ export function App() {
           <h1 className="flex gap-2 items-center font-semibold text-xl"><Shield size={22} /> PolicyGate</h1>
           <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>统一网关控制与策略中心</p>
         </div>
+        <input type="text" name="username" value="admin" readOnly autoComplete="username" tabIndex={-1} aria-hidden="true" className="sr-only" />
         <label className="block text-sm">管理令牌
-          <input name="token" className="pp-input mt-2 w-full" type="password" required autoComplete="current-password" />
+          <input name="token" className="pp-input mt-2 w-full" type="password" required autoComplete="current-password" autoFocus />
         </label>
         {error && <p role="alert" className="text-sm" style={{ color: "var(--critical-ink)" }}>{error}</p>}
-        <button className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录..." : "登录"}</button>
+        <button type="submit" className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录..." : "登录"}</button>
         <div className="pt-1 text-center">
           <button
             type="button"
@@ -138,22 +163,30 @@ export function App() {
     </main>
   );
 
-  const logout = async () => {
+  const logout = async (all: boolean) => {
+    if (logoutBusyRef.current) return;
+    logoutBusyRef.current = true;
     try {
-      await api.logout();
+      await api.logout({ all });
+      setError("");
       setAuth({ auth_required: true, authenticated: false });
     } catch {
-      window.alert("退出登录失败，请检查网络后重试");
+      window.alert(all ? "未能确认所有设备已下线，请检查面板状态后重试" : "退出登录失败，请检查网络后重试");
+    } finally {
+      logoutBusyRef.current = false;
     }
   };
   return (
     <ToastProvider>
-      <Panel onLogout={auth.auth_required ? logout : undefined} />
+      <Panel
+        onLogout={auth.auth_required ? () => logout(false) : undefined}
+        onLogoutAll={auth.auth_required ? () => logout(true) : undefined}
+      />
     </ToastProvider>
   );
 }
 
-function Panel({ onLogout }: { onLogout?: () => void }) {
+function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?: () => void }) {
   const router = useMemo(() => createBrowserRouter(window), []);
   const [route, setRoute] = useState<RouteState>(
     () => parseRoute(window.location.pathname, window.location.search).route
@@ -842,6 +875,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 {tab === "settings" && (
                   <SystemSettings
                     admin={Boolean(onLogout)}
+                    onLogoutAll={onLogoutAll}
                     onSettingsChanged={refreshAll}
                     onOpenWizard={() => setShowWizardManual(true)}
                     onGoPublish={() => navigateTab("publish")}

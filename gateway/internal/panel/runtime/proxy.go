@@ -91,6 +91,10 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		auth.WriteJSON(w, http.StatusBadGateway, api.M{"code": "GATEWAY_AUTH_FAILED", "detail": "上游网关控制接口认证失败，请检查网关 API 密钥配置"})
+		return
+	}
 	if r.Method == http.MethodDelete && res.StatusCode >= 200 && res.StatusCode < 300 && s.ConnectionsClosed != nil {
 		if id, ok := strings.CutPrefix(r.PathValue("path"), "connections/"); ok || path == "connections" {
 			s.ConnectionsClosed(id)
@@ -122,12 +126,12 @@ var streams = map[string]string{"/api/clash/traffic": "traffic", "/api/clash/mem
 
 // Upgrade handles only exact WS routes. HTTP middleware would otherwise turn
 // policy closures into HTTP errors before the WebSocket handshake.
-func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request) bool {
+func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request, a *auth.Auth) bool {
 	path, ok := streams[r.URL.Path]
 	if !ok || r.Method != "GET" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		return false
 	}
-	denial := (auth.Auth{Config: s.Config}).WebSocketDenial(r)
+	denial, revoked := a.WebSocketAccess(w, r)
 	client, e := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // origin checked above
 	if e != nil {
 		return true
@@ -167,6 +171,12 @@ func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	defer upstream.CloseNow()
+	select {
+	case <-revoked:
+		upstream.CloseNow()
+		return reject("Admin authentication required")
+	default:
+	}
 	done := make(chan error, 2)
 	pipe := func(from, to *websocket.Conn) {
 		from.SetReadLimit(16 << 20)
@@ -188,6 +198,9 @@ func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request) bool {
 	go pipe(client, upstream)
 	go pipe(upstream, client)
 	select {
+	case <-revoked:
+		upstream.CloseNow()
+		return reject("Admin authentication required")
 	case e := <-done:
 		if websocket.CloseStatus(e) == websocket.StatusNormalClosure {
 			client.Close(websocket.StatusNormalClosure, "")

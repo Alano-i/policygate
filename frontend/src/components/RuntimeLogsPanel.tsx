@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { recheckSession } from "../api/client";
 import type { ClashLogFrame, LogLevel } from "../types";
 import { buildRuntimeLogsWsUrl } from "../utils/format";
 
@@ -171,8 +172,9 @@ export function RuntimeLogsPanel() {
         });
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (closedByCleanup) return;
+        if (event.code === 1008) void recheckSession().catch(() => {});
         setWsState("disconnected");
         retryTimer = window.setTimeout(connect, 3000);
       };

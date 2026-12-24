@@ -1,6 +1,11 @@
 package api
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
+
+var sessionCookie = regexp.MustCompile(`(?i)(\bpg_session\s*=\s*"?)[^\s";,]+`)
 
 // Redact walks decoded upstream JSON, including strings containing JSON escapes.
 func Redact(v any, secrets ...string) any {
@@ -16,6 +21,11 @@ func RedactChanged(v any, secrets ...string) (any, bool) {
 		if strings.Contains(x, "PRIVATE KEY-----") {
 			return "[redacted]", true
 		}
+		if strings.Contains(x, "pg_session") {
+			cleaned := sessionCookie.ReplaceAllString(x, "${1}[redacted]")
+			changed = cleaned != x
+			x = cleaned
+		}
 		for _, sec := range secrets {
 			if sec != "" && strings.Contains(x, sec) {
 				x = strings.ReplaceAll(x, sec, "[redacted]")
@@ -27,7 +37,7 @@ func RedactChanged(v any, secrets ...string) (any, bool) {
 		for key, value := range x {
 			sensitive := false
 			switch strings.ToLower(key) {
-			case "auth_key", "secret", "token", "password", "api_key", "api_hash", "private_key", "key_pem", "authorization", "gateway_ctl_token", "gateway_api_secret":
+			case "pg_session", "auth_key", "secret", "token", "password", "api_key", "api_hash", "private_key", "key_pem", "authorization", "gateway_ctl_token", "gateway_api_secret":
 				sensitive = true
 			}
 			for _, sec := range secrets {

@@ -76,6 +76,7 @@ import {
 
 interface SystemSettingsProps {
   admin: boolean;
+  onLogoutAll?: () => void;
   onSettingsChanged: () => void | Promise<void>;
   onOpenWizard: () => void;
   onGoPublish?: () => void;
@@ -98,6 +99,7 @@ function SourceBadge({ source }: { source?: SettingSource }) {
 
 export function SystemSettings({
   admin,
+  onLogoutAll,
   onSettingsChanged,
   onOpenWizard,
   onGoPublish,
@@ -932,7 +934,12 @@ export function SystemSettings({
             修改后保存即可生效，无需重启容器；初始化引导中的配置均可在下方调整。
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {admin && onLogoutAll && (
+            <button type="button" className="pp-btn text-xs" onClick={onLogoutAll}>
+              使所有已登录设备下线
+            </button>
+          )}
           <button type="button" className="pp-btn text-xs" onClick={() => void loadAll()}>
             <RefreshCw size={13} /> 刷新状态
           </button>

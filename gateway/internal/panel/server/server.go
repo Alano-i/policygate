@@ -228,7 +228,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 			notFound(w)
 			return
 		}
-		if live.Upgrade(w, r) {
+		if live.Upgrade(w, r, &a) {
 			return
 		}
 		handler.ServeHTTP(w, r)

@@ -286,7 +286,7 @@ func TestSamplingAndSummary(t *testing.T) {
 func TestClientOnlyAndAuth(t *testing.T) {
 	s, m := setup(t, config.Runtime{DeploymentMode: "client_only", GatewayAPIURL: "http://192.0.2.1"})
 	s.SampleLatency(context.Background())
-	open := auth.Auth{Config: s.Config}.Middleware(m)
+	open := (&auth.Auth{Config: s.Config}).Middleware(m)
 	out := request(t, open, "dashboard/summary", "", 200)
 	if api.Obj(out["gateway"])["online"] != false || out["primary_exit"] != nil || api.Obj(out["throughput"])["today_bytes"] != nil || out["diagnostics"] != nil {
 		t.Fatal(out)
@@ -300,7 +300,7 @@ func TestClientOnlyAndAuth(t *testing.T) {
 	}
 	cfg := s.Config
 	cfg.AdminToken = "test-admin"
-	protected := auth.Auth{Config: cfg}.Middleware(m)
+	protected := (&auth.Auth{Config: cfg}).Middleware(m)
 	for _, path := range []string{"dashboard/summary", "dashboard/latency-history"} {
 		request(t, protected, path, "", 401)
 		request(t, open, path, "", 200)

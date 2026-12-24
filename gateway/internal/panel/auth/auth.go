@@ -1,28 +1,35 @@
-// Package auth implements the stateless v1 panel session protocol.
+// Package auth implements signed panel sessions and administrator access checks.
 package auth
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"policygate/gateway/internal/panel/config"
 )
 
 const (
-	cookieName = "pg_session"
-	ttl        = 43200
-	emergency  = "/api/remote-access/emergency-disable"
+	cookieName    = "pg_session"
+	loggedOutName = "pg_logged_out"
+	emergency     = "/api/remote-access/emergency-disable"
 )
 
-type Auth struct{ Config config.Settings }
+type Auth struct {
+	Config config.Settings
+
+	once    sync.Once
+	ttl     int64
+	mu      sync.RWMutex
+	state   sessionState
+	invalid bool
+}
 
 func secure(r *http.Request) bool {
 	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
@@ -40,16 +47,21 @@ func sameOrigin(r *http.Request) bool {
 	}
 	u, err := url.Parse(raw)
 	scheme := "http"
+	port := ":80"
 	if secure(r) {
 		scheme = "https"
+		port = ":443"
 	}
-	return err == nil && u.User == nil && u.Scheme == scheme && strings.EqualFold(u.Host, r.Host)
-}
-
-func signed(token, expiry string) string {
-	mac := hmac.New(sha256.New, []byte(token))
-	io.WriteString(mac, cookieName+":"+expiry)
-	return expiry + "." + hex.EncodeToString(mac.Sum(nil))
+	normalize := func(host string) string {
+		if strings.HasSuffix(host, port) {
+			if _, _, err := net.SplitHostPort(host); err == nil {
+				return strings.TrimSuffix(host, port)
+			}
+		}
+		return host
+	}
+	return err == nil && u.User == nil && u.Scheme == scheme && u.Hostname() != "" &&
+		strings.EqualFold(normalize(u.Host), normalize(r.Host))
 }
 
 func header(r *http.Request) string {
@@ -63,21 +75,9 @@ func header(r *http.Request) string {
 	return ""
 }
 
-func (a Auth) authenticated(r *http.Request) bool {
-	token := a.Config.AdminToken
-	if token == "" || hmac.Equal([]byte(header(r)), []byte(token)) {
-		return true
-	}
-	c, err := r.Cookie(cookieName)
-	if err != nil {
-		return false
-	}
-	expiry, _, _ := strings.Cut(c.Value, ".")
-	if len(expiry) == 0 || len(expiry) > 12 {
-		return false
-	}
-	seconds, err := strconv.ParseUint(expiry, 10, 64)
-	return err == nil && int64(seconds) > time.Now().Unix() && sameOrigin(r) && hmac.Equal([]byte(c.Value), []byte(signed(token, expiry)))
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("X-PolicyGate-Auth", "required")
+	WriteJSON(w, http.StatusUnauthorized, map[string]string{"detail": "Admin authentication required"})
 }
 
 func tracePath(path string) bool {
@@ -97,12 +97,12 @@ func allowWrite(r *http.Request) bool {
 		strings.TrimSpace(r.Header.Get("X-PolicyGate-CSRF")) != "" || strings.TrimSpace(r.Header.Get("X-Requested-With")) != ""
 }
 
-func (a Auth) Middleware(next http.Handler) http.Handler {
+func (a *Auth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		if strings.HasPrefix(path, "/api/") {
 			if a.Config.AdminToken == "" && tracePath(path) {
-				a.WriteAPIError(w, 401, "", "Admin authentication required")
+				unauthorized(w)
 				return
 			}
 			if a.Config.AdminToken == "" && Locked(a.Config.SecretsDir) {
@@ -117,8 +117,8 @@ func (a Auth) Middleware(next http.Handler) http.Handler {
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {
 				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || path == "/api/remote-access/tailscale"
-				if !a.authenticated(r) || adminOnly && a.Config.AdminToken == "" {
-					a.WriteAPIError(w, 401, "", "Admin authentication required")
+				if !a.authenticated(w, r) || adminOnly && a.Config.AdminToken == "" {
+					unauthorized(w)
 					return
 				}
 				if a.Config.AdminToken != "" && !allowWrite(r) {
@@ -139,7 +139,7 @@ func WriteJSON(w http.ResponseWriter, status int, body any) {
 
 // WriteAPIError redacts values before encoding, so JSON escapes cannot hide
 // a known secret and replacement cannot damage the response syntax.
-func (a Auth) WriteAPIError(w http.ResponseWriter, status int, code string, detail any, extra ...any) {
+func (a *Auth) WriteAPIError(w http.ResponseWriter, status int, code string, detail any, extra ...any) {
 	redact := a.Config.CollectSecrets(extra...)
 	var clean func(any) any
 	clean = func(v any) any {
@@ -172,31 +172,55 @@ func (a Auth) WriteAPIError(w http.ResponseWriter, status int, code string, deta
 	WriteJSON(w, status, body)
 }
 
-func (a Auth) Register(m *http.ServeMux) {
+func (a *Auth) Register(m *http.ServeMux) {
 	m.HandleFunc("GET /api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		WriteJSON(w, 200, map[string]bool{"auth_required": a.Config.AdminToken != "", "authenticated": a.authenticated(r)})
+		WriteJSON(w, 200, map[string]bool{"auth_required": a.Config.AdminToken != "", "authenticated": a.authenticated(w, r)})
 	})
 	m.HandleFunc("POST /api/auth/login", a.login)
-	m.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
-		if !sameOrigin(r) {
-			a.WriteAPIError(w, 403, "", "请从面板同源退出")
-			return
-		}
-		session(w, r, "", -1)
-		WriteJSON(w, 200, map[string]bool{"ok": true})
-	})
+	m.HandleFunc("POST /api/auth/logout", a.logout)
 }
 
-func session(w http.ResponseWriter, r *http.Request, value string, age int) {
-	c := &http.Cookie{Name: cookieName, Value: value, Path: "/", HttpOnly: true, Secure: secure(r), SameSite: http.SameSiteLaxMode, MaxAge: age}
+func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		a.WriteAPIError(w, 403, "", "请从面板同源退出")
+		return
+	}
+	var body struct {
+		All bool `json:"all"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil || len(raw) > 0 && json.Unmarshal(raw, &body) != nil {
+		a.WriteAPIError(w, 422, "REQUEST_VALIDATION_FAILED", "退出请求格式有误")
+		return
+	}
+	result := map[string]bool{"ok": true}
+	if body.All || r.URL.Query().Get("all") == "1" {
+		if a.Config.AdminToken == "" || !a.authenticated(nil, r) {
+			unauthorized(w)
+			return
+		}
+		if _, ok := a.changeSession(true); !ok {
+			a.WriteAPIError(w, 500, "", "无法撤销管理员会话，请检查会话状态文件")
+			return
+		}
+		result["revoked_all"] = true
+	}
+	a.loadSession()
+	setCookie(w, r, cookieName, "", -1)
+	setCookie(w, r, loggedOutName, "1", int(a.ttl))
+	WriteJSON(w, 200, result)
+}
+
+func setCookie(w http.ResponseWriter, r *http.Request, name, value string, age int) {
+	c := &http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: secure(r), SameSite: http.SameSiteLaxMode, MaxAge: age}
 	if age < 0 {
 		c.Expires = time.Unix(1, 0)
 	}
 	http.SetCookie(w, c)
 }
 
-func (a Auth) login(w http.ResponseWriter, r *http.Request) {
+func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	var body any
 	validation := func(loc []string, kind, msg string) {
@@ -227,7 +251,7 @@ func (a Auth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !sameOrigin(r) {
-		a.WriteAPIError(w, 403, "", "请从面板同源登录")
+		a.WriteAPIError(w, 403, "", "请从面板同源登录，并检查反向代理的 Host 和 X-Forwarded-Proto")
 		return
 	}
 	if token := a.Config.AdminToken; token != "" {
@@ -235,20 +259,27 @@ func (a Auth) login(w http.ResponseWriter, r *http.Request) {
 			a.WriteAPIError(w, 401, "", "管理令牌不正确")
 			return
 		}
-		session(w, r, signed(token, strconv.FormatInt(time.Now().Unix()+ttl, 10)), ttl)
+		state, ok := a.currentSession(true)
+		if !ok {
+			a.WriteAPIError(w, 500, "", "无法创建管理员会话，请检查会话状态文件")
+			return
+		}
+		a.issue(w, r, state, time.Now().Unix())
 	}
+	setCookie(w, r, loggedOutName, "", -1)
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
 
-// WebSocketDenial runs before dialing an upstream or reading a client frame.
-func (a Auth) WebSocketDenial(r *http.Request) string {
+// WebSocketAccess also watches the verified cookie's epoch for global logout.
+func (a *Auth) WebSocketAccess(w http.ResponseWriter, r *http.Request) (string, <-chan struct{}) {
 	if a.Config.AdminToken == "" && Locked(a.Config.SecretsDir) {
-		return "RA_ADMIN_AUTH_MISSING"
+		return "RA_ADMIN_AUTH_MISSING", nil
 	}
-	// authenticated checks the origin for cookies. With no configured
+	// authenticate checks the origin for cookies. With no configured
 	// token, also restrict anonymous browsers to the panel origin.
-	if !a.authenticated(r) || a.Config.AdminToken == "" && !sameOrigin(r) {
-		return "Admin authentication required"
+	revoked, ok := a.authenticate(w, r)
+	if !ok || a.Config.AdminToken == "" && !sameOrigin(r) {
+		return "Admin authentication required", nil
 	}
-	return ""
+	return "", revoked
 }

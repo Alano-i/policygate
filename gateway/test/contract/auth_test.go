@@ -3,10 +3,12 @@ package contract
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,16 +49,16 @@ func TestCT01Sessions(t *testing.T) {
 		s.expect(t, 405, "POST", "/api/remote-access/unknown", "{}", h...)
 	}
 	secure := s.expect(t, 200, "POST", login, body, "Origin", strings.Replace(s.url, "http:", "https:", 1), "X-Forwarded-Proto", "https, http")
-	if len(secure.cookies) != 1 || !secure.cookies[0].Secure {
+	if len(secure.cookies) != 2 || secure.cookies[1].Name != "pg_logged_out" || secure.cookies[1].MaxAge != -1 || !secure.cookies[0].Secure {
 		t.Fatal("missing secure cookie")
 	}
 	logged := s.expect(t, 200, "POST", login, body, "Origin", s.url)
 	logged.check(t, "ok", true)
-	if len(logged.cookies) != 1 {
+	if len(logged.cookies) != 2 || logged.cookies[1].Name != "pg_logged_out" || logged.cookies[1].MaxAge != -1 {
 		t.Fatal("cookie missing")
 	}
 	c := logged.cookies[0]
-	if c.Name != "pg_session" || !c.HttpOnly || c.Secure || c.MaxAge != 43200 || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+	if c.Name != "pg_session" || !c.HttpOnly || c.Secure || c.MaxAge != 2592000 || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
 		t.Fatal("cookie attributes")
 	}
 	cookie := c.Name + "=" + c.Value
@@ -74,15 +76,59 @@ func TestCT01Sessions(t *testing.T) {
 		s.expect(t, 405, "POST", strict, "{}", "Cookie", cookie, h, s.url)
 	}
 	del := s.expect(t, 200, "POST", logout, "", "Cookie", cookie)
-	if len(del.cookies) != 1 || del.cookies[0].MaxAge >= 0 || del.cookies[0].Name != "pg_session" {
+	if len(del.cookies) != 2 || del.cookies[1].Name != "pg_logged_out" || del.cookies[1].MaxAge != 2592000 || del.cookies[0].MaxAge >= 0 || del.cookies[0].Name != "pg_session" {
 		t.Fatal("logout did not clear cookie")
 	}
 	cors := s.expect(t, 200, "OPTIONS", login, "", "Origin", "https://example.org", "Access-Control-Request-Method", "POST", "Access-Control-Request-Headers", "X-Requested-With")
 	if cors.header.Get("Access-Control-Allow-Origin") != "*" || cors.header.Get("Access-Control-Allow-Headers") != "X-Requested-With" || cors.header.Get("Access-Control-Allow-Credentials") != "" {
 		t.Fatal("preflight")
 	}
-	if expiry, _, _ := strings.Cut(c.Value, "."); expiry < fmt.Sprint(time.Now().Unix()+43100) {
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 4 || parts[0] != "v2" || parts[1] != "1" {
+		t.Fatal("invalid v2 cookie format")
+	}
+	if expiry, err := strconv.ParseInt(parts[2], 10, 64); err != nil || expiry < time.Now().Unix()+2591900 {
 		t.Fatal("session too short")
+	}
+	var state struct {
+		Epoch  uint64
+		Secret string
+	}
+	raw, err := os.ReadFile(filepath.Join(s.secrets, "session_state.json"))
+	must(t, err)
+	if json.Unmarshal(raw, &state) != nil || state.Epoch != 1 || len(state.Secret) != 64 {
+		t.Fatal("invalid session state")
+	}
+	key := hmac.New(sha256.New, []byte(admin))
+	fmt.Fprint(key, "pg_session_v2:1:"+state.Secret)
+	mac := hmac.New(sha256.New, key.Sum(nil))
+	fmt.Fprint(mac, "pg_session:v2:1:"+parts[2])
+	if parts[3] != fmt.Sprintf("%x", mac.Sum(nil)) {
+		t.Fatal("unexpected v2 signature")
+	}
+	s.expect(t, 401, "POST", logout+"?all=1", "")
+	legacy := v1Session(time.Now())
+	upgrade := s.expect(t, 200, "GET", status, "", "Cookie", legacy)
+	upgrade.check(t, "authenticated", true)
+	if len(upgrade.cookies) != 1 || !strings.HasPrefix(upgrade.cookies[0].Value, "v2.1.") {
+		t.Fatal("missing v1 upgrade")
+	}
+	all := s.expect(t, 200, "POST", logout, `{"all":true}`, "Cookie", cookie)
+	all.check(t, "ok", true)
+	all.check(t, "revoked_all", true)
+	if len(all.cookies) != 2 || all.cookies[1].Name != "pg_logged_out" || all.cookies[1].MaxAge != 2592000 || all.cookies[0].MaxAge >= 0 {
+		t.Fatal("global logout did not clear cookie")
+	}
+	for _, old := range []string{legacy, cookie} {
+		denied := s.expect(t, 401, "GET", "/api/status", "", "Cookie", old)
+		denied.check(t, "detail", "Admin authentication required")
+		if denied.header.Get("X-PolicyGate-Auth") != "required" || len(denied.cookies) != 0 {
+			t.Fatal("missing authentication challenge or renewed revoked cookie")
+		}
+	}
+	again := s.expect(t, 200, "POST", login, body)
+	if len(again.cookies) != 2 || again.cookies[1].Name != "pg_logged_out" || again.cookies[1].MaxAge != -1 || !strings.HasPrefix(again.cookies[0].Value, "v2.2.") {
+		t.Fatal("session epoch did not advance")
 	}
 }
 
