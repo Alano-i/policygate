@@ -41,6 +41,7 @@ func (s *Service) Register(m *http.ServeMux) {
 		"POST /api/vps/monitors/{monitor_id}/fuse-clear",
 		"POST /api/vps/test",
 		"POST /api/vps/refresh",
+		"POST /api/vps/reorder",
 	} {
 		api.Bind(m, p, s.handle)
 	}
@@ -307,6 +308,12 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		}
 		return M{"monitors": s.List()}, nil
 	}
+	if r.URL.Path == "/api/vps/reorder" {
+		if failure := s.reorder(b); failure != nil {
+			return nil, failure
+		}
+		return M{"monitors": s.List()}, nil
+	}
 	if strings.HasSuffix(r.URL.Path, "/fuse-drill") {
 		if find(s.List(), id) == nil {
 			return api.Fail(404, "VPS 监控项不存在")
@@ -432,6 +439,37 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 	}
 	list := s.List()
 	return M{"monitor": find(list, id), "monitors": list}, nil
+}
+
+// reorder saves the display order. The list must name every monitor exactly
+// once, so a stale page can neither drop nor resurrect one.
+func (s *Service) reorder(b M) *api.Failure {
+	s.fuseMu.Lock() // edits write back rows they loaded before a cloud call
+	defer s.fuseMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, _, err := s.load()
+	if err != nil {
+		_, f := api.Fail(500, "读取失败")
+		return f
+	}
+	ids := api.Arr(b["ids"])
+	next, seen := make([]M, 0, len(rows)), map[string]bool{}
+	for _, v := range ids {
+		id, _ := v.(string)
+		if m := find(rows, id); m != nil && !seen[id] {
+			next, seen[id] = append(next, m), true
+		}
+	}
+	if len(next) != len(rows) || len(ids) != len(rows) {
+		_, f := api.Fail(409, "监控列表已变化，请重新排序")
+		return f
+	}
+	if store.WriteJSON(filepath.Join(s.SecretsDir, monitorsFile), M{"monitors": next}) != nil {
+		_, f := api.Fail(500, "写入失败")
+		return f
+	}
+	return nil
 }
 
 func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove bool) (M, *api.Failure) {

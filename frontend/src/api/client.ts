@@ -507,6 +507,11 @@ export const api = {
     req<VPSMonitorsResponse>(`/api/vps/monitors/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  reorderVpsMonitors: (ids: string[]) =>
+    req<VPSMonitorsResponse>("/api/vps/reorder", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
   refreshVpsMonitors: (monitor_id?: string) =>
     req<VPSMonitorsResponse>("/api/vps/refresh", {
       method: "POST",
