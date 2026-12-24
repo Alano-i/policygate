@@ -951,6 +951,7 @@ export const OFFLINE_TRIAGE_CARDS: TriageCardSpec[] = [
     severity: "critical",
     symptom: "所有设备打不开国内和海外网站，无法查文档或连外网求助。",
     checks: [
+      { label: "systemd 部署查看服务、端口与健康", cmd: "sudo policygate-manage status" },
       { label: "1. 看宿主机容器状态", cmd: "docker ps -a --filter name=policygate" },
       { label: "2. 测本机 53 DNS 与直连网关", cmd: "dig +short +time=2 @127.0.0.1 www.baidu.com && ping -c 2 {{LAN_GW}}" },
     ],
@@ -999,6 +1000,7 @@ export const OFFLINE_TRIAGE_CARDS: TriageCardSpec[] = [
     severity: "info",
     symptom: "全屋上网和 DNS 完全正常，只是 Web 面板 :8080 进不去。",
     checks: [
+      { label: "systemd 分离部署查看面板日志", cmd: "sudo journalctl -u policygate-panel -n 50 --no-pager" },
       { label: "1. 查 panel 容器日志与健康", cmd: "docker logs --tail=50 policygate-panel && curl -fsS http://127.0.0.1:8080/health" },
       { label: "2. 检查监听绑定地址", cmd: "grep -E 'PANEL_BIND_IP|POLICYGATE_PORT' .env.stack .env.aio 2>/dev/null" },
     ],
@@ -1007,7 +1009,7 @@ export const OFFLINE_TRIAGE_CARDS: TriageCardSpec[] = [
       "分离部署下 panel 升级漏带 --env-file .env.stack 或配置异常退出，数据面 gateway 未受影响",
     ],
     recovery:
-      "分离部署可随时带 --env-file .env.stack（及原有 -f override 文件）无断流重建 panel，不影响任何在线连接；若绑定回环，使用 ssh -L 8080:127.0.0.1:8080 user@{{GW_IP}} 从本机打开 http://127.0.0.1:8080。",
+      "systemd 分离部署可用 sudo policygate-manage upgrade --panel-only 单独升级面板。双容器分离部署可随时带 --env-file .env.stack（及原有 -f override 文件）无断流重建 panel，不影响任何在线连接；若绑定回环，使用 ssh -L 8080:127.0.0.1:8080 user@{{GW_IP}} 从本机打开 http://127.0.0.1:8080。",
   },
 ];
 

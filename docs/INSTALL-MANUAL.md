@@ -8,8 +8,9 @@
 
 PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在宿主机执行。默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。需要本地 Mihomo 校验时设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。
 
-| 选择 | Compose 文件 | 权限和运行方式 |
+| 选择 | 安装入口 | 权限和运行方式 |
 | :--- | :--- | :--- |
+| Linux 原生二进制 | [systemd 安装与运维](SYSTEMD-INSTALL.md) | 默认双服务，支持 `--mode aio`。免 Docker，面板绑定回环，透明转发默认关闭。 |
 | 仅客户端订阅 / 外部面板（方式二） | `docker-compose.yml` | 仅 `--role=panel`（约 24 MB），通过纯 Go SSH 连接已有 OpenWrt / Linux 网关，或纯 `client_only` 管理多端订阅。 |
 | 单容器 AIO | `docker-compose.aio.yml` | `--role=aio` 约 120 MB，宿主网络，进程内网关控制，内置 Go DNS（`:53`）。重启容器会同时中断转发与 DNS。 |
 | **推荐：双容器分离部署（方式一）** | `docker-compose.stack.yml` | 默认仅启动 `gateway`（内置 `:53` DNS + TProxy）与 `panel`（约 24 MB，无网络特权）。重启/升级 `panel` 不中断转发和 DNS；外接 AdGuard Home（`--profile agh`）与 `conn-agent`（`--profile conn-agent`）按需开启。 |
@@ -19,6 +20,10 @@ PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在�
 > 下文示例统一使用 RFC1918 地址：`192.168.1.1`（主路由）、`192.168.1.2`（代理网关宿主机/LXC）、`192.168.1.3`（AdGuard Home 若独立部署）、`192.168.1.50`（独立运行 `panel` 的 Docker 宿主机）、`10.0.0.1` / `10.0.0.2`（Transit VLAN）。操作时请替换为你的实际网段。
 
 ---
+
+## Linux 原生二进制
+
+在 Debian / Ubuntu VM 或 LXC 按 [systemd 手册](SYSTEMD-INSTALL.md)下载并核对官方 SHA256。运行 `sudo bash policygate-systemd.sh preflight`，确认网络权限、内核参数及端口后执行 `sudo bash policygate-systemd.sh install`。保留已有 53 端口服务可加 `--disable-dns`。已安装系统用 `sudo policygate-manage status` 验收，分离模式用 `sudo policygate-manage upgrade --panel-only` 仅更新面板。全栈升级失败自动回退，手动恢复用 `sudo policygate-manage rollback`。卸载默认保留数据。下文的 Compose 命令仅用于容器部署。
 
 ## 原地升级
 

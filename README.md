@@ -19,8 +19,9 @@ PolicyGate 是统一网关控制与策略中心，用一份 `policy.yaml` 管理
 
 三个镜像共用一个 Go 程序 `policygate`。下表大小为默认镜像解压后的近似值，随架构变化。
 
-| 部署模式 | Compose 入口 | 运行方式与权限 | 适用场景与升级体验 |
+| 部署模式 | 安装入口 | 运行方式与权限 | 适用场景与升级体验 |
 | :--- | :--- | :--- | :--- |
+| **Linux 原生二进制 + systemd** | [一键部署与运维](docs/SYSTEMD-INSTALL.md) | Debian / Ubuntu VM 或 LXC，amd64 / arm64。校验 Release 后运行 `sudo bash policygate-systemd.sh install`，默认双服务，支持 AIO。 | 无需 Docker。用 `sudo policygate-manage` 打开菜单，分离模式用 `sudo policygate-manage upgrade --panel-only` 保持网关与 DNS 在线。 |
 | **仅客户端订阅 / 外部面板** | [`docker-compose.yml`](docker-compose.yml) | 仅 `--role=panel`（约 24 MB），通过纯 Go SSH 对接外部 OpenWrt / Linux，或纯 `client_only` 托管订阅。 | 零改动主路由，仅管理多端订阅；或已有外部网关。 |
 | **AIO 单容器** | [`docker-compose.aio.yml`](docker-compose.aio.yml) | `--role=aio`（约 120 MB），单容器双进程（PolicyGate + sing-box 1.14.9），内置 Go DNS 监听 TCP/UDP `:53`。 | 单机最简体验，进程内控制无需网关令牌；重启容器会短暂中断转发和 DNS。 |
 | **推荐：双容器分离部署（stack）** | [`docker-compose.stack.yml`](docker-compose.stack.yml) | 默认仅启动 `gateway`（内置 `:53` DNS + TProxy）与 `panel`（约 24 MB，`cap_drop: [ALL]`），UDS + 令牌通信；外接 AdGuard Home（`--profile agh`）与 `conn-agent`（`--profile conn-agent`）按需开启。 | 生产推荐；支持 `pbr_return` 与 `side_router`，**单独升级 `panel` 期间全屋转发与 DNS 零中断**。 |

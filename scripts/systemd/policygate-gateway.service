@@ -1,0 +1,22 @@
+[Unit]
+Description=PolicyGate gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/policygate/policygate.env
+ExecStartPre=/opt/policygate/current/scripts/policygate-systemd.sh check-credentials gateway
+ExecStart=/opt/policygate/current/bin/policygate --role=gateway
+RuntimeDirectory=policygate
+RuntimeDirectoryMode=0750
+KillMode=mixed
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

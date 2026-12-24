@@ -21,6 +21,7 @@ v2.0 的三个镜像共用 Go 程序 `policygate`。默认不包含 Python、Nod
 | 支持级别 | 部署方式与架构 | 说明与编排入口 |
 | :--- | :--- | :--- |
 | **推荐：双容器分离** | 方式一，`--role=panel`（约 24 MB）与 `--role=gateway`（含内置 `:53` DNS） | `docker-compose.stack.yml` + `.env.stack`。默认仅启动 `gateway` + `panel` 双容器，UDS + 令牌鉴权；单独重建 `panel`（保留 `--env-file .env.stack` + `--no-deps --force-recreate panel`）不中断转发和 DNS。外接 AdGuard Home 用 `--profile agh`，容器探针用 `--profile conn-agent`。 |
+| 原生二进制 | Linux amd64 / arm64，systemd | [无 Docker 部署与验收](SYSTEMD-INSTALL.md)。默认 gateway 与 panel 分离，也可选 AIO。 |
 | 单容器 | AIO，`--role=aio`，约 120 MB | `docker-compose.aio.yml` + `.env.aio`。两个常驻进程（PolicyGate 和 sing-box 1.14.9），进程内控制无需网关令牌，内置 Go DNS 监听 TCP/UDP `:53`。容器重启期间转发与 DNS 均中断。 |
 | 外部网关 / 纯订阅 | 方式二，`--role=panel` | `docker-compose.yml`。使用纯 Go SSH 接入 OpenWrt / Linux（`legacy_ssh`），或仅提供订阅（`client_only`）。 |
 | 暂不支持 | FakeIP 静态路由、纯 Mihomo 透明代理主网关 | 原生网关采用 RealIP。 |
@@ -49,6 +50,7 @@ Agent 接手任务后，第一步向用户发送如下精简问卷（若用户�
 > 请确认以下基础环境信息（**请勿在聊天中发送任何密码、密钥或外部订阅链接**）：
 >
 > 1. **部署方式**：你计划采用哪一种？
+>    - **Linux 原生二进制**（Debian / Ubuntu VM 或 LXC，systemd 托管双服务或 AIO）
 >    - **方式一（推荐 · 双容器分离）**：`docker-compose.stack.yml`（默认仅 `gateway` + `panel`，内置 `:53` DNS，免 SSH，支持无断流升级 `panel`；外接 AdGuard Home 按需追加 `--profile agh`）
 >      - 1A. 主路由 PBR + Exclude NAT 模式（`pbr_return`）
 >      - 1B. 单网卡标准旁路由模式（`side_router`）
@@ -68,6 +70,14 @@ Agent 接手任务后，第一步向用户发送如下精简问卷（若用户�
 **⏸️ 检查点**：等待用户回复后进入 Phase 1。
 
 ---
+
+## Linux systemd 独立流程
+
+选择原生二进制时，用以下步骤替代后续 Docker 安装和升级步骤。路由器联调仍按同一安全红线执行。
+
+1. `[AUTO]` 按 [systemd 手册](SYSTEMD-INSTALL.md)核对 Release 与 SHA256 后执行 `sudo bash policygate-systemd.sh preflight`。记录架构、LXC 网络权限和 53 端口占用进程，提供 `--disable-dns` 选项。
+2. `[NEED_HUMAN]` 说明 sysctl、DNS 监听范围及回退计划。确认后执行 `sudo bash policygate-systemd.sh install --mode stack`，从 `none` 起步。只报告 `sudo policygate-manage status` 和面板原生网关连接测试结果，禁止回显环境文件或令牌。
+3. 分离模式仅升级面板用 `sudo policygate-manage upgrade --panel-only`，前后比对网关 PID。全栈升级、手动 `rollback` 或卸载须安排维护窗口。卸载用 `uninstall --keep-data`，不得自动清理策略数据。
 
 ## Phase 1 `[AUTO]` — 只读环境预检
 

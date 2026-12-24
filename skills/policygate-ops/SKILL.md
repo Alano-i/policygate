@@ -1,11 +1,11 @@
 ---
 name: policygate-ops
-description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.0 (2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
+description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.0 (native systemd, 2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
 ---
 
 # PolicyGate Operations Skill (`policygate-ops`)
 
-Use this skill when operating a user's self-hosted PolicyGate deployment: initial setup, choosing between 2-container split (`docker-compose.stack.yml`), AIO (`docker-compose.aio.yml`), or `client_only`, zero-drop `panel` upgrades, legacy 3+1 upgrade transitions, lossless AIO-to-split migrations, per-router integration, or offline/live troubleshooting.
+Use this skill when operating a user's self-hosted PolicyGate deployment: initial setup, choosing between native systemd, 2-container split (`docker-compose.stack.yml`), AIO (`docker-compose.aio.yml`), or `client_only`, zero-drop `panel` upgrades, legacy 3+1 upgrade transitions, lossless AIO-to-split migrations, per-router integration, or offline/live troubleshooting.
 
 ## Hard Safety Rules (Non-Negotiable)
 
@@ -16,6 +16,14 @@ Use this skill when operating a user's self-hosted PolicyGate deployment: initia
 5. **Canary before full cutover**: For any router integration, follow `backup -> 1 test device canary (e.g. 192.168.1.100, keeping DNS scoped to the canary) -> verify domestic/overseas/DNS -> full cutover`.
 
 ---
+
+## Native Linux with systemd
+
+For Debian or Ubuntu VM/LXC without Docker, follow the [systemd runbook](../../docs/SYSTEMD-INSTALL.md) in place of Compose workflows. Keep the router safety rules above.
+
+1. Verify the installer and archive against the release SHA256SUMS. Run `sudo bash policygate-systemd.sh preflight`. Report port 53 owners, LXC capability gaps and sysctl changes. Offer `--disable-dns` to preserve the existing resolver.
+2. After approval for host changes, use `sudo bash policygate-systemd.sh install --mode stack` and check `sudo policygate-manage status`. Keep the network mode at `none` until interfaces and return routes are confirmed. Never display `/etc/policygate` credentials.
+3. Use `sudo policygate-manage upgrade --panel-only` for a split panel update. Compare gateway and sing-box PIDs and verify DNS. Schedule `upgrade --full` or `rollback` during maintenance. Failed activation triggers automatic recovery. Keep data with `uninstall --keep-data` after removing upstream traffic steering.
 
 ## Workflow 1: Pre-Flight Host & Router Environment Detection (`[AUTO]` Read-Only)
 

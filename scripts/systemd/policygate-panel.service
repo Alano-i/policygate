@@ -1,0 +1,20 @@
+[Unit]
+Description=PolicyGate panel
+After=network-online.target policygate-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/policygate/policygate.env
+EnvironmentFile=/etc/policygate/panel.env
+ExecStartPre=/opt/policygate/current/scripts/policygate-systemd.sh check-credentials
+ExecStart=/opt/policygate/current/bin/policygate-panel --role=panel
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

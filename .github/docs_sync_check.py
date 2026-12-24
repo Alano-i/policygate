@@ -540,6 +540,7 @@ def check_env_vars_and_compose_passthrough(
     all_valid_vars = code_vars | compose_all_vars
 
     checked_docs = [
+        ROOT / "docs" / "SYSTEMD-INSTALL.md",
         ROOT / "docs" / "NETWORKING-GUIDE.md",
         ROOT / "docs" / "NATIVE-GATEWAY-STACK.md",
         *sorted((ROOT / "docs" / "routers").glob("*.md")),
@@ -638,6 +639,13 @@ def check_compose_shape_and_commands(
                 f"[compose] {rel(p)}: missing canonical zero-drop panel upgrade command with --env-file .env.stack "
                 f"(docker compose -f docker-compose.stack.yml --env-file .env.stack ... up -d --no-deps --force-recreate panel)"
             )
+
+    for path in [ROOT / "README.md", ROOT / "docs" / "SYSTEMD-INSTALL.md",
+                 ROOT / "docs" / "INSTALL-MANUAL.md", ROOT / "docs" / "INSTALL-BY-AGENT.md",
+                 ROOT / "docs" / "NATIVE-GATEWAY-STACK.md", ROOT / "skills" / "policygate-ops" / "SKILL.md",
+                 ROOT / "frontend" / "src" / "utils" / "networkingGuideData.ts"]:
+        if path.is_file() and "policygate-manage upgrade --panel-only" not in path.read_text(encoding="utf-8"):
+            errors.append(f"[systemd] {rel(path)}: missing split panel upgrade command")
 
     # Validate every explicit `docker compose ... -f <file>` command references a real compose file & valid service(s),
     # and ensure no stack panel recreate command omits --env-file.

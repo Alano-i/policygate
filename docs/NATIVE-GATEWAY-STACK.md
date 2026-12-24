@@ -1,5 +1,7 @@
 # PolicyGate 双容器分离原生 `sing-box` 网关栈指南
 
+无 Docker 的 Debian / Ubuntu 主机可直接使用 [Linux 原生二进制 + systemd](SYSTEMD-INSTALL.md)。`sudo bash policygate-systemd.sh install --mode stack` 安装独立 gateway 与 panel 服务，复用本指南的 UDS 鉴权、网络模式和数据面脚本。环境文件改为 `/etc/policygate/policygate.env`。用 `sudo policygate-manage status` 检查服务与控制通道，`sudo policygate-manage upgrade --panel-only` 只重启面板。原生全栈升级用 `upgrade --full`，手动恢复用 `rollback`。以下 Compose 命令和镜像升级脚本仅适用于容器栈。
+
 本文档说明 PolicyGate 原生 `sing-box` 分离网关栈（`docker-compose.stack.yml`，默认仅启动 `gateway` + `panel` 两个容器，外接 AdGuard Home `--profile agh` 与容器探针 `--profile conn-agent` 按需开启）的架构边界、双网络模式配置、免 SSH 本地控制面鉴权、`sing-box` 内核升级与回滚、从 OpenWrt `momo` 平滑迁移步骤，以及独立非特权 LXC 旁挂验收流程。
 
 > 下文示例统一使用 RFC1918 地址：`192.168.1.1`（主路由）、`192.168.1.2`（原生网关宿主机/LXC）、`192.168.1.3`（AdGuard Home 若独立部署）、`192.168.1.88`（测试终端）、`10.0.0.1` / `10.0.0.2`（Transit VLAN，接口示例 `eth0.90`）。实际部署时请替换为你的局域网参数，并确保 LAN 与中转网段互不重叠。

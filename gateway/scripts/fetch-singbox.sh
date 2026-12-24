@@ -2,7 +2,7 @@
 # Run on the build platform. Never execute an unverified target binary.
 set -eu
 release="sing-box-${SINGBOX_VERSION}-linux-${TARGETARCH}"
-checksums=/tmp/singbox-checksums.txt
+checksums="${CHECKSUM_DIR:-/tmp}/singbox-checksums.txt"
 # Prefer pinned musl builds. Unlisted releases from 1.14 also need musl.
 pin() {
     awk -v file="$1" '$1 !~ /^#/ && $2 == file {print tolower($1)}' "$checksums"
@@ -30,8 +30,14 @@ if [ "${#expected}" != 64 ] || ! printf '%s' "$expected" | grep -Eq '^[0-9a-fA-F
     echo "Missing or invalid SHA256 for $archive" >&2
     exit 1
 fi
-cd "$(mktemp -d)"
-curl -fsSL --retry 3 "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${archive}" -o release.tar.gz
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+if [ -n "${SINGBOX_ARCHIVE:-}" ]; then
+    cp "$SINGBOX_ARCHIVE" release.tar.gz
+else
+    curl -q -fsSL --proto "=https" --retry 3 "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${archive}" -o release.tar.gz
+fi
 printf '%s  release.tar.gz\n' "$expected" | sha256sum -c -
 tar -xzf release.tar.gz "$release/sing-box"
 readelf -l "$release/sing-box" > headers
@@ -39,4 +45,4 @@ if grep -q INTERP headers; then
     echo "Expected a static binary in $archive" >&2
     exit 1
 fi
-install -m 0755 "$release/sing-box" /out-sing-box
+install -m 0755 "$release/sing-box" "${SINGBOX_OUTPUT:-/out-sing-box}"

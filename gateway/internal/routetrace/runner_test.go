@@ -13,6 +13,22 @@ import (
 	"time"
 )
 
+func TestNextTraceExplicitPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nexttrace")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho v1.7.7\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(path))
+	t.Setenv("NEXTTRACE_BIN", path+".missing")
+	if NewRunner().Info.Available {
+		t.Fatal("explicit path must not fall back to PATH")
+	}
+	t.Setenv("NEXTTRACE_BIN", path)
+	if got := NewRunner(); !got.Info.Available || got.binary != path || got.Info.Version != "v1.7.7" {
+		t.Fatalf("unexpected runner: %+v", got)
+	}
+}
+
 func TestNextTrace177(t *testing.T) {
 	// Official linux/arm64 tiny binary in a --network none container, loopback
 	// only, --traceroute --json -M -C -g cn -m 2 -q 2 --fwmark 0x200.

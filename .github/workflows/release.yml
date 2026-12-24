@@ -144,8 +144,44 @@ jobs:
             fi
           done
 
+  binaries:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ github.ref_name }}
+      COMMIT: ${{ github.sha }}
+      TARGETARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: scripts/package-release.sh
+      - run: scripts/smoke-release.sh
+      - run: mv dist/SHA256SUMS "dist/$TARGETARCH.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
   release:
-    needs: [build-push, smoke-test]
+    needs: [build-push, smoke-test, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -173,6 +209,25 @@ jobs:
               | contains(["amd64", "arm64"])'
             printf '\n`docker pull %s`\n\nIndex digest: `%s`\n' "$image" "$digest" >> notes.md
           done
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+      - name: Verify native packages and document SHA256
+        shell: bash
+        run: |
+          cat amd64.sha256 arm64.sha256 > SHA256SUMS
+          tar -xOzf "policygate-$GITHUB_REF_NAME-linux-amd64.tar.gz" scripts/policygate-systemd.sh > policygate-systemd.sh
+          sha256sum policygate-systemd.sh >> SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+          {
+            printf '\n## Linux binaries (amd64 / arm64)\n\n'
+            printf 'Download your archive and SHA256SUMS together. Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting.\n\n'
+            printf 'Install with `sudo bash scripts/policygate-systemd.sh install --package policygate-%s-linux-<arch>.tar.gz` after extraction. ' "$GITHUB_REF_NAME"
+            printf '[systemd instructions](https://github.com/%s/blob/%s/docs/SYSTEMD-INSTALL.md)\n\n```text\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            cat SHA256SUMS
+            echo '```'
+          } >> notes.md
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -182,4 +237,4 @@ jobs:
           args=()
           if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes --notes-file notes.md "${args[@]}"
+            --generate-notes --notes-file notes.md "${args[@]}" policygate-*.tar.gz SHA256SUMS policygate-systemd.sh

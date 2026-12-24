@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -35,7 +36,11 @@ type Runner struct {
 
 // NewRunner discovers the executable once, when the control server starts.
 func NewRunner() *Runner {
-	bin, err := exec.LookPath("nexttrace")
+	name := os.Getenv("NEXTTRACE_BIN")
+	if name == "" {
+		name = "nexttrace"
+	}
+	bin, err := exec.LookPath(name)
 	r := &Runner{binary: bin, slots: make(chan struct{}, 2)}
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
