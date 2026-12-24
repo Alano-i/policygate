@@ -767,6 +767,13 @@ export function RouteTraceGlobe({
         right: width,
         bottom: 40,
       });
+      // Reserve bottom-left route badge so labels stay clear of the legend strip
+      placedBoxes.push({
+        left: 0,
+        top: height - 36,
+        right: Math.min(width, 210),
+        bottom: height,
+      });
 
       const labelCandidates = [...projectedWaypoints]
         .filter((item) => item.visible && item.z > 0.06)
@@ -949,8 +956,9 @@ export function RouteTraceGlobe({
     [],
   );
 
-  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
+    if ((e.target as Element | null)?.closest('[role="toolbar"]')) return;
     animTargetRef.current = null;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
@@ -964,7 +972,7 @@ export function RouteTraceGlobe({
     setDragging(true);
   };
 
-  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (drag && drag.pointerId === e.pointerId) {
       const dx = e.clientX - drag.lastX;
@@ -986,6 +994,12 @@ export function RouteTraceGlobe({
       return;
     }
 
+    if ((e.target as Element | null)?.closest('[role="toolbar"]')) {
+      setHoverHit(false);
+      if (activeWaypointId !== null) onHoverWaypoint(null);
+      return;
+    }
+
     const hit = hitTestWaypoint(e.clientX, e.clientY);
     setHoverHit(hit !== null);
     const nextId = hit ? hit.id : null;
@@ -994,7 +1008,7 @@ export function RouteTraceGlobe({
     }
   };
 
-  const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     const wasDrag = drag.moved;
@@ -1087,6 +1101,11 @@ export function RouteTraceGlobe({
         compact ? "h-[220px]" : "h-[260px] sm:h-[300px] lg:h-[340px] xl:h-[380px]"
       }`}
       style={{ background: palette.backdrop }}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onPointerLeave={handlePointerLeave}
     >
       <canvas
         ref={canvasRef}
@@ -1094,11 +1113,6 @@ export function RouteTraceGlobe({
         className={`block h-full w-full touch-none ${
           dragging ? "cursor-grabbing" : hoverHit ? "cursor-pointer" : "cursor-grab"
         }`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onPointerLeave={handlePointerLeave}
       />
 
       {/* Top-right lightweight camera controls (no wheel hijack) */}
@@ -1147,7 +1161,8 @@ export function RouteTraceGlobe({
 
       {/* Bottom-left restrained route badge */}
       <div
-        className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] backdrop-blur-md"
+        data-testid="globe-route-badge"
+        className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex max-w-[calc(100%-1.25rem)] items-center gap-1.5 rounded-md px-2 py-1 text-[11px] backdrop-blur-md"
         style={{
           background: palette.controlBg,
           border: `1px solid ${palette.controlBorder}`,
@@ -1158,8 +1173,8 @@ export function RouteTraceGlobe({
           className="h-1.5 w-1.5 shrink-0 rounded-full"
           style={{ background: palette.arcCoreStart }}
         />
-        <span className="max-w-[180px] truncate font-medium">{routeBadge}</span>
-        <span className="opacity-65 tabular-nums">· {route.waypoints.length} 航点</span>
+        <span className="min-w-0 max-w-[180px] truncate font-medium">{routeBadge}</span>
+        <span className="shrink-0 opacity-65 tabular-nums">· {route.waypoints.length} 航点</span>
       </div>
 
       {/* Hover / pinned waypoint info overlay */}

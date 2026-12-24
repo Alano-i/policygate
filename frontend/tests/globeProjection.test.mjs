@@ -7,6 +7,7 @@ import {
   createCameraBasis,
   greatCircleDistanceKm,
   hasValidCoords,
+  haversineKm,
   interpolateGreatCircle,
   latLngToVec3,
   projectPoint,
@@ -17,8 +18,12 @@ const SHANGHAI = { lat: 31.2304, lng: 121.4737 };
 const TOKYO = { lat: 35.6762, lng: 139.6503 };
 const SINGAPORE = { lat: 1.3521, lng: 103.8198 };
 const LOS_ANGELES = { lat: 34.0522, lng: -118.2437 };
+const SAN_JOSE = { lat: 37.3382, lng: -121.8863 };
 const VANCOUVER = { lat: 49.2827, lng: -123.1207 };
+const STOCKHOLM = { lat: 59.3293, lng: 18.0686 };
 const FRANKFURT = { lat: 50.1109, lng: 8.6821 };
+const LONDON = { lat: 51.5074, lng: -0.1278 };
+const NEW_YORK = { lat: 40.71, lng: -74 };
 
 test("projectPoint accurately projects center, cardinal limbs, and back hemisphere", () => {
   const r = 100;
@@ -125,6 +130,7 @@ test("buildGlobeRoute filters invalid coords, clusters consecutive same-city hop
   ];
 
   const route = buildGlobeRoute(hops);
+  assert.equal(route.filteredOutlierCount, 0);
   assert.equal(route.waypoints.length, 4);
   assert.equal(route.segments.length, 3);
 
@@ -166,6 +172,250 @@ test("buildGlobeRoute degrades cleanly for single-city and coordinate-less trace
   ]);
   assert.equal(empty.waypoints.length, 0);
   assert.equal(empty.segments.length, 0);
+  assert.equal(empty.filteredOutlierCount, 0);
+});
+
+test("haversineKm computes accurate spherical great-circle distances including antimeridian", () => {
+  assert.equal(haversineKm(SHANGHAI, SHANGHAI), 0);
+
+  const shLax = haversineKm(SHANGHAI, LOS_ANGELES);
+  assert.ok(shLax > 10300 && shLax < 10550, `SH->LAX=${shLax}`);
+  assert.ok(Math.abs(shLax - haversineKm(LOS_ANGELES, SHANGHAI)) < 1e-6);
+
+  const laxSto = haversineKm(LOS_ANGELES, STOCKHOLM);
+  assert.ok(laxSto > 8800 && laxSto < 8950, `LAX->STO=${laxSto}`);
+
+  const laxYvr = haversineKm(LOS_ANGELES, VANCOUVER);
+  assert.ok(laxYvr > 1700 && laxYvr < 1780, `LAX->YVR=${laxYvr}`);
+
+  // Consistent with vector-dot greatCircleDistanceKm
+  assert.ok(Math.abs(shLax - greatCircleDistanceKm(SHANGHAI, LOS_ANGELES)) < 1e-6);
+});
+
+test("buildGlobeRoute filters Arelion Stockholm GeoIP outlier and merges Los Angeles hops", () => {
+  const hops = [
+    { ttl: 1, ip: "198.51.100.1", rtt_ms: 0.4, lat: 0, lng: 0 },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 3.3, country: "中国", province: "上海", city: "上海", asn: "4134", isp: "电信", ...SHANGHAI },
+    { ttl: 5, ip: "203.0.113.5", rtt_ms: 6.6, country: "中国", province: "上海", city: "上海", asn: "4134", isp: "电信 163", ...SHANGHAI },
+    { ttl: 9, ip: "203.0.113.9", rtt_ms: 154.6, country: "美国", province: "加利福尼亚", city: "洛杉矶", asn: "4134", isp: "China Telecom", ...LOS_ANGELES },
+    { ttl: 10, ip: "203.0.113.10", rtt_ms: 156.2, country: "美国", province: "加利福尼亚", city: "洛杉矶", asn: "4134", isp: "China Telecom", ...LOS_ANGELES },
+    { ttl: 11, ip: "62.115.140.1", rtt_ms: 154.6, country: "瑞典", province: "斯德哥尔摩", city: "斯德哥尔摩", asn: "1299", isp: "Arelion", ...STOCKHOLM },
+    { ttl: 12 }, // timeout
+    { ttl: 14, ip: "198.51.100.14", rtt_ms: 164.9, country: "美国", province: "加利福尼亚", city: "洛杉矶", asn: "36352", isp: "RackNerd", ...LOS_ANGELES },
+  ];
+
+  const route = buildGlobeRoute(hops);
+  assert.equal(route.filteredOutlierCount, 1);
+  assert.equal(route.waypoints.length, 2);
+  assert.equal(route.segments.length, 1);
+
+  assert.equal(route.waypoints[0].label, "上海");
+  assert.equal(route.waypoints[0].isStart, true);
+  assert.equal(route.waypoints[0].isEnd, false);
+
+  const lax = route.waypoints[1];
+  assert.equal(lax.label, "洛杉矶");
+  assert.equal(lax.isStart, false);
+  assert.equal(lax.isEnd, true);
+  assert.deepEqual(lax.ttls, [9, 10, 14]);
+  assert.deepEqual(lax.hopIndices, [3, 4, 7]);
+  assert.equal(lax.minRttMs, 154.6);
+  assert.equal(lax.maxRttMs, 164.9);
+  assert.deepEqual(lax.asns, ["4134", "36352"]);
+  assert.deepEqual(lax.isps, ["China Telecom", "RackNerd"]);
+
+  // Filtered hop 11 (index 5) is omitted from map lookup tables so hover stays silent
+  assert.equal(route.hopIndexToWaypoint.has(5), false);
+  assert.equal(route.ttlToWaypoint.has(11), false);
+  assert.equal(route.hopIndexToWaypoint.get(7), 1);
+
+  // Resulting camera centers cleanly over the Pacific rather than skewing to the Arctic
+  const cam = computeInitialCamera(route.waypoints);
+  assert.ok(Math.abs(cam.lng) > 165, `expected Pacific camera lng near ±180°, got ${cam.lng}`);
+});
+
+test("buildGlobeRoute filters IT7 Vancouver GeoIP outlier and merges Los Angeles hops", () => {
+  const hops = [
+    { ttl: 3, ip: "203.0.113.3", rtt_ms: 4.4, country: "中国", province: "上海", city: "上海", asn: "4809", isp: "电信 CN2", ...SHANGHAI },
+    { ttl: 8, ip: "203.0.113.8", rtt_ms: 133.1, country: "美国", province: "加利福尼亚", city: "洛杉矶", asn: "4809", isp: "China Telecom", ...LOS_ANGELES },
+    { ttl: 9, ip: "203.0.113.9", rtt_ms: 132.3, country: "加拿大", province: "不列颠哥伦比亚", city: "温哥华", asn: "25820", isp: "IT7", ...VANCOUVER },
+    { ttl: 10, ip: "203.0.113.10", rtt_ms: 131.3, country: "美国", province: "加利福尼亚", city: "洛杉矶", asn: "25820", isp: "IT7", ...LOS_ANGELES },
+  ];
+
+  const route = buildGlobeRoute(hops);
+  assert.equal(route.filteredOutlierCount, 1);
+  assert.equal(route.waypoints.length, 2);
+  assert.equal(route.waypoints[0].label, "上海");
+  assert.equal(route.waypoints[1].label, "洛杉矶");
+  assert.deepEqual(route.waypoints[1].ttls, [8, 10]);
+  assert.deepEqual(route.waypoints[1].hopIndices, [1, 3]);
+  assert.equal(route.waypoints[1].minRttMs, 131.3);
+  assert.equal(route.waypoints[1].maxRttMs, 133.1);
+  assert.equal(route.hopIndexToWaypoint.has(2), false);
+});
+
+test("buildGlobeRoute filters cross-city rebound outlier without merging distinct cities (LA -> Stockholm -> San Jose)", () => {
+  const hops = [
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, country: "中国", province: "上海", city: "上海", ...SHANGHAI },
+    { ttl: 8, ip: "203.0.113.8", rtt_ms: 155, country: "美国", province: "加利福尼亚", city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 9, ip: "62.115.140.1", rtt_ms: 155, country: "瑞典", province: "斯德哥尔摩", city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 10, ip: "203.0.113.10", rtt_ms: 158, country: "美国", province: "加利福尼亚", city: "圣何塞", ...SAN_JOSE },
+  ];
+
+  const route = buildGlobeRoute(hops);
+  assert.equal(route.filteredOutlierCount, 1);
+  assert.deepEqual(route.waypoints.map((w) => w.label), ["上海", "洛杉矶", "圣何塞"]);
+  assert.equal(route.segments.length, 2);
+  assert.equal(route.waypoints[2].isEnd, true);
+});
+
+test("buildGlobeRoute preserves legitimate intercontinental and detour routes with zero false positives", () => {
+  // 1. Shanghai -> Tokyo -> Singapore
+  const asiaDetour = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 35, city: "东京", ...TOKYO },
+    { ttl: 3, ip: "203.0.113.3", rtt_ms: 102, city: "新加坡", ...SINGAPORE },
+  ]);
+  assert.equal(asiaDetour.filteredOutlierCount, 0);
+  assert.deepEqual(asiaDetour.waypoints.map((w) => w.label), ["上海", "东京", "新加坡"]);
+
+  // 2. Shanghai -> Singapore -> Frankfurt
+  const sinFra = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 75, city: "新加坡", ...SINGAPORE },
+    { ttl: 3, ip: "203.0.113.3", rtt_ms: 240, city: "法兰克福", ...FRANKFURT },
+  ]);
+  assert.equal(sinFra.filteredOutlierCount, 0);
+  assert.deepEqual(sinFra.waypoints.map((w) => w.label), ["上海", "新加坡", "法兰克福"]);
+
+  // 3. Shanghai -> Los Angeles -> Frankfurt -> London
+  const shLaxFraLon = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 140, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "203.0.113.3", rtt_ms: 280, city: "法兰克福", ...FRANKFURT },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 295, city: "伦敦", ...LONDON },
+  ]);
+  assert.equal(shLaxFraLon.filteredOutlierCount, 0);
+  assert.deepEqual(shLaxFraLon.waypoints.map((w) => w.label), ["上海", "洛杉矶", "法兰克福", "伦敦"]);
+
+  // 4. Legitimate waypoint with ICMP rate-limited high RTT is never falsely dropped
+  const rateLimitedReal = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 210, city: "新加坡", ...SINGAPORE },
+    { ttl: 3, ip: "203.0.113.3", rtt_ms: 240, city: "法兰克福", ...FRANKFURT },
+  ]);
+  assert.equal(rateLimitedReal.filteredOutlierCount, 0);
+  assert.deepEqual(rateLimitedReal.waypoints.map((w) => w.label), ["上海", "新加坡", "法兰克福"]);
+
+  // 5. Outlier with ICMP rate-limited high RTT is still caught via detour condition 3b
+  const rateLimitedOutlier = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 154.6, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", rtt_ms: 220, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 164.9, city: "洛杉矶", ...LOS_ANGELES },
+  ]);
+  assert.equal(rateLimitedOutlier.filteredOutlierCount, 1);
+  assert.deepEqual(rateLimitedOutlier.waypoints.map((w) => w.label), ["上海", "洛杉矶"]);
+
+  // 6. Extended route after high-RTT outlier (SH -> LA -> Stockholm 220ms -> LA -> NY):
+  // detour-first ranking removes Stockholm (detour ~17,761 km) rather than the following real LA hop.
+  const extendedHighRttOutlier = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 154.6, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", rtt_ms: 220, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 164.9, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 5, ip: "203.0.113.5", rtt_ms: 225, city: "纽约", ...NEW_YORK },
+  ]);
+  assert.equal(extendedHighRttOutlier.filteredOutlierCount, 1);
+  assert.deepEqual(extendedHighRttOutlier.waypoints.map((w) => w.label), ["上海", "洛杉矶", "纽约"]);
+  assert.deepEqual(extendedHighRttOutlier.waypoints[0].ttls, [1]);
+  assert.deepEqual(extendedHighRttOutlier.waypoints[1].ttls, [2, 4]);
+  assert.deepEqual(extendedHighRttOutlier.waypoints[2].ttls, [5]);
+  assert.deepEqual(extendedHighRttOutlier.waypoints[1].hopIndices, [1, 3]);
+  assert.equal(extendedHighRttOutlier.waypoints[1].minRttMs, 154.6);
+  assert.equal(extendedHighRttOutlier.waypoints[1].maxRttMs, 164.9);
+  assert.equal(extendedHighRttOutlier.ttlToWaypoint.has(3), false);
+  assert.equal(extendedHighRttOutlier.hopIndexToWaypoint.has(2), false);
+  assert.equal(extendedHighRttOutlier.hopIndexToWaypoint.get(0), 0);
+  assert.equal(extendedHighRttOutlier.hopIndexToWaypoint.get(1), 1);
+  assert.equal(extendedHighRttOutlier.hopIndexToWaypoint.get(3), 1);
+  assert.equal(extendedHighRttOutlier.hopIndexToWaypoint.get(4), 2);
+  assert.equal(extendedHighRttOutlier.ttlToWaypoint.get(1), 0);
+  assert.equal(extendedHighRttOutlier.ttlToWaypoint.get(2), 1);
+  assert.equal(extendedHighRttOutlier.ttlToWaypoint.get(4), 1);
+  assert.equal(extendedHighRttOutlier.ttlToWaypoint.get(5), 2);
+});
+
+test("buildGlobeRoute conservatively keeps hops when RTT evidence is missing or zero", () => {
+  const missingMiddleRtt = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 155, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 160, city: "洛杉矶", ...LOS_ANGELES },
+  ]);
+  assert.equal(missingMiddleRtt.filteredOutlierCount, 0);
+  assert.equal(missingMiddleRtt.waypoints.length, 4);
+
+  const zeroRttNeighbor = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 0, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", rtt_ms: 155, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 160, city: "洛杉矶", ...LOS_ANGELES },
+  ]);
+  assert.equal(zeroRttNeighbor.filteredOutlierCount, 0);
+  assert.equal(zeroRttNeighbor.waypoints.length, 4);
+});
+
+test("buildGlobeRoute handles consecutive multi-hop outliers and never removes start or end waypoints", () => {
+  // Consecutive hops at same drifted city cluster into 1 outlier and get filtered cleanly
+  const sameCityMultiHop = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 154, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", rtt_ms: 154.5, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 4, ip: "62.115.140.2", rtt_ms: 155.1, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 5, ip: "203.0.113.5", rtt_ms: 160, city: "洛杉矶", ...LOS_ANGELES },
+  ]);
+  assert.equal(sameCityMultiHop.filteredOutlierCount, 1);
+  assert.deepEqual(sameCityMultiHop.waypoints.map((w) => w.label), ["上海", "洛杉矶"]);
+  assert.deepEqual(sameCityMultiHop.waypoints[1].ttls, [2, 5]);
+
+  // Consecutive hops drifted to two distinct distant cities both get removed iteratively
+  const twoDistinctOutliers = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 154, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", rtt_ms: 154.5, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 4, ip: "203.0.113.4", rtt_ms: 155, city: "法兰克福", ...FRANKFURT },
+    { ttl: 5, ip: "203.0.113.5", rtt_ms: 160, city: "洛杉矶", ...LOS_ANGELES },
+  ]);
+  assert.equal(twoDistinctOutliers.filteredOutlierCount, 2);
+  assert.deepEqual(twoDistinctOutliers.waypoints.map((w) => w.label), ["上海", "洛杉矶"]);
+  assert.deepEqual(twoDistinctOutliers.waypoints[1].ttls, [2, 5]);
+
+  // Start and end waypoints are never removed even with physically impossible RTTs
+  const twoEndpointsOnly = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "62.115.140.1", rtt_ms: 5, city: "斯德哥尔摩", ...STOCKHOLM },
+  ]);
+  assert.equal(twoEndpointsOnly.filteredOutlierCount, 0);
+  assert.deepEqual(twoEndpointsOnly.waypoints.map((w) => w.label), ["上海", "斯德哥尔摩"]);
+
+  // Endpoint drifted to Stockholm does not remove the endpoint OR falsely blame the preceding LA hop
+  const driftedEndpoint = buildGlobeRoute([
+    { ttl: 1, ip: "203.0.113.1", rtt_ms: 5, city: "上海", ...SHANGHAI },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 154, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "62.115.140.1", rtt_ms: 154.6, city: "斯德哥尔摩", ...STOCKHOLM },
+  ]);
+  assert.equal(driftedEndpoint.filteredOutlierCount, 0);
+  assert.deepEqual(driftedEndpoint.waypoints.map((w) => w.label), ["上海", "洛杉矶", "斯德哥尔摩"]);
+
+  // Start drifted to Stockholm is never deleted
+  const driftedStart = buildGlobeRoute([
+    { ttl: 1, ip: "62.115.140.1", rtt_ms: 5, city: "斯德哥尔摩", ...STOCKHOLM },
+    { ttl: 2, ip: "203.0.113.2", rtt_ms: 154, city: "洛杉矶", ...LOS_ANGELES },
+    { ttl: 3, ip: "203.0.113.3", rtt_ms: 158, city: "圣何塞", ...SAN_JOSE },
+  ]);
+  assert.equal(driftedStart.filteredOutlierCount, 0);
+  assert.deepEqual(driftedStart.waypoints.map((w) => w.label), ["斯德哥尔摩", "洛杉矶", "圣何塞"]);
 });
 
 test("computeInitialCamera frames canonical Asia, Pacific, and Europe routes cleanly", () => {

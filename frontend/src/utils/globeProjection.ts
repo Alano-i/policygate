@@ -90,6 +90,7 @@ export interface GlobeRoute {
   segments: GlobeSegment[];
   hopIndexToWaypoint: Map<number, number>;
   ttlToWaypoint: Map<number, number>;
+  filteredOutlierCount: number;
 }
 
 export interface ClippedHemisphereRing {
@@ -251,6 +252,21 @@ export function greatCircleDistanceKm(from: LatLng, to: LatLng): number {
 }
 
 /**
+ * Great-circle distance in kilometers using the Haversine formula
+ * (mean Earth radius = 6371 km).
+ */
+export function haversineKm(a: LatLng, b: LatLng): number {
+  const dLat = (b.lat - a.lat) * DEG2RAD;
+  const dLng = shortestLngDelta(a.lng, b.lng) * DEG2RAD;
+  const lat1 = a.lat * DEG2RAD;
+  const lat2 = b.lat * DEG2RAD;
+  const sinDLat = Math.sin(dLat * 0.5);
+  const sinDLng = Math.sin(dLng * 0.5);
+  const h = sinDLat * sinDLat + Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
+  return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(Math.max(0, h))));
+}
+
+/**
  * 3D spherical linear interpolation (SLERP) along the shortest great-circle arc.
  * Automatically crosses the 180° antimeridian over the Pacific when that path is shorter,
  * and supports smooth radial altitude lift (`sin(pi * t)`) for 3D arc curvature.
@@ -355,33 +371,85 @@ function buildWaypointLocation(country: string, province: string, city: string):
   };
 }
 
+const OUTLIER_MIN_LEG_KM = 800;
+const OUTLIER_MIN_DETOUR_KM = 1500;
+const OUTLIER_LIGHT_SPEED_KM_PER_MS = 160;
+const OUTLIER_OUTBOUND_RTT_MARGIN_MS = 5;
+const OUTLIER_DETOUR_RTT_MARGIN_MS = 8;
+
+interface MutableCluster {
+  anchorLat: number;
+  anchorLng: number;
+  latSum: number;
+  lngSinSum: number;
+  lngCosSum: number;
+  count: number;
+  ttls: number[];
+  hopIndices: number[];
+  minRttMs: number | null;
+  maxRttMs: number | null;
+  city: string;
+  province: string;
+  country: string;
+  asns: string[];
+  isps: string[];
+}
+
+function clusterCoords(cluster: MutableCluster): LatLng {
+  return {
+    lat: cluster.latSum / cluster.count,
+    lng: normalizeLng(Math.atan2(cluster.lngSinSum, cluster.lngCosSum) * RAD2DEG),
+  };
+}
+
+function mergeAdjacentClusters(clusters: MutableCluster[], clusterThresholdDeg: number): void {
+  for (let i = 1; i < clusters.length; ) {
+    const prev = clusters[i - 1];
+    const curr = clusters[i];
+    const prevPos = clusterCoords(prev);
+    const currPos = clusterCoords(curr);
+    const distDeg = Math.hypot(
+      currPos.lat - prevPos.lat,
+      shortestLngDelta(prevPos.lng, currPos.lng),
+    );
+    if (distDeg < clusterThresholdDeg) {
+      prev.latSum += curr.latSum;
+      prev.lngSinSum += curr.lngSinSum;
+      prev.lngCosSum += curr.lngCosSum;
+      prev.count += curr.count;
+      prev.ttls.push(...curr.ttls);
+      prev.hopIndices.push(...curr.hopIndices);
+      if (curr.minRttMs !== null) {
+        prev.minRttMs = prev.minRttMs === null ? curr.minRttMs : Math.min(prev.minRttMs, curr.minRttMs);
+      }
+      if (curr.maxRttMs !== null) {
+        prev.maxRttMs = prev.maxRttMs === null ? curr.maxRttMs : Math.max(prev.maxRttMs, curr.maxRttMs);
+      }
+      if (!prev.city && curr.city) prev.city = curr.city;
+      if (!prev.province && curr.province) prev.province = curr.province;
+      if (!prev.country && curr.country) prev.country = curr.country;
+      for (const asn of curr.asns) {
+        if (!prev.asns.includes(asn)) prev.asns.push(asn);
+      }
+      for (const isp of curr.isps) {
+        if (!prev.isps.includes(isp)) prev.isps.push(isp);
+      }
+      clusters.splice(i, 1);
+    } else {
+      i += 1;
+    }
+  }
+}
+
 /**
- * Filter valid-coordinate hops and cluster consecutive hops within `clusterThresholdDeg`
- * (default 0.05°) into a single city waypoint while retaining hop indices, TTLs,
- * latency range, ASN/ISP metadata, and start/end flags.
+ * Filter valid-coordinate hops, cluster consecutive hops within `clusterThresholdDeg`
+ * (default 0.05°) into city waypoints, and iteratively discard intermediate GeoIP
+ * backtrack outliers that violate the physical speed-of-light RTT lower bound.
  */
 export function buildGlobeRoute(
   hops: readonly RouteHop[],
   clusterThresholdDeg = 0.05,
 ): GlobeRoute {
-  interface MutableCluster {
-    anchorLat: number;
-    anchorLng: number;
-    latSum: number;
-    lngSinSum: number;
-    lngCosSum: number;
-    count: number;
-    ttls: number[];
-    hopIndices: number[];
-    minRttMs: number | null;
-    maxRttMs: number | null;
-    city: string;
-    province: string;
-    country: string;
-    asns: string[];
-    isps: string[];
-  }
-
   const clusters: MutableCluster[] = [];
 
   for (let i = 0; i < hops.length; i++) {
@@ -445,12 +513,76 @@ export function buildGlobeRoute(
     if (isp && !target.isps.includes(isp)) target.isps.push(isp);
   }
 
+  // Iteratively filter intermediate backtrack waypoints that violate the physical
+  // speed-of-light RTT lower bound (never removing start or end waypoints).
+  let filteredOutlierCount = 0;
+  const maxIterations = Math.max(0, clusters.length - 2);
+
+  for (let iter = 0; iter < maxIterations && clusters.length >= 3; iter++) {
+    let bestIdx = -1;
+    let bestViolationMs = 0;
+    let bestDetourKm = 0;
+
+    for (let i = 1; i < clusters.length - 1; i++) {
+      const a = clusters[i - 1];
+      const b = clusters[i];
+      const c = clusters[i + 1];
+
+      if (
+        a.minRttMs === null ||
+        a.minRttMs <= 0 ||
+        b.minRttMs === null ||
+        b.minRttMs <= 0 ||
+        c.minRttMs === null ||
+        c.minRttMs <= 0
+      ) {
+        continue;
+      }
+
+      const posA = clusterCoords(a);
+      const posB = clusterCoords(b);
+      const posC = clusterCoords(c);
+      const dAB = haversineKm(posA, posB);
+      const dBC = haversineKm(posB, posC);
+      const dAC = haversineKm(posA, posC);
+      const detour = dAB + dBC - dAC;
+
+      if (dAB < OUTLIER_MIN_LEG_KM || dBC < OUTLIER_MIN_LEG_KM || detour < OUTLIER_MIN_DETOUR_KM) {
+        continue;
+      }
+
+      const outboundViolationMs =
+        dAB / OUTLIER_LIGHT_SPEED_KM_PER_MS - OUTLIER_OUTBOUND_RTT_MARGIN_MS - (b.minRttMs - a.minRttMs);
+      const detourViolationMs =
+        detour / OUTLIER_LIGHT_SPEED_KM_PER_MS - OUTLIER_DETOUR_RTT_MARGIN_MS - (c.minRttMs - a.minRttMs);
+
+      if (outboundViolationMs <= 0 && detourViolationMs <= 0) {
+        continue;
+      }
+
+      const violationMs = Math.max(outboundViolationMs, detourViolationMs);
+      if (
+        bestIdx === -1 ||
+        detour > bestDetourKm ||
+        (detour === bestDetourKm && violationMs > bestViolationMs)
+      ) {
+        bestIdx = i;
+        bestViolationMs = violationMs;
+        bestDetourKm = detour;
+      }
+    }
+
+    if (bestIdx === -1) break;
+    clusters.splice(bestIdx, 1);
+    filteredOutlierCount += 1;
+    mergeAdjacentClusters(clusters, clusterThresholdDeg);
+  }
+
   const hopIndexToWaypoint = new Map<number, number>();
   const ttlToWaypoint = new Map<number, number>();
 
   const waypoints: GlobeWaypoint[] = clusters.map((cluster, idx) => {
-    const lat = cluster.latSum / cluster.count;
-    const lng = normalizeLng(Math.atan2(cluster.lngSinSum, cluster.lngCosSum) * RAD2DEG);
+    const { lat, lng } = clusterCoords(cluster);
     const { label, location } = buildWaypointLocation(cluster.country, cluster.province, cluster.city);
 
     for (const hopIdx of cluster.hopIndices) {
@@ -502,6 +634,7 @@ export function buildGlobeRoute(
     segments,
     hopIndexToWaypoint,
     ttlToWaypoint,
+    filteredOutlierCount,
   };
 }
 
