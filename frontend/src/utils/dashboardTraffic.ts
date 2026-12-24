@@ -137,16 +137,22 @@ export function energy(bps: number) {
 
 export function computeArcTelemetry(exit?: Rates & { activeConns: number; smooth?: Rates }) {
   const { activeConns: n = 0, totalBps: total = 0, downBps: down = 0, upBps: up = 0 } = exit ?? {};
-  const level = energy(exit?.smooth?.totalBps ?? total);
+  const rate = exit?.smooth?.totalBps ?? total;
+  const level = energy(rate);
+  // Reserve most of the stroke contrast for sustained transfers above 500 KiB/s.
+  const load = Math.min(1, Math.log1p(rate / (500 * 1024)) / Math.log1p(64 * 1024 / 500));
+  const ramp = rate / (rate + 700 * 1024);
+  const intensity = 0.2 * level + 0.3 * load + 0.5 * ramp;
   const idle = !n && total < 64;
   const keepAlive = n > 0 && total < 1024;
   const tier = !n ? 0 : n <= 5 ? 1 : n <= 20 ? 2 : 3;
   return {
     tier,
     keepAlive,
-    width: idle ? 1.1 : 1.4 + 1.4 * level,
-    opacity: idle ? 0.26 : 0.52 + 0.46 * level,
-    glow: idle ? 0 : 0.12 + 0.4 * level,
+    width: idle ? 1.6 : 1.95 + 1.45 * intensity,
+    opacity: idle ? 0.6 : 0.8 + 0.2 * (2 - intensity) * intensity,
+    glow: idle ? 0.24 : 0.4 + 0.38 * intensity,
+    core: idle ? 0 : Math.max(0, intensity - 0.25),
     speed: keepAlive ? 0.38 : 0.64 + 1.12 * level,
     down: keepAlive ? 1 : down > 0 ? tier : 0,
     up: n > 0 && !keepAlive && up > 0 && (up >= 8192 || up >= total * 0.2) ? (down ? 1 : tier) : 0,

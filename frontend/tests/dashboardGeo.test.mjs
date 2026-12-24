@@ -4,6 +4,7 @@ import { projectPoint, hasValidCoords, interpolateGreatCircle } from "../src/uti
 import {
   horizonPoint,
   projectFlight,
+  isPinVisible,
   placeBearings,
   intersects,
   originPresets,
@@ -121,4 +122,15 @@ test("bearings separate by at least 18 degrees across the seam without clipping 
       }
     }
   }
+});
+
+test("a front-facing Honshu pin touching the meter stays on the globe", () => {
+  const frame = { cx: 720, cy: 500, r: 450, w: 1440, h: 800, inset: 250, meter: [620, 330, 820, 450] };
+  const pin = projectFlight([], { lat: 35.68, lng: 139.69 }, { lat: 24, lng: 156 }, frame);
+  assert.ok(intersects(frame.meter, [pin.x - 17, pin.y - 17, pin.x + 17, pin.y + 17]));
+  assert.ok(isPinVisible(pin, frame));
+  assert.ok(isPinVisible({ ...pin, z: 0.08 }, frame));
+  assert.ok(!isPinVisible({ ...pin, z: 0.079 }, frame));
+  assert.ok(!isPinVisible({ ...pin, x: frame.inset }, frame));
+  assert.ok(!isPinVisible({ ...pin, y: frame.h }, frame));
 });

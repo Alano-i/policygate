@@ -414,6 +414,14 @@ export function intersects(a: number[], b: number[]) {
 type Bearing = { id: string; theta: number };
 type Stage = { w: number; h: number; cx: number; cy: number; r: number; inset: number };
 
+// The meter and controls constrain label placement, never the geographic anchor.
+export function isPinVisible(
+  { x, y, z }: Pick<ProjectedPoint, "x" | "y" | "z">,
+  { w, h, inset }: Pick<Stage, "w" | "h" | "inset">,
+) {
+  return z >= 0.08 && x >= inset + 5 && x <= w - inset - 5 && y >= 6 && y <= h * 0.92;
+}
+
 export function placeBearings(markers: Bearing[], frame: Stage, obstacles: number[][]) {
   const { cx, cy, r, w, h, inset } = frame;
   const width = Math.min(w < 580 ? 140 : 158, w - 2 * inset - 12);

@@ -22,6 +22,7 @@ import {
   cameraFor,
   flagSrc,
   placeBearings,
+  isPinVisible,
   projectFlight,
   intersects,
   type DashboardMap,
@@ -559,8 +560,8 @@ function Beam({
             d={d}
             className="spark"
             pathLength={100}
-            strokeWidth={quiet ? 2.6 : (down ? 4.2 : 2.6) * (1 - 0.4 * fraction)}
-            opacity={1 - Math.sqrt(fraction) * 0.84}
+            strokeWidth={quiet ? 3.4 : (down ? 4.6 : 3) * (1 - 0.4 * fraction)}
+            opacity={1 - Math.sqrt(fraction) * 0.74}
             strokeDasharray={size + " " + (100 / count - size)}
             style={{ "--pgd-tail": (down ? 0 : size) + "px" } as React.CSSProperties}
           />
@@ -685,24 +686,17 @@ function FlightLayer({
       });
     return pins;
   }, [map]);
-  const { w, h, r, cx, cy, meter, controls, inset } = frame;
+  const { w, h, r, cx, cy, meter, controls } = frame;
   const scale = Math.min(1.15, Math.max(0.55, r / 418)),
     textScale = Math.max(0.72, scale);
   const projected = useMemo(
     () =>
       places.map((p) => {
         const route = projectFlight(p.samples, p.point, view, frame);
-        const { x, y, z } = route,
+        const { x, y } = route,
           pad = 17 * scale;
         const box = [x - pad, y - pad, x + pad, y + pad];
-        const visible =
-          z >= 0.08 &&
-          x >= inset + 5 &&
-          x <= w - inset - 5 &&
-          y >= 6 &&
-          y <= h * 0.92 &&
-          !intersects(meter, box) &&
-          !intersects(controls, box);
+        const visible = isPinVisible(route, frame);
         return { ...p, ...route, visible, box, d: line(route.front) };
       }),
     [places, frame, view],
@@ -779,6 +773,9 @@ function FlightLayer({
                 <path d={d} stroke="transparent" strokeWidth={14} pointerEvents="stroke" />
                 <path d={d} className="airglow" strokeWidth={arc.width * 3.5} opacity={arc.glow} />
                 <path d={d} className="arc" strokeWidth={arc.width} opacity={arc.opacity} />
+                {arc.core > 0 && (
+                  <path d={d} stroke="white" strokeWidth={1.1} opacity={arc.core} pointerEvents="none" />
+                )}
                 {arc.down > 0 && (
                   <Beam
                     d={d}

@@ -130,9 +130,10 @@ const live = (activeConns, downBps, upBps = 0) => ({
 const beam = (...values) => computeArcTelemetry(live(...values));
 test("idle has no motion, keepalive gets a single soft particle independent of ring tier", () => {
   const idle = computeArcTelemetry();
-  assert.equal(idle.width, 1.1);
-  assert.equal(idle.opacity, 0.26);
-  assert.equal(idle.tier + idle.up + idle.down + idle.glow, 0);
+  assert.equal(idle.width, 1.6);
+  assert.equal(idle.opacity, 0.6);
+  assert.equal(idle.glow, 0.24);
+  assert.equal(idle.tier + idle.up + idle.down + idle.core, 0);
   assert.equal(beam(0, 15, 20).up, 0);
   const quiet = beam(52, 45, 20);
   assert.equal(quiet.down, 1);
@@ -169,7 +170,20 @@ test("logarithmic visual channels increase smoothly within bounded ranges", () =
   for (const rate of [1025, 10000, 1e6, 2e7, 1e10]) {
     const next = beam(1, rate);
     for (const key of ["width", "opacity", "glow", "speed"]) assert.ok(next[key] > before[key]);
-    assert.ok(next.width <= 2.8 && next.opacity <= 1);
+    assert.ok(next.width <= 3.4 && next.opacity <= 1);
     before = next;
   }
+});
+
+test("keepalive and light traffic stay bright while heavy transfers gain a white core", () => {
+  for (const arc of [beam(5, 0), beam(1, 50.2 * 1024)]) {
+    assert.ok(arc.width >= 1.9 && arc.width <= 2.25);
+    assert.ok(arc.opacity >= 0.78 && arc.opacity <= 0.86);
+    assert.ok(arc.glow >= 0.38 && arc.glow <= 0.46);
+    assert.equal(arc.core, 0);
+  }
+  const medium = beam(1, 1024 ** 2);
+  assert.ok(medium.width >= 2.6 && medium.opacity >= 0.94 && medium.core > 0);
+  const heavy = beam(1, 24 * 1024 ** 2);
+  assert.ok(heavy.width >= 3 && heavy.opacity >= 0.98 && heavy.glow >= 0.65 && heavy.core > 0.5);
 });

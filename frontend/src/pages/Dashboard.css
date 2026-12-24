@@ -55,7 +55,7 @@
 .pg-dashboard .airglow{filter:blur(4px)}
 .pg-dashboard [data-route]{transition:opacity .18s,filter .18s}
 .pg-dashboard .faded{opacity:.24}
-.pg-dashboard .focused .arc{opacity:1;stroke-width:3}
+.pg-dashboard .focused .arc{opacity:1;stroke-width:3.6}
 .pg-dashboard .focused .airglow{opacity:.8}
 .pg-dashboard .focused .lamp{stroke-width:4}
 @keyframes pgd-ripple{0%{transform:scale(1);opacity:.55}100%{transform:scale(1.8);opacity:0}}
@@ -278,10 +278,11 @@
 .pg-dashboard .flightPath .spark{animation:pgd-comet 4.4s linear -1.3s infinite}
 .pg-dashboard .trail[data-direction=down]{--pgd-shift:100px}
 .pg-dashboard .trail[data-direction=up]{--pgd-shift:-100px;opacity:.86}
-.pg-dashboard .trail.keepAlive{animation:pgd-breathe 3s ease-in-out infinite alternate}
+.pg-dashboard .trail.keepAlive{animation:pgd-keepalive 3s ease-in-out infinite alternate}
 .pg-dashboard .innerRing{animation:pgd-breathe 2.4s ease-in-out infinite alternate}
 .pg-dashboard .coreGlow{filter:blur(7px);transition:r .4s,opacity .4s}
 .pg-dashboard .arc,.pg-dashboard .airglow{transition:stroke-width .4s,opacity .35s}
+@keyframes pgd-keepalive{from{opacity:.66}to{opacity:1}}
 @keyframes pgd-breathe{from{opacity:.38}to{opacity:.92}}
 @keyframes pgd-comet{
   from{stroke-dashoffset:var(--pgd-tail)}
