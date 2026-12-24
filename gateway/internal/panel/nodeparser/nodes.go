@@ -217,19 +217,40 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 }
 
 func Compat(o api.M) api.M {
-	t := api.S(o, "type")
-	tr := api.S(api.Obj(o["transport"]), "type")
+	t := strings.ToLower(api.S(o, "type"))
+	trObj := api.Obj(o["transport"])
+	tr := strings.ToLower(api.S(trObj, "type"))
 	surge := false
 	switch t {
 	case "vmess", "trojan":
 		surge = tr == "" || tr == "ws"
+	case "vless":
+		tls := api.Obj(o["tls"])
+		real := api.Obj(tls["reality"])
+		headers := api.Obj(trObj["headers"])
+		surge = render.SurgeVLESSCompatible(render.SurgeVLESSSpec{
+			Tag:             api.S(o, "tag"),
+			Server:          api.S(o, "server"),
+			Port:            o["server_port"],
+			UUID:            api.S(o, "uuid"),
+			Flow:            api.S(o, "flow"),
+			TLS:             tls["enabled"] == true,
+			SNI:             api.S(tls, "server_name"),
+			Reality:         real["enabled"] == true,
+			RealityKey:      api.S(real, "public_key"),
+			RealityShortID:  api.S(real, "short_id"),
+			Transport:       tr,
+			WSPath:          api.S(trObj, "path"),
+			WSHost:          api.Or(api.S(headers, "Host"), api.S(headers, "host")),
+			GRPCServiceName: api.S(trObj, "service_name"),
+		})
 	case "anytls":
 		surge = true
 	case "hysteria2":
 		surge = api.Obj(o["obfs"]) == nil
 	case "shadowsocks":
-		method := api.S(o, "method")
-		surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, api.S(o, "plugin")) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+		method := strings.ToLower(api.S(o, "method"))
+		surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
 	}
 	clash := slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks"}, t)
 	pin := api.S(o, "_tls_pin_sha256") != ""

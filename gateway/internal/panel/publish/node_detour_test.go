@@ -75,7 +75,7 @@ func TestNodeDetourClientValidation(t *testing.T) {
 			"routing_mark": 123, "domain_strategy": "ipv4_only", "tcp_fast_open": true,
 		})
 	}
-	nodes = append(nodes, api.M{"tag": "tail", "type": "trojan", "server": "192.0.2.3", "server_port": 443, "detour": "US-vless"})
+	nodes = append(nodes, api.M{"tag": "tail", "type": "trojan", "server": "192.0.2.3", "server_port": 443, "detour": "US-tuic"})
 	nodes = append(nodes, api.M{"tag": "direct-dial", "type": "trojan", "server": "192.0.2.4", "server_port": 443,
 		"detour": "direct", "domain_resolver": "local", "bind_interface": "fixture0"})
 	compile := func(target, version string) string {
@@ -115,7 +115,7 @@ func TestNodeDetourClientValidation(t *testing.T) {
 	if out := compile("clash", ""); !clash(out, "") || strings.Count(out, "dialer-proxy:") != 8 || !strings.Contains(out, "dialer-proxy: '香港'") {
 		t.Fatal("invalid Clash detour", out)
 	}
-	if out := compile("surge", ""); !surge(out, "") || strings.Count(out, "underlying-proxy=") != 5 || !strings.Contains(out, ", underlying-proxy=香港\n") || !strings.Contains(out, ", underlying-proxy=HK\n") || strings.Contains(out, "tail") || strings.Contains(out, "US-vless") {
+	if out := compile("surge", ""); !surge(out, "") || strings.Count(out, "underlying-proxy=") != 6 || !strings.Contains(out, ", underlying-proxy=香港\n") || !strings.Contains(out, ", underlying-proxy=HK\n") || !strings.Contains(out, "US-vless = vless, landing.example.test, 443, username=, underlying-proxy=HK\n") || strings.Contains(out, "tail") || strings.Contains(out, "US-tuic") {
 		t.Fatal("invalid Surge detour", out)
 	}
 }

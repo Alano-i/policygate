@@ -20,7 +20,7 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 
 所有外部订阅与自建节点都会先归一化为标准的 **`sing-box`** 出站结构，再按各客户端实际能力渲染：
 
-| 协议 / 传输特性 | `sing-box` (1.12+) | `Mihomo` (Clash) | `Surge 5` | 说明 |
+| 协议 / 传输特性 | `sing-box` (1.12+) | `Mihomo` (Clash) | `Surge` | 说明 |
 | --- | :---: | :---: | :---: | --- |
 | `Trojan` (TCP / WebSocket) | ✅ | ✅ | ✅ | Surge 严格尊重 `tls.insecure`（不再硬编码跳过校验） |
 | `Trojan` (gRPC) | ✅ | ✅ | ⏭️ 自动跳过 | Surge 不支持 Trojan gRPC，自动从 Surge 组中剔除 |
@@ -29,9 +29,9 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 | `Shadowsocks` (AEAD / simple-obfs) | ✅ | ✅ | ✅ | 完整保留 `obfs-local` / `simple-obfs` 插件与 `udp-relay=true` |
 | `Shadowsocks` (SS2022 AES-GCM) | ✅ | ✅ | ✅ | 支持 `2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`（不含 `v2ray-plugin`） |
 | `Shadowsocks` (SS2022 ChaCha20 / v2ray-plugin) | ✅ | ✅ | ⏭️ 自动跳过 | 完整支持 `sing-box` 与 `Mihomo`，ChaCha20 与 `v2ray-plugin` 自动从 Surge 剔除 |
-| `VLESS` (TLS / Reality / Vision) | ✅ | ✅ | ⏭️ 自动跳过 | 完整保留 `reality-opts` / `flow` / `client-fingerprint` |
+| `VLESS` (TCP / WS / gRPC · TLS / Reality / Vision) | ✅ | ✅ | ✅ | 适配 Surge（需 Surge iOS 6.0+ / Mac 6.12+），原生支持 `reality-public-key` / `flow=xtls-rprx-vision` / `ws` / `grpc`；不兼容组合（如 `WS+Reality`、无 TLS 的 `gRPC`）自动从 Surge 剔除 |
 | `Hysteria2`（无 obfs） | ✅ | ✅ | ✅ | 支持 `sni` / `insecure` / `mport` 多端口跳跃 / 带宽参数 |
-| `Hysteria2`（含 salamander obfs） | ✅ | ✅ | ⏭️ 自动跳过 | Surge 5 原生不含 salamander 混淆，自动剔除 |
+| `Hysteria2`（含 salamander obfs） | ✅ | ✅ | ⏭️ 自动跳过 | PolicyGate 的 Surge 渲染暂不输出 salamander obfs，自动剔除 |
 | `TUIC v5` | ✅ | ✅ | ⏭️ 自动跳过 | 支持 `congestion_control` / `udp_relay_mode` / `alpn` / `disable_sni` |
 | `AnyTLS` | ✅ | ✅ | ✅ | 适配 `sing-box`（1.12+）、`Mihomo` 与 Surge（需 Surge iOS 5.17.0+ / Mac 6.4.3+），`sing-box` 与 `Mihomo` 同时保留 `utls` 与空闲会话参数 |
 
@@ -44,7 +44,7 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 - **防环检查**。保存与预演会检查完整分组关系，保留原有成员。中转组直接或通过子组包含落地节点时，请改选其他中转或调整地区过滤词。下拉列表会隐藏包含全部启用节点的「♻️ 自动选择」「🐸 手动选择」以及直接或间接引用它们的场景组。系统保留项、自身、空组和失效目标均不可用。
 - **引用保护**。删除、停用或重命名中转节点前，先修改引用它的落地节点。订阅中转按合并后的名称引用，若同步后该名称消失，列表会显示「中转不可用」。发布前可修改中转，也可先停用自建落地节点，保留原配置。
 - **外部订阅**。订阅内的同源引用会随前缀和重名编号更新，依赖被过滤节点的落地节点也会被剔除。导入时会清除 `DIRECT`、`REJECT` 等内置中转并保留节点。只读节点的中转缺失或成环时，编译会汇总提示，渲染时跳过这些节点，其他有效节点仍可正常发布。
-- **三端输出**。手动设置和导入的链路统一输出为 sing-box 的 `detour`、Mihomo 的 `dialer-proxy` 与 Surge 的 `underlying-proxy`。如果中转节点仅支持部分客户端，例如 VLESS 中转无法用于 Surge，编译会提示并从 Surge 配置中跳过依赖它的落地节点。
+- **三端输出**。手动设置和导入的链路统一输出为 sing-box 的 `detour`、Mihomo 的 `dialer-proxy` 与 Surge 的 `underlying-proxy`。如果中转节点仅支持部分客户端，例如 TUIC 中转无法用于 Surge，编译会提示并从 Surge 配置中跳过依赖它的落地节点。
 
 ---
 

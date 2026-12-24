@@ -106,6 +106,10 @@ func TestClashAliases(t *testing.T) {
 			t.Fatal("Reality/gRPC")
 		}
 	}
+	numericSID := Clash(api.M{"type": "vless", "name": "num-sid", "server": "a.example", "port": 443, "uuid": "fixture", "reality-opts": api.M{"public-key": "pbk", "short-id": "", "short_id": 12345678}})
+	if api.Obj(api.Obj(numericSID["tls"])["reality"])["short_id"] != "12345678" {
+		t.Fatalf("numeric reality short-id or alias fallback lost: %v", numericSID)
+	}
 	o = Clash(api.M{"type": "HY2", "name": "test", "server": "a.example", "port": 443, "password": "fixture", "obfs": "SaLaMaNdEr", "up_mbps": 10, "down_mbps": 15, "fingerprint": "fixture"})
 	if o["up_mbps"] != 10 || o["down_mbps"] != 15 || api.Obj(o["obfs"])["type"] != "salamander" || o["_tls_pin_sha256"] != "fixture" || api.Obj(o["tls"])["utls"] != nil {
 		t.Fatal("hy2 aliases or pin")

@@ -307,3 +307,228 @@ func TestGlobalSelectorCandidates(t *testing.T) {
 		})
 	}
 }
+
+func TestSurgeVLESSRenderingAndCompatibility(t *testing.T) {
+	request := `{
+		"target": "surge",
+		"proxies": [
+			{
+				"tag": "Ali-HK-vless",
+				"type": "vless",
+				"server": "198.51.100.10",
+				"server_port": 6487,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"flow": "xtls-rprx-vision",
+				"tls": {
+					"enabled": true,
+					"server_name": "www.microsoft.com",
+					"insecure": true,
+					"utls": {"enabled": true, "fingerprint": "chrome"},
+					"reality": {
+						"enabled": true,
+						"public_key": "dwrjY6KiAMPxKdlF7T4AWFXXBtsxeHCXtBQYeCOdZV4",
+						"short_id": "0123456789abcdef"
+					}
+				}
+			},
+			{
+				"tag": "Reality-NoSID",
+				"type": "vless",
+				"server": "198.51.100.11",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {
+					"enabled": true,
+					"server_name": "www.apple.com",
+					"reality": {
+						"enabled": true,
+						"public_key": "pbk-only"
+					}
+				}
+			},
+			{
+				"tag": "VLESS-TLS-Vision",
+				"type": "vless",
+				"server": "tls.example.test",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"flow": "xtls-rprx-vision-udp443",
+				"tls": {
+					"enabled": true,
+					"server_name": "tls.example.test",
+					"insecure": true
+				}
+			},
+			{
+				"tag": "VLESS-WS-TLS",
+				"type": "vless",
+				"server": "cdn.example.test",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {
+					"enabled": true,
+					"server_name": "cdn.example.test"
+				},
+				"transport": {
+					"type": "ws",
+					"path": "/vless",
+					"headers": {"Host": "ws.example.test"}
+				},
+				"detour": "Ali-HK-vless"
+			},
+			{
+				"tag": "VLESS-WS-Plain",
+				"type": "vless",
+				"server": "198.51.100.12",
+				"server_port": 80,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"transport": {
+					"type": "ws",
+					"path": "/plain"
+				}
+			},
+			{
+				"tag": "VLESS-gRPC-TLS",
+				"type": "vless",
+				"server": "grpc.example.test",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {
+					"enabled": true,
+					"server_name": "grpc.example.test"
+				},
+				"transport": {
+					"type": "grpc",
+					"service_name": "mygrpc"
+				}
+			},
+			{
+				"tag": "Bad-WS-Reality",
+				"type": "vless",
+				"server": "198.51.100.20",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {
+					"enabled": true,
+					"server_name": "www.microsoft.com",
+					"reality": {"enabled": true, "public_key": "pbk"}
+				},
+				"transport": {"type": "ws", "path": "/ws"}
+			},
+			{
+				"tag": "Bad-gRPC-Plain",
+				"type": "vless",
+				"server": "198.51.100.21",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"transport": {"type": "grpc", "service_name": "rpc"}
+			},
+			{
+				"tag": "Bad-Flow-WS",
+				"type": "vless",
+				"server": "198.51.100.22",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"flow": "xtls-rprx-vision",
+				"tls": {"enabled": true},
+				"transport": {"type": "ws"}
+			},
+			{
+				"tag": "Bad-Flow-Plain",
+				"type": "vless",
+				"server": "198.51.100.23",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"flow": "xtls-rprx-vision"
+			},
+			{
+				"tag": "Bad-Flow-Legacy",
+				"type": "vless",
+				"server": "198.51.100.24",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"flow": "xtls-rprx-direct",
+				"tls": {"enabled": true}
+			},
+			{
+				"tag": "Bad-Reality-NoKey",
+				"type": "vless",
+				"server": "198.51.100.25",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {
+					"enabled": true,
+					"reality": {"enabled": true}
+				}
+			},
+			{
+				"tag": "Bad-Transport-HTTP",
+				"type": "vless",
+				"server": "198.51.100.26",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {"enabled": true},
+				"transport": {"type": "http"}
+			},
+			{
+				"tag": "Bad-Comma-Injection",
+				"type": "vless",
+				"server": "198.51.100.27",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"tls": {"enabled": true, "server_name": "ok.example.test, tfo=true"}
+			},
+			{
+				"tag": "Bad-Pipe-Header",
+				"type": "vless",
+				"server": "198.51.100.28",
+				"server_port": 443,
+				"uuid": "2cae91b3-f85c-433b-88ee-a002b9ed6d61",
+				"transport": {"type": "ws", "path": "/ws", "headers": {"Host": "ws.example.test|X-Injected:1"}}
+			}
+		],
+		"config": {"groups": [], "rules": [], "final": "DIRECT"}
+	}`
+
+	raw, err := Render([]byte(request))
+	if err != nil {
+		t.Fatalf("render surge vless failed: %v", err)
+	}
+	var out struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+
+	wantLines := []string{
+		"Ali-HK-vless = vless, 198.51.100.10, 6487, username=2cae91b3-f85c-433b-88ee-a002b9ed6d61, flow=xtls-rprx-vision, sni=www.microsoft.com, reality-public-key=dwrjY6KiAMPxKdlF7T4AWFXXBtsxeHCXtBQYeCOdZV4, reality-short-id=0123456789abcdef",
+		"Reality-NoSID = vless, 198.51.100.11, 443, username=2cae91b3-f85c-433b-88ee-a002b9ed6d61, sni=www.apple.com, reality-public-key=pbk-only",
+		"VLESS-TLS-Vision = vless, tls.example.test, 443, username=2cae91b3-f85c-433b-88ee-a002b9ed6d61, flow=xtls-rprx-vision-udp443, tls=true, sni=tls.example.test, skip-cert-verify=true",
+		"VLESS-WS-TLS = vless, cdn.example.test, 443, username=2cae91b3-f85c-433b-88ee-a002b9ed6d61, tls=true, sni=cdn.example.test, ws=true, ws-path=/vless, ws-headers=Host:ws.example.test, underlying-proxy=Ali-HK-vless",
+		"VLESS-WS-Plain = vless, 198.51.100.12, 80, username=2cae91b3-f85c-433b-88ee-a002b9ed6d61, ws=true, ws-path=/plain",
+		"VLESS-gRPC-TLS = vless, grpc.example.test, 443, username=2cae91b3-f85c-433b-88ee-a002b9ed6d61, tls=true, sni=grpc.example.test, grpc=true, grpc-service-name=mygrpc",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(out.Content, "\n"+want+"\n") {
+			t.Errorf("missing expected Surge VLESS line:\nwant: %s\ngot:\n%s", want, out.Content)
+		}
+	}
+
+	for _, rejected := range []string{
+		"Bad-WS-Reality",
+		"Bad-gRPC-Plain",
+		"Bad-Flow-WS",
+		"Bad-Flow-Plain",
+		"Bad-Flow-Legacy",
+		"Bad-Reality-NoKey",
+		"Bad-Transport-HTTP",
+		"Bad-Comma-Injection",
+		"Bad-Pipe-Header",
+		"client-fingerprint=chrome",
+	} {
+		if strings.Contains(out.Content, rejected) {
+			t.Errorf("unexpected %q present in Surge output:\n%s", rejected, out.Content)
+		}
+	}
+}

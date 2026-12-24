@@ -167,6 +167,71 @@ func portNumber(v any) int {
 	return p
 }
 
+// SurgeVLESSSpec 描述校验 Surge 6 VLESS 节点兼容性所需的归一化字段。
+type SurgeVLESSSpec struct {
+	Tag             string
+	Server          string
+	Port            any
+	UUID            string
+	Flow            string
+	TLS             bool
+	SNI             string
+	Reality         bool
+	RealityKey      string
+	RealityShortID  string
+	Transport       string
+	WSPath          string
+	WSHost          string
+	GRPCServiceName string
+}
+
+func surgeCleanField(values ...string) bool {
+	for _, s := range values {
+		if strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 || r == ',' }) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// SurgeVLESSCompatible 按 Surge 6 官方手册校验 VLESS 端点、传输层、安全层、流控组合及行参数安全性。
+func SurgeVLESSCompatible(s SurgeVLESSSpec) bool {
+	if strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 {
+		return false
+	}
+	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
+		return false
+	}
+	if !surgeCleanField(s.Tag, s.Server, s.UUID) {
+		return false
+	}
+	if s.Reality && (!s.TLS || strings.TrimSpace(s.RealityKey) == "" || !surgeCleanField(s.RealityKey, s.RealityShortID)) {
+		return false
+	}
+	if s.TLS && !surgeCleanField(s.SNI) {
+		return false
+	}
+	tr := strings.ToLower(strings.TrimSpace(s.Transport))
+	if f := strings.ToLower(strings.TrimSpace(s.Flow)); f != "" {
+		if f != "xtls-rprx-vision" && f != "xtls-rprx-vision-udp443" {
+			return false
+		}
+		if tr != "" || !s.TLS {
+			return false
+		}
+	}
+	switch tr {
+	case "":
+		return true
+	case "ws":
+		return !s.Reality && surgeCleanField(s.WSPath, s.WSHost) && !strings.Contains(s.WSHost, "|")
+	case "grpc":
+		return s.TLS && surgeCleanField(s.GRPCServiceName)
+	default:
+		return false
+	}
+}
+
 func surgeCompatible(n obj) bool {
 	if n.trim("server") == "" || portNumber(n.get("server_port")) == 0 {
 		return false
@@ -175,6 +240,25 @@ func surgeCompatible(n obj) bool {
 	case "trojan", "vmess":
 		t := n.sub("transport").low("type")
 		return t == "" || t == "ws"
+	case "vless":
+		tls, tr := n.sub("tls"), n.sub("transport")
+		real, h := tls.sub("reality"), tr.sub("headers")
+		return !n.truth("_tls_pin_sha256") && SurgeVLESSCompatible(SurgeVLESSSpec{
+			Tag:             n.s("tag"),
+			Server:          n.s("server"),
+			Port:            n.get("server_port"),
+			UUID:            n.s("uuid"),
+			Flow:            n.s("flow"),
+			TLS:             tls.truth("enabled"),
+			SNI:             tls.s("server_name"),
+			Reality:         real.truth("enabled"),
+			RealityKey:      real.s("public_key"),
+			RealityShortID:  real.s("short_id"),
+			Transport:       tr.s("type"),
+			WSPath:          tr.s("path"),
+			WSHost:          h.or("Host", h.s("host")),
+			GRPCServiceName: tr.s("service_name"),
+		})
 	case "shadowsocks":
 		m := n.low("method")
 		if strings.HasPrefix(m, "2022-") && m != "2022-blake3-aes-128-gcm" && m != "2022-blake3-aes-256-gcm" {
@@ -196,6 +280,8 @@ func surgeProxy(n obj) string {
 	t := n.low("type")
 	parts := []string{t, n.s("server"), strconv.Itoa(portNumber(n.get("server_port")))}
 	tls, tr := n.sub("tls"), n.sub("transport")
+	reality := tls.sub("reality")
+	real := t == "vless" && tls.truth("enabled") && reality.truth("enabled")
 	add := func(s string) { parts = append(parts, s) }
 	switch t {
 	case "shadowsocks":
@@ -217,28 +303,52 @@ func surgeProxy(n obj) string {
 		if tls.truth("enabled") {
 			add("tls=true")
 		}
+	case "vless":
+		add("username=" + strings.TrimSpace(n.s("uuid")))
+		if flow := n.low("flow"); flow != "" {
+			add("flow=" + flow)
+		}
+		if tls.truth("enabled") && !real {
+			add("tls=true")
+		}
 	default:
 		add("password=" + n.s("password"))
 		if t == "trojan" {
 			add("skip-cert-verify=" + strconv.FormatBool(tls.truth("insecure")))
 		}
 	}
-	if t != "shadowsocks" && (t != "vmess" || tls.truth("enabled")) {
-		if tls.truth("server_name") {
-			add("sni=" + tls.s("server_name"))
+	if t != "shadowsocks" && (t != "vmess" && t != "vless" || tls.truth("enabled")) {
+		if sni := strings.TrimSpace(tls.s("server_name")); sni != "" {
+			add("sni=" + sni)
 		}
-		if t != "trojan" && tls.truth("insecure") {
+		if t != "trojan" && !real && tls.truth("insecure") {
 			add("skip-cert-verify=true")
 		}
 	}
-	if (t == "vmess" || t == "trojan") && tr.s("type") == "ws" {
-		add("ws=true")
-		if tr.truth("path") {
-			add("ws-path=" + tr.s("path"))
+	if real {
+		add("reality-public-key=" + strings.TrimSpace(reality.s("public_key")))
+		if sid := strings.TrimSpace(reality.s("short_id")); sid != "" {
+			add("reality-short-id=" + sid)
 		}
-		h := tr.sub("headers")
-		if host := h.or("Host", h.s("host")); host != "" {
-			add("ws-headers=Host:" + host)
+	}
+	switch tr.low("type") {
+	case "ws":
+		if t == "vmess" || t == "vless" || t == "trojan" {
+			add("ws=true")
+			if p := strings.TrimSpace(tr.s("path")); p != "" {
+				add("ws-path=" + p)
+			}
+			h := tr.sub("headers")
+			if host := strings.TrimSpace(h.or("Host", h.s("host"))); host != "" {
+				add("ws-headers=Host:" + host)
+			}
+		}
+	case "grpc":
+		if t == "vless" {
+			add("grpc=true")
+			if name := strings.TrimSpace(tr.s("service_name")); name != "" {
+				add("grpc-service-name=" + name)
+			}
 		}
 	}
 	if t == "hysteria2" && n.num("down_mbps", 0) > 0 {
