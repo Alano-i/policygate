@@ -439,11 +439,11 @@ class SmokeRunner:
         for proto in ("trojan", "shadowsocks", "vmess", "hysteria2", "vless", "tuic", "anytls"):
             if proto not in by_type:
                 raise AssertionError(f"Missing expected protocol '{proto}' in parsed nodes")
-        for proto in ("trojan", "shadowsocks", "vmess", "hysteria2", "anytls"):
+        for proto in ("trojan", "shadowsocks", "vmess", "hysteria2", "vless", "anytls"):
             compat = by_type[proto].get("client_compat") or {}
             if not (compat.get("singbox") and compat.get("clash") and compat.get("surge")):
                 raise AssertionError(f"Expected 3-target client_compat for {proto}, got {compat}")
-        for proto in ("vless", "tuic"):
+        for proto in ("tuic",):
             compat = by_type[proto].get("client_compat") or {}
             if not (compat.get("singbox") and compat.get("clash") and compat.get("surge") is False):
                 raise AssertionError(f"Expected Surge-incompatible client_compat for {proto}, got {compat}")
@@ -518,9 +518,11 @@ class SmokeRunner:
         ]
         if bad_direct:
             raise AssertionError(f"Surge [Proxy] has forbidden '= direct' fallback: {bad_direct}")
-        for unsupported in ("JP-02 VLESS", "US-02 TUIC"):
+        for unsupported in ("US-02 TUIC",):
             if any(unsupported in l for l in proxy_lines):
                 raise AssertionError(f"Surge [Proxy] leaked unsupported protocol node: {unsupported}")
+        if not any("JP-02 VLESS" in l and "= vless," in l and "username=" in l for l in proxy_lines):
+            raise AssertionError(f"Surge [Proxy] missing expected VLESS node 'JP-02 VLESS': {proxy_lines}")
         if not any("SG-02 AnyTLS" in l and "= anytls," in l for l in proxy_lines):
             raise AssertionError(f"Surge [Proxy] missing expected AnyTLS node 'SG-02 AnyTLS': {proxy_lines}")
 
