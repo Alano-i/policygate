@@ -1,0 +1,274 @@
+import type { DashboardGeoEntry, DashboardSummaryResponse, RuntimeProxyLeaf } from "../types";
+import {
+  computeInitialCamera,
+  shortestLngDelta,
+  normalizeLng,
+  hasValidCoords,
+  type LatLng,
+} from "./globeProjection.ts";
+
+type Place = LatLng & { code: string; name: string };
+export type Pop = {
+  id: string;
+  name: string;
+  code: string;
+  point?: LatLng;
+  nodes: RuntimeProxyLeaf[];
+  primary: boolean;
+  delay?: number | null;
+};
+export type DashboardMap = { origin?: LatLng; pops: Pop[] };
+
+// Approximate city and country centres, used only when no measured location exists.
+type Row = [string, string, number, number, string];
+function dictionary(rows: Row[]) {
+  return rows.map(([code, name, lat, lng, aliases]) => ({
+    code,
+    name,
+    lat,
+    lng,
+    match: new RegExp("(^|[^a-z])(?:" + aliases + ")(?=$|[^a-z])", "i"),
+  }));
+}
+const cities = dictionary([
+  ["JP", "东京", 35.68, 139.69, "tokyo|tyo|nrt|hnd"],
+  ["JP", "大阪", 34.69, 135.5, "osaka|osa|kix"],
+  ["JP", "福冈", 33.59, 130.4, "fukuoka|fuk"],
+  ["HK", "香港", 22.32, 114.17, "hong[ -]?kong|hkg"],
+  ["SG", "新加坡", 1.35, 103.82, "singapore|sin"],
+  ["TW", "台北", 25.03, 121.56, "taipei|tpe|臺北"],
+  ["TW", "高雄", 22.63, 120.3, "kaohsiung|khh"],
+  ["KR", "首尔", 37.57, 126.98, "seoul|icn|sel"],
+  ["KR", "釜山", 35.18, 129.08, "busan|pus"],
+  ["US", "洛杉矶", 34.05, -118.24, "los[ -]?angeles|lax|la"],
+  ["US", "圣何塞", 37.34, -121.89, "san[ -]?jose|sjc"],
+  ["US", "西雅图", 47.61, -122.33, "seattle|sea"],
+  ["US", "纽约", 40.71, -74.01, "new[ -]?york|nyc|jfk|ewr"],
+  ["US", "达拉斯", 32.78, -96.8, "dallas|dfw"],
+  ["US", "芝加哥", 41.88, -87.63, "chicago|ord"],
+  ["US", "阿什本", 39.04, -77.49, "ashburn|iad"],
+  ["US", "旧金山", 37.77, -122.42, "san[ -]?francisco|sfo|三藩市"],
+  ["US", "迈阿密", 25.76, -80.19, "miami|mia"],
+  ["US", "亚特兰大", 33.75, -84.39, "atlanta|atl"],
+  ["US", "拉斯维加斯", 36.17, -115.14, "las vegas|las"],
+  ["US", "波特兰", 45.52, -122.68, "portland|pdx"],
+  ["CA", "多伦多", 43.65, -79.38, "toronto|yyz"],
+  ["CA", "温哥华", 49.28, -123.12, "vancouver|yvr"],
+  ["CA", "蒙特利尔", 45.5, -73.57, "montreal|yul"],
+  ["DE", "法兰克福", 50.11, 8.68, "frankfurt|fra"],
+  ["DE", "柏林", 52.52, 13.4, "berlin|ber"],
+  ["GB", "伦敦", 51.51, -0.13, "london|lhr|lon"],
+  ["NL", "阿姆斯特丹", 52.37, 4.9, "amsterdam|ams"],
+  ["FR", "巴黎", 48.86, 2.35, "paris|cdg|par"],
+  ["CH", "苏黎世", 47.38, 8.54, "zurich|zrh"],
+  ["FI", "赫尔辛基", 60.17, 24.94, "helsinki|hel"],
+  ["SE", "斯德哥尔摩", 59.33, 18.07, "stockholm|arn"],
+  ["IT", "米兰", 45.46, 9.19, "milan|mxp"],
+  ["ES", "马德里", 40.42, -3.7, "madrid|mad"],
+  ["PL", "华沙", 52.23, 21.01, "warsaw|waw"],
+  ["RU", "莫斯科", 55.76, 37.62, "moscow|mow|svo"],
+  ["TR", "伊斯坦布尔", 41.01, 28.98, "istanbul|ist"],
+  ["AU", "悉尼", -33.87, 151.21, "sydney|syd"],
+  ["AU", "墨尔本", -37.81, 144.96, "melbourne|mel"],
+  ["NZ", "奥克兰", -36.85, 174.76, "auckland|akl"],
+  ["IN", "孟买", 19.08, 72.88, "mumbai|bom"],
+  ["IN", "班加罗尔", 12.97, 77.59, "bangalore|blr"],
+  ["AE", "迪拜", 25.2, 55.27, "dubai|dxb"],
+  ["TH", "曼谷", 13.76, 100.5, "bangkok|bkk"],
+  ["MY", "吉隆坡", 3.14, 101.69, "kuala lumpur|kul"],
+  ["PH", "马尼拉", 14.6, 120.98, "manila|mnl"],
+  ["ID", "雅加达", -6.21, 106.85, "jakarta|cgk"],
+  ["VN", "胡志明", 10.82, 106.63, "ho chi minh|sgn"],
+  ["BR", "圣保罗", -23.55, -46.63, "s[aã]o paulo|gru"],
+  ["ZA", "约翰内斯堡", -26.2, 28.05, "johannesburg|jnb"],
+]);
+const countries = dictionary([
+  ["JP", "日本", 36.2, 138.25, "japan|jpn"],
+  ["KR", "韩国", 36.4, 127.8, "korea|kor"],
+  ["TW", "台湾", 23.7, 121, "taiwan|twn|臺灣"],
+  ["CN", "中国", 35.86, 104.2, "china|chn"],
+  ["MO", "澳门", 22.2, 113.55, "macao|macau"],
+  ["US", "美国", 39.8, -98.6, "united states|usa"],
+  ["CA", "加拿大", 56.1, -106.35, "canada|can"],
+  ["GB", "英国", 54, -2, "uk|united kingdom|gbr"],
+  ["DE", "德国", 51.2, 10.45, "germany|deu"],
+  ["FR", "法国", 46.2, 2.2, "france"],
+  ["NL", "荷兰", 52.1, 5.3, "netherlands"],
+  ["IT", "意大利", 41.9, 12.6, "italy"],
+  ["CH", "瑞士", 46.8, 8.2, "switzerland"],
+  ["SE", "瑞典", 60.1, 18.6, "sweden"],
+  ["FI", "芬兰", 61.9, 25.7, "finland"],
+  ["NO", "挪威", 60.5, 8.5, "norway"],
+  ["DK", "丹麦", 56.3, 9.5, "denmark"],
+  ["PL", "波兰", 51.9, 19.1, "poland"],
+  ["AT", "奥地利", 47.5, 14.55, "austria"],
+  ["ES", "西班牙", 40.46, -3.75, "spain"],
+  ["IE", "爱尔兰", 53.4, -8.2, "ireland"],
+  ["BE", "比利时", 50.5, 4.5, "belgium"],
+  ["PT", "葡萄牙", 39.4, -8.2, "portugal"],
+  ["UA", "乌克兰", 48.4, 31.2, "ukraine"],
+  ["RU", "俄罗斯", 61.5, 105.3, "russia"],
+  ["TR", "土耳其", 39, 35.2, "turkey|türkiye"],
+  ["IL", "以色列", 31.05, 34.85, "israel"],
+  ["AE", "阿联酋", 23.4, 53.85, "uae|united arab emirates"],
+  ["IN", "印度", 21, 78, "india"],
+  ["TH", "泰国", 15.87, 100.99, "thailand"],
+  ["MY", "马来西亚", 4.2, 101.98, "malaysia"],
+  ["PH", "菲律宾", 12.88, 121.77, "philippines"],
+  ["ID", "印度尼西亚", -0.8, 113.9, "indonesia|印尼"],
+  ["VN", "越南", 14.06, 108.28, "vietnam"],
+  ["AU", "澳大利亚", -25.27, 133.78, "australia|澳洲"],
+  ["NZ", "新西兰", -40.9, 174.89, "new zealand"],
+  ["BR", "巴西", -14.2, -51.9, "brazil"],
+  ["MX", "墨西哥", 23.63, -102.55, "mexico"],
+  ["AR", "阿根廷", -38.4, -63.6, "argentina"],
+  ["ZA", "南非", -30.56, 22.94, "south africa"],
+  ["EG", "埃及", 26.8, 30.8, "egypt"],
+]);
+const centres = new Map([...cities, ...countries].map((p) => [p.code, p]));
+function findCity(text: string, code?: string) {
+  return cities.find((p) => (!code || code === p.code) && (text.includes(p.name) || p.match.test(text)));
+}
+function countryCode(text: string) {
+  const flag = text.match(/[🇦-🇿]{2}/u)?.[0];
+  if (flag) return Array.from(flag, (c) => String.fromCharCode(c.codePointAt(0)! - 0x1f1e6 + 65)).join("");
+  const named =
+    countries.find((p) => p.match.test(text)) ||
+    countries.filter((p) => text.includes(p.name)).sort((a, b) => b.name.length - a.name.length)[0];
+  if (named) return named.code;
+  return (
+    text
+      .toUpperCase()
+      .split(/[^A-Z]+/)
+      .find((part) => centres.has(part)) || ""
+  );
+}
+
+function hasPoint(entry: DashboardGeoEntry): entry is DashboardGeoEntry & LatLng {
+  return hasValidCoords({ lat: entry.lat ?? undefined, lng: entry.lng ?? undefined });
+}
+export function resolvePlace(name: string, region = "", cache?: DashboardGeoEntry): Place | undefined {
+  const code = cache?.country_code?.toUpperCase() || countryCode(cache?.country || "");
+  const city = findCity(cache?.city || cache?.province || "", code);
+  if (cache && hasPoint(cache)) {
+    return {
+      code: code || city?.code || countryCode(name),
+      name: city?.name || cache.city || cache.province || cache.country || centres.get(code)?.name || name,
+      lat: cache.lat,
+      lng: cache.lng,
+    };
+  }
+  if (city) return city;
+  const fromName = findCity(name, code) || findCity(region, code || countryCode(name));
+  if (fromName) return fromName;
+  return centres.get(code || countryCode(name) || countryCode(region));
+}
+
+export function clusterNodes(
+  nodes?: DashboardSummaryResponse["nodes"],
+  primary?: DashboardSummaryResponse["primary_exit"],
+): DashboardMap {
+  if (!nodes) return { pops: [] };
+  const regions = new Map<string, string>();
+  for (const group of nodes.groups)
+    if (group.category === "region") {
+      for (const name of group.all) if (!regions.has(name)) regions.set(name, group.name);
+    }
+  const clustered = new Map<string, Pop>();
+  for (const leaf of Object.values(nodes.proxies)) {
+    const place = resolvePlace(leaf.name, regions.get(leaf.name), nodes.geo_cache["node:" + leaf.name]);
+    const id = place ? `${place.code}:${place.name}` : "unknown";
+    let pop = clustered.get(id);
+    if (!pop) {
+      pop = {
+        id,
+        code: place?.code || "",
+        name: place?.name || "其他地区",
+        point: place,
+        nodes: [],
+        primary: false,
+      };
+      clustered.set(id, pop);
+    }
+    pop.nodes.push(leaf);
+    if (primary?.node === leaf.name) {
+      pop.primary = true;
+      pop.delay = primary.delay_ms;
+      pop.point = place;
+    } else if (!pop.primary && leaf.delay != null && (pop.delay == null || leaf.delay < pop.delay))
+      pop.delay = leaf.delay;
+  }
+  const cached = nodes.geo_cache.__gateway_origin__;
+  const origin =
+    cached?.source === "route_trace" && hasPoint(cached) ? { lat: cached.lat, lng: cached.lng } : undefined;
+  return { origin, pops: [...clustered.values()].sort((a, b) => Number(b.primary) - Number(a.primary)) };
+}
+
+export function cameraFor(map: DashboardMap, focus = false) {
+  const points = map.pops.flatMap((p) => (p.point ? [p.point] : []));
+  if (map.origin) points.push(map.origin);
+  if (!points.length) return { lat: 20, lng: 120, zoom: 0 };
+  const target = focus ? map.pops.find((p) => p.primary)?.point : undefined;
+  const centre = target || computeInitialCamera(points);
+  // The lower portion of the sphere is below the stage. Aim above the readout.
+  const relative = points.map((p) => shortestLngDelta(centre.lng, p.lng));
+  const west = Math.min(...relative),
+    east = Math.max(...relative);
+  // Rebalance wide routes after tilting the camera. A dense cluster
+  // otherwise hides a lone transoceanic POP behind the limb.
+  const shift = !target && east - west > 90 && east - west <= 180 ? (east + west) * 0.42 : 0;
+  return {
+    lat: Math.max(-70, Math.min(70, centre.lat - (target ? 14 : 25))),
+    lng: shift ? normalizeLng(centre.lng + shift) : centre.lng,
+    zoom: target ? 1 : 0,
+  };
+}
+
+// Static inline artwork. No node-provided text enters the SVG.
+function stripes(colors: string[], vertical = false) {
+  return colors
+    .map((fill, i) =>
+      vertical
+        ? `<rect x="${8 * i}" width="8" height="16" fill="${fill}"/>`
+        : `<rect y="${(16 * i) / colors.length}" width="24" height="${16 / colors.length}" fill="${fill}"/>`,
+    )
+    .join("");
+}
+const red = "#df2240",
+  white = "#fff",
+  blue = "#2445a2";
+const drawings: Record<string, string> = {
+  cn: '<path fill="#e22431" d="M0 0h24v16H0z"/><path fill="#ffdf38" d="m5 2 1 2.2H8L6.2 5.5 7 8 5 6.4 3 8l.8-2.5L2 4.2h2z"/><path stroke="#ffdf38" stroke-width="1.3" d="M9 2h1m1 2h1m-1 3h1M9 9h1"/>',
+  jp: '<circle cx="12" cy="8" r="4.75" fill="#d8123b"/>',
+  hk:
+    '<path fill="#e51e39" d="M0 0H24V16H0Z"/>' +
+    [0, 72, 144, 216, 288]
+      .map(
+        (a) => '<path transform="rotate(' + a + ' 12 8)" fill="white" d="M12 8Q8 4 13 2.7c-1.8 2 2 2-1 5.3"/>',
+      )
+      .join(""),
+  us: '<path stroke="#cd2848" stroke-width="1.3" d="M0 .6h24M0 3h24M0 5.5h24M0 8h24M0 10.5h24M0 13h24M0 15.4h24"/><path fill="#35468d" d="M0 0h11v8.6H0z"/><path stroke="white" stroke-dasharray=".8 1.3" d="M1 1.6h9M1 3.6h9M1 5.6h9M1 7.6h9"/>',
+  sg: '<path fill="#ee2945" d="M0 0h24v8H0z"/><circle cx="5" cy="4" r="3" fill="white"/><circle cx="6.4" cy="4" r="2.8" fill="#ee2945"/><path stroke="#fff" stroke-dasharray="1 1" d="M6 2.6h3M5 4h4M6 5.4h3"/>',
+  de: stripes(["#191919", red, "#ffce00"]),
+  fr: stripes([blue, white, red], true),
+  it: stripes(["#009246", white, red], true),
+  nl: stripes([red, white, blue]),
+  ru: stripes([white, blue, red]),
+  at: stripes([red, white, red]),
+  id: stripes([red, white]),
+  pl: stripes([white, red]),
+  ch: '<path fill="#e51e39" d="M0 0h24v16H0z"/><path stroke="white" stroke-width="3" d="M12 2v12M6 8h12"/>',
+  gb: '<path fill="#224594" d="M0 0h24v16H0z"/><path stroke="white" stroke-width="3" d="M0 0l24 16M0 16L24 0"/><path stroke="white" stroke-width="6" d="M12 0v16M0 8h24"/><path stroke="#d3203c" stroke-width="3" d="M12 0v16M0 8h24"/>',
+  tw: '<path fill="#eb1836" d="M0 0h24v16H0z"/><path fill="#2445a2" d="M0 0h12v8H0z"/><circle cx="6" cy="4" r="2.4" fill="white"/>',
+  kr: '<circle cx="12" cy="8" r="4" fill="#224598"/><path fill="#d3203c" d="M8 8a4 4 0 0 1 8 0q-2 3-4 0t-4 0"/><path stroke="black" stroke-width="2" d="M3 6l3-4M3 10l3 4M18 2l3 4M18 14l3-4"/>',
+};
+export function flagSrc(code: string) {
+  const drawing = drawings[code.toLowerCase()];
+  if (typeof drawing !== "string") return;
+  return (
+    "data:image/svg+xml," +
+    encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 16"><rect width="24" height="16" fill="white"/>${drawing}</svg>`,
+    )
+  );
+}

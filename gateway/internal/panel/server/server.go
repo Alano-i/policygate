@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"policygate/gateway/internal/panel/backup"
 	"policygate/gateway/internal/panel/compiler"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/dashboard"
 	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/diagnostics"
 	"policygate/gateway/internal/panel/dns"
@@ -41,12 +43,13 @@ type Panel struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	collector *traffic.TrafficCollector
+	dashboard *dashboard.Service
 }
 
 func (p *Panel) Close() error {
 	p.cancel()
 	p.wg.Wait()
-	return p.collector.Close()
+	return errors.Join(p.dashboard.Close(), p.collector.Close())
 }
 
 func (p *Panel) launch(f func()) {
@@ -97,8 +100,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	if len(core) > 0 {
 		drivers.Local = core[0]
 	}
-	registerExitProbe(m, drivers)
-	registerRouteTrace(m, drivers)
+
 	idx := rulesets.Register(m, state, drivers)
 	kernel := kernelcaps.Register(m, state)
 	kernel.Drivers = drivers
@@ -135,7 +137,15 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	ra.SaveSync = pub.SaveSync
 	pub.Remote = ra
 	compiler.Register(m, state, idx, ra.DraftChanged)
-	diagnostics.Register(m, resolver, ra.CachedDiagnostics)
+	checks := diagnostics.Register(m, resolver, ra.CachedDiagnostics)
+	dash, err := dashboard.New(live, collector, resolver, monitors, checks, ra.DraftChanged)
+	if err != nil {
+		log.Print("态势大屏本地缓存不可用")
+	}
+	dash.Register(m)
+	live.OnDelaySample = dash.RecordDelaySamples
+	registerExitProbe(m, drivers, dash.RecordExitProbe)
+	registerRouteTrace(m, drivers, dash.RecordRouteTrace)
 	diagnostics.RegisterDomain(m, drivers, idx, collector)
 	ra.Register(m)
 	ra.Kernel = kernel
@@ -170,7 +180,8 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
 	handler := a.Middleware(cors(m))
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &Panel{cancel: cancel, collector: collector}
+	p := &Panel{cancel: cancel, collector: collector, dashboard: dash}
+	p.launch(func() { loop(ctx, 45*time.Second, 15*time.Minute, func() { dash.SampleLatency(ctx) }) })
 	ra.Reconcile(ctx)
 	p.launch(func() {
 		failed := false

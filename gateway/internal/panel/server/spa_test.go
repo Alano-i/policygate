@@ -19,6 +19,11 @@ func TestPWAAssets(t *testing.T) {
 		}
 	}
 	h := spa(root)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/dashboard", nil))
+	if w.Code != 200 || w.Body.String() != "index.html" {
+		t.Fatalf("dashboard fallback: %d %q", w.Code, w.Body.String())
+	}
 	for name, mime := range map[string]string{"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icons/icon-192.png": "image/png", "icons/absent": ""} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", "/"+name, nil))

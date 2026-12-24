@@ -1,5 +1,6 @@
 export type TabId =
   | "overview"
+  | "dashboard"
   | "traffic"
   | "connections"
   | "devices"
@@ -54,6 +55,7 @@ export const APP_TITLE_SUFFIX = "PolicyGate";
 
 export const TAB_PATHS: Record<TabId, string> = {
   overview: "/",
+  dashboard: "/dashboard",
   traffic: "/traffic",
   connections: "/connections",
   devices: "/devices",
@@ -67,6 +69,7 @@ export const TAB_PATHS: Record<TabId, string> = {
 
 export const TAB_TITLES: Record<TabId, string> = {
   overview: "实时总览",
+  dashboard: "态势大屏",
   traffic: "流量大盘",
   connections: "实时连接",
   devices: "设备中心",
@@ -80,6 +83,7 @@ export const TAB_TITLES: Record<TabId, string> = {
 
 const PATH_TO_TAB: Record<string, { tab: TabId; alias?: boolean }> = {
   "/": { tab: "overview" },
+  "/dashboard": { tab: "dashboard" },
   "/overview": { tab: "overview", alias: true },
   "/traffic": { tab: "traffic" },
   "/connections": { tab: "connections" },

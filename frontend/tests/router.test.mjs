@@ -263,3 +263,17 @@ test("unknown initial URL falls back to overview with replaceState instead of pu
   assert.equal(browser.pushCalls, 0);
   assert.equal(browser.replaceCalls, 2);
 });
+
+test("dashboard has its own title and browser history entry", () => {
+  const browser = createMockBrowserEnv();
+  const router = createBrowserRouter(browser.env);
+  router.syncInitialRoute();
+  const seen = [];
+  router.subscribe((route) => seen.push(route.tab));
+  router.navigate({ tab: "dashboard" });
+  assert.equal(browser.env.location.pathname, "/dashboard");
+  browser.goBack();
+  browser.goForward();
+  assert.deepEqual(seen.slice(-2), ["overview", "dashboard"]);
+  assert.equal(browser.env.document.title, "态势大屏 - PolicyGate");
+});

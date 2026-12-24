@@ -103,7 +103,7 @@ func readTrace(w http.ResponseWriter, r *http.Request, m *gwdriver.Manager) (tra
 	return key, false, routetrace.ErrInvalid
 }
 
-func registerRouteTrace(mux *http.ServeMux, m *gwdriver.Manager) {
+func registerRouteTrace(mux *http.ServeMux, m *gwdriver.Manager, onResult func(string, routetrace.RouteTraceResult)) {
 	cache := traceCache{entries: make(map[traceKey]cachedTrace)}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -145,6 +145,9 @@ func registerRouteTrace(mux *http.ServeMux, m *gwdriver.Manager) {
 		}
 		if key.tag != "" {
 			cache.put(key, result, time.Now())
+		}
+		if onResult != nil {
+			onResult(key.tag, result)
 		}
 		auth.WriteJSON(w, 200, result)
 	}

@@ -21,6 +21,7 @@ type Service struct {
 	*gwdriver.Manager
 	Kernel            *kernelcaps.Resolver
 	ConnectionsClosed func(string)
+	OnDelaySample     func(map[string]*int)
 }
 
 func (s *Service) Register(m *http.ServeMux) {

@@ -74,7 +74,7 @@ func exitRuntime(ctx context.Context, m *gwdriver.Manager) (gwdriver.GatewayCont
 	return d, api.Or(version, rt.TargetSingBoxVersion)
 }
 
-func registerExitProbe(mux *http.ServeMux, m *gwdriver.Manager) {
+func registerExitProbe(mux *http.ServeMux, m *gwdriver.Manager, onResult func(string, exitprobe.Result)) {
 	cache := exitCache{entries: map[string]cachedExit{}}
 	mux.HandleFunc("GET /api/nodes/probe-exit/cache", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -154,6 +154,9 @@ func registerExitProbe(mux *http.ServeMux, m *gwdriver.Manager) {
 			return
 		}
 		cache.put(name, result, time.Now())
+		if onResult != nil {
+			onResult(name, result)
+		}
 		auth.WriteJSON(w, 200, result)
 	})
 }

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Compass, HelpCircle, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
+import { Compass, Globe, HelpCircle, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
 import { api } from "../api/client";
 import type { DomainTestResponse } from "../types";
 import { ModeSwitch, type ModeControl } from "./ModeSwitch";
@@ -13,6 +13,7 @@ interface TopbarProps {
   hideQuickSearch?: boolean;
   onToggleTheme: () => void;
   onJumpQuickAdd: (domain: string) => void;
+  onGoDashboard: () => void;
   onGoPublish: () => void;
   onLogout?: () => void;
   onGoSettings?: () => void;
@@ -28,6 +29,7 @@ export function Topbar({
   hideQuickSearch = false,
   onToggleTheme,
   onJumpQuickAdd,
+  onGoDashboard,
   onGoPublish,
   onLogout,
   onGoSettings,
@@ -56,7 +58,7 @@ export function Topbar({
 
   return (
     <header
-      className="sticky top-0 z-30 flex items-center justify-between gap-3 px-4 md:px-5 h-14 pg-glass-bar"
+      className="sticky top-0 z-30 flex items-center justify-between gap-3 px-4 max-[425px]:gap-1 max-[425px]:px-2 md:px-5 h-14 pg-glass-bar"
       style={{ borderBottom: "1px solid var(--border)" }}
     >
       <div className="flex items-center gap-2 shrink-0">
@@ -152,7 +154,7 @@ export function Topbar({
       )}
 
       {/* Status pill & utility buttons */}
-      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-auto md:ml-0">
+      <div className="flex items-center gap-1.5 max-[425px]:gap-1 sm:gap-2 shrink-0 ml-auto md:ml-0">
         <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
         <button
           onClick={onGoPublish}
@@ -171,9 +173,19 @@ export function Topbar({
           <span className="hidden sm:inline">
             {!hasLive ? "尚未发布" : dirty ? "草稿有未发布改动" : `线上一致 ${liveShortSha ? `(${liveShortSha})` : ""}`}
           </span>
-          <span className="sm:hidden">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
+          <span className="sm:hidden max-[380px]:sr-only">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
         </button>
 
+        <button
+          className="pp-btn !px-1.5 sm:!px-2.5 !py-1 text-xs"
+          onClick={onGoDashboard}
+          data-testid="topbar-dashboard-btn"
+          title="打开态势大屏 (/dashboard)"
+          aria-label="态势大屏"
+        >
+          <Globe size={14} />
+          <span className="hidden sm:inline">态势大屏</span>
+        </button>
         {onLogout && <button className="pp-btn !px-2 sm:!px-3 text-xs" onClick={onLogout}>退出</button>}
         {onOpenGuide && (
           <button

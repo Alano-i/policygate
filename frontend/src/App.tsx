@@ -44,6 +44,8 @@ import {
   type TabId,
 } from "./utils/router";
 
+const Dashboard = React.lazy(() => import("./pages/Dashboard"));
+
 const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.ReactNode }[] = [
   { id: "overview", label: "实时总览", shortLabel: "总览", icon: <Activity size={16} /> },
   { id: "traffic", label: "流量大盘", shortLabel: "流量", icon: <TrendingUp size={16} /> },
@@ -157,6 +159,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
     () => parseRoute(window.location.pathname, window.location.search).route
   );
   const tab = route.tab;
+  const onDashboard = tab === "dashboard";
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem("pp-theme");
     if (saved === "dark" || saved === "light") return saved === "dark";
@@ -223,9 +226,10 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   }, [router]);
 
   useEffect(() => {
+    if (onDashboard) return;
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     localStorage.setItem("pp-theme", dark ? "dark" : "light");
-  }, [dark]);
+  }, [dark, onDashboard]);
 
   const syncCoordinatorFlags = useCallback(() => {
     const coordinator = policyCoordinatorRef.current;
@@ -465,7 +469,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
     !showWizard && !loading && !loadErr &&
       status?.features?.deployment_mode !== "client_only" &&
       status?.features?.gateway_configured !== false,
-    tab === "overview"
+    tab === "overview" || onDashboard
   );
 
   const measureNavIndicator = useCallback((allowAnimate: boolean) => {
@@ -492,17 +496,17 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   }, []);
 
   useLayoutEffect(() => {
-    if (showWizard) {
+    if (showWizard || onDashboard) {
       asideSizeRef.current = null;
       setNavIndicator((prev) => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
       setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
     measureNavIndicator(true);
-  }, [tab, showWizard, measureNavIndicator]);
+  }, [tab, showWizard, onDashboard, measureNavIndicator]);
 
   useEffect(() => {
-    if (showWizard) return;
+    if (showWizard || onDashboard) return;
     const aside = asideRef.current;
     const onWindowResize = () => measureNavIndicator(false);
     window.addEventListener("resize", onWindowResize);
@@ -524,7 +528,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
       window.removeEventListener("resize", onWindowResize);
       ro?.disconnect();
     };
-  }, [showWizard, measureNavIndicator]);
+  }, [showWizard, onDashboard, measureNavIndicator]);
 
   const handleNavPointerEnter = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.pointerType !== "mouse") return;
@@ -550,6 +554,14 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
   const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
 
+  if (!showWizard && onDashboard) {
+    return (
+      <React.Suspense fallback={null}>
+        <Dashboard onExit={() => navigateTab("overview")} />
+      </React.Suspense>
+    );
+  }
+
   return showWizard ? (
     <SetupWizard
       onLogout={onLogout}
@@ -573,6 +585,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         hideQuickSearch={tab === "rules"}
         onToggleTheme={() => setDark((d) => !d)}
         onJumpQuickAdd={jumpToRuleWithDomain}
+        onGoDashboard={() => navigateTab("dashboard")}
         onGoPublish={() => navigateTab("publish")}
         onGoSettings={() => navigateTab("settings")}
         onOpenGuide={() => {

@@ -8,6 +8,8 @@ import type {
   RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
+  DashboardLatencyHistoryResponse,
+  DashboardSummaryResponse,
   DelayTestResponse,
   DeploymentMode,
   DiagnosticsRunResponse,
@@ -437,6 +439,9 @@ export const api = {
   refreshIptv: () => req<IPTVStatus>("/api/iptv/refresh", { method: "POST" }),
 
   // Live Runtime & Clash Same-Origin Proxy
+  getDashboardSummary: () => req<DashboardSummaryResponse>("/api/dashboard/summary"),
+  getDashboardLatencyHistory: (hours: 12 | 24 = 24) =>
+    req<DashboardLatencyHistoryResponse>(`/api/dashboard/latency-history?hours=${hours}`),
   getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
   getRuntimeMode: () => req<RuntimeMode>("/api/runtime/mode"),
   setRuntimeMode: (mode: ClashMode) =>

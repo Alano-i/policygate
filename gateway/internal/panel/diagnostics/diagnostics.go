@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"policygate/gateway/internal/panel/api"
@@ -22,10 +23,30 @@ import (
 
 type probe func() (string, string, api.M)
 
-func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) {
+type observation struct {
+	generation uint64
+	result     api.M
+}
+
+type Cache struct {
+	settings *config.RuntimeSettingsStore
+	last     atomic.Pointer[observation]
+}
+
+// Latest returns the immutable response of a manual run for this configuration.
+func (c *Cache) Latest() api.M {
+	if v := c.last.Load(); v != nil && v.generation == c.settings.Generation() {
+		return v.result
+	}
+	return nil
+}
+
+func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) *Cache {
+	cache := &Cache{settings: d.Settings}
 	api.Bind(m, "POST /api/diagnostics/run", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
+		generation := d.Settings.Generation()
 		start := time.Now()
 		rt := d.Runtime()
 		driver := d.ForCurrent(rt)
@@ -89,7 +110,7 @@ func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) {
 		if cached != nil {
 			remote = cached()
 		}
-		return api.M{
+		out := api.M{
 			"status":           overall,
 			"checked_at":       api.Now(),
 			"total_latency_ms": time.Since(start).Milliseconds(),
@@ -97,8 +118,11 @@ func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) {
 			"deployment_mode":  rt.DeploymentMode,
 			"checks":           checks,
 			"remote_access":    remote,
-		}, nil
+		}
+		cache.last.Store(&observation{generation, out})
+		return out, nil
 	})
+	return cache
 }
 
 func redirectsDisabled(dp, sysctls api.M) any {

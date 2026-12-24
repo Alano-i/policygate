@@ -318,3 +318,62 @@ func (c *TrafficCollector) Run(ctx context.Context) {
 		}
 	}
 }
+
+// LiveSummary combines persisted counters with unflushed deltas. Serialize
+// with flush (not process) so a bucket cannot be counted twice or missed.
+func (c *TrafficCollector) LiveSummary(ctx context.Context) M {
+	out := M{}
+	if !c.Config.TrafficCollectorEnabled {
+		return out
+	}
+	now := time.Now()
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+	c.mu.Lock()
+	if c.connected && c.lastEvent != nil {
+		sources := map[string]bool{}
+		n := 0
+		for _, tr := range c.active {
+			if tr.closed {
+				continue
+			}
+			n++
+			if tr.ip != "" {
+				sources[tr.ip] = true
+			}
+		}
+		out["active_connections"], out["active_devices"] = n, len(sources)
+	}
+	// Hour buckets follow UTC. Use the shorter buckets in fractional zones.
+	table := "traffic_hourly WHERE hour_ts >= ?"
+	var up, down int64
+	pending := false
+	if midnight%3600 == 0 {
+		for k, v := range c.pending.hourly {
+			if k.ts >= midnight {
+				up += v.up
+				down += v.down
+				pending = true
+			}
+		}
+	} else {
+		table = "traffic_5m WHERE bucket_ts >= ?"
+		for k, v := range c.pending.short {
+			if k.ts >= midnight {
+				up += v.up
+				down += v.down
+				pending = true
+			}
+		}
+	}
+	c.mu.Unlock()
+	var u, d sql.NullInt64
+	if c.db.QueryRowContext(ctx, "SELECT SUM(upload_bytes),SUM(download_bytes) FROM "+table, midnight).Scan(&u, &d) == nil && (u.Valid || pending) {
+		up += u.Int64
+		down += d.Int64
+		out["today_source"] = "collector_today"
+		out["today_upload_bytes"], out["today_download_bytes"], out["today_bytes"] = up, down, up+down
+	}
+	return out
+}

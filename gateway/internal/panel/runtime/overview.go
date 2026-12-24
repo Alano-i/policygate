@@ -53,7 +53,37 @@ func (s *Service) delay(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		return target
 	})
+	if s.OnDelaySample != nil {
+		samples := map[string]*int{}
+		for name, result := range results {
+			if !Sampleable(name, api.Obj(proxies[name])) {
+				continue
+			}
+			samples[name] = nil
+			if delay := api.Int(api.Obj(result)["delay_ms"]); delay > 0 {
+				samples[name] = &delay
+			}
+			if len(samples) == 500 {
+				break
+			}
+		}
+		s.OnDelaySample(samples)
+	}
 	return api.M{"results": results}, nil
+}
+
+// Sampleable restricts both manual and scheduled history to real proxy leaves.
+func Sampleable(name string, p api.M) bool {
+	if p == nil || name == "" || p["all"] != nil || api.S(p, "now") != "" {
+		return false
+	}
+	for _, v := range []string{name, api.S(p, "type")} {
+		switch strings.ToLower(v) {
+		case "direct", "reject", "rejectdrop", "reject-drop", "block", "pass", "selector", "urltest", "url-test", "fallback", "loadbalance", "load-balance", "relay", "compatible":
+			return false
+		}
+	}
+	return true
 }
 
 func latest(p api.M) (any, any) {

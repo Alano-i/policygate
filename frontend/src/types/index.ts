@@ -2525,3 +2525,75 @@ export interface ManagedACMECleanupTxtResponse {
   remaining: number;
   acme_status: RemoteAccessACMEStatus;
 }
+
+export interface DashboardGeoEntry {
+  country_code: string;
+  country: string;
+  province: string;
+  city: string;
+  lat: number | null;
+  lng: number | null;
+  asn: string;
+  isp: string;
+  backbone_tags: string[] | null;
+  source: "route_trace" | "exit_probe";
+  updated_at: number;
+}
+
+export interface DashboardSummaryResponse {
+  generated_at: string;
+  gateway: {
+    online: boolean;
+    driver: string;
+    deployment_mode: DeploymentMode;
+    embedded_gateway: boolean;
+    gateway_configured: boolean;
+    core_name: string | null;
+    version: string | null;
+    network_mode: string | null;
+    proxy_engine: string | null;
+    dataplane_ready: boolean | null;
+    memory_bytes: number | null;
+    uptime_sec: number | null;
+    restarts: number | null;
+    clash_mode: ClashMode | "";
+    delay_test_url: string;
+    has_live: boolean;
+    dirty: boolean;
+    live_short_sha: string | null;
+    error: string | null;
+  };
+  throughput: {
+    today_bytes: number | null;
+    today_upload_bytes: number | null;
+    today_download_bytes: number | null;
+    today_source: "collector_today" | "runtime_total" | null;
+    active_connections: number | null;
+    active_devices: number | null;
+  };
+  primary_exit: {
+    group: string;
+    via: string;
+    node: string;
+    delay_ms: number | null;
+    alive: boolean;
+    test_url: string;
+  } | null;
+  nodes: Pick<RuntimeOverview, "groups" | "proxies"> & {
+    total_count: number;
+    online_count: number;
+    geo_cache: Record<string, DashboardGeoEntry>;
+  };
+  dns: Partial<DnsStatusResponse> & { effective_provider: EffectiveDnsProvider };
+  vps: VPSMonitorsResponse;
+  diagnostics: DiagnosticsRunResponse | null;
+}
+
+export interface DashboardLatencyHistoryResponse {
+  hours: 12 | 24;
+  interval_minutes: number;
+  series: {
+    node_name: string;
+    points: { ts: number; delay_ms: number | null; ok: boolean }[];
+  }[];
+}
