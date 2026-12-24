@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, CircleDashed, Globe2 } from "lucide-react";
+import { CheckCircle2, CircleDashed, Globe2, Share2 } from "lucide-react";
 import type { RouteTraceResult } from "../types";
 import { buildGlobeRoute } from "../utils/globeProjection";
 import { formatRTT, hopNetwork, latencyBar, maskTraceText, traceHopAddress, traceSummary } from "../utils/routeTrace";
 import { maskServerHost } from "../utils/serverMask";
 import { RouteTraceGlobe } from "./RouteTraceGlobe";
+import { RouteTraceShareModal } from "./RouteTraceShareModal";
 
 export function RouteTraceView({
   result,
@@ -22,12 +23,14 @@ export function RouteTraceView({
   const globeRoute = useMemo(() => buildGlobeRoute(result.hops), [result.hops]);
   const hasGlobeData = !result.geo_degraded && globeRoute.waypoints.length > 0;
   const [showMap, setShowMap] = useState(true);
+  const [shareOpen, setShareOpen] = useState(false);
   const [hoveredWaypointId, setHoveredWaypointId] = useState<number | null>(null);
   const [pinnedWaypointId, setPinnedWaypointId] = useState<number | null>(null);
 
   useEffect(() => {
     setHoveredWaypointId(null);
     setPinnedWaypointId(null);
+    setShareOpen(false);
   }, [result]);
 
   const activeWaypointId = hoveredWaypointId ?? pinnedWaypointId;
@@ -104,6 +107,15 @@ export function RouteTraceView({
                 {showMap ? (compact ? "收起地图" : "隐藏地图") : "显示地图"}
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShareOpen(true)}
+              data-testid="route-trace-share-btn"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-1)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--card-border-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Share2 size={12} />
+              分享图
+            </button>
             <span className={`inline-flex items-center gap-1 font-medium ${result.reached ? "text-[var(--good-ink)]" : "text-[var(--warning-ink)]"}`}>
               <StatusIcon size={14} />{result.reached ? "已到达" : "未到达"}
             </span>
@@ -162,6 +174,13 @@ export function RouteTraceView({
       <p className="pt-2 border-t border-[var(--border)] text-[11px] leading-relaxed text-[var(--text-secondary)]">
         由网关物理直出追踪去程（已绕过本机代理），不含远端回程
       </p>
+
+      <RouteTraceShareModal
+        open={shareOpen}
+        result={result}
+        maskTarget={maskTarget}
+        onClose={() => setShareOpen(false)}
+      />
     </section>
   );
 }

@@ -1,6 +1,7 @@
 {
-  "name": "PolicyGate",
+  "name": "PolicyGate · 统一网关控制与策略中心",
   "short_name": "PolicyGate",
+  "description": "Unified gateway control and routing policy center",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -107,7 +107,10 @@ export function App() {
           setBusy(false);
         }
       }}>
-        <h1 className="flex gap-2 items-center font-semibold text-xl"><Shield size={22} /> PolicyGate</h1>
+        <div>
+          <h1 className="flex gap-2 items-center font-semibold text-xl"><Shield size={22} /> PolicyGate</h1>
+          <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>统一网关控制与策略中心</p>
+        </div>
         <label className="block text-sm">管理令牌
           <input name="token" className="pp-input mt-2 w-full" type="password" required autoComplete="current-password" />
         </label>
@@ -689,7 +692,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
           <div className="max-w-6xl mx-auto">
             {loading ? (
               <div className="pp-card p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-                正在加载代理控制与策略数据...
+                正在加载网关控制与策略数据...
               </div>
             ) : loadErr ? (
               <div

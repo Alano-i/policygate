@@ -63,7 +63,7 @@ export function Topbar({
         <Compass size={19} style={{ color: "var(--accent)" }} />
         <span className="font-semibold text-[15px] tracking-tight">PolicyGate</span>
         <span className="hidden lg:inline text-xs" style={{ color: "var(--text-muted)" }}>
-          统一代理控制与策略中心
+          统一网关控制与策略中心
         </span>
       </div>
 

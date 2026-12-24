@@ -1,7 +1,7 @@
 {
-  "name": "PolicyGate · 路由策略控制面板",
+  "name": "PolicyGate · 统一网关控制与策略中心",
   "short_name": "PolicyGate",
-  "description": "Self-hosted proxy subscription & routing policy management panel",
+  "description": "Unified gateway control and routing policy center",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f6f6f4",
