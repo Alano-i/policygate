@@ -22,6 +22,7 @@ import {
   testLabel,
   trafficLabel,
 } from "../utils/dashboardFormat";
+import type { ExitTraffic } from "../utils/dashboardTraffic";
 import { flagSrc, originPresets, type DashboardMap } from "../utils/dashboardGeo";
 
 export const checkStatus = { ok: "正常", warn: "注意", error: "异常", skipped: "跳过" };
@@ -175,7 +176,41 @@ function OriginSettings({
   );
 }
 
+function LiveConnections({ exit }: { exit?: ExitTraffic }) {
+  return (
+    <section className="liveConnections">
+      <h2>实时流量与活跃连接</h2>
+      <div className="exitStats">
+        <span>
+          下行<b>↓ {bytes(exit?.downBps ?? 0, true)}</b>
+        </span>
+        <span>
+          上行<b>↑ {bytes(exit?.upBps ?? 0, true)}</b>
+        </span>
+        <span>
+          活跃连接<b>{count(exit?.activeConns ?? 0)}</b>
+        </span>
+      </div>
+      {exit ? (
+        <ol aria-label="按速率排序的活跃连接">
+          {exit.connections.map((row) => (
+            <li key={row.id}>
+              <b title={row.host}>{row.host}</b>
+              <span>{row.totalBps ? bytes(row.totalBps, true) : "累计 " + bytes(row.totalBytes)}</span>
+              <small title={row.node}>{stripLeadingFlagEmoji(row.node)}</small>
+              <small title={row.rule}>规则 · {row.rule}</small>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <p>当前暂无活跃连接</p>
+      )}
+    </section>
+  );
+}
+
 interface Props {
+  traffic: { pops: Map<string, ExitTraffic>; nodes: Map<string, ExitTraffic> };
   selected: string;
   onOriginChange: OriginChange;
   open: (key: string) => void;
@@ -185,7 +220,7 @@ interface Props {
   memory?: number | null;
 }
 
-export function DashboardDrawer({ selected, open, map, data, rate, memory, onOriginChange }: Props) {
+export function DashboardDrawer({ selected, traffic, open, map, data, rate, memory, onOriginChange }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -401,6 +436,9 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory, onOri
       <h1 id="pgd-title">
         {stripLeadingFlagEmoji(node?.name || pop?.name || titles[selected] || "节点详情")}
       </h1>
+      {(node || pop) && (
+        <LiveConnections exit={node ? traffic.nodes.get(node.name) : traffic.pops.get(selected)} />
+      )}
       {content}
     </dialog>
   );

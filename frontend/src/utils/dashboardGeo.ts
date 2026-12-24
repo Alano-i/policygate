@@ -11,6 +11,8 @@ import {
   interpolateGreatCircle,
   shortestLngDelta,
   normalizeLng,
+  projectPoint,
+  type ProjectedPoint,
   hasValidCoords,
   type LatLng,
 } from "./globeProjection.ts";
@@ -355,4 +357,84 @@ export function flagSrc(code: string) {
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 16"><rect width="24" height="16" fill="white"/>${drawing}</svg>`,
     )
   );
+}
+
+// Work in the camera's unit sphere. A chord between adjacent great-circle
+// samples crosses z=0 in the same direction as the exact spherical crossing.
+export function horizonPoint(a: ProjectedPoint | undefined, b: ProjectedPoint) {
+  let { x, y } = b;
+  if (a && a.z < 0 !== b.z < 0) {
+    const t = a.z / (a.z - b.z);
+    x = a.x + t * (b.x - a.x);
+    y = a.y + t * (b.y - a.y);
+  }
+  const theta = Math.hypot(x, y) < 1e-9 ? -Math.PI / 2 : Math.atan2(y, x);
+  return { x: Math.cos(theta), y: Math.sin(theta), theta };
+}
+
+export function projectFlight(
+  samples: (LatLng & { lift: number })[],
+  to: LatLng,
+  view: LatLng,
+  { cx, cy, r }: { cx: number; cy: number; r: number },
+) {
+  const unit = (p: LatLng) => projectPoint(p.lat, p.lng, view.lat, view.lng, 1, 0, 0);
+  const target = unit(to);
+  let horizon = horizonPoint(undefined, target);
+  let prev: ProjectedPoint | undefined;
+  const front: number[][] = [],
+    back: number[][] = [];
+  for (const sample of samples) {
+    const p = unit(sample);
+    if (prev && p.visible !== prev.visible) {
+      horizon = horizonPoint(prev, p);
+      const cut = [cx + r * horizon.x, cy + r * horizon.y];
+      front.push(cut);
+      back.push(cut);
+    }
+    // Settle the beams onto the limb. The ghost trace follows the surface.
+    const size = r * (1 + (p.visible ? Math.min(sample.lift, p.z * p.z * 0.38) : 0));
+    (p.visible ? front : back).push([cx + size * p.x, cy + size * p.y]);
+    prev = p;
+  }
+  return {
+    front,
+    back,
+    x: cx + r * target.x,
+    y: cy + r * target.y,
+    z: target.z,
+    theta: target.visible ? horizonPoint(undefined, target).theta : horizon.theta,
+  };
+}
+
+export function intersects(a: number[], b: number[]) {
+  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+
+type Bearing = { id: string; theta: number };
+type Stage = { w: number; h: number; cx: number; cy: number; r: number; inset: number };
+
+export function placeBearings(markers: Bearing[], frame: Stage, obstacles: number[][]) {
+  const { cx, cy, r, w, h, inset } = frame;
+  const width = Math.min(w < 580 ? 140 : 158, w - 2 * inset - 12);
+  const half = width / 2 + 4;
+  const placed: { id: string; angle: number; x: number; y: number; width: number; box: number[] }[] = [];
+  // Search alternately on either side of the true bearing. Never stack a
+  // chip over another if the available arc is full. All POPs remain in the list.
+  for (const { id, theta } of markers) {
+    if (placed.length >= 20) break;
+    for (let step = 0; step <= 180; step++) {
+      const candidate = theta + ((step % 2 ? step + 1 : -step) * Math.PI) / 180;
+      const x = clamp(cx + (r + 22) * Math.cos(candidate), inset + half, w - inset - half);
+      // Place the near edge of the chip outside the ticks when space allows.
+      const y = clamp(cy + (r + 34) * Math.sin(candidate), 18, h * 0.86 - 18);
+      const angle = Math.atan2(y - cy, x - cx);
+      if (placed.some((p) => Math.cos(angle - p.angle) > Math.cos(Math.PI / 10) + 1e-9)) continue;
+      const box = [x - half, y - 17, x + half, y + 17];
+      if (obstacles.some((b) => intersects(b, box)) || placed.some((p) => intersects(p.box, box))) continue;
+      placed.push({ id, angle, x, y, width, box });
+      break;
+    }
+  }
+  return placed;
 }

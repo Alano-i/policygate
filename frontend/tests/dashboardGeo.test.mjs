@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { projectPoint, hasValidCoords } from "../src/utils/globeProjection.ts";
-import { originPresets, resolvePlace, clusterNodes, cameraFor, flagSrc } from "../src/utils/dashboardGeo.ts";
+import { projectPoint, hasValidCoords, interpolateGreatCircle } from "../src/utils/globeProjection.ts";
+import {
+  horizonPoint,
+  projectFlight,
+  placeBearings,
+  intersects,
+  originPresets,
+  resolvePlace,
+  clusterNodes,
+  cameraFor,
+  flagSrc,
+} from "../src/utils/dashboardGeo.ts";
 
 test("city names, bounded codes, regions and emoji work offline", () => {
   assert.equal(resolvePlace("JP-OSA-2").name, "大阪");
@@ -60,5 +70,55 @@ test("intercontinental global view keeps the primary and gateway in front", () =
     assert.ok(view.lat >= -28 && view.lat <= 34);
     assert.ok(depth(pops[3].point) >= (origin ? 0.25 : 0.35));
     if (origin) assert.ok(depth(origin) >= 0.25);
+  }
+});
+
+const stage = { cx: 720, cy: 460, r: 418, w: 1440, h: 530, inset: 290 };
+test("great-circle limb is independent of tessellation and joins both projected halves exactly", () => {
+  const origin = { lat: 31, lng: 121 },
+    pop = { lat: 51.5, lng: 0 },
+    view = { lat: 22, lng: 174 };
+  const route = (count) =>
+    projectFlight(
+      interpolateGreatCircle(origin, pop, count, 0).map((p) => ({ ...p, lift: 0 })),
+      pop,
+      view,
+      stage,
+    );
+  const a = route(3),
+    b = route(101);
+  assert.ok(a.z < 0);
+  assert.ok(Math.abs(a.theta - b.theta) < 1e-9);
+  const cut = a.front.at(-1);
+  assert.deepEqual(cut, a.back[0]);
+  assert.ok(Math.abs(Math.hypot(cut[0] - stage.cx, cut[1] - stage.cy) - stage.r) < 1e-9);
+  assert.ok(cut[1] < 100);
+  const projected = projectPoint(pop.lat, pop.lng, view.lat, view.lng, stage.r, stage.cx, stage.cy);
+  assert.deepEqual(a.back.at(-1), [projected.x, projected.y]);
+  assert.deepEqual([b.x, b.y, b.z], [projected.x, projected.y, projected.z]);
+  const isolated = projectFlight([], pop, view, stage);
+  assert.deepEqual(isolated.front, []);
+  assert.deepEqual(isolated.back, []);
+  assert.equal(isolated.theta, Math.atan2(projected.y - stage.cy, projected.x - stage.cx));
+  assert.equal(horizonPoint(undefined, { x: 0, y: 0, z: -1 }).theta, -Math.PI / 2);
+});
+
+test("bearings separate by at least 18 degrees across the seam without clipping or covering controls", () => {
+  for (const frame of [stage, { cx: 180, cy: 218, r: 176, h: 250, w: 360, inset: 0 }]) {
+    for (const theta of [-Math.PI / 2, Math.PI, 0, Math.PI / 2]) {
+      const items = ["GB", "NL", "DE"].map((id, i) => ({ id, theta: theta + (i - 1) * 0.01 }));
+      const controls = [frame.cx - 70, frame.h * 0.62, frame.cx + 70, frame.h];
+      const placed = placeBearings(items, frame, [controls]);
+      assert.equal(placed.length, items.length);
+      for (const [i, p] of placed.entries()) {
+        assert.ok(p.box[0] >= frame.inset && p.box[2] <= frame.w - frame.inset);
+        assert.ok(p.box[1] >= 0 && p.box[3] < frame.h);
+        assert.equal(intersects(p.box, controls), false);
+        for (const q of placed.slice(0, i)) {
+          assert.equal(intersects(p.box, q.box), false);
+          assert.ok(Math.acos(Math.cos(p.angle - q.angle)) >= Math.PI / 10 - 1e-9);
+        }
+      }
+    }
   }
 });

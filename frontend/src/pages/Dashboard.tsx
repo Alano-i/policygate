@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import {
   Activity,
   ArrowDown,
@@ -36,6 +36,7 @@ import type {
 } from "../types";
 import { DashboardGlobe } from "../components/DashboardGlobe";
 import { DashboardDrawer, checkStatus } from "../components/DashboardDrawer";
+import { emptyTraffic, indexExits, rateLabel, sampleTraffic } from "../utils/dashboardTraffic";
 import { clusterNodes, flagSrc, type Pop } from "../utils/dashboardGeo";
 import {
   bytes,
@@ -52,7 +53,12 @@ import {
 import { formatDiagnosticSummary, formatDiagnosticTitle } from "../utils/diagnosticsView";
 import "./Dashboard.css";
 
-function useStreams(enabled: boolean) {
+function useStreams(enabled: boolean, mode: string | undefined, pops: Pop[]) {
+  const [traffic, setTraffic] = useState(emptyTraffic);
+  const exits = useRef<Map<string, string>>(new Map());
+  useLayoutEffect(() => {
+    exits.current = indexExits(pops);
+  }, [pops]);
   const [rates, setRates] = useState<ClashTrafficFrame[]>([]);
   const [memory, setMemory] = useState<number>();
   const [retry, setRetry] = useState(false);
@@ -61,22 +67,28 @@ function useStreams(enabled: boolean) {
       setRates([]);
       setMemory(undefined);
       setRetry(false);
+      setTraffic(emptyTraffic());
       return;
     }
     let active = true;
-    function stream(kind: "traffic" | "memory") {
+    let snapshot = emptyTraffic();
+    setTraffic(snapshot);
+    function stream(kind: "traffic" | "memory" | "connections") {
       let ws: WebSocket | undefined, timer: number;
       function reconnect() {
         if (!active) return;
         if (kind === "traffic") {
           setRates([]);
           setRetry(true);
+        } else if (kind === "connections") {
+          snapshot = emptyTraffic();
+          setTraffic(snapshot);
         } else setMemory(undefined);
         timer = window.setTimeout(connect, 3000);
       }
       function connect() {
         try {
-          ws = new WebSocket(buildClashWsUrl(kind));
+          ws = new WebSocket(buildClashWsUrl(kind, kind === "connections" ? "interval=500" : ""));
         } catch {
           reconnect();
           return;
@@ -88,6 +100,10 @@ function useStreams(enabled: boolean) {
             if (kind === "traffic") {
               setRates((old) => pushRate(old, frame));
               setRetry(false);
+            } else if (kind === "connections") {
+              if (frame?.connections !== null && !Array.isArray(frame?.connections)) return;
+              snapshot = sampleTraffic(snapshot, frame.connections, exits.current, performance.now());
+              setTraffic(snapshot);
             } else if (Number.isFinite(frame?.inuse) && frame.inuse > 0) setMemory(frame.inuse);
           } catch {
             /* Ignore partial or malformed frames. */
@@ -106,14 +122,16 @@ function useStreams(enabled: boolean) {
       };
     }
     const endTraffic = stream("traffic"),
-      endMemory = stream("memory");
+      endMemory = stream("memory"),
+      endConnections = stream("connections");
     return () => {
       active = false;
       endTraffic();
       endMemory();
+      endConnections();
     };
-  }, [enabled]);
-  return { rates, memory, retry };
+  }, [enabled, mode]);
+  return { rates, memory, retry, traffic };
 }
 
 function Clock() {
@@ -708,7 +726,16 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
   const [selected, open] = useState(""),
     [highlight, onHover] = useState("");
   const [dark, setDark] = useState(() => localStorage.getItem("pp-dashboard-theme") !== "light");
-  const [paused, setPaused] = useState(() => matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const reveal = useRef<(id: string) => void>(null);
+  const [pausedByUser, setPaused] = useState(false);
+  const motionQuery = useMemo(() => matchMedia("(prefers-reduced-motion: reduce)"), []);
+  const [reduced, setReduced] = useState(motionQuery.matches);
+  useEffect(() => {
+    const change = () => setReduced(motionQuery.matches);
+    motionQuery.addEventListener("change", change);
+    return () => motionQuery.removeEventListener("change", change);
+  }, [motionQuery]);
+  const paused = reduced || pausedByUser;
   const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const root = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
@@ -768,10 +795,10 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
     t = data?.throughput,
     primary = data?.primary_exit;
   const online = !!g?.online && g.gateway_configured && g.deployment_mode !== "client_only";
-  const { rates, memory, retry } = useStreams(online),
+  const map = useMemo(() => clusterNodes(data?.nodes, primary), [data?.nodes, primary]);
+  const { rates, memory, retry, traffic } = useStreams(online, g?.deployment_mode, map.pops),
     rate = rates[rates.length - 1];
   const used = memory ?? (g?.memory_bytes && g.memory_bytes > 0 ? g.memory_bytes : null);
-  const map = useMemo(() => clusterNodes(data?.nodes, primary), [data?.nodes, primary]);
   const main = map.pops.find((p) => p.primary);
   const primaryName = primary && stripLeadingFlagEmoji(primary.node);
   const monitors = (data?.vps.monitors ?? []).filter((m) => m.enabled);
@@ -812,7 +839,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
           ? "网关离线"
           : "暂无主力出口";
   const theme = dark ? "切换到浅色模式" : "切换到深色模式",
-    motion = paused ? "恢复动效" : "暂停动效",
+    motion = reduced ? "已按系统设置减少动效" : paused ? "恢复动效" : "暂停动效",
     full = fullscreen ? "退出全屏" : "全屏";
   const visible = map.pops.slice(0, 4);
   const unknown = map.pops.find((p) => !p.point && !p.primary);
@@ -842,6 +869,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
               id="motion"
               title={motion}
               aria-label={motion}
+              disabled={reduced}
               aria-pressed={paused}
               onClick={() => setPaused(!paused)}
             >
@@ -872,6 +900,8 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
         <section className="world">
           <DashboardGlobe
             map={map}
+            traffic={traffic.pops}
+            revealRef={reveal}
             paused={paused}
             dark={dark}
             highlight={highlight}
@@ -1001,27 +1031,34 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
                   {online ? "暂无代理节点" : reason}
                 </button>
               )}
-              {visible.map((p) => (
-                <button
-                  key={p.id}
-                  className={"cityRow" + (highlight === p.id ? " focused" : "")}
-                  data-route={p.id}
-                  onMouseEnter={() => onHover(p.id)}
-                  onMouseLeave={() => onHover("")}
-                  onClick={() => open(p.id)}
-                >
-                  <Flag code={p.code} />
-                  <div>
-                    <b>{stripLeadingFlagEmoji(p.name)}</b>
-                    <small>
-                      {p.nodes.length} 节点 · {cityRange(p)}
-                    </small>
-                  </div>
-                  <span className="signal" data-status={p.nodes.some((n) => n.alive) ? "ok" : "skipped"}>
-                    <Signal size={17} />
-                  </span>
-                </button>
-              ))}
+              {visible.map((p) => {
+                const live = traffic.pops.get(p.id);
+                return (
+                  <button
+                    key={p.id}
+                    className={"cityRow" + (highlight === p.id ? " focused" : "")}
+                    data-route={p.id}
+                    onMouseEnter={() => onHover(p.id)}
+                    onMouseLeave={() => onHover("")}
+                    onClick={() => {
+                      reveal.current?.(p.id);
+                      open(p.id);
+                    }}
+                  >
+                    <Flag code={p.code} />
+                    <div>
+                      <b>{stripLeadingFlagEmoji(p.name)}</b>
+                      {live && <span className="rowRate">{rateLabel(live)}</span>}
+                      <small>
+                        {p.nodes.length} 节点 · {cityRange(p)}
+                      </small>
+                    </div>
+                    <span className="signal" data-status={p.nodes.some((n) => n.alive) ? "ok" : "skipped"}>
+                      <Signal size={17} />
+                    </span>
+                  </button>
+                );
+              })}
             </div>
             <DNS d={data?.dns} open={() => open("dns")} />
           </aside>
@@ -1035,6 +1072,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
       {selected && (
         <DashboardDrawer
           selected={selected}
+          traffic={traffic}
           open={open}
           map={map}
           data={data}

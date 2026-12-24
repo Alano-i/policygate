@@ -1,7 +1,16 @@
-import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import { Globe, Focus, MapPin } from "lucide-react";
+import {
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent,
+  type ReactNode,
+} from "react";
+import { ArrowRight, Globe, Focus, MapPin } from "lucide-react";
 import { getWorldLandRings, getWorldInlandWaterRings } from "../utils/worldLandData";
 import {
+  clamp,
   interpolateGreatCircle,
   angularDistanceRad,
   shortestLngDelta,
@@ -9,8 +18,16 @@ import {
   type LatLng,
   type CameraState,
 } from "../utils/globeProjection";
-import { cameraFor, type DashboardMap } from "../utils/dashboardGeo";
-import { ms, stripLeadingFlagEmoji } from "../utils/dashboardFormat";
+import {
+  cameraFor,
+  flagSrc,
+  placeBearings,
+  projectFlight,
+  intersects,
+  type DashboardMap,
+} from "../utils/dashboardGeo";
+import { computeArcTelemetry, energy, rateLabel, type ExitTraffic } from "../utils/dashboardTraffic";
+import { bytes, ms, stripLeadingFlagEmoji } from "../utils/dashboardFormat";
 
 type Context = CanvasRenderingContext2D;
 type Frame = {
@@ -117,10 +134,11 @@ function projectionFrame(layout: Layout, zoom: number): Frame {
   const { w, h, cx, inset } = layout;
   const space = cx - inset,
     side = Math.min(w, h);
-  const globalR = Math.min(0.79 * side, space * 0.98);
+  const globalR = Math.min((w < 580 ? 0.66 : 0.79) * side, space * 0.98);
   const focusR = Math.min(0.89 * side, space);
   const r = globalR + (focusR - globalR) * zoom;
-  const cy = (0.51 * h + 0.43 * globalR) * (1 - zoom) + 0.58 * h * zoom;
+  const globalY = w < 580 ? globalR + 32 : Math.max(globalR + 42, 0.51 * h + 0.43 * globalR);
+  const cy = globalY * (1 - zoom) + 0.58 * h * zoom;
   return { ...layout, r, cy };
 }
 function cameraBasis({ lat, lng }: LatLng) {
@@ -132,44 +150,23 @@ function cameraBasis({ lat, lng }: LatLng) {
     cos = Math.cos(b);
   return [-sin, cos, 0, sa * cos, sa * sin, -ca, ca * cos, ca * sin, sa];
 }
-function project([x, y, z]: number[], camera: Frame, m: number[], lift = 0) {
+function project([x, y, z]: number[], camera: Frame, m: number[]) {
   const u = x * m[0] + y * m[1],
     v = x * m[3] + y * m[4] + z * m[5],
     depth = x * m[6] + y * m[7] + z * m[8];
-  // Fade altitude to sea level at the limb before it can protrude.
-  const scale = camera.r * (1 + Math.min(lift, depth * depth * 0.38));
+  const scale = camera.r;
   return [camera.cx + scale * u, camera.cy + scale * v, depth];
 }
 function greatCircle(from: LatLng, to: LatLng) {
   const angle = angularDistanceRad(from, to);
   if (angle < 1e-6) return [];
   const crest = Math.min(0.031, 0.015 + 0.009 * angle);
-  return interpolateGreatCircle(from, to, Math.max(40, Math.ceil(angle * 102)), 0).map(({ x, y, z, t }) => ({
-    v: [x, y, z],
+  return interpolateGreatCircle(from, to, Math.max(40, Math.ceil(angle * 102)), 0).map(({ lat, lng, t }) => ({
+    lat,
+    lng,
     lift: crest * Math.sin(Math.PI * t) ** 2,
   }));
 }
-function routePath(
-  samples: ReturnType<typeof greatCircle>,
-  camera: Frame,
-  basis: number[],
-  keepClear: number[][],
-) {
-  let d = "",
-    pen = false;
-  for (const { v, lift } of samples) {
-    const [x, y, z] = project(v, camera, basis, lift);
-    if (z < 0) {
-      pen = false;
-      continue;
-    }
-    keepClear.push([x - 5, y - 5, x + 5, y + 5]);
-    d += (pen ? "L" : "M") + x.toFixed(2) + " " + y.toFixed(2);
-    pen = true;
-  }
-  return d;
-}
-
 // Precompute the geographic samples once. During drag the rasterizer only
 // needs dot products, the hidden hemisphere test and a tiny coverage kernel.
 function surfaceCloud() {
@@ -425,6 +422,8 @@ function globeCanvas(canvas: HTMLCanvasElement) {
 
 interface GlobeProps {
   map: DashboardMap;
+  traffic: Map<string, ExitTraffic>;
+  revealRef: React.RefObject<(id: string) => void>;
   dark: boolean;
   paused: boolean;
   highlight: string;
@@ -434,9 +433,6 @@ interface GlobeProps {
   children: ReactNode;
 }
 
-function intersects(a: number[], b: number[]) {
-  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
-}
 function labelPosition(
   name: string,
   x: number,
@@ -446,9 +442,10 @@ function labelPosition(
   taken: number[][],
   scale: number,
   textScale: number,
+  live: boolean,
 ) {
-  const width = Math.max(62, Array.from(name).length * 17 + 6) * textScale,
-    half = (local ? 13 : 23) * textScale;
+  const width = Math.max(live ? 140 : 62, Array.from(name).length * 17 + 6) * textScale,
+    half = (local ? 13 : live ? (frame.w < 580 ? 28 : 32) : 23) * textScale;
   const choices = [
     [52, 32],
     [-52, -36],
@@ -465,7 +462,7 @@ function labelPosition(
     [84, -42],
     [-84, 42],
   ];
-  if (local) choices.unshift([-62, -57]);
+  if (local) choices.unshift([-62, -57], [-32, -65], [-18, -69]);
   for (const [dx, dy] of choices) {
     const sign = Math.sign(dx),
       tx = dx + sign * 8;
@@ -487,105 +484,276 @@ function labelPosition(
       anchor: sign < 0 ? "end" : "start",
     } as const;
   }
+  // When both sides are occupied (often between the gateway and the
+  // readout), fit a centred label above or below the point.
+  const margin = frame.inset + width / 2 + 4;
+  if (margin > frame.cx) return;
+  for (const dy of [1, -1, -1.55, 1.55, -2, -2.6, -3]) {
+    const offset = dy * (half + (frame.w < 580 ? 18 : 28) * scale);
+    for (const shift of [0, -1 / 6, 1 / 6, -1 / 3, 1 / 3, -0.5, 0.5]) {
+      const mid = clamp(x + shift * width, margin, frame.w - margin);
+      const box = [mid - width / 2, y + offset - half, mid + width / 2, y + offset + half];
+      if (box[1] < 2 || box[3] > frame.h * 0.94 || taken.some((b) => intersects(box, b))) continue;
+      taken.push(box);
+      const tx = (mid - x) / scale;
+      return {
+        path: `M0 0L${tx} ${(offset - Math.sign(dy) * half) / scale}`,
+        transform: `translate(${tx} ${offset / scale}) scale(${textScale / scale})`,
+        anchor: "middle",
+      } as const;
+    }
+  }
+}
+
+function line(points: number[][]) {
+  return points.map(([x, y], i) => (i ? "L" : "M") + x.toFixed(2) + " " + y.toFixed(2)).join("");
+}
+
+// A single dashed stroke repeats at exactly 1/n of the projected path.
+// Keep the animation period fixed and change playback speed without seeking.
+function Beam({
+  d,
+  direction,
+  count,
+  speed,
+  quiet,
+  length,
+}: {
+  d: string;
+  direction: "down" | "up";
+  count: number;
+  speed: number;
+  quiet: boolean;
+  length: number;
+}) {
+  const ref = useRef<SVGGElement>(null);
+  const down = direction === "down";
+  useLayoutEffect(() => {
+    const animations = ref.current!.getAnimations({ subtree: true }).filter(
+      (a) => a instanceof CSSAnimation && a.animationName === "pgd-comet",
+    );
+    // The last path is the persistent head. Newly mounted tails inherit its phase.
+    const head = animations[animations.length - 1];
+    for (const a of animations) {
+      if (a !== head && a.startTime == null) {
+        a.playbackRate = head.playbackRate;
+        if (head.startTime != null) a.startTime = head.startTime;
+        else a.currentTime = head.currentTime;
+      }
+      a.updatePlaybackRate(speed);
+    }
+  }, [speed, quiet]);
+  const segments = quiet ? [0.01] : [1, 0.58, 0.24, 0.01];
+  return (
+    <g
+      ref={ref}
+      className={"trail" + (quiet ? " keepAlive" : "")}
+      data-direction={direction}
+      data-particles={count}
+    >
+      {segments.map((fraction) => {
+        const size = length * fraction * (down ? 1 : 0.55);
+        return (
+          <path
+            key={fraction}
+            d={d}
+            className="spark"
+            pathLength={100}
+            strokeWidth={quiet ? 2.6 : (down ? 4.2 : 2.6) * (1 - 0.4 * fraction)}
+            opacity={1 - Math.sqrt(fraction) * 0.84}
+            strokeDasharray={size + " " + (100 / count - size)}
+            style={{ "--pgd-tail": (down ? 0 : size) + "px" } as React.CSSProperties}
+          />
+        );
+      })}
+    </g>
+  );
+}
+
+type Arc = ReturnType<typeof computeArcTelemetry>;
+function Beacon({ arc, local, power, warn }: { arc: Arc; local: boolean; power: number; warn: boolean }) {
+  const tier = local ? (power > 0 ? 1 : 0) : arc.tier;
+  const wave = useRef<SVGCircleElement>(null);
+  useLayoutEffect(() => {
+    for (const animation of wave.current?.getAnimations() ?? []) {
+      animation.updatePlaybackRate(0.6 + 0.4 * power);
+    }
+  }, [tier, power]);
+  return (
+    <>
+      <circle r={15} fill="transparent" />
+      {local && <circle className="coreGlow" r={15 + power * 8} opacity={0.13 + power * 0.32} />}
+      {tier > 0 && (
+        <g className="orbits" fill="none" stroke={warn ? "var(--pgd-amber)" : "var(--pgd-line)"}>
+          <circle className="innerRing" r={10} strokeWidth={1.25} />
+          {tier > 1 && (
+            <>
+              <circle r={15} opacity={0.64} strokeWidth={0.8} />
+              <circle r={17} opacity={0.86} strokeWidth={2.8} strokeDasharray="0.9 3.55" />
+            </>
+          )}
+          {tier === 3 && <circle className="ripple" ref={wave} r={18} strokeWidth={0.85} />}
+        </g>
+      )}
+      <circle r={local ? 6 : tier ? 5 : 3.6} stroke="white" strokeWidth={1.6} className="lamp" />
+    </>
+  );
+}
+
+type Anchor = { id: string; x: number; y: number; bearing: boolean };
+function hudPosition({ x, y }: Anchor, frame: Frame, endpoint: number[], chip?: number[]) {
+  const { w, h, inset, meter, controls } = frame;
+  const compact = w < 580;
+  const width = Math.min(compact ? 230 : 278, w - 2 * inset - 12);
+  const height = compact ? 100 : 126;
+  const gap = compact ? 10 : 22;
+  const xs = [
+    endpoint[2] + gap,
+    endpoint[0] - gap - width,
+    x + gap,
+    x - gap - width,
+    x - width / 2,
+    inset + 6,
+    w - inset - width - 6,
+  ];
+  const ys = [y - height / 2, y + (chip ? 30 : gap), y - height - gap, 6, meter[1] - height - 6];
+  let best = Infinity,
+    left = inset + 6,
+    top = 6;
+  for (const tx of xs)
+    for (const ty of ys) {
+      const l = clamp(tx, inset + 6, w - inset - width - 6);
+      const t = clamp(ty, 6, h * 0.86 - height - 6);
+      const box = [l - 5, t - 5, l + width + 5, t + height + 5];
+      if (intersects(box, meter) || intersects(box, controls)) continue;
+      const score =
+        Math.hypot(l + width / 2 - x, (t + height / 2 - y) * (chip ? 1.7 : 1)) +
+        (intersects(box, chip ?? [x - 12, y - 12, x + 12, y + 12]) ? 2000 : 0) +
+        (intersects(box, endpoint) ? 1000 : 0) +
+        (chip && (l - x) * (endpoint[0] - x) < 0 ? 200 : 0);
+      if (score < best) {
+        best = score;
+        left = l;
+        top = t;
+      }
+    }
+  return { left, top, width, height };
 }
 
 function FlightLayer({
   map,
   frame,
-  basis,
+  view,
   highlight,
+  traffic,
+  revealRef,
+  onReveal,
   onHover,
   onSelect,
-}: Pick<GlobeProps, "map" | "highlight" | "onHover" | "onSelect"> & { frame: Frame; basis: number[] }) {
+  located,
+}: Pick<GlobeProps, "map" | "highlight" | "traffic" | "revealRef" | "onHover" | "onSelect"> & {
+  frame: Frame;
+  view: LatLng;
+  located: string;
+  onReveal: (id: string, point: LatLng) => void;
+}) {
+  const [anchor, setAnchor] = useState<Anchor>();
   const places = useMemo(() => {
-    const { origin } = map;
     const pins = map.pops.flatMap((p, i) =>
       p.point
         ? [
             {
-              id: p.id,
+              ...p,
               point: p.point,
               name: stripLeadingFlagEmoji(p.name),
-              delay: p.delay,
-              tone: p.primary ? "primary" : "alt" + (i % 3),
-              samples: origin ? greatCircle(origin, p.point) : [],
+              tone: p.primary ? "primary" : "alt" + (i % 2),
+              samples: map.origin ? greatCircle(map.origin, p.point) : [],
             },
           ]
         : [],
     );
-    if (origin)
-      pins.unshift({ id: "gateway", point: origin, name: "本地网关", delay: null, tone: "local", samples: [] });
+    if (map.origin)
+      pins.unshift({
+        id: "gateway",
+        point: map.origin,
+        code: "",
+        name: "本地网关",
+        primary: false,
+        nodes: [],
+        tone: "local",
+        samples: [],
+      });
     return pins;
   }, [map]);
   const { w, h, r, cx, cy, meter, controls, inset } = frame;
   const scale = Math.min(1.15, Math.max(0.55, r / 418)),
-    textScale = Math.max(0.7, scale);
-  const taken = [meter, controls];
-  const events = (id: string) => ({
+    textScale = Math.max(0.72, scale);
+  const projected = useMemo(
+    () =>
+      places.map((p) => {
+        const route = projectFlight(p.samples, p.point, view, frame);
+        const { x, y, z } = route,
+          pad = 17 * scale;
+        const box = [x - pad, y - pad, x + pad, y + pad];
+        const visible =
+          z >= 0.08 &&
+          x >= inset + 5 &&
+          x <= w - inset - 5 &&
+          y >= 6 &&
+          y <= h * 0.92 &&
+          !intersects(meter, box) &&
+          !intersects(controls, box);
+        return { ...p, ...route, visible, box, d: line(route.front) };
+      }),
+    [places, frame, view],
+  );
+  const routes = projected.map((p) => {
+    const live = traffic.get(p.id);
+    return { ...p, live, arc: computeArcTelemetry(live) };
+  });
+  const pins = routes.filter((p) => p.visible);
+  const hidden = routes
+    .filter((p) => !p.visible && p.id !== "gateway")
+    .sort((a, b) => Number(b.primary) - Number(a.primary) || Number(!!b.live) - Number(!!a.live));
+  const taken = [meter, controls, ...pins.map((p) => p.box)];
+  const markers = placeBearings(hidden, frame, taken);
+  useImperativeHandle(revealRef, () => (id: string) => {
+    const p = hidden.find((p) => p.id === id);
+    if (p) onReveal(id, p.point);
+  });
+
+  const events = (id: string, bearing = false) => ({
     "data-route": id,
-    onMouseEnter: () => onHover(id),
-    onMouseLeave: () => onHover(""),
-    onClick: () => onSelect(id),
+    onMouseEnter: (e: React.MouseEvent) => {
+      onHover(id);
+      const rect = e.currentTarget.closest(".flight")!.getBoundingClientRect();
+      setAnchor({ id, x: e.clientX - rect.left, y: e.clientY - rect.top, bearing });
+    },
+    onMouseLeave: () => {
+      onHover("");
+      setAnchor(undefined);
+    },
   });
   const emphasis = (id: string) =>
-    !highlight || highlight === "gateway" ? "" : id === highlight || id === "gateway" ? " focused" : " faded";
-  const paths = places.map(({ samples, id, tone }, i) => {
-    if (!samples.length) return null;
-    const d = routePath(samples, frame, basis, taken);
-    if (!d) return null;
-    const length = Math.max(8, 24 - samples.length * 0.07);
-    return (
-      <g
-        key={id}
-        {...events(id)}
-        data-tone={tone}
-        className={"flightPath" + emphasis(id)}
-        stroke="var(--pgd-line)"
-        strokeWidth={2.2}
-      >
-        <path d={d} stroke="transparent" strokeWidth={14} pointerEvents="stroke" />
-        <path d={d} className="airglow" strokeWidth={8} opacity={0.47} />
-        <path d={d} className="arc" />
-        <g className="trail">
-          {[1, 0.67, 0.34, 0.12, 0.012].map((k, j) => (
-            <path
-              key={j}
-              d={d}
-              className="spark"
-              pathLength={100}
-              strokeWidth={[4.4, 3.8, 3.2, 3, 5.2][j]}
-              opacity={[0.25, 0.36, 0.7, 1, 1][j]}
-              strokeDasharray={`${length * k} ${114 - length * k}`}
-              style={
-                {
-                  "--pgd-tail": length * k + "px",
-                  "--pgd-phase": -i * 0.79 + "s",
-                  "--pgd-travel": 2 + samples.length / 55 + "s",
-                } as React.CSSProperties
-              }
-            />
-          ))}
-        </g>
-      </g>
-    );
-  });
-  const pins = places.flatMap((p) => {
-    const [x, y, z] = project(unitVector(p.point.lat, p.point.lng), frame, basis);
-    const pad = 12 * scale,
-      box = [x - pad, y - pad, x + pad, y + pad];
-    if (
-      z < 0 ||
-      x < inset + 5 ||
-      x > w - inset - 5 ||
-      y < 6 ||
-      y > h * 0.94 ||
-      intersects(meter, box) ||
-      intersects(controls, box)
-    )
-      return [];
-    taken.push(box);
-    return [{ ...p, x, y }];
-  });
+    !highlight || highlight === "gateway"
+      ? id === located
+        ? " focused"
+        : ""
+      : id === highlight || id === "gateway"
+        ? " focused"
+        : " faded";
+  const total = [...traffic.values()].reduce((sum, s) => sum + s.smooth.totalBps, 0);
+  const ghost = hidden.find((p) => p.id === highlight);
+  const continuation = ghost && ghost.z < 0 ? line(ghost.back) : "";
+  const hud =
+    anchor && highlight === anchor.id && highlight !== "gateway"
+      ? routes.find((p) => p.id === highlight)
+      : undefined;
+  const flag = hud && flagSrc(hud.code);
+  for (const { box } of markers) taken.push(box);
+  for (const { front } of routes) {
+    for (const [x, y] of front) taken.push([x - 5, y - 5, x + 5, y + 5]);
+  }
   return (
     <div className="flight">
       <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`}>
@@ -596,18 +764,86 @@ function FlightLayer({
         </defs>
         <circle className="earth-disc" cx={cx} cy={cy} r={r} fill="transparent" />
         <g clipPath="url(#pgd-hemisphere)" fill="none" strokeLinecap="round" strokeLinejoin="round">
-          {paths}
-        </g>
-        {pins
-          .map(({ id, x, y, name, tone, delay }) => {
-            const local = id === "gateway";
-            const label = labelPosition(name, x, y, local, frame, taken, scale, textScale);
+          {routes.map(({ d, id, tone, arc, samples }) => {
+            if (!d) return null;
+            const length = Math.max(5, 15 - samples.length * 0.045);
             return (
               <g
                 key={id}
                 {...events(id)}
+                onClick={() => onSelect(id)}
+                data-tone={tone}
+                className={"flightPath" + emphasis(id)}
+                stroke="var(--pgd-line)"
+              >
+                <path d={d} stroke="transparent" strokeWidth={14} pointerEvents="stroke" />
+                <path d={d} className="airglow" strokeWidth={arc.width * 3.5} opacity={arc.glow} />
+                <path d={d} className="arc" strokeWidth={arc.width} opacity={arc.opacity} />
+                {arc.down > 0 && (
+                  <Beam
+                    d={d}
+                    direction="down"
+                    count={arc.down}
+                    speed={arc.speed}
+                    quiet={arc.keepAlive}
+                    length={length}
+                  />
+                )}
+                {arc.up > 0 && (
+                  <Beam
+                    d={d}
+                    direction="up"
+                    count={arc.up}
+                    speed={arc.speed * 1.17}
+                    quiet={false}
+                    length={length}
+                  />
+                )}
+              </g>
+            );
+          })}
+        </g>
+        {ghost && (
+          <g
+            className="ghost"
+            data-tone={ghost.tone}
+            stroke="var(--pgd-line)"
+            fill="none"
+            pointerEvents="none"
+          >
+            {continuation && (
+              <>
+                <path
+                  d={continuation}
+                  stroke="var(--pgd-bg)"
+                  strokeWidth={3}
+                  strokeDasharray="4 5"
+                  opacity={0.42}
+                />
+                <path d={continuation} strokeWidth={1.7} strokeDasharray="4 5" opacity={0.42} />
+              </>
+            )}
+            <g className="reticle" transform={`translate(${ghost.x} ${ghost.y})`}>
+              <circle r={10} strokeDasharray="3 3" />
+              <path d="M-15 0h10 M5 0h10 M0 -15v10 M0 5v10" />
+              <circle r={2} fill="var(--pgd-line)" />
+            </g>
+          </g>
+        )}
+        {pins
+          .map(({ id, x, y, z, name, tone, delay, live, arc, nodes }) => {
+            const local = id === "gateway";
+            const label = labelPosition(name, x, y, local, frame, taken, scale, textScale, !!live);
+            const power = energy(local ? total : (live?.smooth.totalBps ?? 0));
+            const warn = (delay ?? 0) >= 300 || nodes.some((n) => !n.alive && n.last_tested_at);
+            return (
+              <g
+                key={id}
+                {...events(id)}
+                onClick={() => onSelect(id)}
                 className={"geoTag" + emphasis(id)}
                 data-tone={tone}
+                data-depth={z}
                 role="button"
                 aria-label={name}
                 tabIndex={0}
@@ -620,28 +856,22 @@ function FlightLayer({
                 transform={`translate(${x} ${y}) scale(${scale})`}
                 fill="var(--pgd-line)"
               >
-                <title>
-                  {name}
-                  {local ? "" : " · " + ms(delay)}
-                </title>
-                <circle r={15} opacity={0.12} className="ripple" />
-                <circle r={10} fillOpacity={0.22} stroke="var(--pgd-line)" opacity={0.8} />
-                <circle
-                  r={tone === "primary" || local ? 6 : 5}
-                  stroke="white"
-                  strokeWidth={1.8}
-                  className="lamp"
-                />
+                <Beacon arc={arc} local={local} power={power} warn={warn} />
                 {label && (
                   <>
                     <path className="leader" d={label.path} stroke="var(--pgd-leader)" fill="none" />
                     <g className="annotation" transform={label.transform} textAnchor={label.anchor}>
-                      <text className="cityName" y={local ? 5 : -1}>
+                      <text className="cityName" y={local ? 5 : live ? -10 : -1}>
                         {name}
                       </text>
                       {!local && (
-                        <text className="cityVal" y={19}>
+                        <text className="cityVal" y={live ? 9 : 19}>
                           {ms(delay)}
+                        </text>
+                      )}
+                      {live && (
+                        <text className="cityRate" y={27}>
+                          {rateLabel(live, true)}
                         </text>
                       )}
                     </g>
@@ -652,6 +882,61 @@ function FlightLayer({
           })
           .reverse()}
       </svg>
+      {markers.map(({ id, x, y, width }) => {
+        const p = hidden.find((item) => item.id === id)!;
+        return (
+          <button
+            key={id}
+            {...events(id, true)}
+            className={"bearing" + emphasis(id)}
+            data-tone={p.tone}
+            style={{ left: x, top: y, maxWidth: width }}
+            onClick={() => {
+              setAnchor(undefined);
+              onReveal(id, p.point);
+            }}
+          >
+            {p.live && <i />}
+            <ArrowRight size={14} style={{ transform: "rotate(" + p.theta + "rad)" }} />
+            <b>{p.name}</b> ·{" "}
+            <span>
+              {p.live
+                ? p.live.totalBps >= 1024
+                  ? bytes(p.live.totalBps, true)
+                  : rateLabel(p.live)
+                : ms(p.delay)}
+            </span>
+          </button>
+        );
+      })}
+      {anchor && hud && (
+        <div
+          role="tooltip"
+          className="routeHud"
+          data-tone={hud.tone}
+          style={hudPosition(anchor, frame, hud.box, markers.find((m) => m.id === hud.id)?.box)}
+        >
+          <div>
+            {flag ? <img className="flag" src={flag} alt="" /> : hud.code}
+            <b>{hud.name}</b>
+            {hud.primary && <small>主力</small>}
+            <span>{ms(hud.delay)}</span>
+          </div>
+          {hud.live ? (
+            <>
+              <div className="hudRates">
+                <span>↓ {bytes(hud.live.downBps, true)}</span>
+                <span>↑ {bytes(hud.live.upBps, true)}</span>
+                <span>{hud.live.activeConns} 连接</span>
+              </div>
+              <div className="hudHosts">{hud.live.topHosts.slice(0, 2).join(" · ")}</div>
+            </>
+          ) : (
+            <div className="hudHosts">当前静默待机 · 0 条活跃连接</div>
+          )}
+          <small>{anchor.bearing ? "点击平滑旋转至正面" : "点击查看出口详情与连接"}</small>
+        </div>
+      )}
     </div>
   );
 }
@@ -665,9 +950,11 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
     animation = useRef(0),
     blockClick = useRef(false);
   const [layout, setLayout] = useState<Layout | null>(null);
+  const [located, setLocated] = useState("");
   const [focus, setFocus] = useState(false);
   const [dragging, setDragging] = useState(false);
   const home = useMemo(() => cameraFor(map, focus), [map, focus]);
+  const destinationRef = useRef<CameraState | null>(null);
   const [camera, setCamera] = useState<CameraState | null>(null);
   const view = camera ?? home;
   const frame = useMemo(() => layout && projectionFrame(layout, view.zoom), [layout, view.zoom]);
@@ -706,24 +993,39 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
     if (paused && animation.current) {
       cancelAnimationFrame(animation.current);
       animation.current = 0;
-      setCamera(null);
+      setCamera(destinationRef.current);
     }
   }, [canFocus, paused]);
+  function reveal(id: string, point: LatLng) {
+    if (!frame) return;
+    // The camera centre sits below the main readout. Aim above it.
+    const { cy, h, r } = projectionFrame(frame, 0);
+    const offset = Math.asin(clamp((cy - h * 0.38) / r, 0, 0.8)) / rad;
+    events.onHover("");
+    setLocated(id);
+    flyTo({ lat: clamp(point.lat - offset, -70, 70), lng: point.lng, zoom: 0 }, false);
+  }
   function reset(next = focus) {
+    setLocated("");
+    flyTo(null, next);
+  }
+  function flyTo(target: CameraState | null, next: boolean) {
     cancelAnimationFrame(animation.current);
+    destinationRef.current = target;
     setFocus(next);
     if (paused) {
-      setCamera(null);
+      animation.current = 0;
+      setCamera(target);
       return;
     }
-    const destination = cameraFor(map, next),
+    const destination = target ?? cameraFor(map, next),
       start = performance.now();
     const delta = shortestLngDelta(view.lng, destination.lng);
     function tween(now: number) {
-      const t = Math.max(0, Math.min(1, (now - start) / 490)),
-        f = t * t * (3 - 2 * t);
+      const t = Math.max(0, Math.min(1, (now - start) / 520)),
+        f = 1 - (1 - t) ** 3;
       if (t === 1) {
-        setCamera(null);
+        setCamera(target);
         animation.current = 0;
         return;
       }
@@ -744,7 +1046,7 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
   function down(e: PointerEvent) {
     if (!e.isPrimary || e.button !== 0) return;
     blockClick.current = false;
-    if ((e.target as Element).closest(".switch") || !onSphere(e)) return;
+    if ((e.target as Element).closest(".switch, .bearing") || !onSphere(e)) return;
     cancelAnimationFrame(animation.current);
     animation.current = 0;
     gesture.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY, start: view, drag: false };
@@ -758,6 +1060,7 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
       if (Math.hypot(dx, dy) < 5) return;
       g.drag = blockClick.current = true;
       events.onHover("");
+      setLocated("");
       setDragging(true);
       if (e.buttons) e.currentTarget.setPointerCapture(e.pointerId);
     }
@@ -777,9 +1080,7 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
   return (
     <div
       ref={root}
-      className={
-        "panorama" + (dragging ? " dragging" : "") + (focus ? " zoomed" : "")
-      }
+      className={"panorama" + (dragging ? " dragging" : "") + (focus ? " zoomed" : "")}
       onPointerDown={down}
       onPointerMove={move}
       onPointerUp={finish}
@@ -803,7 +1104,9 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
     >
       <div className="geoScene">
         <canvas ref={canvas} aria-hidden="true" />
-        {frame && <FlightLayer {...events} frame={frame} basis={basis} map={map} />}
+        {frame && (
+          <FlightLayer {...events} frame={frame} view={view} map={map} located={located} onReveal={reveal} />
+        )}
       </div>
       {children}
       <div className="switch">
