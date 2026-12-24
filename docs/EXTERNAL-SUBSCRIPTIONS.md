@@ -31,7 +31,7 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 | `Shadowsocks` (SS2022 ChaCha20 / v2ray-plugin) | ✅ | ✅ | ⏭️ 自动跳过 | 完整支持 `sing-box` 与 `Mihomo`，ChaCha20 与 `v2ray-plugin` 自动从 Surge 剔除 |
 | `VLESS` (TCP / WS / gRPC · TLS / Reality / Vision) | ✅ | ✅ | ✅ | 适配 Surge（需 Surge iOS 6.0+ / Mac 6.12+），原生支持 `reality-public-key` / `flow=xtls-rprx-vision` / `ws` / `grpc`；不兼容组合（如 `WS+Reality`、无 TLS 的 `gRPC`）自动从 Surge 剔除 |
 | `Hysteria2`（无 obfs） | ✅ | ✅ | ✅ | 支持 `sni` / `insecure` / `mport` 多端口跳跃 / 带宽参数 |
-| `Hysteria2`（含 salamander obfs） | ✅ | ✅ | ⏭️ 自动跳过 | Surge 原生不含 salamander 混淆，自动剔除 |
+| `Hysteria2`（含 salamander obfs） | ✅ | ✅ | ⏭️ 自动跳过 | PolicyGate 的 Surge 渲染暂不输出 salamander obfs，自动剔除 |
 | `TUIC v5` | ✅ | ✅ | ⏭️ 自动跳过 | 支持 `congestion_control` / `udp_relay_mode` / `alpn` / `disable_sni` |
 | `AnyTLS` | ✅ | ✅ | ✅ | 适配 `sing-box`（1.12+）、`Mihomo` 与 Surge（需 Surge iOS 5.17.0+ / Mac 6.4.3+），`sing-box` 与 `Mihomo` 同时保留 `utls` 与空闲会话参数 |
 

@@ -291,7 +291,7 @@ func Clash(p api.M) api.M {
 	}
 	m["reality_public_key"] = api.Or(api.S(real, "public-key"), api.S(real, "public_key"))
 	m["reality_enabled"] = m["reality_public_key"] != ""
-	m["reality_short_id"] = scalarString(api.Default(real["short-id"], real["short_id"]))
+	m["reality_short_id"] = api.Or(scalarString(real["short-id"]), scalarString(real["short_id"]))
 	m["transport_type"] = p["network"]
 	m["ws_host"] = api.Or(api.S(api.Obj(ws["headers"]), "Host"), api.S(api.Obj(ws["headers"]), "host"))
 	m["ws_path"] = api.Or(api.S(ws, "path"), api.S(p, "ws-path"))

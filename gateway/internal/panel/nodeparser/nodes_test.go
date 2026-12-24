@@ -144,6 +144,27 @@ func TestVLESSClientCompatMatchesSurgeRules(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "missing-server-rejected",
+			node: api.M{
+				"type": "vless", "server": "   ", "server_port": 443, "uuid": "u",
+			},
+			want: false,
+		},
+		{
+			name: "invalid-port-rejected",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 70000, "uuid": "u",
+			},
+			want: false,
+		},
+		{
+			name: "non-numeric-port-rejected",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": "443bad", "uuid": "u",
+			},
+			want: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

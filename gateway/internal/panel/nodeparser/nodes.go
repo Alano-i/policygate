@@ -231,6 +231,7 @@ func Compat(o api.M) api.M {
 		surge = render.SurgeVLESSCompatible(render.SurgeVLESSSpec{
 			Tag:             api.S(o, "tag"),
 			Server:          api.S(o, "server"),
+			Port:            o["server_port"],
 			UUID:            api.S(o, "uuid"),
 			Flow:            api.S(o, "flow"),
 			TLS:             tls["enabled"] == true,

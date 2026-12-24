@@ -171,6 +171,7 @@ func portNumber(v any) int {
 type SurgeVLESSSpec struct {
 	Tag             string
 	Server          string
+	Port            any
 	UUID            string
 	Flow            string
 	TLS             bool
@@ -193,8 +194,11 @@ func surgeCleanField(values ...string) bool {
 	return true
 }
 
-// SurgeVLESSCompatible 按 Surge 6 官方手册校验 VLESS 传输层、安全层、流控组合及行参数安全性。
+// SurgeVLESSCompatible 按 Surge 6 官方手册校验 VLESS 端点、传输层、安全层、流控组合及行参数安全性。
 func SurgeVLESSCompatible(s SurgeVLESSSpec) bool {
+	if strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 {
+		return false
+	}
 	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
 		return false
 	}
@@ -242,6 +246,7 @@ func surgeCompatible(n obj) bool {
 		return !n.truth("_tls_pin_sha256") && SurgeVLESSCompatible(SurgeVLESSSpec{
 			Tag:             n.s("tag"),
 			Server:          n.s("server"),
+			Port:            n.get("server_port"),
 			UUID:            n.s("uuid"),
 			Flow:            n.s("flow"),
 			TLS:             tls.truth("enabled"),
