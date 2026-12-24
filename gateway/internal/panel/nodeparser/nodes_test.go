@@ -57,3 +57,100 @@ func TestRecordsKeepHistoricalNamesAndMatchPublishedTags(t *testing.T) {
 		t.Fatal("damaged cache allowed partial publish")
 	}
 }
+
+func TestVLESSClientCompatMatchesSurgeRules(t *testing.T) {
+	realityURI := "vless://2cae91b3-f85c-433b-88ee-a002b9ed6d61@198.51.100.10:6487?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=dwrjY6KiAMPxKdlF7T4AWFXXBtsxeHCXtBQYeCOdZV4&sid=01ab&type=tcp#Ali-HK-vless"
+	parsed := Parse(realityURI)
+	if parsed == nil {
+		t.Fatal("failed to parse vless reality URI")
+	}
+	masked := Mask(parsed, []string{"香港"})
+	compat := api.Obj(masked["client_compat"])
+	if compat["singbox"] != true || compat["clash"] != true || compat["surge"] != true {
+		t.Fatalf("expected vless-reality to be compatible with all clients, got %v", compat)
+	}
+
+	cases := []struct {
+		name string
+		node api.M
+		want bool
+	}{
+		{
+			name: "ws-tls",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u",
+				"tls":       api.M{"enabled": true, "server_name": "a.example"},
+				"transport": api.M{"type": "ws", "path": "/ws"},
+			},
+			want: true,
+		},
+		{
+			name: "grpc-tls",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u",
+				"tls":       api.M{"enabled": true, "server_name": "a.example"},
+				"transport": api.M{"type": "grpc", "service_name": "rpc"},
+			},
+			want: true,
+		},
+		{
+			name: "grpc-without-tls",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u",
+				"transport": api.M{"type": "grpc", "service_name": "rpc"},
+			},
+			want: false,
+		},
+		{
+			name: "ws-with-reality",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u",
+				"tls":       api.M{"enabled": true, "reality": api.M{"enabled": true, "public_key": "pbk"}},
+				"transport": api.M{"type": "ws"},
+			},
+			want: false,
+		},
+		{
+			name: "vision-over-ws",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u", "flow": "xtls-rprx-vision",
+				"tls":       api.M{"enabled": true},
+				"transport": api.M{"type": "ws"},
+			},
+			want: false,
+		},
+		{
+			name: "reality-missing-pbk",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u",
+				"tls": api.M{"enabled": true, "reality": api.M{"enabled": true}},
+			},
+			want: false,
+		},
+		{
+			name: "uppercase-type-and-transport",
+			node: api.M{
+				"type": "VLESS", "server": "a.example", "server_port": 443, "uuid": "u",
+				"tls":       api.M{"enabled": true},
+				"transport": api.M{"type": "GRPC", "service_name": "rpc"},
+			},
+			want: true,
+		},
+		{
+			name: "comma-injection-rejected",
+			node: api.M{
+				"type": "vless", "server": "a.example", "server_port": 443, "uuid": "u",
+				"tls": api.M{"enabled": true, "server_name": "a.example, tfo=true"},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Compat(tc.node)["surge"] == true
+			if got != tc.want {
+				t.Fatalf("Compat(%s)[surge] = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

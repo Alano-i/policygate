@@ -50,7 +50,7 @@ func TestManualNodeDetours(t *testing.T) {
 	}
 	write("subscriptions.json", []api.M{{"id": "feed", "enabled": true}})
 	sub := node("HK")
-	sub["type"] = "vless"
+	sub["type"] = "tuic"
 	write(nodeparser.Cache("feed"), []api.M{sub})
 	relay := call("POST", path, node("HK"), "")
 	relayURL := path + "/" + api.S(relay, "created_id")

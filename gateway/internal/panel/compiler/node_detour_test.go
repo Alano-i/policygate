@@ -60,7 +60,7 @@ func TestNodeDetourGraph(t *testing.T) {
 	if c := Compile(p, []api.M{node("US", "香港"), node("香港", ""), relay}); c.OK || !strings.Contains(strings.Join(c.Errors, " "), "重名") {
 		t.Fatalf("ambiguous relay accepted: %v", c.Errors)
 	}
-	relay["type"] = "vless"
+	relay["type"] = "tuic"
 	for _, via := range []string{"HK", "香港", "专线"} {
 		nodes := []api.M{node("US", via), relay, node("tail", "US")}
 		c := Compile(p, nodes)
