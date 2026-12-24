@@ -1598,7 +1598,7 @@ export function Overview({
               style={{ background: "var(--surface-2)", border: "1px dashed var(--border)" }}
             >
               <div style={{ color: "var(--text-secondary)" }}>
-                接入 BandwagonHost (KiwiVM)、SolusVM 或阿里云 CDT API，实时追踪每月计费流量（自动计入倍率）、重置倒计时与超限预警。
+                接入 BandwagonHost (KiwiVM)、SolusVM、阿里云 CDT API 或哪吒探针，实时追踪每月计费流量（自动计入倍率）、重置倒计时与超限预警。
               </div>
               <button className="pp-btn pp-btn-primary text-xs" onClick={() => onGoVpsConfig(true)}>
                 <Plus size={13} /> 配置 VPS 监控

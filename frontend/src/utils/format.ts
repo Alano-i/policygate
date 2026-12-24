@@ -67,4 +67,5 @@ export const VPS_PROVIDER_LABELS: Record<VPSProvider, string> = {
   kiwivm: "KiwiVM",
   solusvm: "SolusVM",
   aliyun_cdt: "阿里云 CDT",
+  nezha: "哪吒",
 };

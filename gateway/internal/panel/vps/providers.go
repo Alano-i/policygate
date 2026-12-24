@@ -205,6 +205,15 @@ func fetch(ctx context.Context, m M) (M, error) {
 			return nil, errors.New("阿里云 CDT 监控需要提供 AccessKey ID 与 AccessKey Secret")
 		}
 		name, parse = "阿里云 CDT", cdt
+	case nezhaProvider:
+		h := host(api.S(m, "api_host"))
+		if h == "" {
+			return nil, errors.New("哪吒面板地址格式无效")
+		}
+		if !nezhaID.MatchString(id) {
+			return nil, errors.New("哪吒监控需要提供服务器 ID（数字）")
+		}
+		base, name, parse, q = "https://"+h+"/api/v1/service", "哪吒", nezha, nil
 	case "kiwivm":
 		if key == "" || id == "" {
 			return nil, errors.New("KiwiVM 监控需要提供 VEID 与 API Key")
@@ -212,12 +221,18 @@ func fetch(ctx context.Context, m M) (M, error) {
 	default:
 		return nil, errors.New("不支持的 VPS 监控类型")
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", base+"?"+q.Encode(), nil)
+	if len(q) > 0 {
+		base += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", base, nil)
 	if provider == cdtProvider {
 		req, err = cdtRequest(ctx, key, hash)
 	}
 	if err != nil {
 		return nil, errors.New("请求 " + name + " 失败")
+	}
+	if provider == nezhaProvider && key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := providerClient.Do(req)
 	if err != nil {

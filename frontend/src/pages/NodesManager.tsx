@@ -1746,7 +1746,7 @@ export function NodesManager({
                 className="rounded-lg p-5 text-center text-xs space-y-2"
                 style={{ background: "var(--surface-2)", border: "1px dashed var(--border)", color: "var(--text-muted)" }}
               >
-                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API 与阿里云 CDT（AccessKey）。</div>
+                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API、阿里云 CDT（AccessKey）与哪吒探针。</div>
               </div>
             ) : (
               <div
@@ -1854,6 +1854,8 @@ export function NodesManager({
                               ? `VEID: ${m.veid}`
                               : m.provider === "aliyun_cdt"
                               ? `月额度 ${m.quota_gb} GB`
+                              : m.provider === "nezha"
+                              ? `${m.api_host} · 服务器 ${m.veid}`
                               : m.api_host}{" "}
                             · Key: {m.api_key_masked || "-"} · 告警阈值{" "}
                             {m.warn_threshold_pct}%
@@ -2880,6 +2882,7 @@ export function NodesManager({
                 <option value="kiwivm">KiwiVM API</option>
                 <option value="solusvm">SolusVM API</option>
                 <option value="aliyun_cdt">阿里云 CDT</option>
+                <option value="nezha">哪吒探针</option>
               </select>
             </div>
             <div>
@@ -2934,6 +2937,47 @@ export function NodesManager({
                     required={!editingVpsId}
                   />
                 </div>
+              </>
+            ) : vpsForm.provider === "nezha" ? (
+              <>
+                <div>
+                  <label className="block mb-1 font-medium">哪吒面板地址（域名）</label>
+                  <input
+                    className="pp-input w-full mono"
+                    placeholder="例如：nezha.example.com"
+                    value={vpsForm.api_host}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_host: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">服务器 ID</label>
+                  <input
+                    className="pp-input w-full mono"
+                    inputMode="numeric"
+                    pattern="[1-9][0-9]*"
+                    title="哪吒后台服务器列表中的数字 ID"
+                    placeholder="例如：44"
+                    value={vpsForm.veid}
+                    onChange={(e) => setVpsForm({ ...vpsForm, veid: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block mb-1 font-medium">
+                    API Token（{editingVpsId ? "留空保持不变，更换面板地址后需重填" : "可选，面板公开时不用填"}）
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    className="pp-input w-full mono"
+                    value={vpsForm.api_key}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
+                  />
+                </div>
+                <p className="sm:col-span-2 m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  额度、用量和重置日取自哪吒的周期流量告警规则，请先在哪吒为该服务器添加；有多条时取额度最大的一条。统计的是网卡流量，可能与商家账单略有出入。
+                </p>
               </>
             ) : vpsForm.provider === "aliyun_cdt" ? (
               <>

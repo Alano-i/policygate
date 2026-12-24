@@ -994,9 +994,9 @@ export interface ClashConnectionsSnapshot {
   connections: ClashConnectionItem[] | null;
 }
 
-// ---------------- VPS Quota Monitor (KiwiVM / SolusVM / Aliyun CDT) ----------------
+// ---------------- VPS Quota Monitor (KiwiVM / SolusVM / Aliyun CDT / Nezha) ----------------
 
-export type VPSProvider = "kiwivm" | "solusvm" | "aliyun_cdt";
+export type VPSProvider = "kiwivm" | "solusvm" | "aliyun_cdt" | "nezha";
 export type CDTScope = "overseas" | "mainland";
 
 export interface VPSUsageSnapshot {
