@@ -6,6 +6,7 @@ import {
   projectFlight,
   isPinVisible,
   placeBearings,
+  computeBearingTether,
   intersects,
   originPresets,
   resolvePlace,
@@ -133,4 +134,84 @@ test("a front-facing Honshu pin touching the meter stays on the globe", () => {
   assert.ok(!isPinVisible({ ...pin, z: 0.079 }, frame));
   assert.ok(!isPinVisible({ ...pin, x: frame.inset }, frame));
   assert.ok(!isPinVisible({ ...pin, y: frame.h }, frame));
+});
+
+test("displaced adjacent rim beacons keep micro-anchors locked on true horizon cut points without piercing the globe", () => {
+  const frame = { w: 1440, h: 530, cx: 720, cy: 460.7, r: 418.7, inset: 289.35 };
+  const items = [
+    { id: "GB", theta: -Math.PI / 2 },
+    { id: "NL", theta: -Math.PI / 2 + 0.01 },
+  ];
+  const placed = placeBearings(items, frame, []);
+  assert.equal(placed.length, 2);
+  assert.equal(intersects(placed[0].box, placed[1].box), false);
+
+  const chip = { w: 115, h: 26 };
+  const chipBoxes = placed.map((m) => [
+    m.x - chip.w / 2 - 2,
+    m.y - chip.h / 2 - 2,
+    m.x + chip.w / 2 + 2,
+    m.y + chip.h / 2 + 2,
+  ]);
+  for (const [i, m] of placed.entries()) {
+    const theta = items[i].theta;
+    const expectedAx = frame.cx + frame.r * Math.cos(theta);
+    const expectedAy = frame.cy + frame.r * Math.sin(theta);
+    const tether = computeBearingTether(
+      m,
+      theta,
+      frame,
+      chip,
+      chipBoxes.filter((_, j) => j !== i),
+    );
+    assert.ok(tether, `tether ${m.id} should exist`);
+    assert.ok(Math.abs(tether.ax - expectedAx) < 1e-9, `anchor x for ${m.id} must stay on true limb cut`);
+    assert.ok(Math.abs(tether.ay - expectedAy) < 1e-9, `anchor y for ${m.id} must stay on true limb cut`);
+    assert.ok(tether.d && tether.d.startsWith("M"), `tether ${m.id} should connect to displaced capsule`);
+    // Verify the rendered tether path stays outside the globe disc (never cuts through the Earth).
+    const nums = tether.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    if (tether.d.includes("Q")) {
+      const [ax, ay, qx, qy, ex, ey] = nums;
+      for (let s = 0; s <= 16; s++) {
+        const t = s / 16;
+        const mt = 1 - t;
+        const px = mt * mt * ax + 2 * mt * t * qx + t * t * ex;
+        const py = mt * mt * ay + 2 * mt * t * qy + t * t * ey;
+        assert.ok(Math.hypot(px - frame.cx, py - frame.cy) >= frame.r - 1);
+      }
+    } else {
+      const [ax, ay, ex, ey] = nums;
+      for (let s = 0; s <= 16; s++) {
+        const t = s / 16;
+        const px = ax + (ex - ax) * t;
+        const py = ay + (ey - ay) * t;
+        assert.ok(Math.hypot(px - frame.cx, py - frame.cy) >= frame.r - 1);
+      }
+    }
+  }
+
+  // Large angular displacement where a direct chord would cut into the globe must curve outside or omit the needle,
+  // while still keeping the anchor strictly on the true horizon crossing.
+  const farAngle = -Math.PI / 2 + 0.85;
+  const farMarker = {
+    x: frame.cx + (frame.r + 48) * Math.cos(farAngle),
+    y: frame.cy + (frame.r + 48) * Math.sin(farAngle),
+    angle: farAngle,
+  };
+  const farTheta = -Math.PI / 2 + 0.02;
+  const farTether = computeBearingTether(farMarker, farTheta, frame, chip, []);
+  assert.ok(farTether);
+  assert.ok(Math.abs(farTether.ax - (frame.cx + frame.r * Math.cos(farTheta))) < 1e-9);
+  assert.ok(Math.abs(farTether.ay - (frame.cy + frame.r * Math.sin(farTheta))) < 1e-9);
+  if (farTether.d) {
+    assert.ok(farTether.d.includes("Q"), "large angular wrap should use exterior curve instead of chord through Earth");
+    const [ax, ay, qx, qy, ex, ey] = farTether.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    for (let s = 0; s <= 16; s++) {
+      const t = s / 16;
+      const mt = 1 - t;
+      const px = mt * mt * ax + 2 * mt * t * qx + t * t * ex;
+      const py = mt * mt * ay + 2 * mt * t * qy + t * t * ey;
+      assert.ok(Math.hypot(px - frame.cx, py - frame.cy) >= frame.r - 1);
+    }
+  }
 });

@@ -7,7 +7,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowRight, Globe, Focus, MapPin } from "lucide-react";
+import { Globe, Focus, MapPin } from "lucide-react";
 import { getWorldLandRings, getWorldInlandWaterRings } from "../utils/worldLandData";
 import {
   clamp,
@@ -20,11 +20,13 @@ import {
 } from "../utils/globeProjection";
 import {
   cameraFor,
+  computeBearingTether,
   flagSrc,
   placeBearings,
   isPinVisible,
   projectFlight,
   intersects,
+  type BearingTether,
   type DashboardMap,
 } from "../utils/dashboardGeo";
 import { computeArcTelemetry, energy, rateLabel, type ExitTraffic } from "../utils/dashboardTraffic";
@@ -602,6 +604,8 @@ function Beacon({ arc, local, power, warn }: { arc: Arc; local: boolean; power: 
 }
 
 type Anchor = { id: string; x: number; y: number; bearing: boolean };
+type ChipSize = { w: number; h: number };
+
 function hudPosition({ x, y }: Anchor, frame: Frame, endpoint: number[], chip?: number[]) {
   const { w, h, inset, meter, controls } = frame;
   const compact = w < 580;
@@ -659,6 +663,8 @@ function FlightLayer({
   onReveal: (id: string, point: LatLng) => void;
 }) {
   const [anchor, setAnchor] = useState<Anchor>();
+  const bearingNodes = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [chipSizes, setChipSizes] = useState<Record<string, ChipSize>>({});
   const places = useMemo(() => {
     const pins = map.pops.flatMap((p, i) =>
       p.point
@@ -711,6 +717,34 @@ function FlightLayer({
     .sort((a, b) => Number(b.primary) - Number(a.primary) || Number(!!b.live) - Number(!!a.live));
   const taken = [meter, controls, ...pins.map((p) => p.box)];
   const markers = placeBearings(hidden, frame, taken);
+  const markerKey = markers
+    .map(({ id }) => {
+      const p = hidden.find((item) => item.id === id);
+      const val = p?.live
+        ? p.live.totalBps >= 1024
+          ? bytes(p.live.totalBps, true)
+          : rateLabel(p.live)
+        : ms(p?.delay);
+      return `${id}:${p?.name ?? ""}:${val}`;
+    })
+    .join("|");
+  useLayoutEffect(() => {
+    setChipSizes((prev) => {
+      let changed = false;
+      const next: Record<string, ChipSize> = {};
+      for (const { id } of markers) {
+        const el = bearingNodes.current.get(id);
+        if (!el) continue;
+        const measured = { w: el.offsetWidth, h: el.offsetHeight };
+        if (!measured.w || !measured.h) continue;
+        next[id] = measured;
+        const old = prev[id];
+        if (!old || Math.abs(old.w - measured.w) > 0.5 || Math.abs(old.h - measured.h) > 0.5) changed = true;
+      }
+      if (!changed && Object.keys(prev).length === Object.keys(next).length) return prev;
+      return next;
+    });
+  }, [markerKey, w < 580]);
   useImperativeHandle(revealRef, () => (id: string) => {
     const p = hidden.find((p) => p.id === id);
     if (p) onReveal(id, p.point);
@@ -744,6 +778,25 @@ function FlightLayer({
       ? routes.find((p) => p.id === highlight)
       : undefined;
   const flag = hud && flagSrc(hud.code);
+  const defaultChipH = w < 580 ? 23 : 26;
+  const resolvedBoxes = markers.map((m) => {
+    const measured = chipSizes[m.id];
+    const cw = measured?.w ?? Math.min(m.width, w < 580 ? 104 : 114);
+    const ch = measured?.h ?? defaultChipH;
+    return {
+      id: m.id,
+      size: { w: cw, h: ch },
+      box: [m.x - cw / 2 - 2, m.y - ch / 2 - 2, m.x + cw / 2 + 2, m.y + ch / 2 + 2],
+    };
+  });
+  const tethers = markers
+    .map((m, idx) => {
+      const p = hidden.find((item) => item.id === m.id)!;
+      const otherBoxes = resolvedBoxes.filter((_, j) => j !== idx).map((item) => item.box);
+      const geom = computeBearingTether(m, p.theta, frame, resolvedBoxes[idx].size, otherBoxes);
+      return geom ? { id: m.id, tone: p.tone, ...geom } : null;
+    })
+    .filter((item): item is BearingTether & { id: string; tone: string } => !!item);
   for (const { box } of markers) taken.push(box);
   for (const { front } of routes) {
     for (const [x, y] of front) taken.push([x - 5, y - 5, x + 5, y + 5]);
@@ -827,6 +880,66 @@ function FlightLayer({
             </g>
           </g>
         )}
+        {tethers.length > 0 && (
+          <g className="bearingTethers" pointerEvents="none">
+            {tethers.map((t, idx) => (
+              <g
+                key={t.id}
+                className={"bearingTether" + emphasis(t.id)}
+                data-tone={t.tone}
+                data-bearing-tether={t.id}
+              >
+                {t.d && (
+                  <>
+                    <defs>
+                      <linearGradient
+                        id={`pgd-tether-${idx}`}
+                        data-tone={t.tone}
+                        gradientUnits="userSpaceOnUse"
+                        x1={t.ax}
+                        y1={t.ay}
+                        x2={t.ex}
+                        y2={t.ey}
+                      >
+                        <stop offset="0%" stopColor="var(--pgd-line)" stopOpacity="0.95" />
+                        <stop offset="50%" stopColor="var(--pgd-line)" stopOpacity="0.68" />
+                        <stop offset="100%" stopColor="var(--pgd-line)" stopOpacity="0.36" />
+                      </linearGradient>
+                    </defs>
+                    <path
+                      className="tetherGlow"
+                      d={t.d}
+                      fill="none"
+                      stroke={`url(#pgd-tether-${idx})`}
+                      strokeWidth={3}
+                      strokeLinecap="round"
+                    />
+                    <path
+                      className="tetherLine"
+                      d={t.d}
+                      fill="none"
+                      stroke={`url(#pgd-tether-${idx})`}
+                      strokeWidth={1}
+                      strokeLinecap="round"
+                    />
+                  </>
+                )}
+                <circle className="tetherHalo" cx={t.ax} cy={t.ay} r={5.4} fill="var(--pgd-line)" />
+                <circle
+                  className="tetherRing"
+                  cx={t.ax}
+                  cy={t.ay}
+                  r={4.2}
+                  fill="none"
+                  stroke="var(--pgd-line)"
+                  strokeWidth={0.75}
+                />
+                <circle className="tetherDot" cx={t.ax} cy={t.ay} r={2.5} fill="var(--pgd-line)" />
+                <circle className="tetherCore" cx={t.ax} cy={t.ay} r={0.95} fill="#ffffff" />
+              </g>
+            ))}
+          </g>
+        )}
         {pins
           .map(({ id, x, y, z, name, tone, delay, live, arc, nodes }) => {
             const local = id === "gateway";
@@ -881,9 +994,18 @@ function FlightLayer({
       </svg>
       {markers.map(({ id, x, y, width }) => {
         const p = hidden.find((item) => item.id === id)!;
+        const metric = p.live
+          ? p.live.totalBps >= 1024
+            ? bytes(p.live.totalBps, true)
+            : rateLabel(p.live)
+          : ms(p.delay);
         return (
           <button
             key={id}
+            ref={(node) => {
+              if (node) bearingNodes.current.set(id, node);
+              else bearingNodes.current.delete(id);
+            }}
             {...events(id, true)}
             className={"bearing" + emphasis(id)}
             data-tone={p.tone}
@@ -893,16 +1015,35 @@ function FlightLayer({
               onReveal(id, p.point);
             }}
           >
-            {p.live && <i />}
-            <ArrowRight size={14} style={{ transform: "rotate(" + p.theta + "rad)" }} />
-            <b>{p.name}</b> ·{" "}
-            <span>
-              {p.live
-                ? p.live.totalBps >= 1024
-                  ? bytes(p.live.totalBps, true)
-                  : rateLabel(p.live)
-                : ms(p.delay)}
+            {p.live && <i className="bearingPulse" aria-hidden="true" />}
+            <span className="bearingGlyph" aria-hidden="true">
+              <svg
+                className="bearingArrow"
+                viewBox="0 0 12 12"
+                width="11"
+                height="11"
+                style={{ transform: `rotate(${p.theta}rad)` }}
+              >
+                <path
+                  d="M2.15 6h7.15"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  opacity="0.82"
+                />
+                <path
+                  d="M5.75 2.75 9.75 6 5.75 9.25"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </span>
+            <b className="bearingName">{p.name}</b>
+            <span className="bearingSep" aria-hidden="true" />
+            <span className="bearingVal">{metric}</span>
           </button>
         );
       })}

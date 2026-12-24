@@ -424,8 +424,11 @@ export function isPinVisible(
 
 export function placeBearings(markers: Bearing[], frame: Stage, obstacles: number[][]) {
   const { cx, cy, r, w, h, inset } = frame;
-  const width = Math.min(w < 580 ? 140 : 158, w - 2 * inset - 12);
+  const compact = w < 580;
+  const width = Math.min(compact ? 140 : 158, w - 2 * inset - 12);
   const half = width / 2 + 4;
+  const halfH = compact ? 15 : 16;
+  const baseOrbit = r + (compact ? 29 : 35);
   const placed: { id: string; angle: number; x: number; y: number; width: number; box: number[] }[] = [];
   // Search alternately on either side of the true bearing. Never stack a
   // chip over another if the available arc is full. All POPs remain in the list.
@@ -433,16 +436,177 @@ export function placeBearings(markers: Bearing[], frame: Stage, obstacles: numbe
     if (placed.length >= 20) break;
     for (let step = 0; step <= 180; step++) {
       const candidate = theta + ((step % 2 ? step + 1 : -step) * Math.PI) / 180;
-      const x = clamp(cx + (r + 22) * Math.cos(candidate), inset + half, w - inset - half);
-      // Place the near edge of the chip outside the ticks when space allows.
-      const y = clamp(cy + (r + 34) * Math.sin(candidate), 18, h * 0.86 - 18);
+      const cos = Math.cos(candidate);
+      const orbit = baseOrbit + cos * cos * (compact ? 14 : 30);
+      const x = clamp(cx + orbit * cos, inset + half, w - inset - half);
+      // Place the near edge of the chip cleanly outside the orbital tick ring when space allows.
+      const y = clamp(cy + orbit * Math.sin(candidate), 17, h * 0.86 - 17);
       const angle = Math.atan2(y - cy, x - cx);
       if (placed.some((p) => Math.cos(angle - p.angle) > Math.cos(Math.PI / 10) + 1e-9)) continue;
-      const box = [x - half, y - 17, x + half, y + 17];
+      const box = [x - half, y - halfH, x + half, y + halfH];
       if (obstacles.some((b) => intersects(b, box)) || placed.some((p) => intersects(p.box, box))) continue;
       placed.push({ id, angle, x, y, width, box });
       break;
     }
   }
   return placed;
+}
+
+export type BearingTether = {
+  ax: number;
+  ay: number;
+  ex: number;
+  ey: number;
+  d: string | null;
+};
+
+function stadiumEdgeDistance(ux: number, uy: number, width: number, height: number) {
+  const halfH = height / 2;
+  const straightHalf = Math.max(0, width / 2 - halfH);
+  const absUy = Math.abs(uy);
+  if (absUy > 1e-6) {
+    const tFlat = halfH / absUy;
+    if (Math.abs(tFlat * ux) <= straightHalf) return tFlat;
+  }
+  const b = straightHalf * Math.abs(ux);
+  const disc = halfH * halfH - straightHalf * straightHalf * uy * uy;
+  return b + Math.sqrt(Math.max(0, disc));
+}
+
+function segmentIntersectsBox(ax: number, ay: number, bx: number, by: number, box: number[]) {
+  let t0 = 0,
+    t1 = 1;
+  const dx = bx - ax,
+    dy = by - ay;
+  const edges = [
+    [-dx, ax - box[0]],
+    [dx, box[2] - ax],
+    [-dy, ay - box[1]],
+    [dy, box[3] - ay],
+  ];
+  for (const [p, q] of edges) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0) return false;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return false;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return false;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+function segmentDistanceToPoint(ax: number, ay: number, bx: number, by: number, px: number, py: number) {
+  const dx = bx - ax,
+    dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq < 1e-9 ? 0 : clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+  return Math.hypot(ax + t * dx - px, ay + t * dy - py);
+}
+
+// Always lock the horizon micro-anchor onto the true route limb crossing (theta).
+// Connect directly when the hairline stays outside the globe and clears sibling
+// capsules; otherwise lift along a gentle exterior curve or hide the hairline
+// while keeping the anchor pinned to the true horizon cut point.
+export function computeBearingTether(
+  marker: { x: number; y: number; angle: number },
+  theta: number,
+  frame: Stage,
+  size: { w: number; h: number },
+  otherBoxes: number[][],
+): BearingTether | null {
+  const { cx, cy, r, w, h, inset } = frame;
+  const ax = cx + r * Math.cos(theta);
+  const ay = cy + r * Math.sin(theta);
+  if (ax < inset + 3 || ax > w - inset - 3 || ay < 3 || ay > h * 0.9) return null;
+
+  const vx = ax - marker.x;
+  const vy = ay - marker.y;
+  const dist = Math.hypot(vx, vy);
+  if (dist < 1e-3) return { ax, ay, ex: ax, ey: ay, d: null };
+
+  const ux = vx / dist;
+  const uy = vy / dist;
+  const edge = stadiumEdgeDistance(ux, uy, size.w, size.h);
+  if (dist <= edge + 3) return { ax, ay, ex: ax, ey: ay, d: null };
+
+  const ex = marker.x + (edge + 0.5) * ux;
+  const ey = marker.y + (edge + 0.5) * uy;
+  if (
+    segmentDistanceToPoint(ax, ay, ex, ey, cx, cy) >= r - 1 &&
+    !otherBoxes.some((box) => segmentIntersectsBox(ax, ay, ex, ey, box))
+  ) {
+    return { ax, ay, ex, ey, d: `M${ax.toFixed(2)} ${ay.toFixed(2)}L${ex.toFixed(2)} ${ey.toFixed(2)}` };
+  }
+
+  let sweep = Math.atan2(marker.y - cy, marker.x - cx) - theta;
+  while (sweep > Math.PI) sweep -= 2 * Math.PI;
+  while (sweep < -Math.PI) sweep += 2 * Math.PI;
+
+  if (Math.abs(sweep) <= Math.PI * 0.55) {
+    const midAngle = theta + sweep / 2;
+    const cosHalf = Math.max(0.35, Math.cos(sweep / 2));
+    const selfInner = [
+      marker.x - size.w / 2 + 2,
+      marker.y - size.h / 2 + 2,
+      marker.x + size.w / 2 - 2,
+      marker.y + size.h / 2 - 2,
+    ];
+    for (const extra of [10, 22, 36]) {
+      const rQ = Math.max(r + 16 + extra, (r + 8 + extra) / cosHalf);
+      const qx = cx + rQ * Math.cos(midAngle);
+      const qy = cy + rQ * Math.sin(midAngle);
+      const qvx = qx - marker.x;
+      const qvy = qy - marker.y;
+      const qDist = Math.hypot(qvx, qvy);
+      if (qDist < 1e-3) continue;
+      const qux = qvx / qDist;
+      const quy = qvy / qDist;
+      const qEdge = stadiumEdgeDistance(qux, quy, size.w, size.h);
+      if (qDist <= qEdge + 2) continue;
+      const cex = marker.x + (qEdge + 0.5) * qux;
+      const cey = marker.y + (qEdge + 0.5) * quy;
+
+      const steps = 16;
+      let px = ax,
+        py = ay,
+        ok = true;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const mt = 1 - t;
+        const nx = mt * mt * ax + 2 * mt * t * qx + t * t * cex;
+        const ny = mt * mt * ay + 2 * mt * t * qy + t * t * cey;
+        if (
+          nx < inset + 2 ||
+          nx > w - inset - 2 ||
+          ny < 2 ||
+          ny > h * 0.92 ||
+          segmentDistanceToPoint(px, py, nx, ny, cx, cy) < r - 1 ||
+          otherBoxes.some((box) => segmentIntersectsBox(px, py, nx, ny, box)) ||
+          (i < steps && segmentIntersectsBox(px, py, nx, ny, selfInner))
+        ) {
+          ok = false;
+          break;
+        }
+        px = nx;
+        py = ny;
+      }
+      if (ok) {
+        return {
+          ax,
+          ay,
+          ex: cex,
+          ey: cey,
+          d: `M${ax.toFixed(2)} ${ay.toFixed(2)}Q${qx.toFixed(2)} ${qy.toFixed(2)} ${cex.toFixed(2)} ${cey.toFixed(2)}`,
+        };
+      }
+    }
+  }
+
+  return { ax, ay, ex: ax, ey: ay, d: null };
 }
