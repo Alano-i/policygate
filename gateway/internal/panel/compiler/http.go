@@ -1,8 +1,10 @@
 package compiler
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -152,7 +154,7 @@ func marshalPolicy(p api.M) ([]byte, error) {
 		return nil, err
 	}
 	ordered := make([]*yaml.Node, 0, len(root.Content))
-	for _, name := range strings.Fields("version settings regions scenes routes final dns devices client_routes") {
+	for _, name := range strings.Fields("version settings group_icons regions scenes routes final dns devices client_routes") {
 		for i := 0; i < len(root.Content); i += 2 {
 			if root.Content[i].Value == name {
 				ordered = append(ordered, root.Content[i:i+2]...)
@@ -163,6 +165,63 @@ func marshalPolicy(p api.M) ([]byte, error) {
 	}
 	root.Content = append(ordered, root.Content...)
 	return yaml.Marshal(&root)
+}
+
+// Edit only icon fields in the YAML tree so a raw draft keeps comments,
+// ordering and quoting. Leave anchors and merged mappings intact: deleting
+// an explicit false or empty value there could expose an inherited URL.
+func normalizeDraftIcons(root *yaml.Node) bool {
+	changed := false
+	var clean func(*yaml.Node, string)
+	clean = func(n *yaml.Node, path string) {
+		if n.Anchor != "" {
+			return
+		}
+		if n.Kind == yaml.SequenceNode && (path == "scenes" || path == "regions.list") {
+			for _, item := range n.Content {
+				clean(item, "group")
+			}
+		}
+		if n.Kind != yaml.MappingNode || slices.ContainsFunc(n.Content, func(c *yaml.Node) bool {
+			return c.Tag == "!!merge"
+		}) {
+			return
+		}
+		for i := len(n.Content) - 2; i >= 0; i -= 2 {
+			key, value := n.Content[i].Value, n.Content[i+1]
+			if value.Anchor != "" || n.Content[i].Anchor != "" {
+				continue
+			}
+			remove := false
+			switch {
+			case path == "group" && key == "icon", path == "group_icons.system_overrides":
+				if value.Kind == yaml.ScalarNode {
+					remove = value.Value == ""
+					if normalized := normalizedIcon(value.Value); normalized != value.Value {
+						value.Value = normalized
+						changed = true
+					}
+				}
+			case path == "" && (key == "scenes" || key == "regions" || key == "group_icons"):
+				clean(value, key)
+				remove = key == "group_icons" && value.Kind == yaml.MappingNode && len(value.Content) == 0
+			case path == "regions" && key == "list":
+				clean(value, "regions.list")
+			case path == "group_icons" && key == "system_overrides":
+				clean(value, "group_icons.system_overrides")
+				remove = value.Kind == yaml.MappingNode && len(value.Content) == 0
+			case path == "group_icons" && value.Kind == yaml.ScalarNode:
+				remove = (key == "preset" || key == "base_url") && value.Value == "" ||
+					key == "auto_match" && strings.EqualFold(value.Value, "false")
+			}
+			if remove {
+				n.Content = slices.Delete(n.Content, i, i+2)
+				changed = true
+			}
+		}
+	}
+	clean(root, "")
+	return changed
 }
 
 func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChanged func() bool) {
@@ -213,8 +272,22 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 					res["quick_add"] = q
 					raw, e = marshalPolicy(p)
 				}
+				var doc yaml.Node
 				var valid api.M
-				if e != nil || yaml.Unmarshal(raw, &valid) != nil || valid == nil || s.WritePolicy(raw) != nil {
+				dec := yaml.NewDecoder(bytes.NewReader(raw))
+				if e != nil || dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+					doc.Decode(&valid) != nil || valid == nil {
+					return api.Bad("YAML 解析或写入失败")
+				}
+				if r.Method == "PUT" {
+					if err := ValidateGroupIcons(valid); err != nil {
+						return api.Fail(http.StatusUnprocessableEntity, err.Error())
+					}
+					if normalizeDraftIcons(doc.Content[0]) {
+						raw, e = yaml.Marshal(&doc)
+					}
+				}
+				if e != nil || s.WritePolicy(raw) != nil {
 					return api.Bad("YAML 解析或写入失败")
 				}
 			}

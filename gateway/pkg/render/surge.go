@@ -117,6 +117,15 @@ func parseGroup(line string) group {
 	return g
 }
 
+func (g group) hasOption(name string) bool {
+	for _, opt := range g.options {
+		if key, _ := assignment(opt); strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (j job) surge() string {
 	j.resolve()
 	extra := j.overlay.sub("surge")
@@ -154,26 +163,25 @@ func (j job) surge() string {
 				line += ", tolerance = " + g.s("tolerance")
 			}
 		}
+		if icon := g.s("icon"); icon != "" {
+			line += ", icon-url=" + icon
+		}
 		lines = append(lines, line)
 	}
 	for _, g := range raw {
-		if g.subnet {
-			lines = append(lines, g.line)
-			continue
-		}
-		if strings.EqualFold(g.typ, "url-test") || strings.EqualFold(g.typ, "fallback") {
-			hasURL := false
-			for _, opt := range g.options {
-				k, _ := assignment(opt)
-				if strings.EqualFold(k, "url") {
-					hasURL = true
-				}
-			}
-			if !hasURL {
+		line := g.line
+		if !g.subnet {
+			if (strings.EqualFold(g.typ, "url-test") || strings.EqualFold(g.typ, "fallback")) && !g.hasOption("url") {
 				g.options = append(g.options, "url = "+j.delay(nil))
 			}
+			line = g.id + " = " + g.typ + ", " + strings.Join(append(g.children, g.options...), ", ")
 		}
-		lines = append(lines, g.id+" = "+g.typ+", "+strings.Join(append(g.children, g.options...), ", "))
+		if !g.hasOption("icon-url") {
+			if icon := resolveGroupIcon(g.id, g.kind, "", j.cfg.sub("group_icons")); icon != "" {
+				line += ", icon-url=" + icon
+			}
+		}
+		lines = append(lines, line)
 	}
 	lines = append(lines, "", "[Rule]")
 	rules, _ := j.clientRules(known)

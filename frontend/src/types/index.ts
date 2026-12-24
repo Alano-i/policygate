@@ -1,6 +1,14 @@
 export type RegionGroupType = "fallback" | "urltest" | "selector";
 
+export interface GroupIconsConfig {
+  auto_match?: boolean;
+  preset?: "" | "qure";
+  base_url?: string;
+  system_overrides?: Record<string, string>;
+}
+
 export interface RegionConfig {
+  icon?: string;
   name: string;
   filter: string;
   prefer?: string;
@@ -8,6 +16,7 @@ export interface RegionConfig {
 }
 
 export interface SceneConfig {
+  icon?: string;
   name: string;
   note?: string;
   options: string[];
@@ -110,6 +119,7 @@ export interface PolicySettings {
 export interface PolicyDocument {
   version?: number;
   settings?: PolicySettings;
+  group_icons?: GroupIconsConfig;
   regions: {
     probe_interval?: string;
     list: RegionConfig[];

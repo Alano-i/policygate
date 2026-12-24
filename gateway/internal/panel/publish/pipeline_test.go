@@ -58,6 +58,22 @@ func TestStatic(t *testing.T) {
 	if surge("[General]\n[Proxy]\n[Proxy Group]\n[Rule]\n", "") {
 		t.Fatal("missing FINAL")
 	}
+
+	s := fixture(t)
+	const icon = "https://cdn.example.test/icons/a.png?v=1"
+	p, raw, err := s.Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p["group_icons"] = api.M{"auto_match": true, "base_url": "https://cdn.example.test/icons", "system_overrides": api.M{"GLOBAL": icon}}
+	j := s.compilePolicy(p, raw, nil)
+	if !j.result.OK || s.render(j) != nil {
+		t.Fatal("compile/render icons", j.result.Errors)
+	}
+	c, g := j.rendered["clash"], j.rendered["surge"]
+	if !strings.Contains(c, "icon: '"+icon+"'") || !clash(c, "") || !strings.Contains(g, ", icon-url="+icon+"\n") || !surge(g, "") {
+		t.Fatal("static icon validation")
+	}
 }
 
 func TestValidationStep(t *testing.T) {

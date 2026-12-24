@@ -48,6 +48,28 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 
 ---
 
+## 策略组图标（Surge `icon-url` 与 Clash `icon`）
+
+在「场景与地区」展开「策略组图标」可启用 Qure 自动匹配，或点击组名旁的图片按钮单独设置。保存只更新草稿，预演并发布后订阅才会更新。默认不加载外部图标，sing-box 始终忽略图标配置。
+
+`policy.yaml` 的可选配置示例（合并到现有策略中）：
+
+```yaml
+group_icons:
+  auto_match: true
+  preset: qure
+  base_url: https://cdn.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color
+  system_overrides:
+    "♻️ 自动选择": "https://cdn.example.test/auto.png?v=1"
+    "🍃 延迟辅助": "none"
+```
+
+- 在 `scenes[]` 或 `regions.list[]` 条目中加上 `icon: "https://cdn.example.test/custom.png"` 即可手动指定。优先级依次为单组 `icon`、按完整组名设置的 `system_overrides`、Qure 匹配。留空或省略会继承下一层，`"none"` 会禁用该组图标。关闭 `auto_match` 后手动地址仍生效。
+- `preset` 可省略，目前只支持 `qure`。默认从 GitHub Raw 的 Qure Color 目录加载，也可选 jsDelivr 镜像或填写自建目录前缀。前缀最长 440 字节，不能带查询参数，图标地址不经过 `settings.gh_proxy`。
+- 地址须为 HTTP(S)，最长 512 字节。为防止注入，禁止凭据、片段、空白、控制字符、逗号、引号和竖线等。无效地址会在保存和编译时被拒绝。预览与客户端会直接请求图床，请选择可信来源。预览加载失败时显示本地占位符，不影响保存。
+
+---
+
 ## 信息节点过滤、前缀与去重
 
 - **默认排除正则**（每个订阅均可自定义编辑）：

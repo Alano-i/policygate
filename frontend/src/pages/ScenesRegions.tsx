@@ -1,6 +1,10 @@
 import { useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Star, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
+import { GroupIconsCard } from "../components/GroupIconsCard";
+import { GroupIconField, GroupIconModal } from "../components/GroupIconModal";
+import { GroupIconButton } from "../components/GroupIconPreview";
+import { cleanGroupIcons, validateGroupIconValue } from "../utils/groupIcons";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { SmoothCollapse } from "../components/SmoothCollapse";
 import { RegionNodes } from "../components/RegionNodes";
@@ -51,8 +55,11 @@ export function ScenesRegions({
   const { triggerFlash, getFlashClass } = useMoveFlash();
   const [editingNoteIdx, setEditingNoteIdx] = useState<number | null>(null);
   const [editingNoteVal, setEditingNoteVal] = useState("");
+  const [iconTarget, setIconTarget] = useState<{ kind: "service" | "region"; name: string } | null>(null);
+  const iconGroups = iconTarget?.kind === "region" ? policy.regions.list : policy.scenes;
+  const iconIndex = iconGroups.findIndex((g) => g.name === iconTarget?.name);
   const [showAddScene, setShowAddScene] = useState(false);
-  const [newScene, setNewScene] = useState<{ name: string; note: string; defaultTarget: string }>({
+  const [newScene, setNewScene] = useState<{ name: string; note: string; defaultTarget: string; icon?: string }>({
     name: "",
     note: "",
     defaultTarget: "🚀 默认代理",
@@ -103,7 +110,8 @@ export function ScenesRegions({
     }
   };
 
-  const savePolicy = async (next: PolicyDocument): Promise<boolean> => {
+  const savePolicy = async (draft: PolicyDocument): Promise<boolean> => {
+    const next = cleanGroupIcons(draft);
     if (saving) {
       flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
       return false;
@@ -243,9 +251,10 @@ export function ScenesRegions({
 
   const createScene = async () => {
     const name = newScene.name.trim();
-    if (!name || saving) return;
+    if (!name || saving || !validateGroupIconValue(newScene.icon ?? "")) return;
     const sc: SceneConfig = {
       name,
+      icon: newScene.icon,
       note: newScene.note.trim() || undefined,
       options: [newScene.defaultTarget, "🐸 手动选择"].filter((v, i, a) => a.indexOf(v) === i),
     };
@@ -263,7 +272,7 @@ export function ScenesRegions({
   };
 
   const createRegion = async () => {
-    if (!newRegion.name.trim() || !newRegion.filter.trim() || saving) return;
+    if (!newRegion.name.trim() || !newRegion.filter.trim() || saving || !validateGroupIconValue(newRegion.icon ?? "")) return;
     const list = [...policy.regions.list, buildRegionConfig(newRegion)];
     const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
     if (ok) {
@@ -288,6 +297,16 @@ export function ScenesRegions({
 
   return (
     <div className="space-y-6">
+      <GroupIconsCard policy={policy} saving={saving} onSave={savePolicy} />
+      {iconTarget && iconIndex >= 0 && (
+        <GroupIconModal {...iconTarget} icon={iconGroups[iconIndex].icon} config={policy.group_icons} saving={saving}
+          onClose={() => setIconTarget(null)}
+          onSave={(icon) => {
+            if (iconTarget.kind === "region") return updateRegion(iconIndex, { icon });
+            const scenes = policy.scenes.map((s, i) => i === iconIndex ? { ...s, icon } : s);
+            return savePolicy({ ...policy, scenes });
+          }} />
+      )}
       {nodesReloadError && (
         <div
           className="px-3.5 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -550,7 +569,11 @@ export function ScenesRegions({
               <div key={scene.name} className="pp-card p-4 flex flex-col gap-3">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="font-semibold text-[15px] truncate">{scene.name}</div>
+                    <div className="flex items-center gap-1 min-w-0">
+                      <div className="font-semibold text-[15px] truncate">{scene.name}</div>
+                      <GroupIconButton name={scene.name} kind="service" icon={scene.icon} config={policy.group_icons}
+                        saving={saving} onClick={() => setIconTarget({ kind: "service", name: scene.name })} />
+                    </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <span className="pp-chip text-[11px]">{routeCount} 条规则</span>
                       {policy.scenes.length > 1 && (
@@ -735,7 +758,11 @@ export function ScenesRegions({
             return (
               <div key={reg.name} className="pp-card p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="font-semibold text-[15px] truncate" title={reg.name}>{reg.name}</div>
+                  <div className="flex items-center gap-1 min-w-0">
+                    <div className="font-semibold text-[15px] truncate" title={reg.name}>{reg.name}</div>
+                    <GroupIconButton name={reg.name} kind="region" icon={reg.icon} config={policy.group_icons}
+                      saving={saving} onClick={() => setIconTarget({ kind: "region", name: reg.name })} />
+                  </div>
                   <div className="flex items-center gap-1.5">
                     <span className="pp-chip text-[11px]">
                       {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
@@ -881,6 +908,8 @@ export function ScenesRegions({
               ))}
             </select>
           </div>
+          <GroupIconField value={newScene.icon} disabled={saving}
+            onChange={(icon) => setNewScene({ ...newScene, icon })} />
           <div className="flex justify-end gap-2 pt-2">
             <button className="pp-btn" onClick={() => setShowAddScene(false)} disabled={saving}>
               取消
@@ -888,7 +917,7 @@ export function ScenesRegions({
             <button
               className="pp-btn pp-btn-primary"
               onClick={() => void createScene()}
-              disabled={saving || !newScene.name.trim()}
+              disabled={saving || !newScene.name.trim() || !validateGroupIconValue(newScene.icon ?? "")}
             >
               {saving ? "保存中..." : "创建场景"}
             </button>
@@ -942,6 +971,8 @@ export function ScenesRegions({
               ))}
             </select>
           </div>
+          <GroupIconField value={newRegion.icon} disabled={saving}
+            onChange={(icon) => setNewRegion({ ...newRegion, icon })} />
           <div className="flex justify-end gap-2 pt-2">
             <button className="pp-btn" onClick={() => setShowAddRegion(false)} disabled={saving}>
               取消
@@ -949,7 +980,7 @@ export function ScenesRegions({
             <button
               className="pp-btn pp-btn-primary"
               onClick={() => void createRegion()}
-              disabled={saving || !newRegion.name.trim() || !newRegion.filter.trim()}
+              disabled={saving || !newRegion.name.trim() || !newRegion.filter.trim() || !validateGroupIconValue(newRegion.icon ?? "")}
             >
               {saving ? "保存中..." : "创建地区"}
             </button>

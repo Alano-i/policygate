@@ -259,6 +259,9 @@ func (j job) clientGroup(g group) obj {
 	case "urltest", "url-test":
 		item.set("type", "url-test", "url", j.delay(g.raw), "interval", seconds(g.raw.or("interval", "10m"), 600), "tolerance", g.raw.num("tolerance", 100))
 	}
+	if icon := resolveGroupIcon(g.id, g.kind, g.raw.get("icon"), j.cfg.sub("group_icons")); icon != "" {
+		item.set("icon", icon)
+	}
 	return item
 }
 
@@ -294,10 +297,18 @@ func (j job) clientGroups() ([]obj, []group, set) {
 	if len(all) == 0 {
 		all = []string{"DIRECT"}
 	}
-	out = append(out, newObj("name", manual, "type", "select", "proxies", all),
+	system := []obj{
+		newObj("name", manual, "type", "select", "proxies", all),
 		newObj("name", auto, "type", "url-test", "proxies", all, "url", j.delay(j.autoRegion()), "interval", 600, "tolerance", 100),
 		newObj("name", helper, "type", "url-test", "proxies", aux, "url", j.delay(nil), "interval", 300, "tolerance", 50),
 		newObj("name", "GLOBAL", "type", "select", "proxies", all),
-		newObj("name", direct, "type", "select", "proxies", []string{"DIRECT"}))
+		newObj("name", direct, "type", "select", "proxies", []string{"DIRECT"}),
+	}
+	for _, item := range system {
+		if icon := resolveGroupIcon(item.s("name"), "service", "", j.cfg.sub("group_icons")); icon != "" {
+			item.set("icon", icon)
+		}
+	}
+	out = append(out, system...)
 	return append(out, extra...), raw, known
 }

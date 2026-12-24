@@ -106,6 +106,86 @@ func (c *Result) bools(m api.M, ks ...string) {
 	}
 }
 
+// ValidateGroupIcons is shared by draft writes and publish preflight.
+// Keep diagnostics independent of user-supplied URLs and override keys.
+func ValidateGroupIcons(p api.M) error {
+	cfg := api.Obj(p["group_icons"])
+	if _, exists := p["group_icons"]; exists && cfg == nil {
+		return fmt.Errorf("group_icons 必须是映射对象")
+	}
+	if v, exists := cfg["auto_match"]; exists {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("group_icons.auto_match 必须是布尔值")
+		}
+	}
+	if v, exists := cfg["preset"]; exists && v != "" && v != render.GroupIconPresetQure {
+		return fmt.Errorf("group_icons.preset 仅支持 qure 或空字符串")
+	}
+	if v, exists := cfg["base_url"]; exists {
+		if s, ok := v.(string); !ok || s != "" && !render.ValidateGroupIconBaseURL(s) {
+			return fmt.Errorf("group_icons.base_url 无效，请使用不含查询参数的 HTTP(S) 前缀")
+		}
+	}
+	valid := func(v any) bool {
+		s, ok := v.(string)
+		return ok && render.ValidateGroupIconValue(s)
+	}
+	if v, exists := cfg["system_overrides"]; exists {
+		if api.Obj(v) == nil {
+			return fmt.Errorf("group_icons.system_overrides 必须是映射对象")
+		}
+		for name, icon := range api.Obj(v) {
+			if strings.TrimSpace(name) == "" || !valid(icon) {
+				return fmt.Errorf("group_icons.system_overrides 组名或图标无效")
+			}
+		}
+	}
+	for _, list := range []struct {
+		path  string
+		items []any
+	}{
+		{"regions.list", api.Arr(api.Obj(p["regions"])["list"])},
+		{"scenes", api.Arr(p["scenes"])},
+	} {
+		for i, item := range list.items {
+			if icon, exists := api.Obj(item)["icon"]; exists && !valid(icon) {
+				return fmt.Errorf("%s[%d].icon 无效，请使用 HTTP(S) 地址、none 或空字符串", list.path, i)
+			}
+		}
+	}
+	return nil
+}
+
+func normalizedIcon(value any) string {
+	icon, _ := value.(string)
+	if strings.EqualFold(icon, render.GroupIconNone) {
+		return render.GroupIconNone
+	}
+	return icon
+}
+
+func compiledIcons(cfg api.M) api.M {
+	out := api.M{}
+	if cfg["auto_match"] == true {
+		out["auto_match"] = true
+	}
+	for _, key := range []string{"preset", "base_url"} {
+		if value := api.S(cfg, key); value != "" {
+			out[key] = value
+		}
+	}
+	overrides := api.M{}
+	for name, value := range api.Obj(cfg["system_overrides"]) {
+		if icon := normalizedIcon(value); icon != "" {
+			overrides[name] = icon
+		}
+	}
+	if len(overrides) != 0 {
+		out["system_overrides"] = overrides
+	}
+	return out
+}
+
 func (c *Result) probe(m api.M, t string) api.M {
 	switch typ := api.S(m, "type"); typ {
 	case "urltest", "url-test":
@@ -120,6 +200,9 @@ func (c *Result) probe(m api.M, t string) api.M {
 		}
 	}
 	g := api.M{"id": api.S(m, "name"), "type": t}
+	if icon := normalizedIcon(m["icon"]); icon != "" && render.ValidateGroupIconValue(icon) {
+		g["icon"] = icon
+	}
 	if t != "selector" && m["url"] != nil && m["url"] != "" {
 		v, _ := m["url"].(string)
 		if !config.ValidDelayURL(v) {
@@ -142,6 +225,12 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 
 func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 	c := Result{Errors: []string{}, Warnings: []string{}}
+	var icons api.M
+	if err := ValidateGroupIcons(p); err != nil {
+		c.bad("%s", err)
+	} else {
+		icons = compiledIcons(api.Obj(p["group_icons"]))
+	}
 	devices := map[string]bool{}
 	for k, v := range c.object(p, "devices") {
 		if api.Obj(v) == nil {
@@ -315,6 +404,9 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		"rules":         rules,
 		"client_routes": clients,
 		"final":         final,
+	}
+	if len(icons) > 0 {
+		c.Rules["group_icons"] = icons
 	}
 	settings := api.Obj(c.Rules["settings"])
 	for _, key := range []string{"bittorrent_direct", "block_quic"} {
