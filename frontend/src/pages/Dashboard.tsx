@@ -28,6 +28,7 @@ import { buildClashWsUrl } from "../utils/format";
 import { api, recheckSession } from "../api/client";
 import type {
   ClashTrafficFrame,
+  DashboardGeoEntry,
   DashboardSummaryResponse as Summary,
   DashboardLatencyHistoryResponse as History,
   DiagnosticsRunResponse,
@@ -44,6 +45,7 @@ import {
   gatewayMode,
   ms,
   pushRate,
+  stripLeadingFlagEmoji,
   testLabel,
   trafficLabel,
 } from "../utils/dashboardFormat";
@@ -233,7 +235,7 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
         {series.map(({ node_name: name }, i) => (
           <button
             key={name}
-            title={name}
+            title={stripLeadingFlagEmoji(name)}
             style={{ "--pgd-ink": `var(--pgd-${seriesColors[i]})` } as React.CSSProperties}
             aria-pressed={!hidden.includes(name)}
             onClick={() =>
@@ -247,7 +249,7 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
             }
           >
             <i />
-            <span>{name}</span>
+            <span>{stripLeadingFlagEmoji(name)}</span>
           </button>
         ))}
       </div>
@@ -351,7 +353,7 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
                   p && (
                     <div key={s.node_name}>
                       <i style={{ background: `var(--pgd-${seriesColors[i]})` }} />
-                      <span>{s.node_name}</span>
+                      <span>{stripLeadingFlagEmoji(s.node_name)}</span>
                       <b>{p.ok ? ms(p.delay_ms) : "超时"}</b>
                     </div>
                   )
@@ -449,7 +451,7 @@ function Latency({ data }: { data?: Summary }) {
           <strong>{error || "采样收集中"}</strong>
           {series.length > 0 && (
             <span className="lastSample">
-              {series[0].node_name} · {ms(series[0].valid[0].delay_ms)} · {localTime(series[0].valid[0].ts)}
+              {stripLeadingFlagEmoji(series[0].node_name)} · {ms(series[0].valid[0].delay_ms)} · {localTime(series[0].valid[0].ts)}
             </span>
           )}
           <span>
@@ -710,6 +712,18 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
   const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const root = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
+  const [originRevision, setOriginRevision] = useState(0);
+  function originChanged(origin?: DashboardGeoEntry) {
+    generation.current++;
+    setData((prev) => {
+      if (!prev) return prev;
+      const geo_cache = { ...prev.nodes.geo_cache };
+      if (origin) geo_cache.__gateway_origin__ = origin;
+      else delete geo_cache.__gateway_origin__;
+      return { ...prev, nodes: { ...prev.nodes, geo_cache } };
+    });
+    setOriginRevision((revision) => revision + 1);
+  }
   useEffect(() => {
     let active = true;
     async function load() {
@@ -721,7 +735,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
           setFailed(false);
         }
       } catch {
-        if (active) {
+        if (active && token === generation.current) {
           setFailed(true);
           setData(undefined);
         }
@@ -736,7 +750,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
       clearInterval(timer);
       document.removeEventListener("fullscreenchange", change);
     };
-  }, []);
+  }, [originRevision]);
   async function run() {
     const diagnostics = await api.runDiagnostics();
     generation.current++;
@@ -759,6 +773,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
   const used = memory ?? (g?.memory_bytes && g.memory_bytes > 0 ? g.memory_bytes : null);
   const map = useMemo(() => clusterNodes(data?.nodes, primary), [data?.nodes, primary]);
   const main = map.pops.find((p) => p.primary);
+  const primaryName = primary && stripLeadingFlagEmoji(primary.node);
   const monitors = (data?.vps.monitors ?? []).filter((m) => m.enabled);
   const fault =
     g?.dataplane_ready === false ||
@@ -862,6 +877,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
             highlight={highlight}
             onHover={onHover}
             onSelect={open}
+            showOriginSetup={!!g && g.deployment_mode !== "client_only" && !map.origin}
           >
             <button
               className="ping"
@@ -871,7 +887,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
             >
               <div className="mainRoute">
                 {primary && <Flag code={main?.code || ""} />}
-                <span title={primary?.node}>{primary?.node || reason}</span>
+                <span title={primaryName || undefined}>{primaryName || reason}</span>
                 {primary && <i>主力出口</i>}
               </div>
               <b>
@@ -996,7 +1012,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
                 >
                   <Flag code={p.code} />
                   <div>
-                    <b>{p.name}</b>
+                    <b>{stripLeadingFlagEmoji(p.name)}</b>
                     <small>
                       {p.nodes.length} 节点 · {cityRange(p)}
                     </small>
@@ -1017,7 +1033,15 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
         </div>
       </main>
       {selected && (
-        <DashboardDrawer selected={selected} open={open} map={map} data={data} rate={rate} memory={used} />
+        <DashboardDrawer
+          selected={selected}
+          open={open}
+          map={map}
+          data={data}
+          rate={rate}
+          memory={used}
+          onOriginChange={originChanged}
+        />
       )}
     </div>
   );

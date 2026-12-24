@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import { Globe, Focus } from "lucide-react";
+import { Globe, Focus, MapPin } from "lucide-react";
 import { getWorldLandRings, getWorldInlandWaterRings } from "../utils/worldLandData";
 import {
   interpolateGreatCircle,
@@ -10,7 +10,7 @@ import {
   type CameraState,
 } from "../utils/globeProjection";
 import { cameraFor, type DashboardMap } from "../utils/dashboardGeo";
-import { ms } from "../utils/dashboardFormat";
+import { ms, stripLeadingFlagEmoji } from "../utils/dashboardFormat";
 
 type Context = CanvasRenderingContext2D;
 type Frame = {
@@ -428,6 +428,7 @@ interface GlobeProps {
   dark: boolean;
   paused: boolean;
   highlight: string;
+  showOriginSetup: boolean;
   onHover: (id: string) => void;
   onSelect: (id: string) => void;
   children: ReactNode;
@@ -504,7 +505,7 @@ function FlightLayer({
             {
               id: p.id,
               point: p.point,
-              name: p.name,
+              name: stripLeadingFlagEmoji(p.name),
               delay: p.delay,
               tone: p.primary ? "primary" : "alt" + (i % 3),
               samples: origin ? greatCircle(origin, p.point) : [],
@@ -656,7 +657,7 @@ function FlightLayer({
 }
 
 type Drag = { pointer: number; x: number; y: number; start: CameraState; drag: boolean };
-export function DashboardGlobe({ map, paused, dark, children, ...events }: GlobeProps) {
+export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, ...events }: GlobeProps) {
   const root = useRef<HTMLDivElement>(null),
     canvas = useRef<HTMLCanvasElement>(null);
   const painter = useRef<ReturnType<typeof globeCanvas>>();
@@ -672,7 +673,6 @@ export function DashboardGlobe({ map, paused, dark, children, ...events }: Globe
   const frame = useMemo(() => layout && projectionFrame(layout, view.zoom), [layout, view.zoom]);
   const basis = useMemo(() => cameraBasis({ lat: view.lat, lng: view.lng }), [view.lat, view.lng]);
   const canFocus = map.pops.some((p) => p.primary && p.point);
-  const turned = !!camera && (camera.lat !== home.lat || camera.lng !== home.lng);
   useLayoutEffect(() => {
     const el = root.current!;
     const resize = () => setLayout(measureLayout(el));
@@ -778,7 +778,7 @@ export function DashboardGlobe({ map, paused, dark, children, ...events }: Globe
     <div
       ref={root}
       className={
-        "panorama" + (dragging ? " dragging" : "") + (turned ? " turned" : "") + (focus ? " zoomed" : "")
+        "panorama" + (dragging ? " dragging" : "") + (focus ? " zoomed" : "")
       }
       onPointerDown={down}
       onPointerMove={move}
@@ -815,6 +815,12 @@ export function DashboardGlobe({ map, paused, dark, children, ...events }: Globe
           <Focus size={15} />
           聚焦出口
         </button>
+        {showOriginSetup && (
+          <button className="setupOrigin" onClick={() => events.onSelect("gateway")}>
+            <MapPin size={14} />
+            设置起点
+          </button>
+        )}
       </div>
     </div>
   );

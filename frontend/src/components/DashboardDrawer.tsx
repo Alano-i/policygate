@@ -1,9 +1,28 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, X } from "lucide-react";
-import type { ClashTrafficFrame, DashboardSummaryResponse, DiagnosticsRunResponse } from "../types";
-import { buildDiagnosticView, formatDiagnosticSummary, formatDiagnosticTitle } from "../utils/diagnosticsView";
-import { bytes, count, duration, gatewayMode, ms, testLabel, trafficLabel } from "../utils/dashboardFormat";
-import type { DashboardMap } from "../utils/dashboardGeo";
+import { api } from "../api/client";
+import type {
+  ClashTrafficFrame,
+  DashboardGeoEntry,
+  DashboardSummaryResponse,
+  DiagnosticsRunResponse,
+} from "../types";
+import {
+  buildDiagnosticView,
+  formatDiagnosticSummary,
+  formatDiagnosticTitle,
+} from "../utils/diagnosticsView";
+import {
+  bytes,
+  count,
+  duration,
+  gatewayMode,
+  ms,
+  stripLeadingFlagEmoji,
+  testLabel,
+  trafficLabel,
+} from "../utils/dashboardFormat";
+import { flagSrc, originPresets, type DashboardMap } from "../utils/dashboardGeo";
 
 export const checkStatus = { ok: "正常", warn: "注意", error: "异常", skipped: "跳过" };
 const quotaStatus = {
@@ -73,8 +92,92 @@ function Checks({ result }: { result?: DiagnosticsRunResponse | null }) {
   );
 }
 
+type OriginChange = (origin?: DashboardGeoEntry) => void;
+
+function OriginSettings({
+  origin,
+  available,
+  onChange,
+}: {
+  origin?: DashboardGeoEntry;
+  available: boolean;
+  onChange: OriginChange;
+}) {
+  const [city, setCity] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const manual = origin?.source === "manual";
+  const location = origin?.city || origin?.province;
+  const choice = Object.values(originPresets)
+    .flat()
+    .find((p) => p.city === city);
+  async function save(reset = false) {
+    setSaving(true);
+    setError("");
+    try {
+      if (reset) {
+        await api.clearDashboardOrigin();
+        onChange();
+      } else if (choice) {
+        onChange(await api.setDashboardOrigin(choice));
+      }
+      setCity("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "无法更新起点，请稍后重试");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <section className="originSettings">
+      <h2>
+        本地网关起点
+        <small>{manual ? "手动设定" : origin ? "自动路由校准" : "尚未校准"}</small>
+      </h2>
+      <p>
+        {origin
+          ? [origin.country !== location && origin.country, location, `${origin.lat}°, ${origin.lng}°`]
+              .filter(Boolean)
+              .join(" · ")
+          : available
+            ? "可自动校准，也可手动选择附近城市。"
+            : "当前无法自动校准，请离线选择附近城市。"}
+      </p>
+      <div>
+        <select
+          aria-label="离线选择起点城市"
+          disabled={saving}
+          value={city}
+          onChange={(e) => setCity(e.target.value)}
+        >
+          <option value="">选择起点城市</option>
+          {Object.entries(originPresets).map(([region, cities]) => (
+            <optgroup key={region} label={region}>
+              {cities.map((p) => (
+                <option key={p.city} value={p.city}>
+                  {p.city}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+        <button className="action" disabled={saving || !choice} onClick={() => save()}>
+          保存
+        </button>
+      </div>
+      {manual && (
+        <button className="resetOrigin" disabled={saving} onClick={() => save(true)}>
+          恢复自动校准
+        </button>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
 interface Props {
   selected: string;
+  onOriginChange: OriginChange;
   open: (key: string) => void;
   map: DashboardMap;
   data?: DashboardSummaryResponse;
@@ -82,7 +185,7 @@ interface Props {
   memory?: number | null;
 }
 
-export function DashboardDrawer({ selected, open, map, data, rate, memory }: Props) {
+export function DashboardDrawer({ selected, open, map, data, rate, memory, onOriginChange }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -98,22 +201,28 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory }: Pro
   const pop = map.pops.find((p) => p.id === selected || (node && p.nodes.includes(node)));
   const cached = data?.nodes.geo_cache;
   const origin = cached?.__gateway_origin__;
-  const link = (key: string, label = titles[key]) => (
-    <button key={key} className="related" onClick={() => open(key)}>
-      {label}
-      <ChevronRight size={16} />
-    </button>
-  );
-  const calibrate = !map.origin && (
-    <p>
-      本地网关起点尚未校准。在操控台「实时总览」或「节点与订阅」执行一次去程路由追踪，有可用坐标后会自动显示出发弧线。
-    </p>
-  );
+  const link = (key: string, label = titles[key], code?: string) => {
+    const src = code && flagSrc(code);
+    return (
+      <button key={key} className="related" onClick={() => open(key)}>
+        {src && <img className="flag" src={src} alt={code} />}
+        {label}
+        <ChevronRight size={16} />
+      </button>
+    );
+  };
   let content: ReactNode;
   switch (selected) {
     case "gateway":
       content = (
         <>
+          {g && g.deployment_mode !== "client_only" && (
+            <OriginSettings
+              origin={map.origin ? origin : undefined}
+              available={g.nexttrace_available}
+              onChange={onOriginChange}
+            />
+          )}
           <Details
             rows={[
               [
@@ -127,11 +236,8 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory }: Pro
               ["数据面", g?.dataplane_ready == null ? null : g.dataplane_ready ? "就绪" : "未就绪"],
               ["内存占用", bytes(memory)],
               ["运行配置", g?.has_live ? g.live_short_sha : "尚未发布"],
-              ["本地网关", map.origin ? [origin?.country, origin?.city].filter(Boolean).join(" · ") : null],
-              ["起点坐标", map.origin && `${map.origin.lat}°, ${map.origin.lng}°`],
             ]}
           />
-          {calibrate}
           {link("nodes")}
           {link("speed")}
           {link("checks")}
@@ -219,8 +325,9 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory }: Pro
     case "nodes":
       content = (
         <>
-          {calibrate}
-          {map.pops.map((p) => link(p.id, `${p.name} · ${p.nodes.length} 节点`))}
+          {map.pops.map((p) =>
+            link(p.id, `${stripLeadingFlagEmoji(p.name)} · ${p.nodes.length} 节点`, p.code),
+          )}
           {link("gateway")}
         </>
       );
@@ -239,14 +346,14 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory }: Pro
                 ["测速目标", testLabel(g?.delay_test_url)],
                 ["最近测速", node.last_tested_at && new Date(node.last_tested_at).toLocaleString()],
                 ["主力出口", primary ? [exit.group, exit.via].filter(Boolean).join(" → ") || "是" : "否"],
-                ["归属地", pop?.name],
+                ["归属地", pop && stripLeadingFlagEmoji(pop.name)],
                 ["坐标来源", geo?.lat != null ? "去程追踪" : pop?.point ? "离线估算" : null],
                 ["ASN", geo?.asn],
                 ["运营商", geo?.isp],
                 ["骨干标签", geo?.backbone_tags?.join(" · ")],
               ]}
             />
-            {pop && link(pop.id, pop.name)}
+            {pop && link(pop.id, stripLeadingFlagEmoji(pop.name), pop.code)}
             {link("quota")}
           </>
         );
@@ -259,8 +366,9 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory }: Pro
                 {pop.nodes.some((n) => cached?.["node:" + n.name]?.lat != null) ? "去程追踪" : "离线估算"}
               </p>
             )}
-            {pop.nodes.map((n) => link("node:" + n.name, `${n.name} · ${ms(n.delay)}`))}
-            {calibrate}
+            {pop.nodes.map((n) =>
+              link("node:" + n.name, `${stripLeadingFlagEmoji(n.name)} · ${ms(n.delay)}`, pop.code),
+            )}
             {link("nodes")}
             {link("gateway")}
           </>
@@ -290,7 +398,9 @@ export function DashboardDrawer({ selected, open, map, data, rate, memory }: Pro
           <X size={18} />
         </button>
       </div>
-      <h1 id="pgd-title">{node?.name || pop?.name || titles[selected] || "节点详情"}</h1>
+      <h1 id="pgd-title">
+        {stripLeadingFlagEmoji(node?.name || pop?.name || titles[selected] || "节点详情")}
+      </h1>
       {content}
     </dialog>
   );

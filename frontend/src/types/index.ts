@@ -2526,6 +2526,14 @@ export interface ManagedACMECleanupTxtResponse {
   acme_status: RemoteAccessACMEStatus;
 }
 
+export interface DashboardOrigin {
+  country_code: string;
+  country: string;
+  city: string;
+  lat: number;
+  lng: number;
+}
+
 export interface DashboardGeoEntry {
   country_code: string;
   country: string;
@@ -2536,7 +2544,7 @@ export interface DashboardGeoEntry {
   asn: string;
   isp: string;
   backbone_tags: string[] | null;
-  source: "route_trace" | "exit_probe";
+  source: "route_trace" | "exit_probe" | "manual";
   updated_at: number;
 }
 
@@ -2544,6 +2552,7 @@ export interface DashboardSummaryResponse {
   generated_at: string;
   gateway: {
     online: boolean;
+    nexttrace_available: boolean;
     driver: string;
     deployment_mode: DeploymentMode;
     embedded_gateway: boolean;

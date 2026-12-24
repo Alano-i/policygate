@@ -22,6 +22,7 @@ import (
 	"policygate/gateway/internal/panel/diagnostics"
 	"policygate/gateway/internal/panel/dns"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/runtime"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/traffic"
@@ -44,6 +45,8 @@ func setup(t *testing.T, rt config.Runtime) (*Service, http.Handler) {
 	live := &runtime.Service{Manager: drivers}
 	resolver := &dns.Manager{Manager: drivers}
 	mux := http.NewServeMux()
+	live.Kernel = kernelcaps.Register(mux, state)
+	live.Kernel.Drivers = drivers
 	live.Register(mux)
 	checks := diagnostics.Register(mux, resolver, nil)
 	monitors := &vps.Service{State: state}
@@ -58,17 +61,24 @@ func setup(t *testing.T, rt config.Runtime) (*Service, http.Handler) {
 	}
 	t.Cleanup(func() { s.Close() })
 	live.OnDelaySample = s.RecordDelaySamples
-	s.Register(mux)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.Register(ctx, mux)
 	return s, mux
 }
 
 func request(t *testing.T, h http.Handler, path, body string, code int) api.M {
 	t.Helper()
-	w := httptest.NewRecorder()
 	method := "GET"
 	if body != "" {
 		method = "POST"
 	}
+	return call(t, h, method, path, body, code)
+}
+
+func call(t *testing.T, h http.Handler, method, path, body string, code int) api.M {
+	t.Helper()
+	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(method, "/api/"+path, strings.NewReader(body)))
 	if w.Code != code || code == 200 && w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(path, w.Code, w.Body.String())
@@ -295,6 +305,10 @@ func TestClientOnlyAndAuth(t *testing.T) {
 		request(t, protected, path, "", 401)
 		request(t, open, path, "", 200)
 	}
+	for _, method := range []string{"PUT", "DELETE"} {
+		call(t, protected, method, "dashboard/origin", manualOrigin, 401)
+		call(t, open, method, "dashboard/origin", manualOrigin, 200)
+	}
 	if e := os.Mkdir(filepath.Join(s.SecretsDir, "remote-access"), 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -303,6 +317,9 @@ func TestClientOnlyAndAuth(t *testing.T) {
 	}
 	for _, path := range []string{"dashboard/summary", "dashboard/latency-history"} {
 		request(t, open, path, "", 403)
+	}
+	for _, method := range []string{"PUT", "DELETE"} {
+		call(t, open, method, "dashboard/origin", manualOrigin, 403)
 	}
 }
 
@@ -410,4 +427,204 @@ func TestCollectorToday(t *testing.T) {
 	if out["today_bytes"] != int64(36) || out["today_source"] != "collector_today" {
 		t.Fatal(out)
 	}
+}
+
+const manualOrigin = `{"country_code":"CN","country":"中国","city":"Example","lat":32,"lng":118}`
+
+func awaitCalibration(t *testing.T, s *Service) {
+	t.Helper()
+	s.calibrationMu.Lock()
+	done := s.calibrating
+	s.calibrationMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("calibration blocked")
+		}
+	}
+}
+
+func TestOriginCalibration(t *testing.T) {
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	retry, finish := make(chan struct{}), make(chan struct{})
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/info":
+			fmt.Fprint(w, `{"nexttrace":{"available":true}}`)
+		case "/v1/probe/trace":
+			var q routetrace.Request
+			if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || q.Protocol != "icmp" || q.MaxHops != 6 || q.Queries != 1 || q.Target != "223.5.5.5" || q.DisableGeoIP {
+				t.Error("invalid trace request", q)
+			}
+			switch calls.Add(1) {
+			case 1:
+				close(started)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			case 2:
+				close(retry)
+				select {
+				case <-finish:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			fmt.Fprint(w, `{"hops":[{"ip":"192.0.2.1","lat":1,"lng":1},{"ip":"1.1.1.1","lat":0,"lng":0},{"ip":"8.8.8.8","isp":"test-8.8.8.8","lat":1,"lng":1},{"ip":"1.0.0.1","lat":34,"lng":119,"city":"First"},{"ip":"8.8.4.4","lat":45,"lng":125}]}`)
+		default:
+			fmt.Fprint(w, "{}")
+		}
+	}))
+	t.Cleanup(mock.Close)
+	s, m := setup(t, config.Runtime{GatewayDriver: "native_agent", GatewayCtlToken: "test-control", GatewayCtlURL: mock.URL, GatewayAPIURL: mock.URL})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := request(t, m, "dashboard/summary", "", 200)
+	if api.Obj(out["gateway"])["nexttrace_available"] != true || len(api.Obj(api.Obj(out["nodes"])["geo_cache"])) != 0 {
+		t.Fatal(out)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cold summary did not schedule a trace")
+	}
+	for range 10 {
+		s.EnsureOriginCalibrated(ctx)
+	}
+	close(release)
+	awaitCalibration(t, s)
+	geo := s.geo(ctx)
+	b, _ := json.Marshal(geo)
+	g := api.Obj(geo[origin])
+	if len(geo) != 1 || g["source"] != "route_trace" || g["city"] != "First" || containsAddress(string(b)) {
+		t.Fatal(string(b))
+	}
+	// An existing observation suppresses startup even without a failure cooldown.
+	s.EnsureOriginCalibrated(ctx)
+	awaitCalibration(t, s)
+	if calls.Load() != 1 {
+		t.Fatal(calls.Load())
+	}
+	// Expiring the observation permits one more trace. A manual choice
+	// made while that request is in flight must survive its response.
+	if _, err := s.db.Exec("UPDATE node_geo_cache SET updated_at=?", time.Now().Add(-31*24*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	s.EnsureOriginCalibrated(ctx)
+	select {
+	case <-retry:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired origin did not trigger recalibration")
+	}
+	call(t, m, "PUT", "dashboard/origin", manualOrigin, 200)
+	close(finish)
+	awaitCalibration(t, s)
+	s.EnsureOriginCalibrated(ctx)
+	awaitCalibration(t, s)
+	if calls.Load() != 2 || api.Obj(s.geo(ctx)[origin])["source"] != "manual" {
+		t.Fatal(calls.Load(), s.geo(ctx))
+	}
+	s.lastAttempt = time.Now()
+	reset := call(t, m, "DELETE", "dashboard/origin", "", 200)
+	awaitCalibration(t, s)
+	if reset["cleared"] != true || reset["recalibrating"] != true || calls.Load() != 3 || api.Obj(s.geo(ctx)[origin])["source"] != "route_trace" {
+		t.Fatal(reset, calls.Load(), s.geo(ctx))
+	}
+}
+
+func TestOriginValidationAndManualPriority(t *testing.T) {
+	s, m := setup(t, config.Runtime{})
+	ctx := context.Background()
+	for _, body := range []string{
+		`{"city":"","lat":1,"lng":1}`, `{"city":"  ","lat":1,"lng":1}`,
+		`{"city":"` + strings.Repeat("城", 65) + `","lat":1,"lng":1}`,
+		`{"city":"x","lat":91,"lng":1}`, `{"city":"x","lat":1,"lng":-181}`,
+		`{"city":"x","lat":0,"lng":0}`, `{"city":"x","lat":"8","lng":1}`,
+		`{"city":"x","lat":null,"lng":1}`, `{"city":"x","lat":1}`,
+		`{"city":"edge-8.8.8.8","lat":1,"lng":1}`, `{"country":"[2001:db8::1]","city":"x","lat":1,"lng":1}`,
+	} {
+		call(t, m, "PUT", "dashboard/origin", body, 422)
+	}
+	if len(s.geo(ctx)) != 0 {
+		t.Fatal(s.geo(ctx))
+	}
+	saved := call(t, m, "PUT", "dashboard/origin", manualOrigin, 200)
+	if saved["source"] != "manual" || saved["lat"] != float64(32) {
+		t.Fatal(saved)
+	}
+	if _, err := s.db.Exec("UPDATE node_geo_cache SET updated_at=1"); err != nil {
+		t.Fatal(err)
+	}
+	lat, lng := 30., 120.
+	s.RecordRouteTrace("leaf", routetrace.RouteTraceResult{Reached: true, Hops: []routetrace.Hop{{IP: "8.8.8.8", Lat: &lat, Lng: &lng}}})
+	geo := s.geo(ctx)
+	if api.Obj(geo[origin])["city"] != "Example" || api.Obj(geo["node:leaf"])["source"] != "route_trace" {
+		t.Fatal(geo)
+	}
+	reset := call(t, m, "DELETE", "dashboard/origin", "", 200)
+	if reset["recalibrating"] != false || s.geo(ctx)[origin] != nil {
+		t.Fatal(reset, s.geo(ctx))
+	}
+}
+
+func TestOriginUnavailableAndCooldown(t *testing.T) {
+	var calls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(503)
+	}))
+	t.Cleanup(mock.Close)
+	native := config.Runtime{GatewayDriver: "native_agent", GatewayCtlURL: mock.URL, GatewayCtlToken: "test-control"}
+	for _, mode := range []string{"client_only", "legacy_ssh", "no_control", "no_trace", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			rt := native
+			switch mode {
+			case "client_only":
+				rt.DeploymentMode = mode
+			case "legacy_ssh":
+				rt.GatewayDriver = mode
+			case "no_control":
+				rt.GatewayCtlURL = ""
+			}
+			s, _ := setup(t, rt)
+			s.Kernel.RecordInfo(s.Settings.Generation(), api.M{"nexttrace": api.M{"available": mode != "no_trace"}}, rt.GatewayDriver)
+			for range 3 {
+				s.EnsureOriginCalibrated(context.Background())
+				awaitCalibration(t, s)
+			}
+			var want int32
+			if mode == "failure" {
+				want = 1
+			}
+			if calls.Load() != want || len(s.geo(context.Background())) > 0 {
+				t.Fatal(calls.Load())
+			}
+		})
+	}
+}
+
+func TestOriginCancellation(t *testing.T) {
+	started := make(chan struct{})
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&api.M{})
+		close(started)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(mock.Close)
+	s, _ := setup(t, config.Runtime{GatewayDriver: "native_agent", GatewayCtlURL: mock.URL, GatewayCtlToken: "test-control"})
+	s.Kernel.RecordInfo(s.Settings.Generation(), api.M{"nexttrace": api.M{"available": true}}, "native_agent")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.EnsureOriginCalibrated(ctx)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("trace never started")
+	}
+	cancel()
+	awaitCalibration(t, s)
 }

@@ -37,17 +37,25 @@ type Service struct {
 	monitors      *vps.Service
 	checks        *diagnostics.Cache
 	remoteChanged func() bool
+
+	calibrationMu sync.Mutex
+	calibrating   chan struct{}
+	lastAttempt   time.Time
 }
 
 func New(live *runtime.Service, collector *traffic.TrafficCollector, resolver *dns.Manager, monitors *vps.Service, checks *diagnostics.Cache, remoteChanged func() bool) (*Service, error) {
 	db, err := openDB(live.DataDir)
 	// The local cache is optional. Keep the rest of the panel available.
-	return &Service{live, db, collector, resolver, monitors, checks, remoteChanged}, err
+	return &Service{Service: live, db: db, collector: collector, dns: resolver, monitors: monitors, checks: checks, remoteChanged: remoteChanged}, err
 }
 
-func (s *Service) Register(m *http.ServeMux) {
+func (s *Service) Register(ctx context.Context, m *http.ServeMux) {
+	api.Bind(m, "PUT /api/dashboard/origin", s.setOrigin)
+	api.Bind(m, "DELETE /api/dashboard/origin", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
+		return s.clearOrigin(r.Context(), ctx)
+	})
 	api.Bind(m, "GET /api/dashboard/summary", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
-		return s.summary(r.Context()), nil
+		return s.summary(r.Context(), ctx), nil
 	})
 	api.Bind(m, "GET /api/dashboard/latency-history", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
 		hours := 24
@@ -191,11 +199,19 @@ func traceCode(country string) string {
 }
 
 func (s *Service) RecordRouteTrace(tag string, r routetrace.RouteTraceResult) {
+	s.recordTrace(context.Background(), tag, r)
+}
+
+func validCoords(lat, lng *float64) bool {
+	return lat != nil && lng != nil && math.Abs(*lat) <= 90 && math.Abs(*lng) <= 180 && (*lat != 0 || *lng != 0)
+}
+
+func (s *Service) recordTrace(ctx context.Context, tag string, r routetrace.RouteTraceResult) bool {
 	entries := []entry{}
 	dest, _ := netip.ParseAddr(r.ResolvedIP)
 	for i, h := range r.Hops {
 		ip, _ := netip.ParseAddr(h.IP)
-		if !public(ip.Unmap()) || h.Lat == nil || h.Lng == nil || !(math.Abs(*h.Lat) <= 90 && math.Abs(*h.Lng) <= 180) || *h.Lat == 0 && *h.Lng == 0 {
+		if !public(ip.Unmap()) || !validCoords(h.Lat, h.Lng) {
 			continue
 		}
 		g := entry{key: origin, code: traceCode(h.Country), country: h.Country, province: h.Province, city: h.City, lat: h.Lat, lng: h.Lng, asn: h.ASN, isp: h.ISP, source: "route_trace"}
@@ -214,9 +230,11 @@ func (s *Service) RecordRouteTrace(tag string, r routetrace.RouteTraceResult) {
 			break
 		}
 	}
-	if len(entries) > 0 {
-		s.write(context.Background(), nil, entries)
+	if len(entries) == 0 {
+		return false
 	}
+	_, err := s.write(ctx, nil, entries)
+	return err == nil
 }
 
 func (s *Service) RecordExitProbe(name string, r exitprobe.Result) {
@@ -374,9 +392,10 @@ func throughput(c, live api.M) api.M {
 
 // Each reader owns its result until delivery. A slow subsystem cannot
 // hold up other cards or mutate a response after the request deadline.
-func (s *Service) summary(parent context.Context) api.M {
+func (s *Service) summary(parent, panel context.Context) api.M {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
+	gen := s.Settings.Generation()
 	rt := s.Runtime()
 	configured := gwdriver.ValidURL(rt.GatewayAPIURL)
 	active := configured && rt.DeploymentMode != "client_only"
@@ -422,6 +441,13 @@ func (s *Service) summary(parent context.Context) api.M {
 						child, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
 						defer stop()
 						v, _ := driver.Call(child, "GET", "/v1/"+path, nil)
+						// Seed a cold capability cache from the existing info read.
+						if path == "info" && s.Kernel != nil && v["nexttrace"] != nil {
+							available := api.Obj(v["nexttrace"])["available"] == true
+							if s.Kernel.Network() == nil || s.Kernel.NextTraceAvailable() != available {
+								s.Kernel.RecordInfo(gen, v, rt.GatewayDriver)
+							}
+						}
 						return v
 					}
 				}
@@ -445,6 +471,11 @@ collect:
 		case item := <-results:
 			data[item.key] = item.value
 		}
+	}
+	available := s.traceAvailable(rt)
+	gateway["nexttrace_available"] = available
+	if available && data["geo"][origin] == nil {
+		s.startCalibration(panel, rt)
 	}
 	maps.Copy(gateway, data["publication"])
 	info, health := data["info"], data["healthz"]

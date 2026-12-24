@@ -1,6 +1,14 @@
-import type { DashboardGeoEntry, DashboardSummaryResponse, RuntimeProxyLeaf } from "../types";
+import type {
+  DashboardGeoEntry,
+  DashboardOrigin,
+  DashboardSummaryResponse,
+  RuntimeProxyLeaf,
+} from "../types";
 import {
+  angularDistanceRad,
+  clamp,
   computeInitialCamera,
+  interpolateGreatCircle,
   shortestLngDelta,
   normalizeLng,
   hasValidCoords,
@@ -126,6 +134,58 @@ const countries = dictionary([
   ["EG", "埃及", 26.8, 30.8, "egypt"],
 ]);
 const centres = new Map([...cities, ...countries].map((p) => [p.code, p]));
+// These centres are opt-in choices only. Never infer a gateway from a node or locale.
+function domestic(rows: [string, number, number][]): DashboardOrigin[] {
+  return rows.map(([city, lat, lng]) => ({ country_code: "CN", country: "中国", city, lat, lng }));
+}
+function presets(...names: string[]): DashboardOrigin[] {
+  return names.map((city) => {
+    const { code, lat, lng } = cities.find((p) => p.name === city)!;
+    return { country_code: code, country: centres.get(code)!.name, city, lat, lng };
+  });
+}
+export const originPresets = {
+  华北与东北: domestic([
+    ["北京", 39.9, 116.41],
+    ["天津", 39.08, 117.2],
+    ["石家庄", 38.04, 114.51],
+    ["沈阳", 41.81, 123.43],
+    ["大连", 38.91, 121.61],
+    ["哈尔滨", 45.8, 126.53],
+  ]),
+  华东: domestic([
+    ["上海", 31.23, 121.47],
+    ["南京", 32.06, 118.8],
+    ["苏州", 31.3, 120.59],
+    ["杭州", 30.27, 120.15],
+    ["宁波", 29.87, 121.55],
+    ["合肥", 31.82, 117.23],
+    ["济南", 36.65, 117.12],
+    ["青岛", 36.07, 120.38],
+    ["福州", 26.07, 119.3],
+    ["厦门", 24.48, 118.09],
+  ]),
+  华中与华南: domestic([
+    ["武汉", 30.59, 114.31],
+    ["郑州", 34.75, 113.63],
+    ["长沙", 28.23, 112.94],
+    ["广州", 23.13, 113.26],
+    ["深圳", 22.54, 114.06],
+    ["南宁", 22.82, 108.37],
+  ]),
+  西南与西北: domestic([
+    ["成都", 30.57, 104.07],
+    ["重庆", 29.56, 106.55],
+    ["昆明", 25.04, 102.71],
+    ["西安", 34.34, 108.94],
+    ["乌鲁木齐", 43.83, 87.62],
+  ]),
+  港台: presets("香港", "台北"),
+  亚洲与大洋洲: presets("东京", "大阪", "首尔", "新加坡", "曼谷", "悉尼"),
+  北美: presets("洛杉矶", "旧金山", "西雅图", "纽约", "温哥华", "多伦多"),
+  欧洲: presets("伦敦", "巴黎", "法兰克福", "阿姆斯特丹"),
+};
+
 function findCity(text: string, code?: string) {
   return cities.find((p) => (!code || code === p.code) && (text.includes(p.name) || p.match.test(text)));
 }
@@ -200,28 +260,52 @@ export function clusterNodes(
   }
   const cached = nodes.geo_cache.__gateway_origin__;
   const origin =
-    cached?.source === "route_trace" && hasPoint(cached) ? { lat: cached.lat, lng: cached.lng } : undefined;
+    (cached?.source === "route_trace" || cached?.source === "manual") && hasPoint(cached)
+      ? { lat: cached.lat, lng: cached.lng }
+      : undefined;
   return { origin, pops: [...clustered.values()].sort((a, b) => Number(b.primary) - Number(a.primary)) };
 }
 
-export function cameraFor(map: DashboardMap, focus = false) {
-  const points = map.pops.flatMap((p) => (p.point ? [p.point] : []));
-  if (map.origin) points.push(map.origin);
-  if (!points.length) return { lat: 20, lng: 120, zoom: 0 };
-  const target = focus ? map.pops.find((p) => p.primary)?.point : undefined;
-  const centre = target || computeInitialCamera(points);
-  // The lower portion of the sphere is below the stage. Aim above the readout.
-  const relative = points.map((p) => shortestLngDelta(centre.lng, p.lng));
-  const west = Math.min(...relative),
-    east = Math.max(...relative);
-  // Rebalance wide routes after tilting the camera. A dense cluster
-  // otherwise hides a lone transoceanic POP behind the limb.
-  const shift = !target && east - west > 90 && east - west <= 180 ? (east + west) * 0.42 : 0;
-  return {
-    lat: Math.max(-70, Math.min(70, centre.lat - (target ? 14 : 25))),
-    lng: shift ? normalizeLng(centre.lng + shift) : centre.lng,
-    zoom: target ? 1 : 0,
-  };
+export function cameraFor({ origin, pops }: DashboardMap, focus = false) {
+  const primary = pops.find((p) => p.primary)?.point;
+  if (focus && primary) return { lat: clamp(primary.lat - 14, -70, 70), lng: primary.lng, zoom: 1 };
+
+  const others = pops.flatMap((p) => (p.point && !p.primary ? [p.point] : []));
+  const global = (lat: number, lng: number) => ({ lat: clamp(lat, -28, 34), lng, zoom: 0 });
+  if (!primary) {
+    if (origin) others.push(origin);
+    if (!others.length) return global(20, 120);
+    const centre = computeInitialCamera(others);
+    return global(centre.lat - 25, centre.lng);
+  }
+
+  // Bias the great-circle midpoint slightly toward the other POPs. Without
+  // an origin give the primary three times the weight of their whole cluster.
+  const anchor = origin ? interpolateGreatCircle(origin, primary, 2, 0)[1] : primary;
+  const centre = others.length
+    ? interpolateGreatCircle(anchor, computeInitialCamera(others), origin ? 12 : 4, 0)[1]
+    : anchor;
+  // Aim above the fixed readout, checking depth after both tilt and clamping.
+  const view = global(Math.min(centre.lat, anchor.lat) - 30, centre.lng);
+  const depth = (point: LatLng, camera: LatLng) => Math.cos(angularDistanceRad(point, camera));
+  if (!origin) return depth(primary, view) >= 0.35 ? view : global(primary.lat, primary.lng);
+  if (Math.min(depth(primary, view), depth(origin, view)) >= 0.25) return view;
+
+  // Near the poles, clamping the midpoint can favour one end. Balance
+  // their depths along the short longitude interval at the allowed latitude.
+  const balanced = global(anchor.lat, anchor.lng);
+  if (Math.min(depth(primary, balanced), depth(origin, balanced)) < 0.25) {
+    const span = shortestLngDelta(origin.lng, primary.lng);
+    let lo = 0,
+      hi = 1;
+    for (let i = 0; i < 24; i++) {
+      const t = (lo + hi) / 2;
+      balanced.lng = normalizeLng(origin.lng + span * t);
+      if (depth(origin, balanced) > depth(primary, balanced)) lo = t;
+      else hi = t;
+    }
+  }
+  return balanced;
 }
 
 // Static inline artwork. No node-provided text enters the SVG.

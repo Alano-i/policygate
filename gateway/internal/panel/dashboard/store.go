@@ -15,6 +15,8 @@ import (
 	"policygate/gateway/internal/panel/api"
 )
 
+const geoRetention = 30 * 24 * time.Hour
+
 const schema = `CREATE TABLE IF NOT EXISTS node_latency_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     node_name TEXT NOT NULL,
@@ -66,6 +68,12 @@ func (s *Service) Close() error {
 	if s.db == nil {
 		return nil
 	}
+	s.calibrationMu.Lock()
+	done := s.calibrating
+	s.calibrationMu.Unlock()
+	if done != nil {
+		<-done
+	}
 	return s.db.Close()
 }
 
@@ -73,35 +81,36 @@ func prune(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM node_latency_history WHERE sampled_at < ?", now.Add(-48*time.Hour).Unix()); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM node_geo_cache WHERE updated_at < ? OR rowid IN (
- SELECT rowid FROM node_geo_cache ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET 500)`, now.Add(-30*24*time.Hour).Unix())
+	_, err := tx.ExecContext(ctx, `DELETE FROM node_geo_cache WHERE source!='manual' AND (updated_at < ? OR rowid IN (
+ SELECT rowid FROM node_geo_cache ORDER BY cache_key=? DESC,updated_at DESC,rowid DESC LIMIT -1 OFFSET 500))`, now.Add(-geoRetention).Unix(), origin)
 	return err
 }
 
-func (s *Service) write(ctx context.Context, samples map[string]*int, geo []entry) {
+func (s *Service) write(ctx context.Context, samples map[string]*int, geo []entry) (int64, error) {
 	if s.db == nil {
-		return
+		return 0, sql.ErrConnDone
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		return 0, err
 	}
 	defer tx.Rollback()
 	now := time.Now()
 	for name, d := range samples {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO node_latency_history(node_name,delay_ms,ok,sampled_at) VALUES(?,?,?,?)", name, d, d != nil, now.Unix()); err != nil {
-			return
+			return 0, err
 		}
 	}
 	for _, g := range geo {
 		tags, _ := json.Marshal(g.tags)
 		if _, err = tx.ExecContext(ctx, upsertGeo, g.key, g.code, g.country, g.province, g.city, g.lat, g.lng, g.asn, g.isp, string(tags), g.source, now.Unix()); err != nil {
-			return
+			return 0, err
 		}
 	}
-	if prune(ctx, tx, now) == nil {
-		tx.Commit()
+	if err := prune(ctx, tx, now); err != nil {
+		return 0, err
 	}
+	return now.Unix(), tx.Commit()
 }
 
 type entry struct {
@@ -109,6 +118,10 @@ type entry struct {
 	lat, lng                           *float64
 	asn, isp, source                   string
 	tags                               []string
+}
+
+func (g entry) view(updated int64) api.M {
+	return api.M{"country_code": g.code, "country": g.country, "province": g.province, "city": g.city, "lat": g.lat, "lng": g.lng, "asn": g.asn, "isp": g.isp, "backbone_tags": g.tags, "source": g.source, "updated_at": updated}
 }
 
 // A probe has no coordinates. Keep trace provenance across repeated
@@ -125,7 +138,16 @@ const upsertGeo = `INSERT INTO node_geo_cache
  source=CASE WHEN ` + keepTrace + ` THEN source ELSE excluded.source END,
  country_code=excluded.country_code,country=excluded.country,province=excluded.province,
  city=CASE WHEN ` + keepTrace + ` AND excluded.city='' THEN city ELSE excluded.city END,
- asn=excluded.asn,isp=excluded.isp,updated_at=excluded.updated_at`
+ asn=excluded.asn,isp=excluded.isp,updated_at=excluded.updated_at
+ WHERE source!='manual' OR excluded.source='manual'`
+
+// Recheck after scheduling so concurrent startup and summary reads share one observation.
+func (s *Service) needsOrigin(ctx context.Context) bool {
+	var lat, lng *float64
+	err := s.db.QueryRowContext(ctx, `SELECT lat,lng FROM node_geo_cache
+		WHERE cache_key=? AND (source='manual' OR updated_at>=?)`, origin, time.Now().Add(-geoRetention).Unix()).Scan(&lat, &lng)
+	return err == sql.ErrNoRows || err == nil && !validCoords(lat, lng)
+}
 
 func (s *Service) geo(ctx context.Context) api.M {
 	out := api.M{}
@@ -133,7 +155,7 @@ func (s *Service) geo(ctx context.Context) api.M {
 		return out
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT cache_key,country_code,country,province,city,lat,lng,asn,isp,backbone_tags,source,updated_at
- FROM node_geo_cache WHERE updated_at>=?`, time.Now().Add(-30*24*time.Hour).Unix())
+ FROM node_geo_cache WHERE source='manual' OR updated_at>=?`, time.Now().Add(-geoRetention).Unix())
 	if err != nil {
 		return out
 	}
@@ -146,7 +168,10 @@ func (s *Service) geo(ctx context.Context) api.M {
 			continue
 		}
 		json.Unmarshal([]byte(tags), &g.tags)
-		out[g.key] = api.M{"country_code": g.code, "country": g.country, "province": g.province, "city": g.city, "lat": g.lat, "lng": g.lng, "asn": g.asn, "isp": g.isp, "backbone_tags": g.tags, "source": g.source, "updated_at": updated}
+		if g.key == origin && !validCoords(g.lat, g.lng) {
+			continue
+		}
+		out[g.key] = g.view(updated)
 	}
 	return out
 }

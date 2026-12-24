@@ -1,5 +1,10 @@
 import type { ClashTrafficFrame, DashboardSummaryResponse } from "../types";
 
+// Display only. Node identifiers (including flags) remain intact in API and history keys.
+export function stripLeadingFlagEmoji(name: string): string {
+  return name.replace(/^\s*(?:(?:[🇦-🇿]{2}|\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F})[\s\uFE0E\uFE0F]*)+/u, "") || name;
+}
+
 export function pushRate(frames: ClashTrafficFrame[], frame: ClashTrafficFrame): ClashTrafficFrame[] {
   if (![frame?.up, frame?.down].every((n) => Number.isFinite(n) && n >= 0)) return frames;
   return [...frames.slice(-47), frame];

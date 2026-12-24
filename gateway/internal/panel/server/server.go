@@ -142,7 +142,8 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	if err != nil {
 		log.Print("态势大屏本地缓存不可用")
 	}
-	dash.Register(m)
+	ctx, cancel := context.WithCancel(context.Background())
+	dash.Register(ctx, m)
 	live.OnDelaySample = dash.RecordDelaySamples
 	registerExitProbe(m, drivers, dash.RecordExitProbe)
 	registerRouteTrace(m, drivers, dash.RecordRouteTrace)
@@ -179,8 +180,14 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	}
 	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
 	handler := a.Middleware(cors(m))
-	ctx, cancel := context.WithCancel(context.Background())
 	p := &Panel{cancel: cancel, collector: collector, dashboard: dash}
+	p.launch(func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			dash.EnsureOriginCalibrated(ctx)
+		}
+	})
 	p.launch(func() { loop(ctx, 45*time.Second, 15*time.Minute, func() { dash.SampleLatency(ctx) }) })
 	ra.Reconcile(ctx)
 	p.launch(func() {

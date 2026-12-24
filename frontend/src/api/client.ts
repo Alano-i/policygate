@@ -8,6 +8,8 @@ import type {
   RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
+  DashboardGeoEntry,
+  DashboardOrigin,
   DashboardLatencyHistoryResponse,
   DashboardSummaryResponse,
   DelayTestResponse,
@@ -440,6 +442,10 @@ export const api = {
 
   // Live Runtime & Clash Same-Origin Proxy
   getDashboardSummary: () => req<DashboardSummaryResponse>("/api/dashboard/summary"),
+  setDashboardOrigin: (origin: DashboardOrigin) =>
+    req<DashboardGeoEntry>("/api/dashboard/origin", { method: "PUT", body: JSON.stringify(origin) }),
+  clearDashboardOrigin: () =>
+    req<{ cleared: boolean; recalibrating: boolean }>("/api/dashboard/origin", { method: "DELETE" }),
   getDashboardLatencyHistory: (hours: 12 | 24 = 24) =>
     req<DashboardLatencyHistoryResponse>(`/api/dashboard/latency-history?hours=${hours}`),
   getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
