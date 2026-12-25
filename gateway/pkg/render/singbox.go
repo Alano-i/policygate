@@ -238,6 +238,9 @@ func (j job) singbox(version any, ra, ts obj) obj {
 		}
 	}
 	for i, r := range overlayPrepends {
+		if r.truth("outbound") && !valid[r.s("outbound")] {
+			continue
+		}
 		switch r.s("action") {
 		case "sniff":
 			if firstSniffIdx < 0 {

@@ -625,11 +625,16 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 				"overlay": {
 					"inbounds": [
 						{"type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 7895},
+						{"type": "tun", "tag": "explicit-tun", "address": ["198.51.100.1/30"]},
+						{"type": "redirect", "tag": "redir-in", "listen": "::", "listen_port": 7892},
+						{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+						{"type": "direct", "tag": "dns-in", "listen": "::", "listen_port": 1053},
 						{"type": "socks", "tag": "vowifi-uk", "listen": "0.0.0.0", "listen_port": 10805},
 						{"type": "socks", "tag": "vowifi-sg", "listen": "0.0.0.0", "listen_port": 10802},
 						{"type": "socks", "tag": "legacy-sniff-socks", "listen": "127.0.0.1", "listen_port": 10806, "sniff": true}
 					],
 					"route_prepend_rules": [
+						{"action": "sniff", "inbound": ["vowifi-uk"], "outbound": "无效出站会被丢弃"},
 						{"action": "hijack-dns", "inbound": "dns-in"},
 						{"inbound": "vowifi-uk", "outbound": "英国"},
 						{"inbound": "vowifi-sg", "action": "route", "outbound": "新加坡"},
@@ -637,6 +642,10 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 						{"inbound": "", "outbound": "英国"},
 						{"inbound": "legacy-sniff-socks", "outbound": "英国"},
 						{"inbound": "tproxy-in", "outbound": "英国"},
+						{"inbound": "explicit-tun", "outbound": "英国"},
+						{"inbound": "redir-in", "outbound": "英国"},
+						{"inbound": "mixed-in", "outbound": "英国"},
+						{"inbound": "dns-in", "outbound": "英国"},
 						{"inbound": "tproxy-in", "domain": ["cond.example.test"], "outbound": "英国"},
 						{"action": "hijack-dns", "protocol": "dns"},
 						{"action": "sniff", "inbound": ["tproxy-in", "mixed-in"], "sniffer": ["http", "tls", "quic"], "timeout": "300ms"},
@@ -679,9 +688,13 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 			// 9: 空 inbound 规则（不得提前跳过 sniff）
 			// 10: 显式配置 sniff:true 的 legacy-sniff-socks（不得跳过 sniff）
 			// 11: 透明代理入站 tproxy-in（不得跳过 sniff，仍留在 bittorrent_direct 之后）
-			// 12: 带条件 domain 的 tproxy-in 规则（仍留在 sniff 与 bittorrent_direct 之后）
-			// 13: 写在 sniff 之后的 post-sniff-socks（仍留在 bittorrent_direct 之后）
-			if len(rules) != 14 {
+			// 12: 显式 tun 入站 explicit-tun（不得跳过 sniff）
+			// 13: 显式 redirect 入站 redir-in（不得跳过 sniff）
+			// 14: 被 sniff.inbound 点名的非透明入站 mixed-in（不得跳过 sniff）
+			// 15: 被 hijack-dns.inbound 点名的 dns-in（不得跳过 sniff）
+			// 16: 带条件 domain 的 tproxy-in 规则（仍留在 sniff 与 bittorrent_direct 之后）
+			// 17: 写在 sniff 之后的 post-sniff-socks（仍留在 bittorrent_direct 之后）
+			if len(rules) != 18 {
 				t.Fatalf("unexpected rule count %d:\n%s", len(rules), pretty(newObj("rules", rules)))
 			}
 			if rules[0].s("action") != "hijack-dns" || rules[0].s("inbound") != "dns-in" ||
@@ -695,8 +708,12 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 				rules[9].s("inbound") != "" || rules[9].s("outbound") != "英国" ||
 				rules[10].s("inbound") != "legacy-sniff-socks" || rules[10].s("outbound") != "英国" ||
 				rules[11].s("inbound") != "tproxy-in" || rules[11].s("outbound") != "英国" ||
-				rules[12].s("inbound") != "tproxy-in" || !slices.Equal(rules[12].list("domain"), []string{"cond.example.test"}) ||
-				rules[13].s("inbound") != "post-sniff-socks" || rules[13].s("outbound") != "英国" {
+				rules[12].s("inbound") != "explicit-tun" || rules[12].s("outbound") != "英国" ||
+				rules[13].s("inbound") != "redir-in" || rules[13].s("outbound") != "英国" ||
+				rules[14].s("inbound") != "mixed-in" || rules[14].s("outbound") != "英国" ||
+				rules[15].s("inbound") != "dns-in" || rules[15].s("outbound") != "英国" ||
+				rules[16].s("inbound") != "tproxy-in" || !slices.Equal(rules[16].list("domain"), []string{"cond.example.test"}) ||
+				rules[17].s("inbound") != "post-sniff-socks" || rules[17].s("outbound") != "英国" {
 				t.Fatalf("unexpected rule ordering:\n%s", pretty(newObj("rules", rules)))
 			}
 		})
