@@ -371,6 +371,19 @@ validate_inputs() {
     exit 1
   fi
 
+  if [ "$ENGINE" = "tproxy" ]; then
+    case "$TPROXY_PORT" in
+      ""|0*|*[!0-9]*|??????*)
+        log_err "invalid GATEWAY_TPROXY_PORT='${TPROXY_PORT}'"
+        exit 1
+        ;;
+    esac
+    if [ "$TPROXY_PORT" -lt 1 ] || [ "$TPROXY_PORT" -gt 65535 ]; then
+      log_err "GATEWAY_TPROXY_PORT out of range: ${TPROXY_PORT}"
+      exit 1
+    fi
+  fi
+
   if [ "$MODE" = "pbr_return" ]; then
     if [ -z "$TRANSIT_IFACE" ]; then
       log_err "GATEWAY_TRANSIT_IFACE is required in pbr_return mode"
@@ -512,6 +525,18 @@ ${dns_bypass_tproxy}
         meta l4proto tcp tproxy ip to :$TPROXY_PORT meta mark set meta mark | $TPROXY_MARK counter accept
         meta l4proto udp tproxy ip to :$TPROXY_PORT meta mark set meta mark | $TPROXY_MARK counter accept
 ${ipv6_rules}
+    }
+    # Drop direct TCP/UDP traffic targeting the local TProxy port (IPv4 & IPv6) so clients,
+    # port scanners, or local processes cannot trigger sing-box recursive self-dial OOM loops.
+    # Legitimate TProxy-intercepted packets target non-local remote IPs and carry TPROXY_MARK.
+    chain input {
+        type filter hook input priority filter; policy accept;
+        meta l4proto { tcp, udp } th dport $TPROXY_PORT fib daddr type { local, broadcast, anycast, multicast } counter drop
+        meta l4proto { tcp, udp } th dport $TPROXY_PORT meta mark & $TPROXY_MARK != $TPROXY_MARK counter drop
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta l4proto { tcp, udp } th dport $TPROXY_PORT fib daddr type { local, broadcast, anycast, multicast } counter drop
     }
 }
 EOF

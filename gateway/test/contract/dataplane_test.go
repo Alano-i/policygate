@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func runDataplane(t *testing.T, action string, env ...string) string {
+func runDataplaneRaw(t *testing.T, action string, env ...string) (string, error) {
 	t.Helper()
 	script, err := os.ReadFile("../../scripts/policygate-dataplane.sh")
 	if err != nil {
@@ -50,10 +50,16 @@ EOF
 	cmd.Env = append([]string{"PATH=/usr/bin:/bin", "GATEWAY_LAN_IFACE=lan0",
 		"GATEWAY_TRANSIT_IFACE=transit0", "GATEWAY_PBR_GW=192.0.2.1"}, env...)
 	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func runDataplane(t *testing.T, action string, env ...string) string {
+	t.Helper()
+	out, err := runDataplaneRaw(t, action, env...)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	return string(out)
+	return out
 }
 
 func TestDataplanePBRPeerDNS(t *testing.T) {
@@ -145,4 +151,136 @@ func TestDataplaneForwarding(t *testing.T) {
 			t.Fatalf("unexpected Docker change:\n%s", out)
 		}
 	}
+}
+
+func TestDataplaneTProxyDirectLoopGuard(t *testing.T) {
+	extractBlock := func(t *testing.T, src, header, endMarker string) string {
+		t.Helper()
+		_, rest, ok := strings.Cut(src, header)
+		if !ok {
+			t.Fatalf("missing %q in:\n%s", header, src)
+		}
+		block, _, ok := strings.Cut(rest, endMarker)
+		if !ok {
+			t.Fatalf("missing closing %q for %q in:\n%s", endMarker, header, src)
+		}
+		return block
+	}
+
+	for _, tc := range []struct {
+		name string
+		mode string
+		ipv6 string
+		port string
+		env  []string
+	}{
+		{"pbr_return default port ipv4", "pbr_return", "0", "7895", nil},
+		{"pbr_return custom port ipv6", "pbr_return", "1", "18950", []string{"GATEWAY_TPROXY_PORT=18950"}},
+		{"side_router default port ipv4", "side_router", "0", "7895", nil},
+		{"side_router custom port ipv6", "side_router", "1", "28950", []string{"GATEWAY_TPROXY_PORT=28950"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := append([]string{
+				"GATEWAY_NETWORK_MODE=" + tc.mode,
+				"GATEWAY_PROXY_ENGINE=tproxy",
+				"GATEWAY_ENABLE_IPV6=" + tc.ipv6,
+			}, tc.env...)
+			out := runDataplane(t, "apply", env...)
+			tproxyTable := extractBlock(t, out, "table inet policygate_tproxy {\n", "\n}\n") + "\n"
+
+			if tc.port != "7895" && strings.Contains(tproxyTable, "7895") {
+				t.Fatalf("found hardcoded default port 7895 in policygate_tproxy table for custom port %s:\n%s", tc.port, tproxyTable)
+			}
+
+			prerouting := extractBlock(t, tproxyTable, "    chain prerouting {\n", "    }\n")
+			for _, want := range []string{
+				"fib daddr type { local, broadcast, anycast, multicast } return",
+				"meta l4proto tcp tproxy ip to :" + tc.port + " meta mark set meta mark | 0x0001 counter accept",
+				"meta l4proto udp tproxy ip to :" + tc.port + " meta mark set meta mark | 0x0001 counter accept",
+			} {
+				if !strings.Contains(prerouting, want) {
+					t.Fatalf("missing prerouting rule %q in:\n%s", want, prerouting)
+				}
+			}
+			for _, want6 := range []string{
+				"meta l4proto tcp tproxy ip6 to :" + tc.port + " meta mark set meta mark | 0x0001 counter accept",
+				"meta l4proto udp tproxy ip6 to :" + tc.port + " meta mark set meta mark | 0x0001 counter accept",
+			} {
+				has := strings.Contains(prerouting, want6)
+				if (tc.ipv6 == "1") != has {
+					t.Fatalf("ipv6=%s rule %q presence=%t in:\n%s", tc.ipv6, want6, has, prerouting)
+				}
+			}
+
+			// Guard must live inside inet table policygate_tproxy so both IPv4 and IPv6
+			// direct connections to the dual-stack TProxy listener are dropped even when ENABLE_IPV6=0,
+			// while normal TProxy traffic (non-local daddr + TPROXY_MARK 0x0001) passes cleanly.
+			inputChain := extractBlock(t, tproxyTable, "    chain input {\n", "    }\n")
+			for _, want := range []string{
+				"type filter hook input priority filter; policy accept;",
+				"meta l4proto { tcp, udp } th dport " + tc.port + " fib daddr type { local, broadcast, anycast, multicast } counter drop",
+				"meta l4proto { tcp, udp } th dport " + tc.port + " meta mark & 0x0001 != 0x0001 counter drop",
+			} {
+				if strings.Count(inputChain, want) != 1 {
+					t.Fatalf("expected input rule %q once in:\n%s", want, inputChain)
+				}
+			}
+			if strings.Contains(inputChain, "th dport "+tc.port+" counter drop") {
+				t.Fatalf("input chain must not unconditionally drop TProxy-marked remote traffic on port %s:\n%s", tc.port, inputChain)
+			}
+
+			outputChain := extractBlock(t, tproxyTable, "    chain output {\n", "    }\n")
+			for _, want := range []string{
+				"type filter hook output priority filter; policy accept;",
+				"meta l4proto { tcp, udp } th dport " + tc.port + " fib daddr type { local, broadcast, anycast, multicast } counter drop",
+			} {
+				if strings.Count(outputChain, want) != 1 {
+					t.Fatalf("expected output rule %q once in:\n%s", want, outputChain)
+				}
+			}
+			if strings.Contains(outputChain, "th dport "+tc.port+" counter drop") {
+				t.Fatalf("output chain must not drop outbound connections to remote servers on port %s:\n%s", tc.port, outputChain)
+			}
+
+			// clear deletes inet policygate_tproxy atomically, removing prerouting/input/output together.
+			clearOut := runDataplane(t, "clear", env...)
+			if strings.Count(clearOut, "delete table inet policygate_tproxy") != 1 {
+				t.Fatalf("expected atomic deletion of policygate_tproxy on clear:\n%s", clearOut)
+			}
+		})
+	}
+
+	t.Run("non-tproxy modes omit guard", func(t *testing.T) {
+		for _, env := range [][]string{
+			{"GATEWAY_NETWORK_MODE=side_router", "GATEWAY_PROXY_ENGINE=tun"},
+			{"GATEWAY_NETWORK_MODE=none", "GATEWAY_PROXY_ENGINE=tproxy"},
+		} {
+			out := runDataplane(t, "apply", env...)
+			if strings.Contains(out, "policygate_tproxy") || strings.Contains(out, "th dport 7895") {
+				t.Fatalf("unexpected tproxy guard for %v:\n%s", env, out)
+			}
+		}
+	})
+
+	t.Run("invalid tproxy port fails closed", func(t *testing.T) {
+		for _, bad := range []string{"0", "65536", "100000", "99999999999999999999", "07895", "abc", "7895; drop"} {
+			out, err := runDataplaneRaw(t, "apply",
+				"GATEWAY_NETWORK_MODE=side_router",
+				"GATEWAY_PROXY_ENGINE=tproxy",
+				"GATEWAY_TPROXY_PORT="+bad,
+			)
+			if err == nil {
+				t.Fatalf("expected error for GATEWAY_TPROXY_PORT=%q, got output:\n%s", bad, out)
+			}
+		}
+		// clear does not require a valid apply port so cleanup always succeeds.
+		clearOut := runDataplane(t, "clear",
+			"GATEWAY_NETWORK_MODE=side_router",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+			"GATEWAY_TPROXY_PORT=invalid",
+		)
+		if !strings.Contains(clearOut, "delete table inet policygate_tproxy") {
+			t.Fatalf("expected clear to delete policygate_tproxy:\n%s", clearOut)
+		}
+	})
 }
