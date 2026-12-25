@@ -4,7 +4,7 @@ import { protocols, type ConditionDraft } from "../utils/routeConditions";
 
 const shortcuts = [
   ["bittorrent_direct", "BT/PT 强制直连", "仅 sing-box", "识别下载流量后直连，节省代理流量。"],
-  ["block_quic", "屏蔽 QUIC（UDP 443）", "三端", "回落 TCP。Clash 和 Surge 拦截全部 UDP 443。"],
+  ["block_quic", "屏蔽 QUIC（UDP 443）", "三端", "拦截 UDP 443 回落 TCP，sing-box 同时拦截嗅探到的 QUIC。"],
 ] as const;
 
 export function ProtocolShortcuts({ settings, disabled, onToggle }: {

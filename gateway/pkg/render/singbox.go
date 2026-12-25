@@ -214,10 +214,16 @@ func (j job) singbox(version any, ra, ts obj) obj {
 	if j.cfg.sub("settings").yes("bittorrent_direct") {
 		rules = append(rules, newObj("protocol", "bittorrent", "outbound", direct))
 	}
-	if j.cfg.sub("settings").yes("block_quic") {
-		rules = append(rules, newObj("protocol", "quic", "action", "reject"))
-	}
 	rules = append(rules, policy...)
+	if j.cfg.sub("settings").yes("block_quic") {
+		// Reject UDP/443 unconditionally alongside sniffed QUIC so
+		// post-quantum QUIC handshakes that evade sniffing still fall back to TCP,
+		// while keeping private/direct and user-prepended overrides ahead of it.
+		rules = append(rules,
+			newObj("protocol", "quic", "action", "reject"),
+			newObj("network", "udp", "port", 443, "action", "reject"),
+		)
+	}
 	clients, neighbor := j.clientRoutes(c, valid)
 	rules = append(rules, clients...)
 	for _, r := range j.cfg.objects("rules") {

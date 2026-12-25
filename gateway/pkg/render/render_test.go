@@ -232,6 +232,85 @@ func TestProtocolSettingsPreserveFullSniff(t *testing.T) {
 	}
 }
 
+func TestSingboxBlockQUICRulesAndOrder(t *testing.T) {
+	renderRules := func(t *testing.T, version string, blockQUIC bool) []obj {
+		t.Helper()
+		flag := "false"
+		if blockQUIC {
+			flag = "true"
+		}
+		request := `{
+			"compat":"` + version + `",
+			"proxies":[{"type":"socks","tag":"test-proxy","server":"192.0.2.1","server_port":443}],
+			"overlay":{
+				"route_prepend_rules":[
+					{"action":"sniff","sniffer":["http","tls","quic"],"timeout":"300ms"},
+					{"protocol":"dns","action":"hijack-dns"},
+					{"ip_cidr":["198.51.100.10/32"],"outbound":"🎯 全球直连"}
+				]
+			},
+			"config":{
+				"settings":{"block_quic":` + flag + `,"bittorrent_direct":true},
+				"route":{"rules":[{"domain":"override.example.test","outbound":"🎯 全球直连"}]},
+				"client_routes":[{"match":{"source_ip_cidr":["192.0.2.0/24"]},"to":"test-proxy"}],
+				"rules":[{"type":"inline","tag":"ai","domain_suffix":["app.example.test"],"outbound":"test-proxy"}]
+			}
+		}`
+		raw, err := Render([]byte(request))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		value, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asObj(value).sub("route").objects("rules")
+	}
+
+	for _, version := range []string{"1.12.25", "1.13.6", "1.14.9"} {
+		t.Run(version+"/enabled", func(t *testing.T) {
+			rules := renderRules(t, version, true)
+			if len(rules) != 12 {
+				t.Fatalf("unexpected rule count %d: %s", len(rules), pretty(newObj("rules", rules)))
+			}
+			// 0: sniff, 1: hijack-dns, 2: ip_is_private, 3: clash_mode direct, 4: clash_mode global,
+			// 5: bittorrent_direct, 6: overlay prepend direct IP, 7: config route.rules override,
+			// 8: protocol quic reject, 9: network udp port 443 reject,
+			// 10: client_routes, 11: domain rule_set
+			if rules[0].s("action") != "sniff" ||
+				rules[1].s("protocol") != "dns" || rules[1].s("action") != "hijack-dns" ||
+				!rules[2].yes("ip_is_private") || rules[2].s("outbound") != direct ||
+				rules[3].s("clash_mode") != "direct" || rules[3].s("outbound") != direct ||
+				rules[4].s("clash_mode") != "global" || rules[4].s("outbound") != "GLOBAL" ||
+				rules[5].s("protocol") != "bittorrent" || rules[5].s("outbound") != direct ||
+				!slices.Equal(rules[6].list("ip_cidr"), []string{"198.51.100.10/32"}) || rules[6].s("outbound") != direct ||
+				rules[7].s("domain") != "override.example.test" || rules[7].s("outbound") != direct ||
+				rules[8].s("protocol") != "quic" || rules[8].s("action") != "reject" || len(rules[8].keys) != 2 ||
+				rules[9].s("network") != "udp" || rules[9].get("port") != float64(443) || rules[9].s("action") != "reject" || len(rules[9].keys) != 3 ||
+				!rules[10].has("source_ip_cidr") ||
+				rules[11].s("rule_set") != "ai" {
+				t.Fatalf("unexpected rule order:\n%s", pretty(newObj("rules", rules)))
+			}
+		})
+
+		t.Run(version+"/disabled", func(t *testing.T) {
+			rules := renderRules(t, version, false)
+			if len(rules) != 10 {
+				t.Fatalf("unexpected rule count %d: %s", len(rules), pretty(newObj("rules", rules)))
+			}
+			for _, r := range rules {
+				if r.s("action") == "reject" && (r.s("protocol") == "quic" || (r.s("network") == "udp" && r.get("port") == float64(443))) {
+					t.Fatalf("unexpected QUIC block rule when disabled: %s", pretty(r))
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeModeRouting(t *testing.T) {
 	for _, version := range []string{"1.12", "1.13", "1.14"} {
 		t.Run(version, func(t *testing.T) {

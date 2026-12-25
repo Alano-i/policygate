@@ -58,22 +58,23 @@ final: DIRECT
 		if target == "singbox" {
 			doc := singbox(raw, api.M{})
 			rules := api.Arr(api.Obj(doc["route"])["rules"])
-			if len(rules) != 18 {
+			if len(rules) != 19 {
 				t.Fatal(raw)
 			}
 			if !slices.Contains(api.Strings(api.Obj(rules[0])["sniffer"]), "bittorrent") ||
 				api.Obj(rules[4])["clash_mode"] != "global" || api.Obj(rules[5])["protocol"] != "bittorrent" || api.Obj(rules[5])["outbound"] != direct ||
 				api.Obj(rules[6])["action"] != "reject" || api.Obj(rules[6])["protocol"] != "quic" || api.Obj(rules[6])["port"] != nil ||
-				api.Obj(rules[7])["source_ip_cidr"] == nil || api.Obj(rules[8])["ip_cidr"] == nil || !slices.Equal(api.Strings(api.Obj(rules[9])["port_range"]), []string{"6881:6889"}) ||
-				api.Obj(rules[10])["network"] != "udp" || api.Obj(rules[12])["protocol"] == nil || api.Obj(rules[13])["rule_set"] != "sample" {
+				api.Obj(rules[7])["action"] != "reject" || api.Obj(rules[7])["network"] != "udp" || api.Obj(rules[7])["port"] != float64(443) || api.Obj(rules[7])["protocol"] != nil ||
+				api.Obj(rules[8])["source_ip_cidr"] == nil || api.Obj(rules[9])["ip_cidr"] == nil || !slices.Equal(api.Strings(api.Obj(rules[10])["port_range"]), []string{"6881:6889"}) ||
+				api.Obj(rules[11])["network"] != "udp" || api.Obj(rules[13])["protocol"] == nil || api.Obj(rules[14])["rule_set"] != "sample" {
 				t.Fatal(raw)
 			}
-			withPort, withNetwork := api.Obj(rules[14]), api.Obj(rules[15])
+			withPort, withNetwork := api.Obj(rules[15]), api.Obj(rules[16])
 			if !slices.Equal(api.Strings(withPort["ip_cidr"]), []string{"192.0.2.0/24"}) ||
 				!slices.Equal(api.Arr(withPort["port"]), []any{float64(443)}) ||
 				!slices.Equal(api.Strings(withNetwork["ip_cidr"]), []string{"2001:db8::/32"}) ||
-				withNetwork["network"] != "udp" || api.Obj(rules[17])["rule_set"] != "geoip-cn" {
-				t.Fatal(rules[14:])
+				withNetwork["network"] != "udp" || api.Obj(rules[18])["rule_set"] != "geoip-cn" {
+				t.Fatal(rules[15:])
 			}
 			continue
 		}
