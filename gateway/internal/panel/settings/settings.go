@@ -38,6 +38,9 @@ func (s *Service) Register(m *http.ServeMux) {
 	for _, path := range []string{"GET /api/settings/unifi", "PUT /api/settings/unifi", "DELETE /api/settings/unifi", "POST /api/settings/unifi/test"} {
 		api.Bind(m, path, s.unifi)
 	}
+	for _, path := range []string{"GET /api/settings/ikuai", "PUT /api/settings/ikuai", "DELETE /api/settings/ikuai", "POST /api/settings/ikuai/test"} {
+		api.Bind(m, path, s.ikuai)
+	}
 	for _, path := range []string{"GET /api/settings/gateway/overlay", "PUT /api/settings/gateway/overlay"} {
 		api.Bind(m, path, s.overlay)
 	}
@@ -79,6 +82,7 @@ func (s *Service) Setup() api.M {
 func (s *Service) Features() api.M {
 	f := api.Copy(s.Setup(), "setup_completed", "needs_setup", "agh_configured")
 	f["unifi_configured"] = s.Devices.View()["configured"]
+	f["ikuai_configured"] = s.Devices.IkuaiView()["configured"]
 	return f
 }
 

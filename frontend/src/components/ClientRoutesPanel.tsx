@@ -174,7 +174,9 @@ export function ClientRoutesPanel({
           d.display_name.toLowerCase().includes(q) ||
           d.ip.toLowerCase().includes(q) ||
           (d.mac || "").toLowerCase().includes(q) ||
-          (d.unifi_hostname || "").toLowerCase().includes(q)
+          (d.unifi_hostname || "").toLowerCase().includes(q) ||
+          (d.ikuai_name || "").toLowerCase().includes(q) ||
+          (d.ikuai_hostname || "").toLowerCase().includes(q)
       )
       .slice(0, 20);
   }, [devices, deviceFilter]);

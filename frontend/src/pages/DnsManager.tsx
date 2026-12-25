@@ -86,6 +86,7 @@ function formatShortTime(iso: string): string {
 function sourceLabel(src: string): string {
   if (src === "manual") return "别名";
   if (src === "unifi") return "UniFi";
+  if (src === "ikuai") return "爱快";
   if (src === "wireguard") return "WG";
   return "";
 }

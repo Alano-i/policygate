@@ -97,6 +97,9 @@ import type {
   UniFiSettingsResponse,
   UniFiSyncResponse,
   UniFiTestResponse,
+  IkuaiSettingsResponse,
+  IkuaiSyncResponse,
+  IkuaiTestResponse,
   VPSMonitor,
   VPSMonitorsResponse,
   VPSTestResponse,
@@ -646,6 +649,7 @@ export const api = {
       method: "DELETE",
     }),
   syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
+  syncIkuaiDevices: () => req<IkuaiSyncResponse>("/api/traffic/devices/sync-ikuai", { method: "POST" }),
   getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
   enrichConnections: (
     connections: {
@@ -901,6 +905,33 @@ export const api = {
     verify_ssl?: boolean;
   }) =>
     req<UniFiTestResponse>("/api/settings/unifi/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getIkuaiSettings: () => req<IkuaiSettingsResponse>("/api/settings/ikuai"),
+  saveIkuaiSettings: (payload: {
+    url: string;
+    username: string;
+    password?: string;
+    clear_password?: boolean;
+    verify_ssl?: boolean;
+  }) =>
+    req<IkuaiSettingsResponse>("/api/settings/ikuai", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteIkuaiSettings: () =>
+    req<IkuaiSettingsResponse & { ok: boolean; deleted: boolean }>("/api/settings/ikuai", {
+      method: "DELETE",
+    }),
+  testIkuaiSettings: (payload: {
+    url?: string;
+    username?: string;
+    password?: string;
+    use_saved_password?: boolean;
+    verify_ssl?: boolean;
+  }) =>
+    req<IkuaiTestResponse>("/api/settings/ikuai/test", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

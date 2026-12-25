@@ -213,7 +213,12 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	if cfg.TrafficCollectorEnabled {
 		p.launch(func() { collector.Run(ctx) })
 	}
-	p.launch(func() { loop(ctx, 3*time.Second, 10*time.Minute, func() { registry.Sync(ctx, false) }) })
+	p.launch(func() {
+		loop(ctx, 3*time.Second, 10*time.Minute, func() {
+			registry.Sync(ctx, false)
+			registry.SyncIkuai(ctx, false)
+		})
+	})
 	if cfg.VPSAutoRefresh {
 		p.launch(func() { loop(ctx, 5*time.Second, 30*time.Minute, func() { monitors.Refresh(ctx, "", false) }) })
 	}

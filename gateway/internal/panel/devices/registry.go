@@ -20,20 +20,35 @@ type M = api.M
 
 const aliasesFile = "device_aliases.json"
 const clientsFile = "cache/unifi_clients.json"
+const ikuaiClientsFile = "cache/ikuai_clients.json"
 
 type DeviceRegistry struct {
 	*api.State
-	mu                 sync.RWMutex
-	aliases, clients   map[string]M
-	updated, lastError any
-	timestamp          float64
-	generation         uint64
+	mu                         sync.RWMutex
+	aliases, clients           map[string]M
+	updated, lastError         any
+	timestamp                  float64
+	generation                 uint64
+	ikuaiClients               map[string]M
+	ikuaiUpdated, ikuaiLastErr any
+	ikuaiTimestamp             float64
+	ikuaiGeneration            uint64
 }
 
 func clean(ip string) string { v, _, _ := strings.Cut(ip, "/"); return strings.TrimSpace(v) }
 
+func (d *DeviceRegistry) ikuaiEnvPath() string {
+	if d.Config.IkuaiEnvPath != "" {
+		return d.Config.IkuaiEnvPath
+	}
+	if d.SecretsDir != "" {
+		return filepath.Join(d.SecretsDir, "ikuai.env")
+	}
+	return ""
+}
+
 func New(s *api.State) *DeviceRegistry {
-	d := &DeviceRegistry{State: s, aliases: map[string]M{}, clients: map[string]M{}}
+	d := &DeviceRegistry{State: s, aliases: map[string]M{}, clients: map[string]M{}, ikuaiClients: map[string]M{}}
 	var data M
 	if file, err := store.OpenFile(s.DataDir, aliasesFile); err == nil {
 		file.Chmod(0600)
@@ -55,6 +70,17 @@ func New(s *api.State) *DeviceRegistry {
 		for ip, v := range api.Obj(c["clients"]) {
 			if clean(ip) != "" && api.Obj(v) != nil {
 				d.clients[clean(u.text(ip))] = api.Obj(api.Redact(v, u.Key))
+			}
+		}
+	}
+	ik := LoadIkuai(d.ikuaiEnvPath())
+	var ikCache M
+	if store.ReadJSON(s.DataDir, ikuaiClientsFile, &ikCache) == nil {
+		d.ikuaiUpdated = ikCache["updated_at"]
+		d.ikuaiTimestamp, _ = ikCache["updated_at_ts"].(float64)
+		for ip, v := range api.Obj(ikCache["clients"]) {
+			if clean(ip) != "" && api.Obj(v) != nil {
+				d.ikuaiClients[clean(ik.text(ip))] = api.Obj(api.Redact(v, ik.Password))
 			}
 		}
 	}
@@ -85,14 +111,24 @@ func (d *DeviceRegistry) Set(ip, alias, note string, remove bool) *api.Failure {
 }
 
 type Snapshot struct {
-	aliases, clients   map[string]M
-	wg                 map[string]string
-	updated, lastError any
+	aliases, clients, ikuaiClients map[string]M
+	wg                             map[string]string
+	updated, lastError             any
+	ikuaiUpdated, ikuaiLastError   any
 }
 
 func (d *DeviceRegistry) Snapshot() Snapshot {
 	d.mu.RLock()
-	s := Snapshot{d.aliases, d.clients, map[string]string{}, d.updated, d.lastError}
+	s := Snapshot{
+		aliases:        d.aliases,
+		clients:        d.clients,
+		ikuaiClients:   d.ikuaiClients,
+		wg:             map[string]string{},
+		updated:        d.updated,
+		lastError:      d.lastError,
+		ikuaiUpdated:   d.ikuaiUpdated,
+		ikuaiLastError: d.ikuaiLastErr,
+	}
 	d.mu.RUnlock()
 	var wg M
 	if store.ReadJSON(d.SecretsDir, "home-wg.json", &wg) == nil {
@@ -116,6 +152,10 @@ func (s Snapshot) Resolve(ip string) (string, string) {
 	if v := api.Or(api.S(c, "name"), api.S(c, "hostname")); v != "" {
 		return v, "unifi"
 	}
+	ik := s.ikuaiClients[ip]
+	if v := api.Or(api.S(ik, "name"), api.S(ik, "hostname")); v != "" {
+		return v, "ikuai"
+	}
 	if v := s.wg[ip]; v != "" {
 		return v, "wireguard"
 	}
@@ -131,6 +171,9 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 	for ip := range s.clients {
 		ips[ip] = true
 	}
+	for ip := range s.ikuaiClients {
+		ips[ip] = true
+	}
 	for ip := range s.wg {
 		ips[ip] = true
 	}
@@ -144,11 +187,15 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 		"unifi_synced_at":  s.updated,
 		"unifi_count":      len(s.clients),
 		"unifi_last_error": s.lastError,
+		"ikuai_configured": LoadIkuai(d.ikuaiEnvPath()).Configured(),
+		"ikuai_synced_at":  s.ikuaiUpdated,
+		"ikuai_count":      len(s.ikuaiClients),
+		"ikuai_last_error": s.ikuaiLastError,
 	}
 	items := []M{}
 	for _, ip := range slices.Sorted(maps.Keys(ips)) {
 		name, src := s.Resolve(ip)
-		a, c := s.aliases[ip], s.clients[ip]
+		a, c, ik := s.aliases[ip], s.clients[ip], s.ikuaiClients[ip]
 		if ip == clean(selected) {
 			out["device"] = M{"ip": ip, "display_name": name, "source": src, "note": a["note"]}
 		}
@@ -160,7 +207,9 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 			"manual_note":    api.S(a, "note"),
 			"unifi_name":     api.S(c, "name"),
 			"unifi_hostname": api.S(c, "hostname"),
-			"mac":            api.S(c, "mac"),
+			"ikuai_name":     api.S(ik, "name"),
+			"ikuai_hostname": api.S(ik, "hostname"),
+			"mac":            api.Or(api.S(c, "mac"), api.S(ik, "mac")),
 			"wg_name":        s.wg[ip],
 		})
 	}
@@ -238,6 +287,83 @@ func (d *DeviceRegistry) Sync(ctx context.Context, force bool) M {
 	d.updated = now
 	d.timestamp = ts
 	d.lastError = nil
+	result["ok"] = true
+	result["cached"] = false
+	result["updated_at"] = now
+	result["synced_count"] = len(clients)
+	return result
+}
+
+func (d *DeviceRegistry) ClearIkuai() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.ikuaiGeneration++
+	d.ikuaiClients = map[string]M{}
+	d.ikuaiUpdated = nil
+	d.ikuaiTimestamp = 0
+	d.ikuaiLastErr = nil
+	os.Remove(filepath.Join(d.DataDir, ikuaiClientsFile))
+}
+
+func (d *DeviceRegistry) IkuaiView() M {
+	ik := LoadIkuai(d.ikuaiEnvPath())
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return M{
+		"configured":   ik.Configured(),
+		"url":          ik.Host,
+		"username":     ik.Username,
+		"verify_ssl":   ik.Verify,
+		"has_password": ik.Password != "",
+		"synced_count": len(d.ikuaiClients),
+		"synced_at":    d.ikuaiUpdated,
+		"last_error":   d.ikuaiLastErr,
+	}
+}
+
+func (d *DeviceRegistry) SyncIkuai(ctx context.Context, force bool) M {
+	ik := LoadIkuai(d.ikuaiEnvPath())
+	d.mu.Lock()
+	result := M{"ok": false, "configured": ik.Configured(), "synced_count": len(d.ikuaiClients), "updated_at": d.ikuaiUpdated, "error": nil}
+	if !ik.Configured() {
+		d.mu.Unlock()
+		result["error"] = "未配置 SECRETS_DIR/ikuai.env（IKUAI_HOST / IKUAI_USERNAME / IKUAI_PASSWORD）"
+		return result
+	}
+	if !force && float64(time.Now().Unix())-d.ikuaiTimestamp < 600 {
+		d.mu.Unlock()
+		result["cached"] = true
+		result["ok"] = true
+		return result
+	}
+	d.ikuaiGeneration++
+	gen := d.ikuaiGeneration
+	d.mu.Unlock()
+	clients, err := ik.Clients(ctx)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if gen != d.ikuaiGeneration || ik != LoadIkuai(d.ikuaiEnvPath()) {
+		result["error"] = "配置已更改"
+		return result
+	}
+	now := api.Now()
+	ts := float64(time.Now().UnixMicro()) / 1e6
+	if err == nil && store.WriteJSON(filepath.Join(d.DataDir, ikuaiClientsFile), M{
+		"updated_at":    now,
+		"updated_at_ts": ts,
+		"clients":       clients,
+	}) != nil {
+		err = errors.New("写入失败")
+	}
+	if err != nil {
+		d.ikuaiLastErr = err.Error()
+		result["error"] = d.ikuaiLastErr
+		return result
+	}
+	d.ikuaiClients = clients
+	d.ikuaiUpdated = now
+	d.ikuaiTimestamp = ts
+	d.ikuaiLastErr = nil
 	result["ok"] = true
 	result["cached"] = false
 	result["updated_at"] = now
