@@ -232,3 +232,11 @@ curl -fsS -X POST http://127.0.0.1:8080/api/diagnostics/run || true
 ```
 
 If an outage requires restoring connectivity immediately, instruct the human on the complete bypass first: disable the PBR rule on the main router (or restore DHCP gateway to `192.168.1.1` for side-router), AND if LAN DHCP Option 6 pointed solely to an unreachable PolicyGate, restore the main router/ISP DNS, renew client leases, and confirm with a normal hostname lookup (`dig +short www.baidu.com`), then investigate root cause from captured logs.
+
+---
+
+## Policy & Group Management Notes
+
+- **Cascading group rename (`POST /api/policy/rename-group`)**: Atomically renames a scene or region group across `policy.yaml`, `nodes.json` detours, `device_boosts.json`, `singbox-overlay.json` (including `route/dns` rules and `rule_set[].download_detour`), and `client-overlay.json`, rolling back on failure. Always preview and publish afterward so live gateway and client subscriptions pick up the draft.
+- **Scene strategy types (`scenes[].type`)**: Supports `selector` (default), `urltest`, and `fallback` in addition to region groups.
+- **Policy group icons (`group_icons`)**: Supports HTTPS URLs and Surge built-in icons (`B1::Category::Name`, `EMOJI::...`, `SF::...`) on scenes, regions, and the 5 built-in system groups (`🐸 手动选择`, `♻️ 自动选择`, `🍃 延迟辅助`, `GLOBAL`, `🎯 全球直连`). `group_icons.clash_b1_icons: true` maps `B1::` icons to Icons8 Fluency URLs for Clash; otherwise Surge-only formats fall back to Qure only when `auto_match: true`. Default remains zero external icon requests; sing-box always ignores icon config.

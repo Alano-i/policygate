@@ -16,8 +16,11 @@ export function DeviceBoostModal({ device, options, busy, error, onClose, onSubm
   const dialog = useRef<HTMLDialogElement>(null);
   const boost = device?.boost;
   const [ip, setIP] = useState(boost?.display_ip || device?.ip || "");
-  const [target, setTarget] = useState(boost?.target_outbound ||
-    (options.includes("🚀 默认代理") ? "🚀 默认代理" : options[0]));
+  const [target, setTarget] = useState(
+    boost?.target_outbound ||
+      options.find((o) => o === "默认代理" || o === "🚀 默认代理" || o === "节点选择") ||
+      options[0]
+  );
   const [minutes, setMinutes] = useState(120);
   const [note, setNote] = useState(boost?.note || "");
   const [disconnect, setDisconnect] = useState(true);

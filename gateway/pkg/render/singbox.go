@@ -44,10 +44,10 @@ func (j job) outbounds() []obj {
 	aux := []string{direct}
 	global := []string{auto}
 	for _, g := range append(groups, regions...) {
-		if g.kind == "service" && g.id == primary {
-			aux = []string{primary, direct}
+		if g.kind == "service" && isPrimaryGroup(g.id) {
+			aux = []string{g.id, direct}
 			if len(g.children) > 0 && g.children[0] != direct {
-				global = []string{primary, auto}
+				global = []string{g.id, auto}
 			}
 		}
 		b := newObj("type", "selector", "tag", g.id, "outbounds", g.children)

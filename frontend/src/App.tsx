@@ -831,6 +831,10 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
                     onRetryPolicySync={() => void refreshPolicyAndStatus({ includeNodes: true })}
                     runPolicyMutation={runPolicyMutation}
                     initialDomain={route.domain}
+                    targetFilter={route.rulesTarget}
+                    onClearTargetFilter={() =>
+                      navigate({ tab: "rules", domain: route.domain }, { replace: true })
+                    }
                     viewMode={route.rulesView}
                     onViewModeChange={(nextView) =>
                       navigate({ tab: "rules", rulesView: nextView === "visual" ? undefined : nextView })
@@ -845,6 +849,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
                     onRefreshNodes={refreshNodesPreviewOnly}
                     policyBusy={policyBusy || draftStale}
                     runPolicyMutation={runPolicyMutation}
+                    onViewGroupRules={(groupName) => navigate({ tab: "rules", rulesTarget: groupName })}
                   />
                 )}
                 {tab === "nodes" && nodesData && (

@@ -63,17 +63,20 @@ func (j job) downloadOptions(regions, groups []group) DownloadOptions {
 	options := DownloadOptions{Groups: []string{}, Nodes: []string{}}
 	ordered := []string{}
 	seen := names("", direct, "DIRECT", "REJECT", auto, manual, "GLOBAL", helper)
+	primaryFound := ""
 	for _, g := range append(regions, groups...) {
 		if !seen[g.id] {
 			seen.add(g.id)
-			if g.id != primary {
+			if isPrimaryGroup(g.id) && primaryFound == "" {
+				primaryFound = g.id
+			} else {
 				ordered = append(ordered, g.id)
 			}
 		}
 	}
 	options.Groups = append(options.Groups, auto)
-	if seen[primary] {
-		options.Groups = append(options.Groups, primary)
+	if primaryFound != "" {
+		options.Groups = append(options.Groups, primaryFound)
 	}
 	options.Groups = append(options.Groups, manual)
 	options.Groups = append(options.Groups, ordered...)

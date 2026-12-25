@@ -16,8 +16,13 @@ const (
 	helper     = "🍃 延迟辅助"
 	direct     = "🎯 全球直连"
 	primary    = "🚀 默认代理"
+	primaryAlt = "默认代理"
 	defaultURL = "http://cp.cloudflare.com/generate_204"
 )
+
+func isPrimaryGroup(id string) bool {
+	return id == primary || id == primaryAlt || id == "节点选择"
+}
 
 type set map[string]bool
 
@@ -59,12 +64,20 @@ func find(items []obj, key, value string) obj {
 }
 
 func (j job) final(known set, fallback string) string {
-	v := j.cfg.or("final", "🐠 漏网之鱼")
+	v := j.cfg.s("final")
+	if v == "" {
+		if known["漏网之鱼"] {
+			return "漏网之鱼"
+		}
+		v = "🐠 漏网之鱼"
+	}
 	if known[v] {
 		return v
 	}
-	if known[primary] {
-		return primary
+	for _, p := range []string{primaryAlt, primary, "节点选择"} {
+		if known[p] {
+			return p
+		}
 	}
 	return fallback
 }
@@ -207,10 +220,17 @@ func (j job) groups() ([]group, []group, set) {
 // Remove intracomponent edges first, then keep only groups with a path
 // to a usable policy. Dynamic Surge selectors need no static members.
 func (j job) prune(groups []group, base set) []group {
-	edges := graph{helper: {primary}}
+	primaryID := primary
+	for _, g := range groups {
+		if isPrimaryGroup(g.id) {
+			primaryID = g.id
+			break
+		}
+	}
+	edges := graph{helper: {primaryID}}
 	// Only sing-box can route GLOBAL back through the primary group.
 	if j.target == "singbox" && len(j.nodes) > 0 {
-		edges["GLOBAL"] = []string{primary}
+		edges["GLOBAL"] = []string{primaryID}
 	}
 	for _, g := range groups {
 		edges[g.id] = g.children
@@ -259,7 +279,7 @@ func (j job) clientGroup(g group) obj {
 	case "urltest", "url-test":
 		item.set("type", "url-test", "url", j.delay(g.raw), "interval", seconds(g.raw.or("interval", "10m"), 600), "tolerance", g.raw.num("tolerance", 100))
 	}
-	if icon := resolveGroupIcon(g.id, g.kind, g.raw.get("icon"), j.cfg.sub("group_icons")); icon != "" {
+	if icon := resolveGroupIconFor(j.target, g.id, g.kind, g.raw.get("icon"), j.cfg.sub("group_icons")); icon != "" {
 		item.set("icon", icon)
 	}
 	return item
@@ -276,8 +296,8 @@ func (j job) clientGroups() ([]obj, []group, set) {
 	for _, g := range groups {
 		switch g.kind {
 		case "service":
-			if g.id == primary {
-				aux = []string{primary, "DIRECT"}
+			if isPrimaryGroup(g.id) {
+				aux = []string{g.id, "DIRECT"}
 			}
 			svc = append(svc, j.clientGroup(g))
 		case "overlay":
@@ -305,7 +325,7 @@ func (j job) clientGroups() ([]obj, []group, set) {
 		newObj("name", direct, "type", "select", "proxies", []string{"DIRECT"}),
 	}
 	for _, item := range system {
-		if icon := resolveGroupIcon(item.s("name"), "service", "", j.cfg.sub("group_icons")); icon != "" {
+		if icon := resolveGroupIconFor(j.target, item.s("name"), "service", "", j.cfg.sub("group_icons")); icon != "" {
 			item.set("icon", icon)
 		}
 	}

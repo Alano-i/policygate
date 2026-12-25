@@ -88,6 +88,8 @@ interface RulesWorkbenchProps {
   initialDomain?: string;
   prefillDomain?: string;
   onClearPrefill?: () => void;
+  targetFilter?: string;
+  onClearTargetFilter?: () => void;
   viewMode?: "visual" | "devices" | "yaml";
   onViewModeChange?: (mode: "visual" | "devices" | "yaml") => void;
 }
@@ -265,10 +267,16 @@ function pickSmartDefaultExit(policy: PolicyDocument, currentTo?: string, appCat
     }
   }
 
-  if (currentTo === "DIRECT" && nonFinalScenes.length > 0) {
-    return nonFinalScenes[0];
+  const primaryScene = nonFinalScenes.find(
+    (n) => n === "默认代理" || n === "🚀 默认代理" || n === "节点选择"
+  );
+  const fallbackRegion = (policy.regions?.list || [])[0]?.name;
+  const preferredGeneric = primaryScene || nonFinalScenes[0] || fallbackRegion || "DIRECT";
+
+  if (currentTo === "DIRECT" && (primaryScene || nonFinalScenes.length > 0)) {
+    return primaryScene || nonFinalScenes[0];
   }
-  return nonFinalScenes[0] || "DIRECT";
+  return preferredGeneric;
 }
 
 function makeUniqueInlineTag(routes: RouteRule[], preferred: string, fallbackDomain: string): string {
@@ -303,6 +311,8 @@ export function RulesWorkbench({
   initialDomain,
   prefillDomain,
   onClearPrefill,
+  targetFilter,
+  onClearTargetFilter,
   viewMode: viewModeProp,
   onViewModeChange,
 }: RulesWorkbenchProps) {
@@ -335,7 +345,7 @@ export function RulesWorkbench({
   const [overrideDomain, setOverrideDomain] = useState("");
   const [overrideDomainHint, setOverrideDomainHint] = useState<DomainTestResponse | null>(null);
   const [overrideHintLoading, setOverrideHintLoading] = useState(false);
-  const [overrideTarget, setOverrideTarget] = useState("🚀 默认代理");
+  const [overrideTarget, setOverrideTarget] = useState(() => pickSmartDefaultExit(data.policy));
   const [overrideAppCat, setOverrideAppCat] = useState("");
   const [overrideSurgeList, setOverrideSurgeList] = useState("");
   const [overrideMatchType, setOverrideMatchType] = useState<MatchType>("domain_suffix");
@@ -358,7 +368,7 @@ export function RulesWorkbench({
   const [saMode, setSaMode] = useState<"geosite" | "domain">("geosite");
   const [saGeosite, setSaGeosite] = useState("");
   const [saSurgeList, setSaSurgeList] = useState("");
-  const [saTarget, setSaTarget] = useState("🚀 默认代理");
+  const [saTarget, setSaTarget] = useState(() => pickSmartDefaultExit(data.policy));
   const [saWhy, setSaWhy] = useState("");
   const [saDomainInput, setSaDomainInput] = useState("");
   const [saDomainAnchor, setSaDomainAnchor] = useState("");
@@ -765,8 +775,17 @@ export function RulesWorkbench({
     }));
   }, [policy.routes, data.route_meta, conflictsByRule]);
 
-  const isFiltered = filterKind !== "all" || Boolean(search.trim());
+  const isFiltered = filterKind !== "all" || Boolean(search.trim()) || Boolean(targetFilter);
   const canDesktopDrag = !isFiltered && !saving && !isTouchOrCompact;
+  const rulesTableRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!targetFilter || viewMode !== "visual") return;
+    const raf = window.requestAnimationFrame(() => {
+      rulesTableRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [targetFilter, viewMode]);
 
   const clearRouteDrag = useCallback(() => {
     if (routeDragRef.current?.rafId != null) {
@@ -783,6 +802,7 @@ export function RulesWorkbench({
   const filteredRoutes = useMemo(() => {
     const q = search.trim().toLowerCase();
     return routeEntries.filter(({ rule, kind, conflicts }) => {
+      if (targetFilter && rule.to !== targetFilter) return false;
       if (filterKind === "inline" && kind !== "inline") return false;
       if (filterKind === "geosite" && kind !== "geosite") return false;
       if (filterKind === "geoip" && kind !== "geoip" && kind !== "geoip-lite" && kind !== "custom") return false;
@@ -793,7 +813,7 @@ export function RulesWorkbench({
       const hay = `${getRuleLabel(rule)} ${getRuleDetail(rule)} ${rule.to} ${rule.why || ""}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [routeEntries, search, filterKind, regionNames]);
+  }, [routeEntries, search, filterKind, regionNames, targetFilter]);
 
   const displayedRoutes = useMemo(() => {
     if (!routeDrag || isFiltered) return filteredRoutes;
@@ -808,7 +828,10 @@ export function RulesWorkbench({
       if (!visible) {
         setSearch("");
         setFilterKind("all");
+        onClearTargetFilter?.();
       }
+    } else if (targetFilter && policy.final !== targetFilter) {
+      onClearTargetFilter?.();
     }
     setHighlightedTarget(target);
     if (highlightTimerRef.current !== null) {
@@ -3439,19 +3462,42 @@ export function RulesWorkbench({
           />
         </div>
       ) : (
-        <div className="pp-card overflow-hidden">
+        <div ref={rulesTableRef} className="pp-card overflow-hidden">
           <div
             className="p-3 sm:p-3.5 flex flex-wrap items-center gap-2 justify-between"
             style={{ borderBottom: "1px solid var(--border)" }}
           >
-            <div className="relative flex-1 min-w-[180px] max-w-sm">
-              <Search size={14} className="absolute left-2.5 top-2.5" style={{ color: "var(--text-muted)" }} />
-              <input
-                className="pp-input w-full !pl-8 text-xs"
-                placeholder="筛选规则名、域名、出口或备注..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
+              <div className="relative flex-1 min-w-[180px] max-w-sm">
+                <Search size={14} className="absolute left-2.5 top-2.5" style={{ color: "var(--text-muted)" }} />
+                <input
+                  className="pp-input w-full !pl-8 text-xs"
+                  placeholder="筛选规则名、域名、出口或备注..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              {targetFilter && (
+                <span
+                  className="pp-chip pp-chip-scene !py-1 !px-2.5 text-xs inline-flex items-center gap-1.5"
+                  title="当前仅显示目标出口精确等于该策略组的规则"
+                >
+                  <span>
+                    出口：{targetFilter}（{filteredRoutes.length} 条）
+                  </span>
+                  {onClearTargetFilter && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center justify-center bg-transparent border-0 p-0 cursor-pointer text-inherit opacity-75 hover:opacity-100"
+                      aria-label="清除出口筛选"
+                      title="清除出口筛选，显示全部规则"
+                      onClick={onClearTargetFilter}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-1">
@@ -3759,18 +3805,20 @@ export function RulesWorkbench({
               </tbody>
             </table>
           </div>
-          <div
-            ref={finalRowRef}
-            className="px-4 py-2.5 flex items-center justify-between text-xs transition-colors duration-300"
-            style={{
-              background: highlightedTarget === "final" ? "var(--warning-soft)" : "var(--surface-2)",
-              borderTop: "1px solid var(--border)",
-              boxShadow: highlightedTarget === "final" ? "inset 3px 0 0 var(--warning)" : undefined,
-            }}
-          >
-            <span style={{ color: "var(--text-secondary)" }}>兜底规则（FINAL）</span>
-            <span className="pp-chip pp-chip-scene">{policy.final}</span>
-          </div>
+          {(!targetFilter || policy.final === targetFilter) && (
+            <div
+              ref={finalRowRef}
+              className="px-4 py-2.5 flex items-center justify-between text-xs transition-colors duration-300"
+              style={{
+                background: highlightedTarget === "final" ? "var(--warning-soft)" : "var(--surface-2)",
+                borderTop: "1px solid var(--border)",
+                boxShadow: highlightedTarget === "final" ? "inset 3px 0 0 var(--warning)" : undefined,
+              }}
+            >
+              <span style={{ color: "var(--text-secondary)" }}>兜底规则（FINAL）</span>
+              <span className="pp-chip pp-chip-scene">{policy.final}</span>
+            </div>
+          )}
         </div>
       )}
 

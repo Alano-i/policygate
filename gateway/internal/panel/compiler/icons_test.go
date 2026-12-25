@@ -135,4 +135,22 @@ func TestPutPolicyGroupIcons(t *testing.T) {
 	if !strings.Contains(saved, iconURL) || !strings.Contains(saved, "none") || strings.Contains(saved, "icon:") {
 		t.Fatal(saved)
 	}
+
+	p["regions"] = api.M{"list": []any{api.M{"name": "🇭🇰 香港", "filter": "HK", "icon": "EMOJI::🇭🇰"}}}
+	p["scenes"] = []any{api.M{"name": "🍏 Apple", "options": []any{"DIRECT"}, "icon": "B1::Logos::Apple Logo"}}
+	p["group_icons"] = api.M{"clash_b1_icons": true, "system_overrides": api.M{manual: "B1::User Interface::In Progress"}}
+	p["final"] = "🍏 Apple"
+	put(api.M{"policy": p}, 200)
+	compiled := Compile(p)
+	compiledGroupIcons := api.Obj(compiled.Rules["group_icons"])
+	compiledRegions, _ := compiled.Rules["regions"].([]api.M)
+	compiledGroups, _ := compiled.Rules["groups"].([]api.M)
+	if !compiled.OK ||
+		compiledGroupIcons["clash_b1_icons"] != true ||
+		api.Obj(compiledGroupIcons["system_overrides"])[manual] != "B1::User Interface::In Progress" ||
+		len(compiledRegions) == 0 || compiledRegions[0]["icon"] != "EMOJI::🇭🇰" ||
+		len(compiledGroups) == 0 || compiledGroups[0]["icon"] != "B1::Logos::Apple Logo" {
+		t.Fatalf("expected Surge built-in icons and clash_b1_icons to survive compilation, got: %+v", compiled)
+	}
+	put(api.M{"policy": api.M{"group_icons": api.M{"clash_b1_icons": "yes"}}}, 422)
 }

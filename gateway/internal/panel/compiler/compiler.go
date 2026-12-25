@@ -21,6 +21,7 @@ const (
 	direct = "🎯 全球直连"
 	manual = "🐸 手动选择"
 	auto   = "♻️ 自动选择"
+	helper = "🍃 延迟辅助"
 )
 
 var fields = []string{"domain", "domain_suffix", "domain_keyword"}
@@ -118,6 +119,11 @@ func ValidateGroupIcons(p api.M) error {
 			return fmt.Errorf("group_icons.auto_match 必须是布尔值")
 		}
 	}
+	if v, exists := cfg["clash_b1_icons"]; exists {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("group_icons.clash_b1_icons 必须是布尔值")
+		}
+	}
 	if v, exists := cfg["preset"]; exists && v != "" && v != render.GroupIconPresetQure {
 		return fmt.Errorf("group_icons.preset 仅支持 qure 或空字符串")
 	}
@@ -149,7 +155,7 @@ func ValidateGroupIcons(p api.M) error {
 	} {
 		for i, item := range list.items {
 			if icon, exists := api.Obj(item)["icon"]; exists && !valid(icon) {
-				return fmt.Errorf("%s[%d].icon 无效，请使用 HTTP(S) 地址、none 或空字符串", list.path, i)
+				return fmt.Errorf("%s[%d].icon 无效，请使用 HTTP(S) 地址、Surge 内置图标（B1:: / EMOJI:: / SF::）、none 或空字符串", list.path, i)
 			}
 		}
 	}
@@ -168,6 +174,9 @@ func compiledIcons(cfg api.M) api.M {
 	out := api.M{}
 	if cfg["auto_match"] == true {
 		out["auto_match"] = true
+	}
+	if cfg["clash_b1_icons"] == true {
+		out["clash_b1_icons"] = true
 	}
 	for _, key := range []string{"preset", "base_url"} {
 		if value := api.S(cfg, key); value != "" {
@@ -455,7 +464,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		}
 	}
 	if d != "" && norm(d) != direct {
-		valid, single := known[d] || d == "GLOBAL" || d == "🍃 延迟辅助", false
+		valid, single := known[d] || d == "GLOBAL" || d == helper, false
 		if snapshot != nil {
 			valid, single = c.downloadOptions.DownloadTarget(d)
 		}

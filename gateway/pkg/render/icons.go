@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	DefaultQureBaseURL  = "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color"
-	GroupIconPresetQure = "qure"
-	GroupIconNone       = "none"
-	maxGroupIconURLLen  = 512
-	maxGroupIconBaseLen = 440
+	DefaultQureBaseURL   = "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color"
+	DefaultIcons8BaseURL = "https://img.icons8.com/fluency/96"
+	GroupIconPresetQure  = "qure"
+	GroupIconNone        = "none"
+	maxGroupIconURLLen   = 512
+	maxGroupIconBaseLen  = 440
 )
 
 var iconHostLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
@@ -63,42 +64,266 @@ func ValidateGroupIconBaseURL(raw string) bool {
 	return len(raw) <= maxGroupIconBaseLen && !strings.Contains(raw, "?") && ValidateGroupIconURL(raw)
 }
 
-// ValidateGroupIconValue also permits inheritance and explicit suppression.
+func validSurgeB1Part(part string) bool {
+	if part == "" || part != strings.TrimSpace(part) || strings.Contains(part, "  ") {
+		return false
+	}
+	for _, r := range part {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(" ()&._+-", r)) {
+			return false
+		}
+	}
+	return true
+}
+
+func validSurgeSFSymbol(sym string) bool {
+	if len(sym) == 0 || len(sym) > 96 {
+		return false
+	}
+	isAlphaNum := func(b byte) bool {
+		return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+	}
+	if !isAlphaNum(sym[0]) || !isAlphaNum(sym[len(sym)-1]) {
+		return false
+	}
+	for i := 0; i < len(sym); i++ {
+		b := sym[i]
+		if !isAlphaNum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isEmojiBaseRune(r rune) bool {
+	return (r >= 0x1F000 && r <= 0x1F1E5) || // 麻将、扑克与封闭表意文字（🀄、🃏、🆘 等）
+		(r >= 0x1F200 && r <= 0x1F2FF) || // 封闭表意文字补充块
+		(r >= 0x1F300 && r <= 0x1FAFF && !(r >= 0x1F3FB && r <= 0x1F3FF)) || // 表情、符号、扩展象形符号（排除孤立肤色修饰符）
+		(r >= 0x2600 && r <= 0x27BF) || // 杂项与装饰符号（♻️、⚡、❤️、✨ 等）
+		(r >= 0x2300 && r <= 0x23FF) || // 技术符号（⌚、⏰、⏩ 等）
+		(r >= 0x2B00 && r <= 0x2BFF) || // 箭头与几何符号（⭐、⭕ 等）
+		r == 0x00A9 || r == 0x00AE || // ©️ ®️
+		r == 0x203C || r == 0x2049 || r == 0x2122 || r == 0x2139 ||
+		(r >= 0x2194 && r <= 0x2199) || r == 0x21A9 || r == 0x21AA ||
+		r == 0x24C2 || (r >= 0x25AA && r <= 0x25FE) ||
+		r == 0x2934 || r == 0x2935 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299
+}
+
+func isRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+func isSkinToneModifier(r rune) bool {
+	return r >= 0x1F3FB && r <= 0x1F3FF
+}
+
+func validSurgeEmoji(emoji string) bool {
+	if len(emoji) == 0 || len(emoji) > 64 || !utf8.ValidString(emoji) {
+		return false
+	}
+	runes := []rune(emoji)
+	i, units := 0, 0
+	for i < len(runes) {
+		r := runes[i]
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+		if r == '\u200d' {
+			// ZWJ 只能连接两个合法 Emoji 单元，禁止在首尾或连续出现。
+			if units == 0 || i+1 >= len(runes) || runes[i+1] == '\u200d' {
+				return false
+			}
+			i++
+			continue
+		}
+		switch {
+		case r <= 0x7f && (r >= '0' && r <= '9' || r == '#' || r == '*'):
+			// 键帽 Emoji 序列：[0-9#*] + 可选 U+FE0F + U+20E3
+			i++
+			if i < len(runes) && runes[i] == '\ufe0f' {
+				i++
+			}
+			if i >= len(runes) || runes[i] != '\u20e3' {
+				return false
+			}
+			i++
+		case isRegionalIndicator(r):
+			// 国旗区域指示符必须成对出现
+			if i+1 >= len(runes) || !isRegionalIndicator(runes[i+1]) {
+				return false
+			}
+			i += 2
+		case r == 0x1F3F4 && i+1 < len(runes) && runes[i+1] >= 0xE0020 && runes[i+1] <= 0xE007E:
+			// 黑旗 Subdivision Tag 序列：U+1F3F4 + 若干 Tag (U+E0020..U+E007E) + 结束符 U+E007F
+			i++
+			tags := 0
+			for i < len(runes) && runes[i] >= 0xE0020 && runes[i] <= 0xE007E {
+				tags++
+				i++
+			}
+			if tags == 0 || i >= len(runes) || runes[i] != 0xE007F {
+				return false
+			}
+			i++
+		case isEmojiBaseRune(r):
+			i++
+			if i < len(runes) && (runes[i] == '\ufe0e' || runes[i] == '\ufe0f') {
+				i++
+			}
+			if i < len(runes) && isSkinToneModifier(runes[i]) {
+				i++
+			}
+		default:
+			return false
+		}
+		units++
+	}
+	return units > 0
+}
+
+// ValidateSurgeGroupIcon 校验 Surge 原生内置策略组图标语法（B1::<Category>::<Name> / EMOJI::<Emoji> / SF::<Symbol>）。
+func ValidateSurgeGroupIcon(raw string) bool {
+	if len(raw) == 0 || len(raw) > 128 || !utf8.ValidString(raw) {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(raw, "B1::"):
+		rest := raw[len("B1::"):]
+		cat, name, ok := strings.Cut(rest, "::")
+		if !ok || strings.Contains(name, "::") {
+			return false
+		}
+		return validSurgeB1Part(cat) && validSurgeB1Part(name)
+	case strings.HasPrefix(raw, "EMOJI::"):
+		return validSurgeEmoji(raw[len("EMOJI::"):])
+	case strings.HasPrefix(raw, "SF::"):
+		return validSurgeSFSymbol(raw[len("SF::"):])
+	default:
+		return false
+	}
+}
+
+var (
+	surgeB1NumberedSuffix = regexp.MustCompile(`\((\d+)\)$`)
+	surgeB1SlugSeparator  = regexp.MustCompile(`[^a-z0-9-]+`)
+	// 与 frontend/src/utils/surgeIconCatalog.ts 保持一致的 Icons8 Fluency 精确文件名映射。
+	surgeB1NameSlugs = map[string]string{
+		"apple logo":          "mac-os",
+		"app store":           "apple-app-store",
+		"google":              "google-logo",
+		"youtube":             "youtube-play",
+		"discord":             "discord-logo",
+		"instagram":           "instagram-new",
+		"facebook":            "facebook-new",
+		"amazon shopping app": "amazon_shopping_app",
+		"playstation":         "play-station",
+		"nintendo switch":     "nintendo-switch-logo",
+		"asia":                "globe-asia",
+		"protect":             "security-checked",
+		"notification":        "appointment-reminders",
+		"smart home":          "smart-home-automation",
+		"no rotation":         "rotate-right-1-1-1",
+		"hand":                "hand-cursor",
+		"game controller":     "controller",
+		"wi-fi":               "wifi",
+		"apple fruit":         "apple",
+	}
+)
+
+// SurgeB1Icons8URL 将合法的 Surge B1::<Category>::<Name> 映射为同款 Icons8 Fluency PNG 地址。
+func SurgeB1Icons8URL(raw string) string {
+	if !strings.HasPrefix(raw, "B1::") || !ValidateSurgeGroupIcon(raw) {
+		return ""
+	}
+	_, name, ok := strings.Cut(raw[len("B1::"):], "::")
+	if !ok {
+		return ""
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	slug := surgeB1NameSlugs[low]
+	if slug == "" {
+		slug = surgeB1NumberedSuffix.ReplaceAllString(low, "--v$1")
+		slug = strings.Trim(surgeB1SlugSeparator.ReplaceAllString(slug, "-"), "-")
+	}
+	if slug == "" {
+		return ""
+	}
+	u := DefaultIcons8BaseURL + "/" + slug + ".png"
+	if !ValidateGroupIconURL(u) {
+		return ""
+	}
+	return u
+}
+
+// ValidateGroupIconValue also permits inheritance, explicit suppression, and Surge built-in icons.
 func ValidateGroupIconValue(raw string) bool {
-	return raw == "" || strings.EqualFold(raw, GroupIconNone) || ValidateGroupIconURL(raw)
+	return raw == "" || strings.EqualFold(raw, GroupIconNone) || ValidateGroupIconURL(raw) || ValidateSurgeGroupIcon(raw)
 }
 
 func resolveGroupIcon(groupName, kind string, explicitIcon any, cfg obj) string {
-	for _, value := range []any{explicitIcon, cfg.sub("system_overrides").get(groupName)} {
+	return resolveGroupIconFor("surge", groupName, kind, explicitIcon, cfg)
+}
+
+func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg obj) string {
+	if target != "clash" && target != "surge" {
+		return ""
+	}
+	overrideVal := cfg.sub("system_overrides").get(groupName)
+	var emojiHint string
+	for _, value := range []any{explicitIcon, overrideVal} {
 		if value == nil || value == "" {
 			continue
 		}
 		icon, ok := value.(string)
-		if !ok || !ValidateGroupIconURL(icon) { // Includes the "none" sentinel.
+		if !ok {
 			return ""
 		}
-		return icon
-	}
-	if !cfg.yes("auto_match") || cfg.has("preset") && cfg.get("preset") != "" && cfg.get("preset") != GroupIconPresetQure {
-		return ""
-	}
-	file := qureFile(groupName, kind)
-	if file == "" {
-		return ""
-	}
-	base := DefaultQureBaseURL
-	if cfg.has("base_url") && cfg.get("base_url") != "" {
-		var ok bool
-		base, ok = cfg.get("base_url").(string)
-		if !ok || !ValidateGroupIconBaseURL(base) {
+		if strings.EqualFold(icon, GroupIconNone) {
 			return ""
 		}
-	}
-	icon := strings.TrimRight(base, "/") + "/" + file
-	if !ValidateGroupIconURL(icon) {
+		if ValidateGroupIconURL(icon) {
+			return icon
+		}
+		if ValidateSurgeGroupIcon(icon) {
+			if target == "surge" {
+				return icon
+			}
+			if cfg.yes("clash_b1_icons") {
+				if mapped := SurgeB1Icons8URL(icon); mapped != "" {
+					return mapped
+				}
+			}
+			if emojiHint == "" && strings.HasPrefix(icon, "EMOJI::") {
+				emojiHint = icon[len("EMOJI::"):]
+			}
+			// Clash 不支持 Surge 内置前缀；未映射时允许在开启 auto_match 时继续回退 Qure 图床。
+			continue
+		}
 		return ""
 	}
-	return icon
+	if cfg.yes("auto_match") && (!cfg.has("preset") || cfg.get("preset") == "" || cfg.get("preset") == GroupIconPresetQure) {
+		file := qureFile(groupName, kind)
+		if (file == "" || kind == "region" && file == "World_Map.png") && emojiHint != "" {
+			if hinted := qureFile(emojiHint, kind); hinted != "" {
+				file = hinted
+			}
+		}
+		if file != "" {
+			base := DefaultQureBaseURL
+			if cfg.has("base_url") && cfg.get("base_url") != "" {
+				var ok bool
+				base, ok = cfg.get("base_url").(string)
+				if !ok || !ValidateGroupIconBaseURL(base) {
+					return ""
+				}
+			}
+			icon := strings.TrimRight(base, "/") + "/" + file
+			if ValidateGroupIconURL(icon) {
+				return icon
+			}
+		}
+	}
+	return ""
 }
 
 type qureRule struct {
@@ -185,7 +410,7 @@ var qureRegions = []qureRule{
 
 func qureFile(name, kind string) string {
 	switch name {
-	case primary:
+	case primary, primaryAlt:
 		return "Proxy.png"
 	case manual:
 		return "Static.png"
@@ -197,7 +422,7 @@ func qureFile(name, kind string) string {
 		return "Global.png"
 	case direct:
 		return "Direct.png"
-	case "🐠 漏网之鱼":
+	case "🐠 漏网之鱼", "漏网之鱼":
 		return "Final.png"
 	case "🏠 Home":
 		return "WiFi.png"

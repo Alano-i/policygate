@@ -1,19 +1,32 @@
-import { useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, GripVertical, Pencil, Plus, Search, Star, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, Check, MoreHorizontal, Plus, Search, Star, X } from "lucide-react";
 import { api } from "../api/client";
 import { GroupIconsCard } from "../components/GroupIconsCard";
 import { GroupIconField, GroupIconModal } from "../components/GroupIconModal";
 import { GroupIconButton } from "../components/GroupIconPreview";
 import { cleanGroupIcons, validateGroupIconValue } from "../utils/groupIcons";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { SmoothCollapse } from "../components/SmoothCollapse";
 import { RegionNodes } from "../components/RegionNodes";
-import { BUILTIN_EXITS, candidateGroups, searchRegion } from "../utils/sceneRegions";
+import {
+  BUILTIN_EXITS,
+  candidateGroups,
+  extractLeadingEmoji,
+  preferredDefaultSceneTarget,
+  searchRegion,
+  summarizePolicyGroupRefs,
+  validateRenameGroupName,
+} from "../utils/sceneRegions";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
-import { applyRegionPatch, buildRegionConfig, normalizeRegionType } from "../utils/policyForms";
+import {
+  applyRegionPatch,
+  applyScenePatch,
+  buildRegionConfig,
+  normalizeRegionType,
+  normalizeSceneType,
+} from "../utils/policyForms";
 import {
   DRAFT_STALE_BLOCK_MESSAGE,
   POLICY_BUSY_BLOCK_MESSAGE,
@@ -29,6 +42,7 @@ interface ScenesRegionsProps {
   onRefreshNodes: () => Promise<void>;
   policyBusy?: boolean;
   runPolicyMutation?: RunPolicyMutation;
+  onViewGroupRules?: (groupName: string) => void;
 }
 
 const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string }[] = [
@@ -37,6 +51,14 @@ const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string }[] = [
   { value: "selector", label: "手动选择 (selector)" },
 ];
 
+const SCENE_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
+  { value: "selector", label: "手动选择 · 默认 (selector)", shortLabel: "手动选择" },
+  { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
+  { value: "fallback", label: "故障转移 (fallback)", shortLabel: "故障转移" },
+];
+
+const CARD_VISIBLE_OPTIONS = 4;
+
 export function ScenesRegions({
   policyData,
   nodesData,
@@ -44,6 +66,7 @@ export function ScenesRegions({
   onRefreshNodes,
   policyBusy = false,
   runPolicyMutation,
+  onViewGroupRules,
 }: ScenesRegionsProps) {
   const policy = policyData.policy;
   const [localSaving, setLocalSaving] = useState(false);
@@ -53,23 +76,43 @@ export function ScenesRegions({
   const { flash } = useToast();
   const isTouchOrCompact = useTouchOrCompact();
   const { triggerFlash, getFlashClass } = useMoveFlash();
-  const [editingNoteIdx, setEditingNoteIdx] = useState<number | null>(null);
-  const [editingNoteVal, setEditingNoteVal] = useState("");
+
+  // 浮层控制：卡片右上角「⋯」更多菜单与「+N」悬浮全量候选池
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+  const [openTrayScene, setOpenTrayScene] = useState<string | null>(null);
+
+  // 弹窗状态：说明编辑、图标库、重命名、候选增删管理、新建与删除确认
+  const [noteModal, setNoteModal] = useState<{ idx: number; name: string; value: string } | null>(null);
   const [iconTarget, setIconTarget] = useState<{ kind: "service" | "region"; name: string } | null>(null);
   const iconGroups = iconTarget?.kind === "region" ? policy.regions.list : policy.scenes;
   const iconIndex = iconGroups.findIndex((g) => g.name === iconTarget?.name);
+
   const [showAddScene, setShowAddScene] = useState(false);
-  const [newScene, setNewScene] = useState<{ name: string; note: string; defaultTarget: string; icon?: string }>({
+  const [newScene, setNewScene] = useState<{
+    name: string;
+    note: string;
+    defaultTarget: string;
+    type?: RegionGroupType;
+    icon?: string;
+  }>(() => ({
     name: "",
     note: "",
-    defaultTarget: "🚀 默认代理",
-  });
+    defaultTarget: preferredDefaultSceneTarget(policy.scenes || [], policy.regions?.list || []),
+  }));
+  const [renameState, setRenameState] = useState<{
+    kind: "scene" | "region";
+    oldName: string;
+    newName: string;
+    currentIcon?: string;
+    migrateEmojiToIcon: boolean;
+  } | null>(null);
+
   const [showAddRegion, setShowAddRegion] = useState(false);
   const [newRegion, setNewRegion] = useState<RegionConfig>({ name: "", filter: "", prefer: "" });
   const [regionQuery, setRegionQuery] = useState("");
   const [pickerScene, setPickerScene] = useState<string | null>(null);
   const [sceneQuery, setSceneQuery] = useState("");
-  const [expandedSceneOptions, setExpandedSceneOptions] = useState<Record<string, boolean>>({});
+
   const [sceneDrag, setSceneDrag] = useState<{
     sceneIdx: number;
     draggedOpt: string;
@@ -83,11 +126,35 @@ export function ScenesRegions({
     rafId: number | null;
   } | null>(null);
   const pillRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
+
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "scene"; idx: number; name: string; routeCount: number }
     | { kind: "region"; idx: number; name: string }
     | null
   >(null);
+
+  // 点击浮层外部或按下 Escape 时自动收起菜单与悬浮候选池
+  useEffect(() => {
+    if (!openMenuKey && !openTrayScene) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest("[data-pg-pop]")) return;
+      setOpenMenuKey(null);
+      setOpenTrayScene(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenuKey(null);
+        setOpenTrayScene(null);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenuKey, openTrayScene]);
 
   const candidateOptions = useMemo(() => {
     const regions = (policy.regions?.list || []).map((r) => r.name);
@@ -156,8 +223,29 @@ export function ScenesRegions({
     }
   };
 
-  // --- Scene Helpers ---
+  // --- 场景组操作辅助 ---
+  const updateScene = (idx: number, patch: Partial<SceneConfig>): Promise<boolean> => {
+    const scenes = policy.scenes.map((s, i) => (i === idx ? applyScenePatch(s, patch) : s));
+    return savePolicy({ ...policy, scenes });
+  };
+
+  const changeSceneType = async (idx: number, nextType: RegionGroupType) => {
+    const current = policy.scenes[idx];
+    if (!current) return;
+    if (normalizeSceneType(current.type) === nextType) {
+      setOpenMenuKey(null);
+      return;
+    }
+    setOpenMenuKey(null);
+    const ok = await updateScene(idx, { type: nextType });
+    if (ok && nextType === "urltest" && current.options.includes("DIRECT")) {
+      flash("warn", `已将「${current.name}」设为自动测速；候选池含 DIRECT 直连，测速时可能优先选中直连`);
+    }
+  };
+
   const setSceneDefault = (sceneIdx: number, target: string) => {
+    const current = policy.scenes[sceneIdx];
+    if (!current || current.options[0] === target || saving) return;
     const scenes = policy.scenes.map((s, idx) => {
       if (idx !== sceneIdx) return s;
       const rest = s.options.filter((o) => o !== target);
@@ -204,68 +292,135 @@ export function ScenesRegions({
     if (ok) setPendingDelete(null);
   };
 
-  const removeSceneOption = (sceneIdx: number, opt: string) => {
-    const s = policy.scenes[sceneIdx];
-    if (s.options.length <= 1) return;
-    const scenes = policy.scenes.map((sc, i) =>
-      i === sceneIdx ? { ...sc, options: sc.options.filter((o) => o !== opt) } : sc
-    );
-    void savePolicy({ ...policy, scenes });
-  };
-
   const pickerIndex = policy.scenes.findIndex((scene) => scene.name === pickerScene);
   const picker = policy.scenes[pickerIndex];
 
-  const startEditNote = (idx: number, current: string) => {
-    if (saving) {
-      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
-      return;
-    }
-    setEditingNoteIdx(idx);
-    setEditingNoteVal(current);
-  };
-
-  const commitSceneNote = async (idx: number) => {
-    const trimmed = editingNoteVal.trim();
-    const orig = (policy.scenes[idx]?.note || "").trim();
+  const commitSceneNote = async () => {
+    if (!noteModal || saving) return;
+    const trimmed = noteModal.value.trim();
+    const orig = (policy.scenes[noteModal.idx]?.note || "").trim();
     if (trimmed === orig) {
-      setEditingNoteIdx(null);
+      setNoteModal(null);
       return;
     }
-    if (saving) {
-      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
-      return;
-    }
-    const scenes = policy.scenes.map((sc, i) => {
-      if (i !== idx) return sc;
-      const copy = { ...sc };
-      if (trimmed) copy.note = trimmed;
-      else delete copy.note;
-      return copy;
-    });
-    const ok = await savePolicy({ ...policy, scenes });
-    if (ok) {
-      setEditingNoteIdx(null);
-    }
+    const ok = await updateScene(noteModal.idx, { note: trimmed });
+    if (ok) setNoteModal(null);
   };
 
   const createScene = async () => {
     const name = newScene.name.trim();
     if (!name || saving || !validateGroupIconValue(newScene.icon ?? "")) return;
-    const sc: SceneConfig = {
-      name,
-      icon: newScene.icon,
-      note: newScene.note.trim() || undefined,
-      options: [newScene.defaultTarget, "🐸 手动选择"].filter((v, i, a) => a.indexOf(v) === i),
-    };
+    const target = candidateOptions.includes(newScene.defaultTarget)
+      ? newScene.defaultTarget
+      : preferredDefaultSceneTarget(policy.scenes || [], policy.regions?.list || []);
+    const sc = applyScenePatch(
+      {
+        name,
+        icon: newScene.icon,
+        note: newScene.note,
+        type: newScene.type,
+        options: [target, "🐸 手动选择"].filter((v, i, a) => a.indexOf(v) === i),
+      },
+      { icon: newScene.icon, note: newScene.note, type: newScene.type }
+    );
     const ok = await savePolicy({ ...policy, scenes: [...policy.scenes, sc] });
     if (ok) {
       setShowAddScene(false);
-      setNewScene({ name: "", note: "", defaultTarget: "🚀 默认代理" });
+      setNewScene({
+        name: "",
+        note: "",
+        defaultTarget: preferredDefaultSceneTarget(policy.scenes || [], policy.regions?.list || []),
+      });
     }
   };
 
-  // --- Region Helpers ---
+  const openRenameModal = (kind: "scene" | "region", oldName: string, currentIcon?: string) => {
+    if (saving) {
+      flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
+      return;
+    }
+    setOpenMenuKey(null);
+    setOpenTrayScene(null);
+    setRenameState({
+      kind,
+      oldName,
+      newName: oldName,
+      currentIcon,
+      migrateEmojiToIcon: !currentIcon,
+    });
+  };
+
+  const commitGroupRename = async () => {
+    if (!renameState || saving) return;
+    const trimmed = renameState.newName.trim();
+    const errMsg = validateRenameGroupName(trimmed, renameState.oldName, policy.regions?.list || [], policy.scenes || []);
+    if (errMsg) return;
+    const leading = extractLeadingEmoji(renameState.oldName);
+    const shouldMigrateIcon =
+      Boolean(leading) &&
+      !renameState.currentIcon &&
+      renameState.migrateEmojiToIcon &&
+      trimmed === leading?.cleanName;
+    if (trimmed === renameState.oldName && !shouldMigrateIcon) {
+      setRenameState(null);
+      return;
+    }
+
+    setLocalSaving(true);
+    try {
+      const payload: { kind: "scene" | "region"; old_name: string; new_name: string; icon?: string } = {
+        kind: renameState.kind,
+        old_name: renameState.oldName,
+        new_name: trimmed,
+      };
+      if (shouldMigrateIcon && leading) {
+        payload.icon = `EMOJI::${leading.emoji}`;
+      }
+      const outcome = await runSaveWithSecondaryReload({
+        saveFn: async () => {
+          const exec = runPolicyMutation
+            ? await runPolicyMutation(() => api.renameGroup(payload), onPolicyUpdated)
+            : { started: true as const, value: await api.renameGroup(payload), needsDeferredRefresh: false };
+          if (!exec.started) {
+            flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
+            return { saved: false };
+          }
+          if (!runPolicyMutation) {
+            onPolicyUpdated(exec.value);
+          }
+          return { saved: true, value: exec.value };
+        },
+        reloadFn: onRefreshNodes,
+      });
+      if (!outcome.saved) return;
+      if (outcome.reloadOk) {
+        setNodesReloadError(null);
+      } else {
+        const msg =
+          outcome.reloadError instanceof Error
+            ? outcome.reloadError.message
+            : String(outcome.reloadError || "未知错误");
+        setNodesReloadError(msg);
+      }
+      if (renameState.kind === "scene" && openTrayScene === renameState.oldName) {
+        setOpenTrayScene(trimmed);
+      }
+      const totalRefs = outcome.value?.rename?.total_refs ?? 0;
+      setRenameState(null);
+      flash(
+        "ok",
+        totalRefs > 0
+          ? `已重命名为「${trimmed}」，并自动同步 ${totalRefs} 处关联引用`
+          : `已重命名为「${trimmed}」`
+      );
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setLocalSaving(false);
+    }
+  };
+
+  // --- 地区组操作辅助 ---
   const updateRegion = (idx: number, patch: Partial<RegionConfig>): Promise<boolean> => {
     const list = policy.regions.list.map((r, i) => (i === idx ? applyRegionPatch(r, patch) : r));
     return savePolicy({ ...policy, regions: { ...policy.regions, list } });
@@ -299,13 +454,17 @@ export function ScenesRegions({
     <div className="space-y-6">
       <GroupIconsCard policy={policy} saving={saving} onSave={savePolicy} />
       {iconTarget && iconIndex >= 0 && (
-        <GroupIconModal {...iconTarget} icon={iconGroups[iconIndex].icon} config={policy.group_icons} saving={saving}
+        <GroupIconModal
+          {...iconTarget}
+          icon={iconGroups[iconIndex].icon}
+          config={policy.group_icons}
+          saving={saving}
           onClose={() => setIconTarget(null)}
           onSave={(icon) => {
             if (iconTarget.kind === "region") return updateRegion(iconIndex, { icon });
-            const scenes = policy.scenes.map((s, i) => i === iconIndex ? { ...s, icon } : s);
-            return savePolicy({ ...policy, scenes });
-          }} />
+            return updateScene(iconIndex, { icon });
+          }}
+        />
       )}
       {nodesReloadError && (
         <div
@@ -329,8 +488,9 @@ export function ScenesRegions({
           </button>
         </div>
       )}
-      {/* Scenes Section */}
-      <section className="space-y-3">
+
+      {/* 场景组 (Scenes) */}
+      <section className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold m-0">场景组 (Scenes)</h2>
           <div className="flex items-center gap-2 flex-wrap">
@@ -350,13 +510,24 @@ export function ScenesRegions({
                 />
               </div>
             )}
-            <button className="pp-btn" onClick={() => setShowAddScene(true)}>
+            <button
+              className="pp-btn"
+              onClick={() => {
+                if (!candidateOptions.includes(newScene.defaultTarget)) {
+                  setNewScene((prev) => ({
+                    ...prev,
+                    defaultTarget: preferredDefaultSceneTarget(policy.scenes || [], policy.regions?.list || []),
+                  }));
+                }
+                setShowAddScene(true);
+              }}
+            >
               <Plus size={14} /> 新增场景
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-stretch">
           {policy.scenes.map((scene, sIdx) => {
             const sq = sceneQuery.trim().toLowerCase();
             if (
@@ -367,16 +538,21 @@ export function ScenesRegions({
             ) {
               return null;
             }
-            const hasCandidates = candidateOptions.some((o) => o !== scene.name && !scene.options.includes(o));
             const routeCount = (policy.routes || []).filter((r) => r.to === scene.name).length;
-            const isEditingNote = editingNoteIdx === sIdx;
+            const sceneType = normalizeSceneType(scene.type);
+            const isUrlTest = sceneType === "urltest";
             const isDraggingScene = sceneDrag?.sceneIdx === sIdx;
             const activeOptions = isDraggingScene ? sceneDrag.previewOptions : scene.options;
-            const isOptsExpanded = Boolean(expandedSceneOptions[scene.name]);
-            const renderOption = (opt: string, oIdx: number) => {
+            const menuKey = `scene:${scene.name}`;
+            const isMenuOpen = openMenuKey === menuKey;
+            const isTrayOpen = openTrayScene === scene.name;
+
+            // 无描边、零悬停变宽的纯净拖拽胶囊（outside 仅支持拖动与点击置顶；inTray 在触屏下提供步进微调）
+            const renderPill = (opt: string, oIdx: number, inTray = false) => {
               const isPlaceholder = isDraggingScene && sceneDrag.draggedOpt === opt;
-              const pillKey = `${sIdx}::${opt}`;
-              const moveFlashClass = getFlashClass(pillKey);
+              const isPrimary = oIdx === 0 && !isUrlTest;
+              const pillKey = `${sIdx}::${inTray ? "tray::" : ""}${opt}`;
+              const moveFlashClass = getFlashClass(`${sIdx}::${opt}`);
               return (
                 <span
                   key={opt}
@@ -418,7 +594,7 @@ export function ScenesRegions({
                     e.dataTransfer.dropEffect = "move";
                     if (cur.draggedOpt === opt) return;
                     const targetRect = e.currentTarget.getBoundingClientRect();
-                    const dragEl = pillRefs.current.get(`${sIdx}::${cur.draggedOpt}`);
+                    const dragEl = pillRefs.current.get(`${sIdx}::${inTray ? "tray::" : ""}${cur.draggedOpt}`);
                     const dragRect = dragEl?.getBoundingClientRect();
                     const crossRow = Boolean(
                       dragRect && Math.abs(targetRect.top - dragRect.top) > targetRect.height * 0.5
@@ -453,62 +629,44 @@ export function ScenesRegions({
                   onDragEnd={() => {
                     clearSceneDrag();
                   }}
-                  className={`group/pill pp-chip max-w-full ${
-                    oIdx === 0 ? "pp-chip-scene" : ""
-                  } ${moveFlashClass} select-none transition-colors duration-150 motion-reduce:transition-none ${
-                    saving || isTouchOrCompact ? "cursor-default" : "cursor-grab active:cursor-grabbing"
+                  onClick={() => {
+                    if (!saving && !isUrlTest && !isPlaceholder && oIdx !== 0) {
+                      setSceneDefault(sIdx, opt);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 max-w-full rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none select-none transition-[background-color,color,opacity,transform] duration-150 motion-reduce:transition-none ${
+                    isPrimary
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
+                      : "bg-[var(--chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-110"
+                  } ${isPlaceholder ? "opacity-35" : ""} ${moveFlashClass} ${
+                    saving
+                      ? "cursor-default"
+                      : isTouchOrCompact
+                        ? isUrlTest || oIdx === 0
+                          ? "cursor-default"
+                          : "cursor-pointer active:scale-[0.97]"
+                        : "cursor-grab active:cursor-grabbing active:scale-[0.97]"
                   }`}
-                  style={
-                    isPlaceholder
-                      ? {
-                          border: "1px dashed color-mix(in srgb, var(--accent) 72%, transparent)",
-                          background: "color-mix(in srgb, var(--accent) 10%, transparent)",
-                          color: "color-mix(in srgb, var(--accent) 72%, transparent)",
-                        }
-                      : {
-                          border: "1px solid transparent",
-                        }
-                  }
                   title={
-                    isTouchOrCompact
-                      ? "点击左右箭头调整顺序，首位为默认出口"
-                      : "拖拽调整候选顺序，拖至第 1 位即设为默认出口"
+                    isUrlTest
+                      ? "按住拖动调整顺序"
+                      : oIdx === 0
+                        ? "当前默认首选出口（可按住拖动调整顺序）"
+                        : "点击设为首位默认出口，或按住拖动调整顺序"
                   }
                 >
-                  <GripVertical
-                    size={11}
-                    className={`pg-desktop-only shrink-0 -ml-0.5 ${
-                      isPlaceholder ? "opacity-55" : "opacity-40 group-hover/pill:opacity-80"
-                    }`}
-                  />
-                  {oIdx === 0 ? (
-                    <Star size={12} fill="currentColor" className="shrink-0" aria-label="默认出口" />
-                  ) : (
-                    <button type="button" title="置顶设为默认" aria-label={`将 ${opt} 设为默认出口`}
-                      className="pg-touch-reveal opacity-0 group-hover/pill:opacity-70 focus:opacity-100 hover:!opacity-100 cursor-pointer"
-                      disabled={saving || isPlaceholder}
-                      onClick={() => setSceneDefault(sIdx, opt)}
-                    >
-                      <Star size={12} />
-                    </button>
-                  )}
-                  <span className={`truncate ${isPlaceholder ? "opacity-55" : ""}`}>{opt}</span>
-                  {scene.options.length > 1 && (
+                  {isPrimary && <Star size={11} fill="currentColor" className="shrink-0" aria-label="默认出口" />}
+                  <span className="truncate">{opt}</span>
+                  {inTray && isTouchOrCompact && scene.options.length > 1 && (
                     <span
-                      className={`pg-touch-only items-center gap-0.5 ml-1 ${
-                        isPlaceholder ? "opacity-0 pointer-events-none" : ""
-                      }`}
+                      className="inline-flex items-center gap-0.5 ml-0.5"
                       onClick={(e) => e.stopPropagation()}
                     >
                       <button
                         type="button"
                         className="pg-touch-step-btn"
                         disabled={saving || oIdx === 0}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void stepSceneOption(sIdx, oIdx, -1, opt);
-                        }}
-                        title="左移一位"
+                        onClick={() => void stepSceneOption(sIdx, oIdx, -1, opt)}
                         aria-label={`将 ${opt} 左移`}
                       >
                         <ArrowLeft size={11} />
@@ -517,165 +675,278 @@ export function ScenesRegions({
                         type="button"
                         className="pg-touch-step-btn"
                         disabled={saving || oIdx >= scene.options.length - 1}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void stepSceneOption(sIdx, oIdx, 1, opt);
-                        }}
-                        title="右移一位"
+                        onClick={() => void stepSceneOption(sIdx, oIdx, 1, opt)}
                         aria-label={`将 ${opt} 右移`}
                       >
                         <ArrowRight size={11} />
                       </button>
                     </span>
                   )}
-                  {scene.options.length > 1 && (
-                    <button
-                      type="button"
-                      className={`${
-                        isPlaceholder
-                          ? "opacity-0 pointer-events-none"
-                          : "pg-touch-reveal opacity-0 group-hover/pill:opacity-70 hover:!opacity-100 focus:opacity-100"
-                      } transition-opacity cursor-pointer ml-0.5 bg-transparent border-0 p-0 text-inherit leading-none`}
-                      disabled={saving || isPlaceholder}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeSceneOption(sIdx, opt);
-                      }}
-                      title="移除选项"
-                      aria-label={`移除 ${opt}`}
-                    >
-                      ×
-                    </button>
-                  )}
                 </span>
               );
             };
 
-            // Keep the native drag source mounted for dragend (including Escape)
-            // when its preview crosses the collapse boundary.
-            const renderRange = (start: number, end: number) => {
-              const options = activeOptions.slice(start, end);
-              const pills = options.map((opt, i) => renderOption(opt, start + i));
-              if (isDraggingScene && !options.includes(sceneDrag.draggedOpt)) {
-                const original = scene.options.indexOf(sceneDrag.draggedOpt);
-                if (original >= start && original < end) {
-                  pills.push(<span key={sceneDrag.draggedOpt} hidden onDragEnd={clearSceneDrag} />);
-                }
-              }
-              return pills;
-            };
+            const shownOptions = activeOptions.slice(0, CARD_VISIBLE_OPTIONS);
+            const hiddenCount = Math.max(0, activeOptions.length - CARD_VISIBLE_OPTIONS);
+            const keepDragSourceMounted =
+              isDraggingScene &&
+              !isTrayOpen &&
+              !shownOptions.includes(sceneDrag.draggedOpt) &&
+              scene.options.indexOf(sceneDrag.draggedOpt) < CARD_VISIBLE_OPTIONS;
 
             return (
-              <div key={scene.name} className="pp-card p-4 flex flex-col gap-3">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1 min-w-0">
-                      <div className="font-semibold text-[15px] truncate">{scene.name}</div>
-                      <GroupIconButton name={scene.name} kind="service" icon={scene.icon} config={policy.group_icons}
-                        saving={saving} onClick={() => setIconTarget({ kind: "service", name: scene.name })} />
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="pp-chip text-[11px]">{routeCount} 条规则</span>
-                      {policy.scenes.length > 1 && (
+              <div key={scene.name} className="pp-card relative p-4 flex flex-col justify-between gap-3.5">
+                {/* 头部：左侧 42px 无描边大图标中心线 === 右侧「主标题 + 拉通副标题」整体中心线 */}
+                <div className="flex items-center gap-3 min-h-[42px]">
+                  <GroupIconButton
+                    variant="card"
+                    name={scene.name}
+                    kind="service"
+                    icon={scene.icon}
+                    config={policy.group_icons}
+                    saving={saving}
+                    onClick={() => setIconTarget({ kind: "service", name: scene.name })}
+                  />
+                  <div className="flex-1 min-w-0 flex flex-col justify-center gap-[3px]">
+                    <div className="flex items-center justify-between gap-2 leading-none">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <button
                           type="button"
-                          className="pp-btn !p-1 pp-btn-danger"
-                          title="删除场景组"
                           disabled={saving}
-                          onClick={() =>
-                            setPendingDelete({ kind: "scene", idx: sIdx, name: scene.name, routeCount })
-                          }
+                          title="点击重命名场景组（自动同步所有关联引用）"
+                          onClick={() => openRenameModal("scene", scene.name, scene.icon)}
+                          className="font-semibold text-[15px] leading-[20px] truncate bg-transparent border-0 p-0 text-left cursor-pointer hover:opacity-85"
+                          style={{ color: "var(--text-primary)" }}
                         >
-                          <Trash2 size={12} />
+                          {scene.name}
                         </button>
-                      )}
-                    </div>
-                  </div>
+                        {sceneType !== "selector" && (
+                          <span
+                            className="shrink-0 rounded-[5px] border-0 px-1.5 py-[2.5px] text-[10.5px] font-medium leading-none"
+                            style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                          >
+                            {sceneType === "urltest" ? "自动测速" : "故障转移"}
+                          </span>
+                        )}
+                      </div>
 
-                  {/* Multi-line wrapping scene note with inline click-to-edit textarea */}
-                  {isEditingNote ? (
-                    <div className="space-y-1.5">
-                      <textarea
-                        className="pp-input w-full text-xs leading-relaxed"
-                        rows={2}
-                        autoFocus
-                        disabled={saving}
-                        placeholder="输入场景说明..."
-                        value={editingNoteVal}
-                        onChange={(e) => setEditingNoteVal(e.target.value)}
-                        onBlur={() => {
-                          void commitSceneNote(sIdx);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            e.preventDefault();
-                            setEditingNoteIdx(null);
-                          }
-                        }}
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <button
-                          type="button"
-                          className="pp-btn !py-0.5 !px-2 text-[11px]"
-                          disabled={saving}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            setEditingNoteIdx(null);
-                          }}
-                        >
-                          <X size={11} /> 取消
-                        </button>
-                        <button
-                          type="button"
-                          className="pp-btn pp-btn-primary !py-0.5 !px-2 text-[11px]"
-                          disabled={saving}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            void commitSceneNote(sIdx);
-                          }}
-                        >
-                          <Check size={11} /> {saving ? "保存中..." : "保存"}
-                        </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {onViewGroupRules ? (
+                          <button
+                            type="button"
+                            className="rounded-full border-0 px-2.5 py-[4.5px] text-[11px] font-medium leading-none cursor-pointer transition hover:opacity-85 active:scale-95"
+                            style={
+                              routeCount > 0
+                                ? { color: "var(--accent)", background: "var(--accent-soft)" }
+                                : { color: "var(--text-muted)", background: "var(--surface-2)" }
+                            }
+                            title={
+                              routeCount > 0
+                                ? `点击查看指向「${scene.name}」的 ${routeCount} 条分流规则`
+                                : `当前无分流规则直接指向「${scene.name}」，点击前往规则工作台`
+                            }
+                            onClick={() => onViewGroupRules(scene.name)}
+                          >
+                            {routeCount} 条规则
+                          </button>
+                        ) : (
+                          <span
+                            className="rounded-full border-0 px-2.5 py-[4.5px] text-[11px] leading-none"
+                            style={{ color: "var(--text-muted)", background: "var(--surface-2)" }}
+                          >
+                            {routeCount} 条规则
+                          </span>
+                        )}
+
+                        <div className="relative inline-flex" data-pg-pop>
+                          <button
+                            type="button"
+                            aria-label={`${scene.name} 更多操作`}
+                            aria-expanded={isMenuOpen}
+                            disabled={saving}
+                            onClick={() => {
+                              setOpenTrayScene(null);
+                              setOpenMenuKey(isMenuOpen ? null : menuKey);
+                            }}
+                            className="size-[26px] rounded-[7px] border-0 bg-transparent grid place-items-center cursor-pointer transition hover:bg-[var(--surface-2)]"
+                            style={{ color: isMenuOpen ? "var(--text-primary)" : "var(--text-muted)" }}
+                          >
+                            <MoreHorizontal size={15} />
+                          </button>
+
+                          {isMenuOpen && (
+                            <div
+                              className="absolute right-0 top-[calc(100%+6px)] w-56 rounded-xl p-1.5 z-30 pg-popover-panel text-xs"
+                              style={{ transformOrigin: "top right" }}
+                            >
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  setPickerScene(scene.name);
+                                }}
+                              >
+                                <span>管理候选出口</span>
+                                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                  {scene.options.length} 项
+                                </span>
+                              </button>
+
+                              <div className="px-2.5 py-1.5 space-y-1.5">
+                                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                  策略类型
+                                </div>
+                                <div
+                                  className="grid grid-cols-3 gap-0.5 rounded-lg p-0.5"
+                                  style={{ background: "var(--surface-2)" }}
+                                >
+                                  {SCENE_TYPE_OPTIONS.map((opt) => {
+                                    const active = sceneType === opt.value;
+                                    return (
+                                      <button
+                                        key={opt.value}
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={() => void changeSceneType(sIdx, opt.value)}
+                                        className="rounded-md border-0 py-1 px-1.5 text-[11px] leading-tight whitespace-nowrap cursor-pointer transition"
+                                        style={
+                                          active
+                                            ? {
+                                                background: "var(--surface-1)",
+                                                color: "var(--accent)",
+                                                fontWeight: 600,
+                                              }
+                                            : {
+                                                background: "transparent",
+                                                color: "var(--text-secondary)",
+                                              }
+                                        }
+                                      >
+                                        {opt.shortLabel}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              <div className="my-1 h-px" style={{ background: "var(--border)" }} />
+
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+                                onClick={() => openRenameModal("scene", scene.name, scene.icon)}
+                              >
+                                <span>重命名策略组</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  setIconTarget({ kind: "service", name: scene.name });
+                                }}
+                              >
+                                <span>更换图标</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  setNoteModal({ idx: sIdx, name: scene.name, value: scene.note || "" });
+                                }}
+                              >
+                                <span>{scene.note ? "编辑场景说明" : "添加场景说明"}</span>
+                              </button>
+
+                              {policy.scenes.length > 1 && (
+                                <>
+                                  <div className="my-1 h-px" style={{ background: "var(--border)" }} />
+                                  <button
+                                    type="button"
+                                    className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--critical-soft)]"
+                                    style={{ color: "var(--critical-ink)" }}
+                                    onClick={() => {
+                                      setOpenMenuKey(null);
+                                      setPendingDelete({ kind: "scene", idx: sIdx, name: scene.name, routeCount });
+                                    }}
+                                  >
+                                    <span>删除场景组</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  ) : (
-                    <div
-                      className="group flex items-start justify-between gap-2 rounded-md px-1.5 py-1 -mx-1.5 cursor-pointer transition hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
-                      onClick={() => startEditNote(sIdx, scene.note || "")}
-                      title="点击编辑说明"
-                    >
-                      <p
-                        className="text-xs m-0 whitespace-normal break-words leading-relaxed flex-1"
-                        style={{ color: scene.note ? "var(--text-secondary)" : "var(--text-muted)" }}
-                      >
-                        {scene.note || "点击添加场景说明..."}
-                      </p>
-                      <button
-                        type="button"
-                        className="opacity-50 group-hover:opacity-100 shrink-0 mt-0.5 cursor-pointer"
+
+                    {scene.note && (
+                      <div
+                        className="w-full text-xs leading-[17px] truncate"
                         style={{ color: "var(--text-muted)" }}
-                        aria-label="编辑说明"
+                        title={scene.note}
                       >
-                        <Pencil size={12} />
-                      </button>
-                    </div>
+                        {scene.note}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 候选出口区：无描边、零宽度抖动、支持直接拖拽调序与悬浮全量展开 */}
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  onDragOver={(e) => {
+                    if (sceneDragRef.current?.sceneIdx !== sIdx) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(e) => {
+                    if (sceneDragRef.current?.sceneIdx !== sIdx) return;
+                    e.preventDefault();
+                    commitSceneDragDrop(sIdx);
+                  }}
+                >
+                  {shownOptions.length > 0 && renderPill(shownOptions[0], 0, false)}
+                  {!isUrlTest && shownOptions.length > 1 && (
+                    <span
+                      aria-hidden="true"
+                      className="w-px h-3.5 mx-0.5 shrink-0"
+                      style={{ background: "var(--border)" }}
+                    />
+                  )}
+                  {shownOptions.slice(1).map((opt, idx) => renderPill(opt, idx + 1, false))}
+                  {keepDragSourceMounted && (
+                    <span key={`ghost-${sceneDrag.draggedOpt}`} hidden onDragEnd={clearSceneDrag} />
+                  )}
+                  {hiddenCount > 0 && (
+                    <button
+                      type="button"
+                      data-pg-pop
+                      aria-expanded={isTrayOpen}
+                      title={isTrayOpen ? "收起全部候选" : `展开全部 ${activeOptions.length} 个候选出口`}
+                      onClick={() => {
+                        setOpenMenuKey(null);
+                        setOpenTrayScene(isTrayOpen ? null : scene.name);
+                      }}
+                      className="rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none cursor-pointer transition active:scale-95"
+                      style={
+                        isTrayOpen
+                          ? { background: "var(--accent-soft)", color: "var(--accent)", fontWeight: 600 }
+                          : { background: "var(--surface-2)", color: "var(--text-muted)" }
+                      }
+                    >
+                      {isTrayOpen ? "收起" : `+${hiddenCount}`}
+                    </button>
                   )}
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                      候选顺序
-                    </span>
-                    <span className="pg-desktop-only text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      拖拽排序，首位为默认
-                    </span>
-                    <span className="pg-touch-only text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      点击箭头调整顺序，首位为默认
-                    </span>
-                  </div>
+                {/* +N 悬浮全量候选面板（不撑变形卡片网格，支持完整 1..N 拖拽调序） */}
+                {isTrayOpen && (
                   <div
-                    className={scene.options.length > 12 ? "max-h-44 overflow-y-auto" : ""}
+                    data-pg-pop
+                    className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-xl p-3.5 pg-popover-panel space-y-3"
                     onDragOver={(e) => {
                       if (sceneDragRef.current?.sceneIdx !== sIdx) return;
                       e.preventDefault();
@@ -687,41 +958,42 @@ export function ScenesRegions({
                       commitSceneDragDrop(sIdx);
                     }}
                   >
-                    <div className="flex flex-wrap gap-1.5">
-                      {renderRange(0, 6)}
-                    </div>
-                    {scene.options.length > 6 && (
-                      <SmoothCollapse open={isOptsExpanded} lazy className="w-full">
-                        <div className="flex flex-wrap gap-1.5 pt-1.5">
-                          {renderRange(6, activeOptions.length)}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-[14px] font-semibold leading-snug" style={{ color: "var(--text-primary)" }}>
+                          全部 {activeOptions.length} 个候选
                         </div>
-                      </SmoothCollapse>
-                    )}
+                        <div className="text-xs leading-snug" style={{ color: "var(--text-muted)" }}>
+                          {isTouchOrCompact ? "使用 ← / → 调整顺序" : "直接拖动调整顺序"}
+                          {isUrlTest ? "" : " · 点击置顶"}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          className="rounded-lg border-0 px-2.5 py-1.5 text-xs leading-none whitespace-nowrap cursor-pointer transition hover:brightness-110"
+                          style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                          onClick={() => {
+                            setOpenTrayScene(null);
+                            setPickerScene(scene.name);
+                          }}
+                        >
+                          管理
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded-lg border-0 px-2.5 py-1.5 text-xs leading-none whitespace-nowrap cursor-pointer transition hover:brightness-110"
+                          style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
+                          onClick={() => setOpenTrayScene(null)}
+                        >
+                          收起
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {activeOptions.map((opt, idx) => renderPill(opt, idx, true))}
+                    </div>
                   </div>
-                  {scene.options.length > 6 && (
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer bg-transparent border-0 p-0 transition hover:opacity-80"
-                      style={{ color: "var(--accent)" }}
-                      aria-expanded={isOptsExpanded}
-                      onClick={() =>
-                        setExpandedSceneOptions((prev) => ({
-                          ...prev,
-                          [scene.name]: !prev[scene.name],
-                        }))
-                      }
-                    >
-                      {isOptsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                      <span>{isOptsExpanded ? "收起" : `展开全部 (${scene.options.length})`}</span>
-                    </button>
-                  )}
-                </div>
-
-                {hasCandidates && (
-                  <button type="button" className="pp-btn self-start !py-1 text-xs"
-                    disabled={saving} onClick={() => setPickerScene(scene.name)}>
-                    <Plus size={13} /> 添加候选出口
-                  </button>
                 )}
               </div>
             );
@@ -729,18 +1001,25 @@ export function ScenesRegions({
         </div>
       </section>
 
-      {/* Regions Section */}
-      <section className="space-y-3">
+      {/* 地区组 (Regions) —— 同步升级无描边 42px 大图标、中心对齐头部与 ⋯ 收纳删除菜单 */}
+      <section className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold m-0">地区组 (Regions)</h2>
           <div className="flex flex-wrap items-center gap-2">
             {policy.regions.list.length > 0 && (
               <div className="relative">
-                <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  style={{ color: "var(--text-muted)" }} />
-                <input type="search" className="pp-input !py-1 !pl-7 !pr-2.5 text-xs w-52"
-                  placeholder="筛选地区 / 正则 / 节点..." value={regionQuery}
-                  onChange={(e) => setRegionQuery(e.target.value)} />
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <input
+                  type="search"
+                  className="pp-input !py-1 !pl-7 !pr-2.5 text-xs w-52"
+                  placeholder="筛选地区 / 正则 / 节点..."
+                  value={regionQuery}
+                  onChange={(e) => setRegionQuery(e.target.value)}
+                />
               </div>
             )}
             <button className="pp-btn" onClick={() => setShowAddRegion(true)}>
@@ -749,102 +1028,172 @@ export function ScenesRegions({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-stretch">
           {policy.regions.list.map((reg, idx) => {
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
             const result = searchRegion(reg, preview.matched_all, regionQuery);
             if (!result) return null;
             const regionType = normalizeRegionType(reg.type);
+            const menuKey = `region:${reg.name}`;
+            const isMenuOpen = openMenuKey === menuKey;
+
             return (
-              <div key={reg.name} className="pp-card p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1 min-w-0">
-                    <div className="font-semibold text-[15px] truncate" title={reg.name}>{reg.name}</div>
-                    <GroupIconButton name={reg.name} kind="region" icon={reg.icon} config={policy.group_icons}
-                      saving={saving} onClick={() => setIconTarget({ kind: "region", name: reg.name })} />
+              <div key={reg.name} className="pp-card relative p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-3 min-h-[42px]">
+                    <GroupIconButton
+                      variant="card"
+                      name={reg.name}
+                      kind="region"
+                      icon={reg.icon}
+                      config={policy.group_icons}
+                      saving={saving}
+                      onClick={() => setIconTarget({ kind: "region", name: reg.name })}
+                    />
+                    <div className="flex-1 min-w-0 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        title="点击重命名地区组（自动同步所有关联引用）"
+                        onClick={() => openRenameModal("region", reg.name, reg.icon)}
+                        className="font-semibold text-[15px] leading-[20px] truncate bg-transparent border-0 p-0 text-left cursor-pointer hover:opacity-85"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {reg.name}
+                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span
+                          className="rounded-full border-0 px-2.5 py-[4.5px] text-[11px] leading-none"
+                          style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                        >
+                          {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
+                        </span>
+
+                        <div className="relative inline-flex" data-pg-pop>
+                          <button
+                            type="button"
+                            aria-label={`${reg.name} 更多操作`}
+                            aria-expanded={isMenuOpen}
+                            disabled={saving}
+                            onClick={() => {
+                              setOpenTrayScene(null);
+                              setOpenMenuKey(isMenuOpen ? null : menuKey);
+                            }}
+                            className="size-[26px] rounded-[7px] border-0 bg-transparent grid place-items-center cursor-pointer transition hover:bg-[var(--surface-2)]"
+                            style={{ color: isMenuOpen ? "var(--text-primary)" : "var(--text-muted)" }}
+                          >
+                            <MoreHorizontal size={15} />
+                          </button>
+
+                          {isMenuOpen && (
+                            <div
+                              className="absolute right-0 top-[calc(100%+6px)] w-44 rounded-xl p-1.5 z-30 pg-popover-panel text-xs"
+                              style={{ transformOrigin: "top right" }}
+                            >
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+                                onClick={() => openRenameModal("region", reg.name, reg.icon)}
+                              >
+                                <span>重命名地区组</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  setIconTarget({ kind: "region", name: reg.name });
+                                }}
+                              >
+                                <span>更换图标</span>
+                              </button>
+                              <div className="my-1 h-px" style={{ background: "var(--border)" }} />
+                              <button
+                                type="button"
+                                className="w-full flex items-center justify-between rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left cursor-pointer hover:bg-[var(--critical-soft)]"
+                                style={{ color: "var(--critical-ink)" }}
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  setPendingDelete({ kind: "region", idx, name: reg.name });
+                                }}
+                              >
+                                <span>删除地区组</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="pp-chip text-[11px]">
-                      {preview.matched_all.length} 节点 · Surge {preview.matched_surge.length}
+
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="w-14 shrink-0" style={{ color: "var(--text-secondary)" }}>
+                      策略类型
                     </span>
-                    <button
-                      type="button"
-                      className="pp-btn !p-1 pp-btn-danger"
-                      title="删除地区组"
+                    <select
+                      aria-label="策略类型"
+                      className="pp-input flex-1 text-xs"
                       disabled={saving}
-                      onClick={() => setPendingDelete({ kind: "region", idx, name: reg.name })}
+                      value={regionType}
+                      onChange={(e) => {
+                        const nextType = e.target.value as RegionGroupType;
+                        if (nextType !== regionType) {
+                          void updateRegion(idx, { type: nextType });
+                        }
+                      }}
                     >
-                      <Trash2 size={12} />
-                    </button>
+                      {REGION_TYPE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                </div>
 
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="w-14 shrink-0" style={{ color: "var(--text-secondary)" }}>
-                    策略类型
-                  </span>
-                  <select
-                    aria-label="策略类型"
-                    className="pp-input flex-1 text-xs"
-                    disabled={saving}
-                    value={regionType}
-                    onChange={(e) => {
-                      const nextType = e.target.value as RegionGroupType;
-                      if (nextType !== regionType) {
-                        void updateRegion(idx, { type: nextType });
-                      }
-                    }}
-                  >
-                    {REGION_TYPE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div>
-                    <label className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
-                      匹配正则 (filter)
-                    </label>
-                    <input
-                      key={`filter-${reg.name}-${reg.filter}`}
-                      className="pp-input w-full mono text-xs"
-                      defaultValue={reg.filter}
-                      disabled={saving}
-                      onBlur={(e) => {
-                        const target = e.currentTarget;
-                        const nextVal = target.value;
-                        if (nextVal !== reg.filter) {
-                          void updateRegion(idx, { filter: nextVal }).then((ok) => {
-                            if (!ok) target.value = reg.filter;
-                          });
-                        }
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
-                      优先关键词 (prefer)
-                    </label>
-                    <input
-                      key={`prefer-${reg.name}-${reg.prefer || ""}`}
-                      className="pp-input w-full mono text-xs"
-                      defaultValue={reg.prefer || ""}
-                      disabled={saving}
-                      placeholder="如 IEPL|专线（可选）"
-                      onBlur={(e) => {
-                        const target = e.currentTarget;
-                        const nextVal = target.value;
-                        const prevVal = reg.prefer || "";
-                        if (nextVal !== prevVal) {
-                          void updateRegion(idx, { prefer: nextVal || undefined }).then((ok) => {
-                            if (!ok) target.value = prevVal;
-                          });
-                        }
-                      }}
-                    />
+                  <div className="space-y-2.5 text-xs">
+                    <div>
+                      <label className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
+                        匹配正则
+                      </label>
+                      <input
+                        key={`filter-${reg.name}-${reg.filter}`}
+                        className="pp-input w-full mono text-xs"
+                        defaultValue={reg.filter}
+                        disabled={saving}
+                        onBlur={(e) => {
+                          const target = e.currentTarget;
+                          const nextVal = target.value;
+                          if (nextVal !== reg.filter) {
+                            void updateRegion(idx, { filter: nextVal }).then((ok) => {
+                              if (!ok) target.value = reg.filter;
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
+                        优先关键词
+                      </label>
+                      <input
+                        key={`prefer-${reg.name}-${reg.prefer || ""}`}
+                        className="pp-input w-full mono text-xs"
+                        defaultValue={reg.prefer || ""}
+                        disabled={saving}
+                        placeholder="如 IEPL|专线（可选）"
+                        onBlur={(e) => {
+                          const target = e.currentTarget;
+                          const nextVal = target.value;
+                          const prevVal = reg.prefer || "";
+                          if (nextVal !== prevVal) {
+                            void updateRegion(idx, { prefer: nextVal || undefined }).then((ok) => {
+                              if (!ok) target.value = prevVal;
+                            });
+                          }
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -852,7 +1201,11 @@ export function ScenesRegions({
                   <div className="text-[11px] mb-1.5" style={{ color: "var(--text-secondary)" }}>
                     命中节点
                   </div>
-                  <RegionNodes primary={preview.matched_all[0]} {...result} search={regionQuery.trim().toLowerCase()} />
+                  <RegionNodes
+                    primary={preview.matched_all[0]}
+                    {...result}
+                    search={regionQuery.trim().toLowerCase()}
+                  />
                 </div>
               </div>
             );
@@ -860,56 +1213,131 @@ export function ScenesRegions({
         </div>
       </section>
 
+      {/* 管理候选出口弹窗（统一收纳添加新候选与移除已有候选） */}
       {picker && (
-        <CandidatePicker
+        <SceneCandidatesModal
           policy={policy}
           scene={picker}
           saving={saving}
           onClose={() => setPickerScene(null)}
-          onAdd={async (names) => {
-            if (await commitSceneOptionsOrder(pickerIndex, [...picker.options, ...names])) setPickerScene(null);
-          }}
+          onSaveOptions={(nextOpts) => commitSceneOptionsOrder(pickerIndex, nextOpts)}
         />
       )}
 
-      {/* Add Scene Modal */}
+      {/* 编辑场景说明弹窗 */}
+      {noteModal && (
+        <Modal
+          open
+          title={`场景说明 · ${noteModal.name}`}
+          onClose={() => {
+            if (!saving) setNoteModal(null);
+          }}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3 text-xs">
+            <textarea
+              autoFocus
+              rows={3}
+              disabled={saving}
+              className="pp-input w-full leading-relaxed"
+              placeholder="输入简短说明（留空保存则在卡片中自动隐藏）..."
+              value={noteModal.value}
+              onChange={(e) => setNoteModal({ ...noteModal, value: e.target.value })}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void commitSceneNote();
+                }
+              }}
+            />
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {noteModal.value.trim() ? (
+                <button
+                  type="button"
+                  className="pp-btn"
+                  disabled={saving}
+                  onClick={() => setNoteModal({ ...noteModal, value: "" })}
+                >
+                  清空文字
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button type="button" className="pp-btn" disabled={saving} onClick={() => setNoteModal(null)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-primary"
+                  disabled={saving}
+                  onClick={() => void commitSceneNote()}
+                >
+                  <Check size={13} /> {saving ? "保存中..." : "保存说明"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* 新增场景组弹窗 */}
       <Modal open={showAddScene} title="新增场景组" onClose={() => setShowAddScene(false)}>
         <div className="space-y-3 text-xs">
           <div>
-            <label className="block mb-1 font-medium">场景名称（建议带 Emoji）</label>
+            <label className="block mb-1 font-medium">场景名称</label>
             <input
               className="pp-input w-full"
-              placeholder="例如 🎮 游戏"
+              placeholder="例如 游戏"
               value={newScene.name}
               onChange={(e) => setNewScene({ ...newScene, name: e.target.value })}
             />
           </div>
           <div>
-            <label className="block mb-1 font-medium">说明</label>
+            <label className="block mb-1 font-medium">说明（可选）</label>
             <textarea
               className="pp-input w-full"
               rows={2}
-              placeholder="用途说明"
+              placeholder="留空则在卡片中自动隐藏"
               value={newScene.note}
               onChange={(e) => setNewScene({ ...newScene, note: e.target.value })}
             />
           </div>
-          <div>
-            <label className="block mb-1 font-medium">默认出口</label>
-            <select
-              className="pp-input w-full"
-              value={newScene.defaultTarget}
-              onChange={(e) => setNewScene({ ...newScene, defaultTarget: e.target.value })}
-            >
-              {candidateOptions.map((o) => (
-                <option key={o} value={o}>
-                  {o}
-                </option>
-              ))}
-            </select>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block mb-1 font-medium">默认出口</label>
+              <select
+                className="pp-input w-full"
+                value={newScene.defaultTarget}
+                onChange={(e) => setNewScene({ ...newScene, defaultTarget: e.target.value })}
+              >
+                {candidateOptions.map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block mb-1 font-medium">策略类型</label>
+              <select
+                className="pp-input w-full"
+                value={normalizeSceneType(newScene.type)}
+                onChange={(e) => setNewScene({ ...newScene, type: e.target.value as RegionGroupType })}
+              >
+                {SCENE_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
-          <GroupIconField value={newScene.icon} disabled={saving}
-            onChange={(icon) => setNewScene({ ...newScene, icon })} />
+          <GroupIconField
+            value={newScene.icon}
+            disabled={saving}
+            onChange={(icon) => setNewScene({ ...newScene, icon })}
+          />
           <div className="flex justify-end gap-2 pt-2">
             <button className="pp-btn" onClick={() => setShowAddScene(false)} disabled={saving}>
               取消
@@ -925,14 +1353,14 @@ export function ScenesRegions({
         </div>
       </Modal>
 
-      {/* Add Region Modal */}
+      {/* 新增地区组弹窗 */}
       <Modal open={showAddRegion} title="新增地区组" onClose={() => setShowAddRegion(false)}>
         <div className="space-y-3 text-xs">
           <div>
             <label className="block mb-1 font-medium">地区名称</label>
             <input
               className="pp-input w-full"
-              placeholder="例如 🇹🇼 台湾"
+              placeholder="例如 台湾"
               value={newRegion.name}
               onChange={(e) => setNewRegion({ ...newRegion, name: e.target.value })}
             />
@@ -956,7 +1384,9 @@ export function ScenesRegions({
             />
           </div>
           <div>
-            <label htmlFor="new-region-type" className="block mb-1 font-medium">策略类型 (type)</label>
+            <label htmlFor="new-region-type" className="block mb-1 font-medium">
+              策略类型 (type)
+            </label>
             <select
               id="new-region-type"
               className="pp-input w-full"
@@ -971,8 +1401,11 @@ export function ScenesRegions({
               ))}
             </select>
           </div>
-          <GroupIconField value={newRegion.icon} disabled={saving}
-            onChange={(icon) => setNewRegion({ ...newRegion, icon })} />
+          <GroupIconField
+            value={newRegion.icon}
+            disabled={saving}
+            onChange={(icon) => setNewRegion({ ...newRegion, icon })}
+          />
           <div className="flex justify-end gap-2 pt-2">
             <button className="pp-btn" onClick={() => setShowAddRegion(false)} disabled={saving}>
               取消
@@ -980,14 +1413,117 @@ export function ScenesRegions({
             <button
               className="pp-btn pp-btn-primary"
               onClick={() => void createRegion()}
-              disabled={saving || !newRegion.name.trim() || !newRegion.filter.trim() || !validateGroupIconValue(newRegion.icon ?? "")}
+              disabled={
+                saving ||
+                !newRegion.name.trim() ||
+                !newRegion.filter.trim() ||
+                !validateGroupIconValue(newRegion.icon ?? "")
+              }
             >
               {saving ? "保存中..." : "创建地区"}
             </button>
           </div>
         </div>
       </Modal>
-      {/* Confirm Delete Scene / Region */}
+
+      {/* 级联重命名场景组 / 地区组弹窗 */}
+      {renameState &&
+        (() => {
+          const trimmed = renameState.newName.trim();
+          const errMsg = validateRenameGroupName(
+            trimmed,
+            renameState.oldName,
+            policy.regions?.list || [],
+            policy.scenes || []
+          );
+          const leading = extractLeadingEmoji(renameState.oldName);
+          const refParts = summarizePolicyGroupRefs(policy, renameState.oldName);
+          const unchanged = trimmed === renameState.oldName;
+          return (
+            <Modal
+              open
+              title={renameState.kind === "scene" ? "重命名场景组" : "重命名地区组"}
+              onClose={() => {
+                if (!saving) setRenameState(null);
+              }}
+              maxWidth="max-w-md"
+            >
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="block mb-1 font-medium" htmlFor="rename-group-input">
+                    新名称
+                  </label>
+                  <input
+                    id="rename-group-input"
+                    autoFocus
+                    className="pp-input w-full"
+                    disabled={saving}
+                    value={renameState.newName}
+                    aria-invalid={Boolean(errMsg)}
+                    onChange={(e) => setRenameState({ ...renameState, newName: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !errMsg && !unchanged && !saving) {
+                        e.preventDefault();
+                        void commitGroupRename();
+                      }
+                    }}
+                  />
+                  {errMsg && (
+                    <p role="alert" className="mt-1 m-0" style={{ color: "var(--critical-ink)" }}>
+                      {errMsg}
+                    </p>
+                  )}
+                </div>
+
+                {leading && (
+                  <div className="space-y-2">
+                    {trimmed !== leading.cleanName && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        className="pp-chip cursor-pointer !px-2.5 !py-1 hover:opacity-85"
+                        onClick={() => setRenameState({ ...renameState, newName: leading.cleanName })}
+                      >
+                        去除前缀 Emoji → {leading.cleanName}
+                      </button>
+                    )}
+                    {!renameState.currentIcon && trimmed === leading.cleanName && (
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={renameState.migrateEmojiToIcon}
+                          style={{ accentColor: "var(--accent)" }}
+                          onChange={(e) => setRenameState({ ...renameState, migrateEmojiToIcon: e.target.checked })}
+                        />
+                        <span>同时将前缀 Emoji 设为组图标（EMOJI::{leading.emoji}）</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                <p className="m-0 leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                  保存时自动同步：{refParts.length > 0 ? `${refParts.join(" · ")}，以及` : ""}关联节点中转、Overlay 与加速引用。
+                </p>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button type="button" className="pp-btn" disabled={saving} onClick={() => setRenameState(null)}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-primary"
+                    disabled={saving || Boolean(errMsg) || unchanged}
+                    onClick={() => void commitGroupRename()}
+                  >
+                    {saving ? "保存中..." : "保存并同步引用"}
+                  </button>
+                </div>
+              </div>
+            </Modal>
+          );
+        })()}
+
+      {/* 删除确认弹窗 */}
       <ConfirmDialog
         open={pendingDelete !== null}
         title={pendingDelete?.kind === "scene" ? "确认删除场景组" : "确认删除地区组"}
@@ -1015,49 +1551,149 @@ export function ScenesRegions({
   );
 }
 
-function CandidatePicker({ policy, scene, saving, onClose, onAdd }: {
+function SceneCandidatesModal({
+  policy,
+  scene,
+  saving,
+  onClose,
+  onSaveOptions,
+}: {
   policy: PolicyDocument;
   scene: SceneConfig;
   saving: boolean;
   onClose: () => void;
-  onAdd: (names: string[]) => Promise<void>;
+  onSaveOptions: (nextOptions: string[]) => Promise<boolean>;
 }) {
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<string[]>([]);
-  const groups = candidateGroups(policy.regions.list, policy.scenes, scene, query);
+  const [currentOptions, setCurrentOptions] = useState<string[]>(() => [...scene.options]);
+  const draftScene = useMemo(() => ({ ...scene, options: currentOptions }), [scene, currentOptions]);
+  const availableGroups = useMemo(
+    () => candidateGroups(policy.regions.list, policy.scenes, draftScene, query),
+    [policy.regions.list, policy.scenes, draftScene, query]
+  );
+
+  const hasChanges =
+    currentOptions.length !== scene.options.length ||
+    currentOptions.some((opt, idx) => opt !== scene.options[idx]);
+
+  const removeCurrent = (opt: string) => {
+    if (currentOptions.length <= 1) return;
+    setCurrentOptions((prev) => prev.filter((item) => item !== opt));
+  };
+
+  const addCandidate = (opt: string) => {
+    setCurrentOptions((prev) => (prev.includes(opt) ? prev : [...prev, opt]));
+  };
+
   return (
-    <Modal open title={`添加候选出口 · ${scene.name}`} onClose={onClose} maxWidth="max-w-md">
-      <div className="space-y-4 text-xs" onKeyDown={(e) => {
-        if (e.key === "Escape") onClose();
-      }}>
-        <input autoFocus type="search" className="pp-input w-full" placeholder="搜索候选出口..."
-          value={query} onChange={(e) => setQuery(e.target.value)} />
-        <div className="space-y-4 max-h-[50vh] overflow-y-auto">
-          {groups.map(({ label, options }) => (
-            <div key={label}>
-              <div className="pb-1.5 font-medium" style={{ color: "var(--text-secondary)" }}>{label}</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {options.map((name) => {
-                  const checked = selected.includes(name);
-                  return (
-                    <label key={name} title={name}
-                      className={`pp-chip !py-2 cursor-pointer ${checked ? "pp-chip-scene" : ""}`}>
-                      <input type="checkbox" checked={checked} disabled={saving}
-                        style={{ accentColor: "var(--accent)" }}
-                        onChange={() => setSelected(checked ? selected.filter((v) => v !== name) : [...selected, name])} />
-                      <span className="truncate">{name}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-          {!groups.length && <div style={{ color: "var(--text-muted)" }}>没有匹配的候选出口</div>}
+    <Modal open title={`管理候选出口 · ${scene.name}`} onClose={onClose} maxWidth="max-w-lg">
+      <div
+        className="space-y-4 text-xs"
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !saving) onClose();
+        }}
+      >
+        {/* 已选候选池：点击 × 移除（至少保留 1 项） */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+              当前候选出口（{currentOptions.length} 项）
+            </span>
+            <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              点击标签右侧 × 移除，至少保留 1 项
+            </span>
+          </div>
+          <div
+            className="rounded-xl p-2.5 flex flex-wrap gap-1.5"
+            style={{ background: "var(--surface-2)" }}
+          >
+            {currentOptions.map((opt, idx) => {
+              const isFirst = idx === 0 && normalizeSceneType(scene.type) !== "urltest";
+              return (
+                <span
+                  key={opt}
+                  className={`inline-flex items-center gap-1.5 rounded-[8px] border-0 px-2.5 py-1.5 text-xs leading-none ${
+                    isFirst
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
+                      : "bg-[var(--surface-1)] text-[var(--text-primary)]"
+                  }`}
+                >
+                  {isFirst && <Star size={11} fill="currentColor" className="shrink-0" />}
+                  <span className="truncate max-w-[160px]">{opt}</span>
+                  {currentOptions.length > 1 && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      aria-label={`移除 ${opt}`}
+                      title={`移除 ${opt}`}
+                      onClick={() => removeCurrent(opt)}
+                      className="inline-flex items-center justify-center rounded border-0 bg-transparent p-0 cursor-pointer opacity-60 hover:opacity-100"
+                      style={{ color: "inherit" }}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
         </div>
-        <div className="flex justify-end gap-2">
-          <button className="pp-btn" onClick={onClose}>取消</button>
-          <button className="pp-btn pp-btn-primary" disabled={saving || !selected.length}
-            onClick={() => void onAdd(selected)}>添加 ({selected.length})</button>
+
+        {/* 可添加候选池 */}
+        <div className="space-y-2.5">
+          <input
+            type="search"
+            className="pp-input w-full"
+            placeholder="搜索可添加的地区组、场景组或内置出口..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div className="space-y-3 max-h-[40vh] overflow-y-auto pr-0.5">
+            {availableGroups.map(({ label, options }) => (
+              <div key={label}>
+                <div className="pb-1.5 font-medium" style={{ color: "var(--text-secondary)" }}>
+                  {label}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {options.map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      disabled={saving}
+                      title={`添加 ${name}`}
+                      onClick={() => addCandidate(name)}
+                      className="inline-flex items-center gap-1 rounded-[8px] border-0 px-2.5 py-1.5 text-xs leading-none cursor-pointer transition hover:brightness-110 active:scale-95"
+                      style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                    >
+                      <Plus size={12} />
+                      <span className="truncate max-w-[160px]">{name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+            {!availableGroups.length && (
+              <div className="py-2" style={{ color: "var(--text-muted)" }}>
+                {query.trim() ? "没有匹配的候选出口" : "所有可用出口均已加入当前场景"}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button type="button" className="pp-btn" disabled={saving} onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="pp-btn pp-btn-primary"
+            disabled={saving || !hasChanges}
+            onClick={async () => {
+              if (await onSaveOptions(currentOptions)) onClose();
+            }}
+          >
+            {saving ? "保存中..." : "保存候选变更"}
+          </button>
         </div>
       </div>
     </Modal>

@@ -1,4 +1,4 @@
-import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType } from "../types";
+import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
 
 export type OptimisticMode = "inherit" | "on" | "off";
 
@@ -182,6 +182,34 @@ export function buildRegionConfig(draft: RegionConfig): RegionConfig {
   const normalized = normalizeRegionType(draft.type);
   if (normalized !== "fallback") {
     next.type = normalized;
+  }
+  return next;
+}
+
+export function normalizeSceneType(value?: string): RegionGroupType {
+  const raw = text(value);
+  if (raw === "urltest" || raw === "url-test") return "urltest";
+  if (raw === "fallback") return "fallback";
+  return "selector";
+}
+
+export function applyScenePatch(scene: SceneConfig, patch: Partial<SceneConfig>): SceneConfig {
+  const next: SceneConfig = { ...scene, ...patch };
+  if ("icon" in patch && !next.icon) {
+    delete next.icon;
+  }
+  if ("note" in patch) {
+    const trimmed = next.note?.trim();
+    if (trimmed) next.note = trimmed;
+    else delete next.note;
+  }
+  if ("type" in patch) {
+    const normalized = normalizeSceneType(patch.type);
+    if (normalized === "selector") {
+      delete next.type;
+    } else {
+      next.type = normalized;
+    }
   }
   return next;
 }

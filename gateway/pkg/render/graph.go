@@ -147,17 +147,17 @@ func (j job) invalidDetours() (map[string]string, set) {
 	for k := range valid {
 		known.add(k)
 	}
-	for _, g := range j.prune(j.candidates(), known) {
-		valid.add(g.id)
-		if g.subnet {
-			ground.add(g.id)
-		} else {
-			edges[g.id] = g.children
+		for _, g := range j.prune(j.candidates(), known) {
+			valid.add(g.id)
+			if g.subnet {
+				ground.add(g.id)
+			} else {
+				edges[g.id] = g.children
+			}
+			if isPrimaryGroup(g.id) {
+				edges[helper] = []string{g.id, "DIRECT"}
+			}
 		}
-		if g.id == primary {
-			edges[helper] = []string{primary, "DIRECT"}
-		}
-	}
 	valid.add(helper)
 	for _, id := range []string{"DIRECT", "REJECT", "REJECT-DROP", "REJECT-TINYGIF", "REJECT-NO-DROP", "BLOCK", "COMPATIBLE", direct} {
 		delete(valid, id)

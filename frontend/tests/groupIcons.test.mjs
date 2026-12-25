@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cleanGroupIcons, defaultQureBaseUrl, resolveGroupIcon, systemGroups,
-  validateGroupIconBaseUrl, validateGroupIconUrl, validateGroupIconValue,
+  cleanGroupIcons, defaultQureBaseUrl, normalizePastedGroupIcon, parseSurgeGroupIcon,
+  resolveGroupIcon, resolveGroupIconForTarget, surgeB1Icons8Url, systemGroups,
+  validateGroupIconBaseUrl, validateGroupIconUrl, validateGroupIconValue, validateSurgeGroupIcon,
 } from "../src/utils/groupIcons.ts";
+import { searchLocalSurgeB1, SURGE_B1_CURATED, surgeB1PreviewUrl } from "../src/utils/surgeIconCatalog.ts";
 import { applyRegionPatch, buildRegionConfig } from "../src/utils/policyForms.ts";
 
 const base = "https://cdn.example.test/icons";
@@ -179,4 +181,128 @@ test("policy cleanup preserves unrelated settings and overlay overrides without 
   assert.deepEqual(next.group_icons, { system_overrides: { GLOBAL: "none", custom } });
   assert.equal(next.scenes[0].icon, "none");
   assert.equal(policy.scenes[0].icon, "NONE");
+});
+
+test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog search, and resolve per client", () => {
+  for (const valid of [
+    "B1::Arrows::Chevron",
+    "B1::User Interface::In Progress",
+    "B1::Security::Smart Home Checked",
+    "B1::Folders::Movies Folder(2)",
+    "B1::Logos::Apple Logo",
+    "EMOJI::🇭🇰",
+    "EMOJI::🇨🇳",
+    "EMOJI::1️⃣",
+    "EMOJI::🀄",
+    "EMOJI::🃏",
+    "EMOJI::🆘",
+    "EMOJI::🏴󠁧󠁢󠁥󠁮󠁧󠁿",
+    "SF::globe",
+    "SF::paperplane.fill",
+  ]) {
+    assert.equal(validateSurgeGroupIcon(valid), true, valid);
+    assert.equal(validateGroupIconValue(valid), true, valid);
+    assert.equal(validateGroupIconUrl(valid), false, valid);
+  }
+
+  for (const bad of [
+    "b1::Arrows::Chevron",
+    "B1::",
+    "B1::Arrows::",
+    "B1::Arrows::Double  Space",
+    "B1::Arrows::Comma,Inject",
+    'B1::Arrows::Quote"Inject',
+    "EMOJI::plain",
+    "EMOJI::中文",
+    "EMOJI::\u202e",
+    "EMOJI::\u200b",
+    "EMOJI::\u20e31",
+    "EMOJI::\u200d🚀",
+    "EMOJI::🚀\u200d",
+    "EMOJI::🇭",
+    "EMOJI::🇭🇰,hidden=1",
+    "SF::bad space",
+  ]) {
+    assert.equal(validateSurgeGroupIcon(bad), false, bad);
+    assert.equal(validateGroupIconValue(bad), false, bad);
+  }
+
+  assert.equal(
+    normalizePastedGroupIcon('  icon-url="B1::Security::Smart Home Checked" '),
+    "B1::Security::Smart Home Checked"
+  );
+  assert.deepEqual(parseSurgeGroupIcon("B1::Maps::America"), {
+    kind: "b1",
+    category: "Maps",
+    name: "America",
+    raw: "B1::Maps::America",
+  });
+
+  // Catalog integrity & keyword search (English + Chinese).
+  for (const item of SURGE_B1_CURATED) {
+    assert.equal(validateSurgeGroupIcon(item.value), true, item.value);
+    assert.equal(
+      surgeB1PreviewUrl(item.value),
+      `https://img.icons8.com/fluency/96/${item.slug}.png`,
+      item.value
+    );
+  }
+  assert.equal(searchLocalSurgeB1("apple").some((x) => x.value === "B1::Logos::Apple Logo"), true);
+  assert.equal(searchLocalSurgeB1("漏网之鱼").some((x) => x.value === "B1::Animals::Clown Fish"), true);
+
+  // Per-client resolution: Surge uses B1:: directly; Clash skips when auto_match=false and falls back to Qure when auto_match=true.
+  assert.equal(resolveGroupIconForTarget("surge", "🍏 Apple", "service", "B1::Logos::Apple Logo", {}), "B1::Logos::Apple Logo");
+  assert.equal(resolveGroupIconForTarget("clash", "🍏 Apple", "service", "B1::Logos::Apple Logo", {}), "");
+  assert.equal(
+    resolveGroupIconForTarget("clash", "🍏 Apple", "service", "B1::Logos::Apple Logo", { auto_match: true }),
+    defaultQureBaseUrl + "/Apple.png"
+  );
+
+  // With clash_b1_icons enabled, Clash reuses the exact Icons8 Fluency URL even for custom groups outside Qure.
+  assert.equal(
+    resolveGroupIconForTarget("clash", "CustomGroup", "service", "B1::Baby::Fairytale", { clash_b1_icons: true }),
+    "https://img.icons8.com/fluency/96/fairytale.png"
+  );
+  assert.equal(
+    resolveGroupIconForTarget("clash", "Apple", "service", "B1::Logos::Apple Logo", { auto_match: true, clash_b1_icons: true }),
+    "https://img.icons8.com/fluency/96/mac-os.png"
+  );
+  // Stripping the leading Emoji from a group name still matches Qure in Clash when EMOJI:: is configured.
+  assert.equal(
+    resolveGroupIconForTarget("clash", "HKZone", "region", "EMOJI::🇭🇰", { auto_match: true }),
+    defaultQureBaseUrl + "/Hong_Kong.png"
+  );
+
+  // Built-in system groups preserve original names and keep 0 external requests when auto_match=false, while supporting Surge built-in overrides.
+  assert.deepEqual(systemGroups, ["🐸 手动选择", "♻️ 自动选择", "🍃 延迟辅助", "GLOBAL", "🎯 全球直连"]);
+  assert.equal(resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "", {}), "");
+  assert.equal(resolveGroupIconForTarget("surge", "GLOBAL", "service", "", {}), "");
+  assert.equal(resolveGroupIconForTarget("clash", "🐸 手动选择", "service", "", {}), "");
+  assert.equal(
+    resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "", {
+      system_overrides: { "🐸 手动选择": "B1::User Interface::In Progress" },
+    }),
+    "B1::User Interface::In Progress"
+  );
+  assert.equal(
+    resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "", {
+      auto_match: true,
+      system_overrides: { "🐸 手动选择": "none" },
+    }),
+    ""
+  );
+
+  // ZWJ Emoji sequences, pasted HTTP icon-url, and invalid override safety.
+  assert.equal(validateSurgeGroupIcon("EMOJI::👨‍👩‍👧‍👦"), true);
+  assert.equal(
+    validateGroupIconValue(normalizePastedGroupIcon(' icon-url="https://cdn.example.test/icon.png" ')),
+    true
+  );
+  assert.equal(resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "bad|value", {}), "");
+  assert.equal(resolveGroupIconForTarget("clash", "🐸 手动选择", "service", "bad|value", {}), "");
+
+  // Every curated Surge B1 item preview URL must 1:1 match surgeB1Icons8Url used by Clash export.
+  for (const item of SURGE_B1_CURATED) {
+    assert.equal(surgeB1Icons8Url(item.value), surgeB1PreviewUrl(item.value), item.value);
+  }
 });

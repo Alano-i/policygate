@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { ChevronDown, Image } from "lucide-react";
+import { ChevronDown, Image, Sparkles } from "lucide-react";
 import type { GroupIconsConfig, PolicyDocument } from "../types";
 import {
-  defaultQureBaseUrl, iconDisabled, resolveGroupIcon, systemGroups,
-  validateGroupIconBaseUrl, validateGroupIconUrl, validateGroupIconValue,
+  defaultQureBaseUrl, groupOverride, iconDisabled, resolveGroupIconForTarget, systemGroups,
+  validateGroupIconBaseUrl, validateGroupIconUrl, validateGroupIconValue, validateSurgeGroupIcon,
 } from "../utils/groupIcons";
+import { GroupIconModal } from "./GroupIconModal";
 import { GroupIconPreview } from "./GroupIconPreview";
 import { SmoothCollapse } from "./SmoothCollapse";
 
@@ -20,10 +21,14 @@ function IconSummary({ policy }: { policy: PolicyDocument }) {
     ...policy.scenes.map((g) => g.icon),
     ...policy.regions.list.map((g) => g.icon),
     ...Object.values(cfg?.system_overrides || {}),
-  ].filter((v) => v && (cfg?.auto_match ? validateGroupIconValue(v) : validateGroupIconUrl(v))).length;
-  if (cfg?.auto_match) {
+  ].filter((v) => v && (cfg?.auto_match || cfg?.clash_b1_icons ? validateGroupIconValue(v) : (validateGroupIconUrl(v) || validateSurgeGroupIcon(v)))).length;
+  if (cfg?.auto_match || cfg?.clash_b1_icons) {
+    const parts = [
+      cfg?.auto_match ? "Qure 自动匹配" : "",
+      cfg?.clash_b1_icons ? "Clash 复用 B1" : "",
+    ].filter(Boolean);
     return <span className="pp-chip !whitespace-normal" style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}>
-      Qure 自动匹配已开{manual > 0 && " · " + manual + " 项手动覆写"}
+      {parts.join(" + ")}已开{manual > 0 && " · " + manual + " 项手动覆写"}
     </span>;
   }
   return manual ? <span className="pp-chip pp-chip-scene">仅手动图标 · {manual} 项</span>
@@ -37,16 +42,19 @@ export function GroupIconsCard({ policy, saving, onSave }: {
 }) {
   const [open, setOpen] = useState(false);
   const [systemsOpen, setSystemsOpen] = useState(false);
+  const [pickerSystemGroup, setPickerSystemGroup] = useState<string | null>(null);
   const [draft, setDraft] = useState<GroupIconsConfig>();
   const cfg = draft ?? policy.group_icons ?? {};
   const overrides = cfg.system_overrides || {};
-  const count = systemGroups.filter((name) => overrides[name]).length;
+  const count = systemGroups.filter((name) => groupOverride(name, cfg)).length;
   const invalidBase = Boolean(cfg.base_url && !validateGroupIconBaseUrl(cfg.base_url));
   const invalid = invalidBase || Object.values(overrides).some((v) => !validateGroupIconValue(v));
   const setOverride = (name: string, value: string) =>
     setDraft({ ...cfg, system_overrides: { ...overrides, [name]: value } });
   const reset = () => {
-    const remaining = Object.fromEntries(Object.entries(overrides).filter(([name]) => !systemGroups.includes(name)));
+    const remaining = Object.fromEntries(
+      Object.entries(overrides).filter(([name]) => !systemGroups.includes(name))
+    );
     setDraft({ system_overrides: remaining });
   };
 
@@ -65,20 +73,28 @@ export function GroupIconsCard({ policy, saving, onSave }: {
         <ChevronDown size={16} className={open ? "rotate-180" : ""} />
       </button>
       <SmoothCollapse open={open} lazy>
-        <fieldset disabled={saving} className="min-w-0 space-y-4 p-4 text-xs" style={{ borderTop: "1px solid var(--border)" }}>
-          <div className="space-y-1.5">
-            <label className="flex items-center gap-2 cursor-pointer font-medium text-[13px]">
-              <input type="checkbox" checked={cfg.auto_match === true} style={{ accentColor: "var(--accent)" }}
-                onChange={(e) => setDraft({ ...cfg, auto_match: e.target.checked })} />
-              启用开源图标包自动匹配（Qure 风格）
+        <fieldset disabled={saving} className="min-w-0 space-y-3.5 p-4 text-xs" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="space-y-2">
+            <label className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 cursor-pointer">
+              <span className="inline-flex items-center gap-2 font-medium text-[13px]">
+                <input type="checkbox" checked={cfg.auto_match === true} style={{ accentColor: "var(--accent)" }}
+                  onChange={(e) => setDraft({ ...cfg, auto_match: e.target.checked })} />
+                启用 Qure 图标自动匹配
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>按组名自动匹配彩色图标，单组手动设置优先</span>
             </label>
-            <p className="leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              开启后，面板预览和 Surge、Clash 客户端会从图床加载彩色图标。关闭后仅加载手动指定的图标，单组设置优先。
-            </p>
+            <label className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 cursor-pointer">
+              <span className="inline-flex items-center gap-2 font-medium text-[13px]">
+                <input type="checkbox" checked={cfg.clash_b1_icons === true} style={{ accentColor: "var(--accent)" }}
+                  onChange={(e) => setDraft({ ...cfg, clash_b1_icons: e.target.checked })} />
+                Clash 复用 Surge B1 图标
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>在 Clash 订阅中将 B1:: 自动映射为同款 Icons8 图标</span>
+            </label>
           </div>
           {(cfg.auto_match || cfg.base_url) && (
             <div className="space-y-2">
-              <label className="block font-medium" htmlFor="group-icon-base">图标镜像前缀（Base URL）</label>
+              <label className="block font-medium" htmlFor="group-icon-base">镜像前缀（Base URL）</label>
               <input id="group-icon-base" className="pp-input w-full mono" placeholder={defaultQureBaseUrl}
                 spellCheck={false} value={cfg.base_url || ""} aria-invalid={invalidBase}
                 onChange={(e) => setDraft({ ...cfg, base_url: e.target.value })} />
@@ -102,29 +118,41 @@ export function GroupIconsCard({ policy, saving, onSave }: {
               内置系统策略组图标覆写（5 组）{count > 0 && <span className="pp-chip">{count} 项</span>}
             </button>
             <SmoothCollapse open={systemsOpen} lazy>
-              <div className="space-y-2 pt-3">
-                <p style={{ color: "var(--text-secondary)" }}>默认代理、漏网之鱼等场景组和地区组可在下方对应卡片中编辑。</p>
+              <div className="space-y-2 pt-2.5">
                 {systemGroups.map((name, index) => {
-                  const value = overrides[name] || "";
+                  const value = groupOverride(name, cfg);
                   const off = iconDisabled(value);
-                  const url = resolveGroupIcon(name, "service", value, cfg);
+                  const url = resolveGroupIconForTarget("surge", name, "service", value, cfg);
                   const bad = !validateGroupIconValue(value);
+                  const defaultHint = cfg.auto_match ? "留空继承 Qure" : "留空无图标";
                   return (
                     <div key={name}>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <label htmlFor={"icon-" + index} className="w-36 flex items-center gap-2">
+                        <label htmlFor={"icon-" + index} className="w-32 flex items-center gap-2 font-medium">
                           {url && <GroupIconPreview url={url} size={20} />}{name}
                         </label>
                         <input id={"icon-" + index} className="pp-input mono min-w-0 flex-1 basis-44"
-                          spellCheck={false} placeholder={off ? "已禁用" : "留空继承"} disabled={off}
+                          spellCheck={false} placeholder={off ? "已禁用" : defaultHint} disabled={off}
                           aria-invalid={bad} value={off ? "" : value} onChange={(e) => setOverride(name, e.target.value)} />
-                        {(cfg.auto_match || off) && <label className="inline-flex gap-1 items-center cursor-pointer">
+                        <button
+                          type="button"
+                          className="pp-btn shrink-0 !py-1 !px-2 text-xs"
+                          disabled={saving || off}
+                          title={`从可视化图标库选择 ${name} 的图标`}
+                          onClick={() => setPickerSystemGroup(name)}
+                        >
+                          <Sparkles size={12} /> 图标库
+                        </button>
+                        <label
+                          className="inline-flex shrink-0 gap-1 items-center cursor-pointer"
+                          title="显式禁用该组图标（输出时不生成自动匹配图标）"
+                        >
                           <input type="checkbox" checked={off} aria-label={"禁用 " + name + " 图标"}
                             style={{ accentColor: "var(--accent)" }} onChange={(e) => setOverride(name, e.target.checked ? "none" : "")} />
                           禁用
-                        </label>}
+                        </label>
                       </div>
-                      {bad && <p role="alert" style={{ color: "var(--critical-ink)" }}>请输入有效的 HTTP(S) 图标地址。</p>}
+                      {bad && <p role="alert" style={{ color: "var(--critical-ink)" }}>请输入有效的 HTTP(S) 地址或 Surge 内置图标（B1:: / EMOJI:: / SF::）。</p>}
                     </div>
                   );
                 })}
@@ -140,6 +168,20 @@ export function GroupIconsCard({ policy, saving, onSave }: {
           </div>
         </fieldset>
       </SmoothCollapse>
+      {pickerSystemGroup && (
+        <GroupIconModal
+          name={pickerSystemGroup}
+          kind="service"
+          icon={groupOverride(pickerSystemGroup, cfg)}
+          config={cfg}
+          saving={saving}
+          onClose={() => setPickerSystemGroup(null)}
+          onSave={async (nextIcon) => {
+            setOverride(pickerSystemGroup, nextIcon);
+            return true;
+          }}
+        />
+      )}
     </section>
   );
 }
