@@ -182,21 +182,26 @@ func TestIkuaiSyncV4AndPriority(t *testing.T) {
 	}
 
 	// 同步过期或上次失败后，设备中心不再将缓存条目长期标为在线
-	staleRows := c.rows(nil, nil, M{}, nil, time.Now().Add(30*time.Minute))
-	for _, r := range staleRows {
-		if r.IP == "192.0.2.10" && r.Online {
-			t.Fatal("stale ikuai cache should not keep device online")
+	assertOffline := func(rows []*row, label string) {
+		t.Helper()
+		found := false
+		for _, r := range rows {
+			if r.IP == "192.0.2.10" {
+				found = true
+				if r.Online {
+					t.Fatalf("%s: expected 192.0.2.10 to be offline", label)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected 192.0.2.10 to remain present in rows", label)
 		}
 	}
+	assertOffline(c.rows(nil, nil, M{}, nil, time.Now().Add(30*time.Minute)), "stale ikuai cache")
 	d2.mu.Lock()
 	d2.ikuaiLastErr = "network error"
 	d2.mu.Unlock()
-	errRows := c.rows(nil, nil, M{}, nil, time.Now())
-	for _, r := range errRows {
-		if r.IP == "192.0.2.10" && r.Online {
-			t.Fatal("failed last sync should not keep device online")
-		}
-	}
+	assertOffline(c.rows(nil, nil, M{}, nil, time.Now()), "failed last sync")
 
 	// 写入不含密码的新地址文件时，绝不复借环境变量中的密码
 	t.Setenv("IKUAI_PASSWORD", "env-secret")
