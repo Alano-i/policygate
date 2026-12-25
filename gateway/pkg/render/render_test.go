@@ -611,3 +611,137 @@ func TestSurgeVLESSRenderingAndCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestPreSniffDedicatedInboundBypass(t *testing.T) {
+	for _, version := range []string{"1.12.25", "1.13.6", "1.14.9"} {
+		t.Run(version, func(t *testing.T) {
+			request := `{
+				"target": "singbox",
+				"compat": "` + version + `",
+				"proxies": [
+					{"type": "socks", "tag": "uk-node", "server": "198.51.100.10", "server_port": 443},
+					{"type": "socks", "tag": "sg-node", "server": "198.51.100.11", "server_port": 443}
+				],
+				"overlay": {
+					"inbounds": [
+						{"type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 7895},
+						{"type": "socks", "tag": "vowifi-uk", "listen": "0.0.0.0", "listen_port": 10805},
+						{"type": "socks", "tag": "vowifi-sg", "listen": "0.0.0.0", "listen_port": 10802},
+						{"type": "socks", "tag": "legacy-sniff-socks", "listen": "127.0.0.1", "listen_port": 10806, "sniff": true}
+					],
+					"route_prepend_rules": [
+						{"action": "hijack-dns", "inbound": "dns-in"},
+						{"inbound": "vowifi-uk", "outbound": "英国"},
+						{"inbound": "vowifi-sg", "action": "route", "outbound": "新加坡"},
+						{"inbound": "vowifi-missing", "outbound": "不存在组"},
+						{"inbound": "", "outbound": "英国"},
+						{"inbound": "legacy-sniff-socks", "outbound": "英国"},
+						{"inbound": "tproxy-in", "outbound": "英国"},
+						{"inbound": "tproxy-in", "domain": ["cond.example.test"], "outbound": "英国"},
+						{"action": "hijack-dns", "protocol": "dns"},
+						{"action": "sniff", "inbound": ["tproxy-in", "mixed-in"], "sniffer": ["http", "tls", "quic"], "timeout": "300ms"},
+						{"inbound": "post-sniff-socks", "outbound": "英国"}
+					]
+				},
+				"config": {
+					"settings": {"bittorrent_direct": true},
+					"regions": [
+						{"id": "英国", "filter": "uk"},
+						{"id": "新加坡", "filter": "sg"}
+					],
+					"groups": [],
+					"rules": []
+				}
+			}`
+			raw, err := Render([]byte(request))
+			if err != nil {
+				t.Fatalf("render failed: %v", err)
+			}
+			var out struct{ Content string }
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			val, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := asObj(val).sub("route").objects("rules")
+			// 期望顺序：
+			// 0: hijack-dns (dns-in)
+			// 1: vowifi-uk -> 英国（早于 protocol=dns / sniff / bittorrent_direct）
+			// 2: vowifi-sg -> 新加坡（action=route 显式形式同样早于 sniff / bittorrent_direct）
+			// 3: hijack-dns (protocol=dns)
+			// 4: sniff（保留 inbound 白名单并追加 bittorrent）
+			// 5: ip_is_private -> 🎯 全球直连
+			// 6: clash_mode direct
+			// 7: clash_mode global
+			// 8: protocol=bittorrent -> 🎯 全球直连
+			// 9: 空 inbound 规则（不得提前跳过 sniff）
+			// 10: 显式配置 sniff:true 的 legacy-sniff-socks（不得跳过 sniff）
+			// 11: 透明代理入站 tproxy-in（不得跳过 sniff，仍留在 bittorrent_direct 之后）
+			// 12: 带条件 domain 的 tproxy-in 规则（仍留在 sniff 与 bittorrent_direct 之后）
+			// 13: 写在 sniff 之后的 post-sniff-socks（仍留在 bittorrent_direct 之后）
+			if len(rules) != 14 {
+				t.Fatalf("unexpected rule count %d:\n%s", len(rules), pretty(newObj("rules", rules)))
+			}
+			if rules[0].s("action") != "hijack-dns" || rules[0].s("inbound") != "dns-in" ||
+				rules[1].s("inbound") != "vowifi-uk" || rules[1].s("outbound") != "英国" ||
+				rules[2].s("inbound") != "vowifi-sg" || rules[2].s("outbound") != "新加坡" ||
+				rules[3].s("action") != "hijack-dns" || rules[3].s("protocol") != "dns" ||
+				rules[4].s("action") != "sniff" ||
+				!slices.Equal(rules[4].list("inbound"), []string{"tproxy-in", "mixed-in"}) ||
+				!slices.Equal(rules[4].list("sniffer"), []string{"http", "tls", "quic", "bittorrent"}) ||
+				rules[8].s("protocol") != "bittorrent" || rules[8].s("outbound") != direct ||
+				rules[9].s("inbound") != "" || rules[9].s("outbound") != "英国" ||
+				rules[10].s("inbound") != "legacy-sniff-socks" || rules[10].s("outbound") != "英国" ||
+				rules[11].s("inbound") != "tproxy-in" || rules[11].s("outbound") != "英国" ||
+				rules[12].s("inbound") != "tproxy-in" || !slices.Equal(rules[12].list("domain"), []string{"cond.example.test"}) ||
+				rules[13].s("inbound") != "post-sniff-socks" || rules[13].s("outbound") != "英国" {
+				t.Fatalf("unexpected rule ordering:\n%s", pretty(newObj("rules", rules)))
+			}
+		})
+	}
+
+	// 验证全局 sniff（未限定 sniff.inbound）+ 合成 tun-in 模式下：专口 vowifi-uk 提前，合成 tun-in 不跳过 sniff。
+	t.Run("global-sniff-and-synthetic-tun", func(t *testing.T) {
+		raw, err := Render([]byte(`{
+			"target": "singbox",
+			"compat": "1.14.9",
+			"proxies": [{"type": "socks", "tag": "uk-node", "server": "198.51.100.10", "server_port": 443}],
+			"overlay": {
+				"proxy_engine": "tun",
+				"inbounds": [{"type": "socks", "tag": "vowifi-uk", "listen": "0.0.0.0", "listen_port": 10805}],
+				"route_prepend_rules": [
+					{"inbound": "vowifi-uk", "outbound": "英国"},
+					{"inbound": "tun-in", "outbound": "英国"},
+					{"action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "300ms"}
+				]
+			},
+			"config": {
+				"settings": {"bittorrent_direct": true},
+				"regions": [{"id": "英国", "filter": "uk"}],
+				"groups": [],
+				"rules": []
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		val, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules := asObj(val).sub("route").objects("rules")
+		if len(rules) != 7 ||
+			rules[0].s("inbound") != "vowifi-uk" || rules[0].s("outbound") != "英国" ||
+			rules[1].s("action") != "sniff" ||
+			rules[5].s("protocol") != "bittorrent" ||
+			rules[6].s("inbound") != "tun-in" || rules[6].s("outbound") != "英国" {
+			t.Fatalf("unexpected synthetic-tun rule ordering:\n%s", pretty(newObj("rules", rules)))
+		}
+	})
+}
