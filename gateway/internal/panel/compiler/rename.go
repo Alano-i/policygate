@@ -128,7 +128,7 @@ func marshalIndentedJSON(v any) ([]byte, error) {
 }
 
 // executeRenameGroup 在持锁状态下对草稿与全部关联文件进行两阶段预检暂存与原子写入，任一步骤失败均全量回滚。
-// 调用方已持有 s.Draft.Lock()。
+// 调用方已按全仓锁序持有 s.ConfigWrite.Lock() -> s.Draft.Lock()，本函数继续获取 s.Nodes.Lock()。
 func executeRenameGroup(s *api.State, b api.M) (api.M, *api.Failure) {
 	rawKind, okKind := b["kind"].(string)
 	rawOld, okOld := b["old_name"].(string)
@@ -161,8 +161,6 @@ func executeRenameGroup(s *api.State, b api.M) (api.M, *api.Failure) {
 
 	s.Nodes.Lock()
 	defer s.Nodes.Unlock()
-	s.ConfigWrite.Lock()
-	defer s.ConfigWrite.Unlock()
 
 	rawBytes, err := s.ReadPolicy()
 	if err != nil {

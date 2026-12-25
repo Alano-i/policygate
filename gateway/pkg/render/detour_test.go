@@ -214,11 +214,14 @@ func TestLegacyDetourCanonicalizationAndFinalAlias(t *testing.T) {
 		t.Fatalf("expected cyclic dependency diagnostic after canonicalizing legacy detour, got: %q", msg)
 	}
 
-	// 2. overlay 节点使用历史旧名 "🐸 手动选择" 作 dialer-proxy 时应归一化为 "手动选择" 正常输出，且缺省 final 应回退至 "节点选择"
+	// 2. overlay 节点使用历史旧名 "🐸 手动选择" 作 dialer-proxy / dialer_proxy 时应统一归一化为 dialer-proxy: '手动选择' 并删除下划线键，且缺省 final 应回退至 "节点选择"
 	raw, err := Render([]byte(`{
 		"target":"clash",
 		"proxies":[{"tag":"HK","type":"shadowsocks","server":"192.0.2.1","server_port":443,"cipher":"aes-128-gcm","password":"p"}],
-		"overlay":{"nodes":{"clash":[{"name":"Overlay-Landing","type":"ss","server":"192.0.2.9","port":443,"cipher":"aes-128-gcm","password":"p","dialer-proxy":"🐸 手动选择"}]}},
+		"overlay":{"nodes":{"clash":[
+			{"name":"Overlay-Landing","type":"ss","server":"192.0.2.9","port":443,"cipher":"aes-128-gcm","password":"p","dialer-proxy":"🐸 手动选择"},
+			{"name":"Overlay-Underscore","type":"ss","server":"192.0.2.10","port":443,"cipher":"aes-128-gcm","password":"p","dialer_proxy":"♻️ 自动选择"}
+		]}},
 		"config":{"groups":[{"id":"节点选择","children":["HK"]}],"rules":[]}
 	}`))
 	if err != nil {
@@ -227,6 +230,8 @@ func TestLegacyDetourCanonicalizationAndFinalAlias(t *testing.T) {
 	var out struct{ Content string }
 	if json.Unmarshal(raw, &out) != nil ||
 		!strings.Contains(out.Content, "dialer-proxy: '手动选择'") ||
+		!strings.Contains(out.Content, "dialer-proxy: '自动选择'") ||
+		strings.Contains(out.Content, "dialer_proxy:") ||
 		!strings.Contains(out.Content, "MATCH,节点选择") {
 		t.Fatalf("expected canonicalized overlay dialer-proxy and 节点选择 final fallback, got:\n%s", out.Content)
 	}

@@ -266,8 +266,8 @@ route:
 		t.Fatal(err)
 	}
 	surgeAfter := api.Obj(clientAfter["surge"])
-	if got := api.Obj(api.Obj(clientAfter["group_overrides"])["surge"])["香港"]; got == nil {
-		t.Fatalf("expected group_overrides.surge.香港 migrated, got %v", clientAfter["group_overrides"])
+	if got := api.Obj(api.Obj(clientAfter["group_overrides"])["surge"]); got["香港"] == nil || got["🇭🇰 香港"] != nil {
+		t.Fatalf("expected group_overrides.surge.香港 migrated and old key removed, got %v", clientAfter["group_overrides"])
 	}
 	if extraRules := api.Strings(surgeAfter["extra_rules"]); len(extraRules) != 2 ||
 		extraRules[0] != "AND,((DOMAIN,api.example.test),(DST-PORT,443)),香港,no-resolve" ||

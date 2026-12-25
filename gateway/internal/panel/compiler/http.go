@@ -297,6 +297,11 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add", "POST /api/policy/rename-group"} {
 		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
 			if r.Method != "GET" {
+				if strings.HasSuffix(route, "rename-group") {
+					// 与 backup 包保持全仓统一锁序：ConfigWrite -> Draft -> Nodes。
+					s.ConfigWrite.Lock()
+					defer s.ConfigWrite.Unlock()
+				}
 				s.Draft.Lock()
 				defer s.Draft.Unlock()
 			}
