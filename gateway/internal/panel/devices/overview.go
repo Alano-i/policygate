@@ -145,7 +145,7 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 			Network:  api.Or(api.S(v, "network"), api.S(ik, "network")),
 			VLAN:     vlan,
 			Wired:    wired,
-			Online:   v["online"] == true || ik["online"] == true,
+			Online:   v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)),
 		}
 		byIP[ip] = d
 		return d

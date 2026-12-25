@@ -240,7 +240,17 @@ func (u Ikuai) postJSON(ctx context.Context, c *http.Client, endpoint string, bo
 	return resp.StatusCode, resp.Header, parsed, nil
 }
 
-// sameHostRedirectOrigin 仅在目标 Location 与当前地址同主机名时返回重定向后的新 origin。
+func defaultPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+// sameHostRedirectOrigin 仅在目标 Location 同主机名、禁止协议降级且端口安全（同端口或 HTTP:80→HTTPS:443 升级）时返回新 origin。
 func sameHostRedirectOrigin(currentBase, loc string) (string, bool) {
 	cur, err := url.Parse(currentBase)
 	if err != nil || cur.Hostname() == "" || strings.TrimSpace(loc) == "" {
@@ -250,7 +260,18 @@ func sameHostRedirectOrigin(currentBase, loc string) (string, bool) {
 	if err != nil || (next.Scheme != "http" && next.Scheme != "https") {
 		return "", false
 	}
+	// 禁止 HTTPS 降级到 HTTP 传输凭据。
+	if strings.EqualFold(cur.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
+		return "", false
+	}
 	if !strings.EqualFold(cur.Hostname(), next.Hostname()) {
+		return "", false
+	}
+	curPort := defaultPort(cur)
+	nextPort := defaultPort(next)
+	samePort := curPort == nextPort
+	standardHTTPSUpgrade := strings.EqualFold(cur.Scheme, "http") && strings.EqualFold(next.Scheme, "https") && curPort == "80" && nextPort == "443"
+	if !samePort && !standardHTTPSUpgrade {
 		return "", false
 	}
 	origin := next.Scheme + "://" + next.Host
@@ -391,6 +412,31 @@ func ikuaiWireless(v M) (bool, bool) {
 	return false, false
 }
 
+func ikuaiDisabled(v M) bool {
+	for _, k := range []string{"enabled", "enable"} {
+		raw, ok := v[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch x := raw.(type) {
+		case bool:
+			if !x {
+				return true
+			}
+		case float64:
+			if x == 0 {
+				return true
+			}
+		default:
+			s := strings.ToLower(strings.TrimSpace(api.Str(raw)))
+			if s == "no" || s == "false" || s == "0" || s == "off" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Clients 登录爱快只读拉取终端名称管理、在线/离线终端监控、DHCP 静态分配与动态租约。
 func (u Ikuai) Clients(ctx context.Context) (map[string]M, error) {
 	c, err := u.newHTTPClient()
@@ -402,13 +448,16 @@ func (u Ikuai) Clients(ctx context.Context) (map[string]M, error) {
 		return nil, err
 	}
 
+	const maxPaginationRows = 20000
+	const pageSize = 200
+	var truncatedErr error
 	fetchRows := func(funcName, typeParam, dataKey, totalKey string) ([]any, bool) {
 		var all []any
 		ok := false
-		for offset := 0; offset < 1000; {
+		for offset := 0; ; {
 			res, err := u.call(ctx, c, base, funcName, M{
 				"TYPE":  typeParam,
-				"LIMIT": fmt.Sprintf("%d,200", offset),
+				"LIMIT": fmt.Sprintf("%d,%d", offset, pageSize),
 			})
 			if err != nil {
 				break
@@ -422,11 +471,18 @@ func (u Ikuai) Clients(ctx context.Context) (map[string]M, error) {
 			if total == 0 && totalKey != "total" {
 				total = api.Int(res["total"])
 			}
-			all = append(all, rows...)
-			if len(rows) < 200 || (total > 0 && offset+len(rows) >= total) {
+			if len(rows) == 0 {
 				break
 			}
+			all = append(all, rows...)
 			offset += len(rows)
+			if len(rows) < pageSize || (total > 0 && offset >= total) {
+				break
+			}
+			if offset >= maxPaginationRows {
+				truncatedErr = fmt.Errorf("爱快 %s 返回条目数超过上限 %d", funcName, maxPaginationRows)
+				break
+			}
 		}
 		return all, ok
 	}
@@ -454,7 +510,7 @@ func (u Ikuai) Clients(ctx context.Context) (map[string]M, error) {
 		anyOK = true
 		for _, raw := range rows {
 			v := api.Obj(raw)
-			if source == "ikuai-dhcp-static" && strings.EqualFold(api.S(v, "enabled"), "no") {
+			if source == "ikuai-dhcp-static" && ikuaiDisabled(v) {
 				continue
 			}
 			ip := ikuaiIP(v)
@@ -508,6 +564,9 @@ func (u Ikuai) Clients(ctx context.Context) (map[string]M, error) {
 	collect("dhcp_lease", "total,data", "data", "total", "ikuai-dhcp-lease", false)
 	collect("monitor_lanip", "offline,offline_total", "offline", "offline_total", "ikuai-offline", false)
 
+	if truncatedErr != nil {
+		return nil, truncatedErr
+	}
 	if !anyOK {
 		return nil, errors.New("爱快终端列表拉取失败")
 	}

@@ -299,14 +299,25 @@ func (s *Service) ikuai(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return s.Devices.IkuaiView(), nil
 	}
 	if r.Method == "DELETE" {
+		existed := false
+		if _, stErr := os.Stat(path); stErr == nil {
+			existed = true
+		}
 		e := os.Remove(path)
 		if e != nil && !os.IsNotExist(e) {
 			return api.Fail(500, "删除失败")
 		}
+		// 若删除文件后环境变量 IKUAI_* 仍会触发自动生效，写入空配置屏蔽文件以真正停用同步。
+		if path != "" && devices.LoadIkuai(path).Configured() {
+			if config.WriteEnv(path, "IKUAI_HOST=", "IKUAI_USERNAME=", "IKUAI_PASSWORD=", "IKUAI_VERIFY_SSL=false") != nil {
+				return api.Fail(500, "清除环境变量回退失败")
+			}
+			existed = true
+		}
 		s.Devices.ClearIkuai()
 		out := s.Devices.IkuaiView()
 		out["ok"] = true
-		out["deleted"] = e == nil
+		out["deleted"] = existed
 		return out, nil
 	}
 	if config.Unsafe(b) {

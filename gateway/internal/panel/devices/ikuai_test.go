@@ -68,8 +68,10 @@ func TestIkuaiSyncV4AndPriority(t *testing.T) {
 					{"ip_addr":"192.0.2.11","mac":"aa:bb:cc:dd:ee:03","comment":"%s","hostname":"iPhone-16","interface":"lan1"}
 				]}}`, pass)
 			case fn == "dhcp_static":
-				fmt.Fprint(w, `{"code":0,"results":{"static_total":1,"static_data":[
-					{"ip_addr":"192.0.2.12","mac":"aa:bb:cc:dd:ee:02","hostname":"MacStudio-LAN"}
+				fmt.Fprint(w, `{"code":0,"results":{"static_total":3,"static_data":[
+					{"ip_addr":"192.0.2.12","mac":"aa:bb:cc:dd:ee:02","hostname":"MacStudio-LAN","enable":1},
+					{"ip_addr":"192.0.2.19","mac":"aa:bb:cc:dd:ee:19","comment":"已停用静态1","enabled":"no"},
+					{"ip_addr":"192.0.2.20","mac":"aa:bb:cc:dd:ee:20","comment":"已停用静态2","enable":0}
 				]}}`)
 			case fn == "dhcp_lease":
 				// 198.51.100.25 => 3325256729
@@ -172,6 +174,29 @@ func TestIkuaiSyncV4AndPriority(t *testing.T) {
 	if lanRow == nil || !lanRow.Online || lanRow.Wired != nil {
 		t.Fatalf("lan1 should not assume wired=true: %+v", lanRow)
 	}
+	if _, ok := d2.Snapshot().ikuaiClients["192.0.2.19"]; ok {
+		t.Fatal("disabled dhcp_static (enabled=no) must be skipped")
+	}
+	if _, ok := d2.Snapshot().ikuaiClients["192.0.2.20"]; ok {
+		t.Fatal("disabled dhcp_static (enable=0) must be skipped")
+	}
+
+	// 同步过期或上次失败后，设备中心不再将缓存条目长期标为在线
+	staleRows := c.rows(nil, nil, M{}, nil, time.Now().Add(30*time.Minute))
+	for _, r := range staleRows {
+		if r.IP == "192.0.2.10" && r.Online {
+			t.Fatal("stale ikuai cache should not keep device online")
+		}
+	}
+	d2.mu.Lock()
+	d2.ikuaiLastErr = "network error"
+	d2.mu.Unlock()
+	errRows := c.rows(nil, nil, M{}, nil, time.Now())
+	for _, r := range errRows {
+		if r.IP == "192.0.2.10" && r.Online {
+			t.Fatal("failed last sync should not keep device online")
+		}
+	}
 
 	// 写入不含密码的新地址文件时，绝不复借环境变量中的密码
 	t.Setenv("IKUAI_PASSWORD", "env-secret")
@@ -184,7 +209,28 @@ func TestIkuaiSyncV4AndPriority(t *testing.T) {
 }
 
 func TestIkuaiV3AndSameHostRedirect(t *testing.T) {
-	// 爱快 3.x HTTPS 服务
+	// 1. 验证同主机重定向规则（仅放行同端口或 HTTP:80→HTTPS:443 升级，禁止降级、跨端口与跨主机）
+	cases := []struct {
+		cur, loc string
+		want     string
+		ok       bool
+	}{
+		{"http://192.0.2.1", "https://192.0.2.1:443/", "https://192.0.2.1:443", true},
+		{"http://192.0.2.1:80", "https://192.0.2.1/login", "https://192.0.2.1", true},
+		{"https://192.0.2.1", "http://192.0.2.1/", "", false},
+		{"https://192.0.2.1:443", "http://192.0.2.1:80/", "", false},
+		{"http://192.0.2.1", "https://192.0.2.1:9095/", "", false},
+		{"http://192.0.2.1:8080", "https://192.0.2.1:9095/", "", false},
+		{"http://192.0.2.1", "https://evil.example/", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := sameHostRedirectOrigin(tc.cur, tc.loc)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("sameHostRedirectOrigin(%q, %q) = (%q, %v), want (%q, %v)", tc.cur, tc.loc, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// 2. 爱快 3.x HTTPS 服务直接登录与拉取
 	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/Action/login":
@@ -207,22 +253,27 @@ func TestIkuaiV3AndSameHostRedirect(t *testing.T) {
 	}))
 	defer httpsSrv.Close()
 
-	// 同主机 HTTP 302 跳转到 HTTPS（还原爱快强制 HTTPS 场景）
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, httpsSrv.URL+"/", http.StatusFound)
-	}))
-	defer httpSrv.Close()
-
-	ik := Ikuai{Host: httpSrv.URL, Username: "admin", Password: "secret", Verify: false}
+	ik := Ikuai{Host: httpsSrv.URL, Username: "admin", Password: "secret", Verify: false}
 	clients, err := ik.Clients(context.Background())
 	if err != nil {
-		t.Fatalf("v3 + same-host redirect failed: %v", err)
+		t.Fatalf("v3 https failed: %v", err)
 	}
 	if len(clients) != 1 || api.S(clients["203.0.113.7"], "name") != "爱快3x终端" {
 		t.Fatalf("unexpected v3 clients: %+v", clients)
 	}
 
-	// 跨主机重定向必须被拦截，防止凭据外泄
+	// 3. 跨端口重定向必须被拦截，防止凭据发往本机其他端口
+	crossPortSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpsSrv.URL+"/", http.StatusFound)
+	}))
+	defer crossPortSrv.Close()
+
+	ikCrossPort := Ikuai{Host: crossPortSrv.URL, Username: "admin", Password: "secret", Verify: false}
+	if _, err := ikCrossPort.Clients(context.Background()); err == nil || !strings.Contains(err.Error(), "重定向") {
+		t.Fatalf("cross-port redirect should be rejected, got: %v", err)
+	}
+
+	// 4. 跨主机重定向必须被拦截，防止凭据外泄
 	crossHostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "https://evil.example/Action/login", http.StatusFound)
 	}))

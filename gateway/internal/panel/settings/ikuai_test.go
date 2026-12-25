@@ -125,9 +125,16 @@ func TestIkuaiSettingsLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("expected ikuai_configured=true in Features")
 	}
 
-	// 7. 删除配置并清除缓存
+	// 7. 删除配置并清除缓存（且在环境变量存在时仍应彻底抑制复活）
+	t.Setenv("IKUAI_HOST", srv.URL)
+	t.Setenv("IKUAI_USERNAME", "envuser")
+	t.Setenv("IKUAI_PASSWORD", "envpass")
 	rec, delRes := doReq("DELETE", "/api/settings/ikuai", nil)
 	if rec.Code != 200 || delRes["ok"] != true || delRes["deleted"] != true || delRes["configured"] != false {
 		t.Fatalf("delete failed: code=%d body=%+v", rec.Code, delRes)
+	}
+	rec, view = doReq("GET", "/api/settings/ikuai", nil)
+	if rec.Code != 200 || view["configured"] != false {
+		t.Fatalf("env-backed config resurrected after DELETE: %+v", view)
 	}
 }

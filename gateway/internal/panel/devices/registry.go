@@ -115,6 +115,16 @@ type Snapshot struct {
 	wg                             map[string]string
 	updated, lastError             any
 	ikuaiUpdated, ikuaiLastError   any
+	ikuaiTimestamp                 float64
+}
+
+// ikuaiOnlineFresh 仅当最近一次爱快同步成功且仍在 25 分钟新鲜窗口内时，才信任缓存的在线标记。
+func (s Snapshot) ikuaiOnlineFresh(now time.Time) bool {
+	if s.ikuaiLastError != nil || s.ikuaiTimestamp <= 0 {
+		return false
+	}
+	syncedAt := time.UnixMicro(int64(s.ikuaiTimestamp * 1e6))
+	return now.Sub(syncedAt) < 25*time.Minute
 }
 
 func (d *DeviceRegistry) Snapshot() Snapshot {
@@ -128,6 +138,7 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 		lastError:      d.lastError,
 		ikuaiUpdated:   d.ikuaiUpdated,
 		ikuaiLastError: d.ikuaiLastErr,
+		ikuaiTimestamp: d.ikuaiTimestamp,
 	}
 	d.mu.RUnlock()
 	var wg M
