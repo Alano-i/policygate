@@ -221,11 +221,11 @@ route:
 	}
 	refs := api.Obj(api.Obj(out["rename"])["updated_refs"])
 	// advanced_policy: dns.rules(1) + route.rules(1) = 2
-	// singbox_overlay: route_prepend_rules(1) + dns.rules(1) = 2
+	// singbox_overlay: route_prepend_rules(1) + route.rule_set(1) + dns.rules(1) + dns.rule_set(1) = 4
 	// client_overlay: groups.children(1) + group_overrides.surge(1) + extra_groups(2) + extra_rules(1) + extra_rules_prepend(1) + process_rules(1) = 7
 	if api.Int(refs["advanced_policy"]) != 2 ||
 		api.Int(refs["nodes_detour"]) != 1 ||
-		api.Int(refs["singbox_overlay"]) != 2 ||
+		api.Int(refs["singbox_overlay"]) != 4 ||
 		api.Int(refs["device_boosts"]) != 1 ||
 		api.Int(refs["client_overlay"]) != 7 {
 		t.Fatalf("unexpected cascade counts: %v", refs)
