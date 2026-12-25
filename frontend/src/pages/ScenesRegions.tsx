@@ -10,6 +10,7 @@ import { RegionNodes } from "../components/RegionNodes";
 import {
   BUILTIN_EXITS,
   candidateGroups,
+  enabledManualNodeTags,
   extractLeadingEmoji,
   preferredDefaultSceneTarget,
   searchRegion,
@@ -156,11 +157,16 @@ export function ScenesRegions({
     };
   }, [openMenuKey, openTrayScene]);
 
+  const manualNodeTags = useMemo(
+    () => enabledManualNodeTags(nodesData.nodes || [], policy.regions?.list || [], policy.scenes || []),
+    [nodesData.nodes, policy.regions?.list, policy.scenes]
+  );
+
   const candidateOptions = useMemo(() => {
     const regions = (policy.regions?.list || []).map((r) => r.name);
     const scenes = (policy.scenes || []).map((s) => s.name);
-    return [...regions, ...scenes, ...BUILTIN_EXITS];
-  }, [policy]);
+    return [...regions, ...manualNodeTags, ...scenes, ...BUILTIN_EXITS];
+  }, [policy, manualNodeTags]);
 
   const retryReloadNodes = async () => {
     setReloadingNodes(true);
@@ -353,7 +359,13 @@ export function ScenesRegions({
   const commitGroupRename = async () => {
     if (!renameState || saving) return;
     const trimmed = renameState.newName.trim();
-    const errMsg = validateRenameGroupName(trimmed, renameState.oldName, policy.regions?.list || [], policy.scenes || []);
+    const errMsg = validateRenameGroupName(
+      trimmed,
+      renameState.oldName,
+      policy.regions?.list || [],
+      policy.scenes || [],
+      manualNodeTags
+    );
     if (errMsg) return;
     const leading = extractLeadingEmoji(renameState.oldName);
     const shouldMigrateIcon =
@@ -1218,6 +1230,7 @@ export function ScenesRegions({
         <SceneCandidatesModal
           policy={policy}
           scene={picker}
+          manualNodes={manualNodeTags}
           saving={saving}
           onClose={() => setPickerScene(null)}
           onSaveOptions={(nextOpts) => commitSceneOptionsOrder(pickerIndex, nextOpts)}
@@ -1434,7 +1447,8 @@ export function ScenesRegions({
             trimmed,
             renameState.oldName,
             policy.regions?.list || [],
-            policy.scenes || []
+            policy.scenes || [],
+            manualNodeTags
           );
           const leading = extractLeadingEmoji(renameState.oldName);
           const refParts = summarizePolicyGroupRefs(policy, renameState.oldName);
@@ -1554,12 +1568,14 @@ export function ScenesRegions({
 function SceneCandidatesModal({
   policy,
   scene,
+  manualNodes,
   saving,
   onClose,
   onSaveOptions,
 }: {
   policy: PolicyDocument;
   scene: SceneConfig;
+  manualNodes: string[];
   saving: boolean;
   onClose: () => void;
   onSaveOptions: (nextOptions: string[]) => Promise<boolean>;
@@ -1568,8 +1584,8 @@ function SceneCandidatesModal({
   const [currentOptions, setCurrentOptions] = useState<string[]>(() => [...scene.options]);
   const draftScene = useMemo(() => ({ ...scene, options: currentOptions }), [scene, currentOptions]);
   const availableGroups = useMemo(
-    () => candidateGroups(policy.regions.list, policy.scenes, draftScene, query),
-    [policy.regions.list, policy.scenes, draftScene, query]
+    () => candidateGroups(policy.regions.list, policy.scenes, draftScene, query, manualNodes),
+    [policy.regions.list, policy.scenes, draftScene, query, manualNodes]
   );
 
   const hasChanges =
@@ -1644,7 +1660,7 @@ function SceneCandidatesModal({
           <input
             type="search"
             className="pp-input w-full"
-            placeholder="搜索可添加的地区组、场景组或内置出口..."
+            placeholder="搜索可添加的地区组、自建节点、场景组或内置出口..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />

@@ -1,4 +1,4 @@
-import type { PolicyDocument, RegionConfig, SceneConfig } from "../types";
+import type { MaskedNode, PolicyDocument, RegionConfig, SceneConfig } from "../types";
 
 export const BUILTIN_EXITS = ["DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"];
 
@@ -30,7 +30,8 @@ export function validateRenameGroupName(
   newName: string,
   oldName: string,
   regions: RegionConfig[],
-  scenes: SceneConfig[]
+  scenes: SceneConfig[],
+  manualNodes: string[] = []
 ): string | null {
   const trimmed = newName.trim();
   if (!trimmed) return "策略组名称不能为空";
@@ -55,6 +56,9 @@ export function validateRenameGroupName(
       if (existing === trimmed) {
         return "策略组名称已存在，请换用其他名称";
       }
+    }
+    if (manualNodes.includes(trimmed)) {
+      return "该名称与现有自建节点重名，请换用其他名称";
     }
   }
   return null;
@@ -81,11 +85,40 @@ export function preferredDefaultSceneTarget(scenes: SceneConfig[], regions: Regi
   return sceneNames[0] || regions[0]?.name || "🐸 手动选择";
 }
 
-export function candidateGroups(regions: RegionConfig[], scenes: SceneConfig[], scene: SceneConfig, query = "") {
+export function enabledManualNodeTags(
+  nodes: Pick<MaskedNode, "tag" | "effective_tag" | "enabled">[],
+  regions: RegionConfig[] = [],
+  scenes: SceneConfig[] = []
+): string[] {
+  const occupied = new Set<string>([
+    ...regions.map((r) => r.name.trim()),
+    ...scenes.map((s) => s.name.trim()),
+  ]);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const node of nodes || []) {
+    if (node.enabled === false) continue;
+    const tag = (node.effective_tag || node.tag || "").trim();
+    if (!tag || seen.has(tag) || occupied.has(tag) || /[,=]/.test(tag) || /\p{Cc}/u.test(tag)) continue;
+    if (RESERVED_SYSTEM_NAMES.has(tag) || RESERVED_UPPER_NAMES.has(tag.toUpperCase())) continue;
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
+
+export function candidateGroups(
+  regions: RegionConfig[],
+  scenes: SceneConfig[],
+  scene: SceneConfig,
+  query = "",
+  manualNodes: string[] = []
+) {
   const excluded = new Set([scene.name, ...scene.options]);
   const term = query.trim().toLowerCase();
   return [
     { label: "地区组", options: regions.map((r) => r.name) },
+    { label: "自建节点", options: manualNodes },
     { label: "场景组", options: scenes.map((s) => s.name) },
     { label: "内置出口", options: BUILTIN_EXITS },
   ].map(({ label, options }) => ({

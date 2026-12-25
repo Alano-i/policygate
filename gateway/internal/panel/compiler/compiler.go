@@ -266,6 +266,16 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		}
 		known[n] = true
 	}
+	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、非法符号与现有分组重名。
+	manualNodes := map[string]bool{}
+	if snapshot != nil {
+		for _, n := range snapshot.Nodes {
+			tag := api.S(n, "tag")
+			if tag != "" && !snapshot.Subscribed[tag] && !known[tag] && render.NodeDetourTarget(tag) {
+				manualNodes[tag] = true
+			}
+		}
+	}
 	regions, groups, rules := []api.M{}, []api.M{}, []api.M{}
 	for _, v := range rs {
 		m := api.Obj(v)
@@ -301,7 +311,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		opts := []string{}
 		for _, o := range c.list(m, "options", true) {
 			s := norm(api.Str(o))
-			if !known[s] {
+			if !known[s] && !manualNodes[s] {
 				c.bad("场景 %s 的选项 %s 不存在", n, s)
 			}
 			used[s] = true

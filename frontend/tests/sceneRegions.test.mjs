@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   candidateGroups,
+  enabledManualNodeTags,
   extractLeadingEmoji,
   preferredDefaultSceneTarget,
   searchRegion,
@@ -64,6 +65,34 @@ test("validateRenameGroupName rejects duplicates, reserved exits and unsafe Surg
   assert.deepEqual(
     candidateGroups([], [], { name: "🐸 手动选择", options: [] }, ""),
     [{ label: "内置出口", options: ["DIRECT", "REJECT", "♻️ 自动选择"] }]
+  );
+
+  const manualTags = enabledManualNodeTags(
+    [
+      { tag: "Ali-HK-vless", enabled: true },
+      { tag: "HuaWei-SG-vless", effective_tag: "HuaWei-SG-vless", enabled: true },
+      { tag: "Disabled-Node", enabled: false },
+      { tag: "香港", enabled: true },
+      { tag: "GLOBAL", enabled: true },
+      { tag: "Bad,Node", enabled: true },
+    ],
+    [{ name: "香港", filter: "HK" }],
+    []
+  );
+  assert.deepEqual(manualTags, ["Ali-HK-vless", "HuaWei-SG-vless"]);
+  assert.match(validateRenameGroupName("Ali-HK-vless", "🚀 默认代理", regions, scenes, manualTags) || "", /自建节点重名/);
+  assert.deepEqual(
+    candidateGroups(
+      [{ name: "香港", filter: "HK" }],
+      [{ name: "默认代理", options: ["香港", "Ali-HK-vless"] }],
+      { name: "默认代理", options: ["香港", "Ali-HK-vless"] },
+      "",
+      manualTags
+    ),
+    [
+      { label: "自建节点", options: ["HuaWei-SG-vless"] },
+      { label: "内置出口", options: ["DIRECT", "REJECT", "手动选择", "自动选择"] },
+    ]
   );
 });
 

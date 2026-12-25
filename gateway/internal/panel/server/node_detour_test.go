@@ -161,4 +161,16 @@ func TestManualNodeDetours(t *testing.T) {
 	call("PUT", landingURL, landing, "已禁用")
 	landing["enabled"] = false
 	call("PUT", landingURL, landing, "已禁用")
+
+	// 自建节点被场景组直接引用为候选出口时，必须阻止停用、改名或删除
+	call("PATCH", relayURL+"/toggle", api.M{"enabled": true}, "")
+	polRes := call("GET", "/api/policy", nil, "")
+	pol := api.Obj(polRes["policy"])
+	scenes := api.Arr(pol["scenes"])
+	firstScene := api.Obj(scenes[0])
+	firstScene["options"] = append([]any{"HK"}, api.Arr(firstScene["options"])...)
+	call("PUT", "/api/policy", api.M{"policy": pol}, "")
+	call("PATCH", relayURL+"/toggle", api.M{"enabled": false}, "场景组")
+	call("PUT", relayURL, node("HK-Renamed"), "场景组")
+	call("DELETE", relayURL, nil, "场景组")
 }
