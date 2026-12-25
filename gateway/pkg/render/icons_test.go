@@ -247,3 +247,170 @@ func TestClientGroupIcons(t *testing.T) {
 		t.Fatal(lines[1])
 	}
 }
+
+func TestSurgeBuiltinGroupIcons(t *testing.T) {
+	valid := []string{
+		"B1::Arrows::Chevron",
+		"B1::User Interface::In Progress",
+		"B1::Security::Smart Home Checked",
+		"B1::Folders::Movies Folder(2)",
+		"B1::Logos::Windows 10",
+		"B1::Logos::Apple Logo",
+		"EMOJI::🇭🇰",
+		"EMOJI::🇨🇳",
+		"EMOJI::🚀",
+		"EMOJI::1️⃣",
+		"SF::globe",
+		"SF::paperplane.fill",
+	}
+	for _, raw := range valid {
+		if !ValidateSurgeGroupIcon(raw) || !ValidateGroupIconValue(raw) || ValidateGroupIconURL(raw) {
+			t.Errorf("valid Surge built-in icon rejected: %q", raw)
+		}
+	}
+
+	invalid := []string{
+		"b1::Arrows::Chevron",
+		"B1::",
+		"B1::Arrows::",
+		"B1::::Chevron",
+		"B1::Arrows::Extra::Part",
+		"B1::Arrows:: LeadingSpace",
+		"B1::Arrows::Double  Space",
+		"B1::Arrows::Comma,Inject",
+		`B1::Arrows::Quote"Inject`,
+		"B1::Arrows::Pipe|Inject",
+		"B1::Arrows::Equal=Inject",
+		"EMOJI::",
+		"EMOJI::plain-ascii",
+		"EMOJI::123",
+		"EMOJI::🇭🇰,hidden=1",
+		"EMOJI::🇭🇰 ",
+		"SF::",
+		"SF::.bad",
+		"SF::bad.",
+		"SF::bad space",
+		"SF::bad,inject",
+	}
+	for _, raw := range invalid {
+		if ValidateSurgeGroupIcon(raw) || ValidateGroupIconValue(raw) {
+			t.Errorf("invalid Surge built-in icon accepted: %q", raw)
+		}
+	}
+
+	type fields = map[string]any
+	cfg := fields{
+		"regions": []fields{{"id": "🇭🇰 香港", "filter": ".*", "type": "fallback", "icon": "EMOJI::🇭🇰"}},
+		"groups": []fields{
+			{"id": primary, "children": []string{"🇭🇰 香港"}, "icon": "B1::Arrows::Chevron"},
+			{"id": "🍏 Apple", "children": []string{"DIRECT"}, "icon": "B1::Logos::Apple Logo"},
+		},
+		"group_icons": fields{
+			"auto_match": false,
+			"system_overrides": fields{
+				manual: "B1::User Interface::In Progress",
+				auto:   "B1::Arrows::Circular Arrows",
+			},
+		},
+	}
+	renderTarget := func(target string) string {
+		t.Helper()
+		req, err := json.Marshal(fields{
+			"target":  target,
+			"config":  cfg,
+			"proxies": []fields{{"tag": "hk-1", "type": "trojan", "server": "192.0.2.1", "server_port": 443, "password": "p"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Render(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res struct{ Content string }
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.Content
+	}
+
+	// 未开启 auto_match 时：Surge 输出原生 B1:: / EMOJI::（未覆写的系统组输出默认 EMOJI::），Clash 自动跳过不裂图。
+	surgeOut := renderTarget("surge")
+	for _, want := range []string{
+		"🚀 默认代理 = select, 🇭🇰 香港, icon-url=B1::Arrows::Chevron\n",
+		"🍏 Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n",
+		"icon-url=EMOJI::🇭🇰\n",
+		"手动选择 = select, hk-1, icon-url=B1::User Interface::In Progress\n",
+		"icon-url=B1::Arrows::Circular Arrows\n",
+		"icon-url=EMOJI::🍃\n",
+		"GLOBAL = select, hk-1, icon-url=EMOJI::🌍\n",
+		"全球直连 = select, DIRECT, icon-url=EMOJI::🎯\n",
+	} {
+		if !strings.Contains(surgeOut, want) {
+			t.Errorf("surge missing %q:\n%s", want, surgeOut)
+		}
+	}
+	clashOut := renderTarget("clash")
+	for _, forbidden := range []string{"B1::", "EMOJI::", "icon:"} {
+		if strings.Contains(clashOut, forbidden) {
+			t.Errorf("clash should omit Surge-only icons when auto_match=false, found %q:\n%s", forbidden, clashOut)
+		}
+	}
+
+	// 开启 auto_match 时：Surge 优先保留显式 B1:: / EMOJI::，Clash 自动回退到 Qure URL。
+	cfg["group_icons"].(fields)["auto_match"] = true
+	cfg["group_icons"].(fields)["base_url"] = testIconBase
+	surgeAuto := renderTarget("surge")
+	if !strings.Contains(surgeAuto, "🍏 Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n") {
+		t.Fatalf("surge did not keep explicit B1 icon over auto_match:\n%s", surgeAuto)
+	}
+	clashAuto := renderTarget("clash")
+	for _, want := range []string{
+		"icon: '" + testIconBase + "/Proxy.png'",
+		"icon: '" + testIconBase + "/Apple.png'",
+		"icon: '" + testIconBase + "/Hong_Kong.png'",
+	} {
+		if !strings.Contains(clashAuto, want) {
+			t.Errorf("clash did not fall back to Qure URL %q when group uses Surge B1/EMOJI:\n%s", want, clashAuto)
+		}
+	}
+	if strings.Contains(clashAuto, "B1::") || strings.Contains(clashAuto, "EMOJI::") {
+		t.Errorf("clash leaked Surge built-in icon:\n%s", clashAuto)
+	}
+
+	// 开启 clash_b1_icons 时：自定义组（不在 Qure 词表中）也能在 Clash 订阅中自动输出同款 Icons8 Fluency 地址；
+	// 且去掉前缀 Emoji 的纯文字地区组（如 "香港" / "HK_Zone"）通过 EMOJI::🇭🇰 也能命中 Qure 旗帜。
+	cfg["regions"] = []fields{{"id": "HKZone", "filter": ".*", "type": "fallback", "icon": "EMOJI::🇭🇰"}}
+	cfg["groups"] = []fields{
+		{"id": "安安", "children": []string{"DIRECT"}, "icon": "B1::Baby::Fairytale"},
+		{"id": "Apple", "children": []string{"DIRECT"}, "icon": "B1::Logos::Apple Logo"},
+		{"id": "TMDB", "children": []string{"DIRECT"}, "icon": "B1::Folders::Movies Folder(2)"},
+	}
+	cfg["group_icons"] = fields{
+		"auto_match":     true,
+		"clash_b1_icons": true,
+		"base_url":       testIconBase,
+	}
+	surgeB1Out := renderTarget("surge")
+	for _, want := range []string{
+		"安安 = select, DIRECT, icon-url=B1::Baby::Fairytale\n",
+		"Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n",
+		"TMDB = select, DIRECT, icon-url=B1::Folders::Movies Folder(2)\n",
+		"icon-url=EMOJI::🇭🇰\n",
+	} {
+		if !strings.Contains(surgeB1Out, want) {
+			t.Errorf("surge missing %q:\n%s", want, surgeB1Out)
+		}
+	}
+	clashB1Out := renderTarget("clash")
+	for _, want := range []string{
+		"icon: 'https://img.icons8.com/fluency/96/fairytale.png'",
+		"icon: 'https://img.icons8.com/fluency/96/mac-os.png'",
+		"icon: 'https://img.icons8.com/fluency/96/movies-folder--v2.png'",
+		"icon: '" + testIconBase + "/Hong_Kong.png'",
+	} {
+		if !strings.Contains(clashB1Out, want) {
+			t.Errorf("clash with clash_b1_icons missing %q:\n%s", want, clashB1Out)
+		}
+	}
+}

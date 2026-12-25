@@ -418,6 +418,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  renameGroup: (payload: { kind: "scene" | "region"; old_name: string; new_name: string; icon?: string }) =>
+    req<PolicyResponse>("/api/policy/rename-group", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   probeRuleset: (payload: { kind: string; category: string; surge_list?: string | string[] }) =>
     req<ProbeRulesetResponse>("/api/policy/probe-ruleset", {
       method: "POST",

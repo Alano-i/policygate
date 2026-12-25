@@ -64,7 +64,7 @@ func TestManualNodeDetours(t *testing.T) {
 	}
 	for _, item := range api.Arr(options["groups"]) {
 		switch tag := api.S(api.Obj(item), "tag"); tag {
-		case "GLOBAL", "♻️ 自动选择", "🐸 手动选择", "🚀 默认代理":
+		case "GLOBAL", "自动选择", "手动选择", "♻️ 自动选择", "🐸 手动选择", "🚀 默认代理":
 			t.Fatal("reserved or cyclic option", tag)
 		}
 	}
@@ -74,7 +74,7 @@ func TestManualNodeDetours(t *testing.T) {
 		want string
 	}{
 		{"US", "自身"}, {"DIRECT", "保留"}, {"🚫 拦截", "保留"}, {"GLOBAL", "保留"}, {nil, "有效"}, {123, "有效"},
-		{"absent", "不存在"}, {"🚀 默认代理", "循环依赖"}, {"♻️ 自动选择", "循环依赖"},
+		{"absent", "不存在"}, {"🚀 默认代理", "循环依赖"}, {"自动选择", "循环依赖"},
 	} {
 		landing["detour"] = tc.via
 		call("POST", path, landing, tc.want)

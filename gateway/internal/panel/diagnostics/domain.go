@@ -285,7 +285,10 @@ func RegisterDomain(m *http.ServeMux, drivers *gwdriver.Manager, idx *rulesets.S
 		}
 		target := api.S(policy, "target")
 		if target == "DIRECT" && proxies[target] == nil {
-			target = "🎯 全球直连"
+			target = "全球直连"
+			if proxies[target] == nil && proxies["🎯 全球直连"] != nil {
+				target = "🎯 全球直连"
+			}
 		}
 		now, node, delay := runtime.LiveExit(proxies, target)
 		policy["live_group_now"], policy["live_exit_node"], policy["live_exit_delay_ms"] = now, node, delay

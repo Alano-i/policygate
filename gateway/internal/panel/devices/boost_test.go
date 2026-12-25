@@ -127,7 +127,7 @@ func TestDeviceOverview(t *testing.T) {
 				t.Fatal(d)
 			}
 		case "media":
-			if d.Kind != "container" || !d.Shared || d.Permanent != "🎯 全球直连" || d.Connections != 1 {
+			if d.Kind != "container" || !d.Shared || d.Permanent != "全球直连" || d.Connections != 1 {
 				t.Fatal(d)
 			}
 		case "10.0.0.1":

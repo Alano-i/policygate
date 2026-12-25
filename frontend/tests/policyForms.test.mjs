@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyRegionPatch,
+  applyScenePatch,
   buildRegionConfig,
   clientTarget,
   clientTargets,
@@ -10,6 +11,7 @@ import {
   evaluateDnsEnhancementsCardState,
   needsEvaluationRepair,
   normalizeRegionType,
+  normalizeSceneType,
   readDnsForm,
   saveDnsForm,
 } from "../src/utils/policyForms.ts";
@@ -52,7 +54,7 @@ test("client route targets normalize aliases and preserve unknown names", () => 
   assert.equal(clientTarget("direct"), "DIRECT");
   assert.equal(clientTarget("reject"), "REJECT");
   assert.equal(clientTarget("custom"), "custom");
-  assert.deepEqual(clientTargets(["direct", "DIRECT"]), ["DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"]);
+  assert.deepEqual(clientTargets(["direct", "DIRECT"]), ["DIRECT", "REJECT", "手动选择", "自动选择"]);
 });
 
 test("public listeners require an effective secret", () => {
@@ -163,4 +165,26 @@ test("DNS enhancements card auto-expands and shows fallback summary on 1.12 when
   assert.equal(v114.defaultCardOpen, false);
   assert.equal(v114.collapsedSummaryWarning, false);
   assert.equal(v114.collapsedSummaryText, "RealIP 防污染已开");
+});
+
+test("scene group types default to selector and omit default fields cleanly", () => {
+  assert.equal(normalizeSceneType(undefined), "selector");
+  assert.equal(normalizeSceneType("select"), "selector");
+  assert.equal(normalizeSceneType("url-test"), "urltest");
+  assert.equal(normalizeSceneType("fallback"), "fallback");
+
+  const base = { name: "YouTube", options: ["香港", "新加坡"] };
+  const withUrlTest = applyScenePatch(base, { type: "urltest", note: "  流媒体分流  " });
+  assert.deepEqual(withUrlTest, {
+    name: "YouTube",
+    options: ["香港", "新加坡"],
+    type: "urltest",
+    note: "流媒体分流",
+  });
+
+  const backToSelector = applyScenePatch(withUrlTest, { type: "selector", note: "   " });
+  assert.deepEqual(backToSelector, {
+    name: "YouTube",
+    options: ["香港", "新加坡"],
+  });
 });

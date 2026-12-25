@@ -131,6 +131,11 @@ test("sub-tabs and cross-page query parameters round-trip cleanly", () => {
   assert.deepEqual(rulesDomain.route, { tab: "rules", domain: "example.com" });
   assert.equal(rulesDomain.needsNormalize, false);
 
+  assert.equal(buildRouteUrl({ tab: "rules", rulesTarget: "默认代理" }), "/rules?to=%E9%BB%98%E8%AE%A4%E4%BB%A3%E7%90%86");
+  const rulesTarget = parseRoute("/rules", "?to=%E9%BB%98%E8%AE%A4%E4%BB%A3%E7%90%86");
+  assert.deepEqual(rulesTarget.route, { tab: "rules", rulesTarget: "默认代理" });
+  assert.equal(rulesTarget.needsNormalize, false);
+
   assert.equal(buildRouteUrl({ tab: "rules", rulesView: "devices" }), "/rules?view=devices");
   assert.equal(buildRouteUrl({ tab: "rules", rulesView: "yaml" }), "/rules?view=yaml");
   assert.equal(buildRouteUrl({ tab: "rules", rulesView: "visual" }), "/rules");

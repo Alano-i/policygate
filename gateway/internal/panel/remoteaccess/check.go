@@ -109,7 +109,7 @@ func (a *Service) conflicts(c M) []M {
 	for _, v := range arr(o["groups"]) {
 		g := obj(v)
 		children := api.Strings(g["children"])
-		if g["id"] == "🏠 Home" && (!one(g["type"], "select", "") || slices.Contains(children, "DIRECT") || slices.Contains(children, "🎯 全球直连")) {
+		if g["id"] == "🏠 Home" && (!one(g["type"], "select", "") || slices.Contains(children, "DIRECT") || slices.Contains(children, "全球直连") || slices.Contains(children, "🎯 全球直连")) {
 			out = append(out, M{"code": "RA_CLIENT_HOME_GROUP_CONFLICT", "severity": "warning", "message": "受管分组将自动改名", "managed_group": "🏠 Home (Remote)"})
 		}
 	}

@@ -2,6 +2,7 @@ export type RegionGroupType = "fallback" | "urltest" | "selector";
 
 export interface GroupIconsConfig {
   auto_match?: boolean;
+  clash_b1_icons?: boolean;
   preset?: "" | "qure";
   base_url?: string;
   system_overrides?: Record<string, string>;
@@ -19,6 +20,7 @@ export interface SceneConfig {
   icon?: string;
   name: string;
   note?: string;
+  type?: RegionGroupType;
   options: string[];
 }
 
@@ -154,6 +156,14 @@ export interface DownloadDetourOptions {
   nodes: string[];
 }
 
+export interface GroupRenameSummary {
+  kind: "scene" | "region";
+  old_name: string;
+  new_name: string;
+  total_refs: number;
+  updated_refs: Record<string, number>;
+}
+
 export interface PolicyResponse {
   policy: PolicyDocument;
   raw_yaml: string;
@@ -175,6 +185,7 @@ export interface PolicyResponse {
   conflicts: ConflictFinding[];
   route_meta: RouteMeta[];
   quick_add?: Record<string, unknown>;
+  rename?: GroupRenameSummary;
 }
 
 export interface ClientRouteResolution {

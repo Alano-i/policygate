@@ -25,8 +25,8 @@ scenes:
   - 🇺🇲 美国
   - 🇸🇬 新加坡
   - 🇹🇼 台湾
-  - 🐸 手动选择
-  - ♻️ 自动选择
+  - 手动选择
+  - 自动选择
 - name: 📺 流媒体
   note: Sandbox media scene
   options:
@@ -36,7 +36,7 @@ scenes:
   - 🇸🇬 新加坡
   - 🇺🇲 美国
   - 🚀 默认代理
-  - 🐸 手动选择
+  - 手动选择
 - name: 🧠 AI
   note: Sandbox AI scene
   options:
@@ -44,7 +44,7 @@ scenes:
   - 🇯🇵 日本
   - 🇸🇬 新加坡
   - 🇹🇼 台湾
-  - 🐸 手动选择
+  - 手动选择
 - name: 🐠 漏网之鱼
   note: Sandbox fallback scene
   options:

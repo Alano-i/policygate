@@ -20,6 +20,7 @@ export interface RouteState {
   domain?: string;
   q?: string;
   rulesView?: RulesViewMode;
+  rulesTarget?: string;
   dnsTab?: DnsSubTab;
   nodesTab?: NodesSubTab;
 }
@@ -112,8 +113,13 @@ export function normalizeRouteState(route: RouteState): RouteState {
   } else if (route.tab === "rules") {
     if (route.rulesView === "devices" || route.rulesView === "yaml") {
       normalized.rulesView = route.rulesView;
-    } else if (typeof route.domain === "string" && route.domain.trim()) {
-      normalized.domain = route.domain.trim();
+    } else {
+      if (typeof route.domain === "string" && route.domain.trim()) {
+        normalized.domain = route.domain.trim();
+      }
+      if (typeof route.rulesTarget === "string" && route.rulesTarget.trim()) {
+        normalized.rulesTarget = route.rulesTarget.trim();
+      }
     }
   } else if (route.tab === "dns") {
     if (route.dnsTab === "rewrites") {
@@ -137,8 +143,13 @@ export function buildRouteUrl(route: RouteState): string {
   } else if (normalized.tab === "rules") {
     if (normalized.rulesView) {
       params.set("view", normalized.rulesView);
-    } else if (normalized.domain) {
-      params.set("domain", normalized.domain);
+    } else {
+      if (normalized.domain) {
+        params.set("domain", normalized.domain);
+      }
+      if (normalized.rulesTarget) {
+        params.set("to", normalized.rulesTarget);
+      }
     }
   } else if (normalized.tab === "dns") {
     if (normalized.dnsTab) {
@@ -174,10 +185,12 @@ export function parseRoute(pathname: string, search = ""): ParsedRouteResult {
     } else if (tab === "rules") {
       const view = params.get("view")?.trim().toLowerCase();
       const domain = params.get("domain")?.trim();
+      const to = params.get("to")?.trim();
       if (view === "devices" || view === "yaml") {
         draft.rulesView = view;
-      } else if (domain) {
-        draft.domain = domain;
+      } else {
+        if (domain) draft.domain = domain;
+        if (to) draft.rulesTarget = to;
       }
     } else if (tab === "dns") {
       const subTab = params.get("tab")?.trim().toLowerCase();

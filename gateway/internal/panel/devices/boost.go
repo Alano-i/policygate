@@ -201,7 +201,11 @@ func edit(r *http.Request, body M, list []DeviceBoost, options []string, now tim
 		}
 	}
 	if !slices.Contains(options, b.Target) {
-		return bad("请选择已发布策略中的有效出口")
+		if norm := render.NormalizeSystemGroupName(b.Target); slices.Contains(options, norm) {
+			b.Target = norm
+		} else {
+			return bad("请选择已发布策略中的有效出口")
+		}
 	}
 	if v, ok := body["note"]; ok {
 		if _, ok := v.(string); !ok {

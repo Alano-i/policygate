@@ -23,7 +23,7 @@ func DeviceTargets(raw []byte) []string {
 		return out
 	}
 	for _, o := range doc.Outbounds {
-		switch strings.ToLower(o.Tag) {
+		switch strings.ToLower(NormalizeSystemGroupName(o.Tag)) {
 		case "", "dns", "dns-out", "global", "compatible", "block", "reject", helper:
 			continue
 		}
@@ -42,8 +42,13 @@ func WithDeviceRoutes(raw []byte, boosts []DeviceRoute) ([]byte, error) {
 	}
 	invalid := errors.New("invalid device route or gateway policy")
 	targets := DeviceTargets(raw)
-	if !slices.Contains(targets, direct) {
-		return nil, invalid
+	directTag := direct
+	if !slices.Contains(targets, directTag) {
+		if slices.Contains(targets, "🎯 全球直连") {
+			directTag = "🎯 全球直连"
+		} else {
+			return nil, invalid
+		}
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
@@ -66,17 +71,25 @@ func WithDeviceRoutes(raw []byte, boosts []DeviceRoute) ([]byte, error) {
 	// Explicitly cover discovery and broadcast destinations even on kernels
 	// whose private-address predicate only covers unicast ranges.
 	sources := make([]string, 0, len(boosts))
-	bypass := newObj("ip_cidr", []string{"224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "169.254.0.0/16", "fe80::/10"}, "outbound", direct)
+	bypass := newObj("ip_cidr", []string{"224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "169.254.0.0/16", "fe80::/10"}, "outbound", directTag)
 	extra := []obj{bypass}
 	// Honor an individual device override inside a boosted subnet.
 	slices.SortStableFunc(boosts, func(a, b DeviceRoute) int { return b.Source.Bits() - a.Source.Bits() })
 	for _, b := range boosts {
-		if !b.Source.IsValid() || b.Source.Bits() == 0 || !slices.Contains(targets, b.Target) {
+		target := b.Target
+		if !slices.Contains(targets, target) {
+			if norm := NormalizeSystemGroupName(target); slices.Contains(targets, norm) {
+				target = norm
+			} else if target == direct && directTag != direct {
+				target = directTag
+			}
+		}
+		if !b.Source.IsValid() || b.Source.Bits() == 0 || !slices.Contains(targets, target) {
 			return nil, invalid
 		}
 		source := b.Source.Masked().String()
 		sources = append(sources, source)
-		extra = append(extra, newObj("source_ip_cidr", []string{source}, "outbound", b.Target))
+		extra = append(extra, newObj("source_ip_cidr", []string{source}, "outbound", target))
 	}
 	bypass.set("source_ip_cidr", sources)
 	route.set("rules", slices.Insert(rules, at, extra...))

@@ -177,7 +177,7 @@ func (j job) surge() string {
 			line = g.id + " = " + g.typ + ", " + strings.Join(append(g.children, g.options...), ", ")
 		}
 		if !g.hasOption("icon-url") {
-			if icon := resolveGroupIcon(g.id, g.kind, "", j.cfg.sub("group_icons")); icon != "" {
+			if icon := resolveGroupIconFor("surge", g.id, g.kind, "", j.cfg.sub("group_icons")); icon != "" {
 				line += ", icon-url=" + icon
 			}
 		}

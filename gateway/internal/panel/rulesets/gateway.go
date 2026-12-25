@@ -19,7 +19,7 @@ import (
 	"policygate/gateway/internal/panel/subdelivery"
 )
 
-const direct = "🎯 全球直连"
+const direct = "全球直连"
 
 // The caller holds Live.RLock. Verify the artifact before reading its settings.
 // Private generations have a separate digest index and no public artifact.

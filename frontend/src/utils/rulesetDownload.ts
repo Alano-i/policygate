@@ -7,12 +7,13 @@ import type {
   RulesetIndexStatus,
 } from "../types";
 
-export const DIRECT_DETOUR_TAG = "🎯 全球直连";
-export const AUTO_GROUP_TAG = "♻️ 自动选择";
+export const DIRECT_DETOUR_TAG = "全球直连";
+export const LEGACY_DIRECT_DETOUR_TAG = "🎯 全球直连";
+export const AUTO_GROUP_TAG = "自动选择";
 export const DEFAULT_PROXY_GROUP_TAG = "🚀 默认代理";
-export const MANUAL_GROUP_TAG = "🐸 手动选择";
+export const MANUAL_GROUP_TAG = "手动选择";
 export const GLOBAL_GROUP_TAG = "GLOBAL";
-export const HELPER_GROUP_TAG = "🍃 延迟辅助";
+export const HELPER_GROUP_TAG = "延迟辅助";
 
 export const DIRECT_DETOUR_OPTION_LABEL = "直连（默认 · 如已配置 gh_proxy 则走加速）";
 export const GATEWAY_LEGACY_SSH_HINT =
@@ -228,9 +229,17 @@ function cleanText(value: unknown): string {
  */
 export function normalizeDownloadDetour(value: string | null | undefined): string {
   const trimmed = cleanText(value);
-  if (!trimmed || trimmed === "DIRECT" || trimmed === DIRECT_DETOUR_TAG) {
+  if (
+    !trimmed ||
+    trimmed === "DIRECT" ||
+    trimmed === DIRECT_DETOUR_TAG ||
+    trimmed === LEGACY_DIRECT_DETOUR_TAG
+  ) {
     return "";
   }
+  if (trimmed === "♻️ 自动选择") return AUTO_GROUP_TAG;
+  if (trimmed === "🐸 手动选择") return MANUAL_GROUP_TAG;
+  if (trimmed === "🍃 延迟辅助") return HELPER_GROUP_TAG;
   return trimmed;
 }
 

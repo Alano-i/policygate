@@ -1,4 +1,4 @@
-import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType } from "../types";
+import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
 
 export type OptimisticMode = "inherit" | "on" | "off";
 
@@ -130,13 +130,15 @@ export function saveDnsForm(dns: PolicyDnsConfig, form: ReturnType<typeof readDn
 
 export function clientTarget(value: string) {
   const target = text(value);
-  if (target === "🎯 全球直连" || target.toLowerCase() === "direct") return "DIRECT";
+  if (target === "全球直连" || target === "🎯 全球直连" || target.toLowerCase() === "direct") return "DIRECT";
+  if (target === "手动选择" || target === "🐸 手动选择") return "手动选择";
+  if (target === "自动选择" || target === "♻️ 自动选择") return "自动选择";
   if (target.toLowerCase() === "reject") return "REJECT";
   return target;
 }
 
 export function clientTargets(targets: string[]) {
-  return [...new Set([...targets.map(clientTarget), "DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"])];
+  return [...new Set([...targets.map(clientTarget), "DIRECT", "REJECT", "手动选择", "自动选择"])];
 }
 
 export const draftWarning = "草稿已保存但存在编译错误，修正后方可发布";
@@ -182,6 +184,34 @@ export function buildRegionConfig(draft: RegionConfig): RegionConfig {
   const normalized = normalizeRegionType(draft.type);
   if (normalized !== "fallback") {
     next.type = normalized;
+  }
+  return next;
+}
+
+export function normalizeSceneType(value?: string): RegionGroupType {
+  const raw = text(value);
+  if (raw === "urltest" || raw === "url-test") return "urltest";
+  if (raw === "fallback") return "fallback";
+  return "selector";
+}
+
+export function applyScenePatch(scene: SceneConfig, patch: Partial<SceneConfig>): SceneConfig {
+  const next: SceneConfig = { ...scene, ...patch };
+  if ("icon" in patch && !next.icon) {
+    delete next.icon;
+  }
+  if ("note" in patch) {
+    const trimmed = next.note?.trim();
+    if (trimmed) next.note = trimmed;
+    else delete next.note;
+  }
+  if ("type" in patch) {
+    const normalized = normalizeSceneType(patch.type);
+    if (normalized === "selector") {
+      delete next.type;
+    } else {
+      next.type = normalized;
+    }
   }
   return next;
 }

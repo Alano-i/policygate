@@ -17,6 +17,7 @@ import (
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 func coverage(r api.M) (bool, string) {
@@ -212,7 +213,7 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 				remove = value.Kind == yaml.MappingNode && len(value.Content) == 0
 			case path == "group_icons" && value.Kind == yaml.ScalarNode:
 				remove = (key == "preset" || key == "base_url") && value.Value == "" ||
-					key == "auto_match" && strings.EqualFold(value.Value, "false")
+					(key == "auto_match" || key == "clash_b1_icons") && strings.EqualFold(value.Value, "false")
 			}
 			if remove {
 				n.Content = slices.Delete(n.Content, i, i+2)
@@ -224,6 +225,68 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 	return changed
 }
 
+// normalizePolicySystemView 在不改动磁盘 raw_yaml 字节与 dirty 判定的前提下，将返回给前端视图中的历史带 Emoji 内置系统组引用归一化。
+func normalizePolicySystemView(p api.M) {
+	if p == nil {
+		return
+	}
+	if v := api.S(p, "final"); v != "" {
+		p["final"] = render.NormalizeSystemGroupName(v)
+	}
+	if settings := api.Obj(p["settings"]); settings != nil {
+		if d := api.S(settings, "ruleset_download_detour"); d != "" {
+			settings["ruleset_download_detour"] = render.NormalizeSystemGroupName(d)
+		}
+	}
+	for _, item := range api.Arr(p["scenes"]) {
+		sc := api.Obj(item)
+		if sc == nil {
+			continue
+		}
+		if opts := api.Arr(sc["options"]); opts != nil {
+			seen := map[string]bool{}
+			next := make([]any, 0, len(opts))
+			for _, raw := range opts {
+				if s, ok := raw.(string); ok {
+					n := render.NormalizeSystemGroupName(s)
+					if seen[n] {
+						continue
+					}
+					seen[n] = true
+					next = append(next, n)
+				} else {
+					next = append(next, raw)
+				}
+			}
+			sc["options"] = next
+		}
+	}
+	for _, key := range []string{"routes", "client_routes"} {
+		for _, item := range api.Arr(p[key]) {
+			if r := api.Obj(item); r != nil {
+				if to := api.S(r, "to"); to != "" {
+					r["to"] = render.NormalizeSystemGroupName(to)
+				}
+			}
+		}
+	}
+	if gi := api.Obj(p["group_icons"]); gi != nil {
+		if ov := api.Obj(gi["system_overrides"]); ov != nil {
+			normalized := api.M{}
+			for k, v := range ov {
+				canon := render.NormalizeSystemGroupName(k)
+				if canon != k {
+					if _, exists := ov[canon]; exists {
+						continue
+					}
+				}
+				normalized[canon] = v
+			}
+			gi["system_overrides"] = normalized
+		}
+	}
+}
+
 func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChanged func() bool) {
 	api.Bind(m, "POST /api/policy/probe-ruleset", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return probe(r, b, rulesets.NewFetcher(s))
@@ -231,7 +294,7 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 	api.Bind(m, "POST /api/policy/test-domain", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return TestDomain(s, idx, api.S(b, "query"))
 	})
-	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add"} {
+	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add", "POST /api/policy/rename-group"} {
 		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
 			if r.Method != "GET" {
 				s.Draft.Lock()
@@ -246,6 +309,7 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			if r.Method != "GET" {
 				var raw []byte
 				var e error
+				var afterWrite func()
 				switch {
 				case r.Method == "PUT":
 					if v, ok := b["raw_yaml"].(string); ok {
@@ -260,6 +324,16 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 						return api.Bad("尚无已发布版本，无法重置草稿")
 					}
 					raw = live
+				case strings.HasSuffix(route, "rename-group"):
+					var finalize func() api.M
+					var fail *api.Failure
+					raw, finalize, fail = prepareRenameGroup(s, b)
+					if fail != nil {
+						return nil, fail
+					}
+					afterWrite = func() {
+						res["rename"] = finalize()
+					}
 				default:
 					p, _, err := s.Policy()
 					if err != nil || p == nil {
@@ -290,11 +364,15 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 				if e != nil || s.WritePolicy(raw) != nil {
 					return api.Bad("YAML 解析或写入失败")
 				}
+				if afterWrite != nil {
+					afterWrite()
+				}
 			}
 			p, raw, e := s.Policy()
 			if e != nil {
 				return api.Bad("读取草稿失败")
 			}
+			normalizePolicySystemView(p)
 			res["policy"] = p
 			res["raw_yaml"] = raw
 			inventory, errNodes := nodeparser.SnapshotWithSources(s)

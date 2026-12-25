@@ -232,7 +232,7 @@ EOF
   "outbounds": [
     {
       "type": "direct",
-      "tag": "🎯 全球直连"
+      "tag": "全球直连"
     }
   ],
   "route": {
@@ -249,7 +249,7 @@ EOF
         "action": "hijack-dns"
       }
     ],
-    "final": "🎯 全球直连"
+    "final": "全球直连"
   },
   "experimental": {
     "cache_file": {

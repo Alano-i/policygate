@@ -60,10 +60,10 @@ func propagate(known set, parents graph) {
 	}
 }
 
-var omitDetour = names("direct", direct, "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block")
+var omitDetour = names("direct", direct, "🎯 全球直连", "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block")
 
 func detour(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := NormalizeSystemGroupName(strings.TrimSpace(raw))
 	if omitDetour[strings.ToLower(s)] || strings.ContainsAny(s, ",=") || strings.IndexFunc(s, func(c rune) bool { return c < 32 }) >= 0 {
 		return ""
 	}
@@ -73,11 +73,12 @@ func detour(raw string) string {
 // NodeDetourTarget excludes system policies and names that cannot be
 // represented as a single underlying-proxy value.
 func NodeDetourTarget(tag string) bool {
-	switch strings.ToLower(tag) {
-	case "", "global", "compatible", "pass", "🚫 拦截", helper:
+	norm := NormalizeSystemGroupName(tag)
+	switch strings.ToLower(norm) {
+	case "", "global", "compatible", "pass", "🚫 拦截", "拦截", helper:
 		return false
 	}
-	return detour(tag) == tag
+	return detour(tag) == norm
 }
 
 type proxyRef struct {
@@ -147,17 +148,17 @@ func (j job) invalidDetours() (map[string]string, set) {
 	for k := range valid {
 		known.add(k)
 	}
-	for _, g := range j.prune(j.candidates(), known) {
-		valid.add(g.id)
-		if g.subnet {
-			ground.add(g.id)
-		} else {
-			edges[g.id] = g.children
+		for _, g := range j.prune(j.candidates(), known) {
+			valid.add(g.id)
+			if g.subnet {
+				ground.add(g.id)
+			} else {
+				edges[g.id] = g.children
+			}
+			if isPrimaryGroup(g.id) {
+				edges[helper] = []string{g.id, "DIRECT"}
+			}
 		}
-		if g.id == primary {
-			edges[helper] = []string{primary, "DIRECT"}
-		}
-	}
 	valid.add(helper)
 	for _, id := range []string{"DIRECT", "REJECT", "REJECT-DROP", "REJECT-TINYGIF", "REJECT-NO-DROP", "BLOCK", "COMPATIBLE", direct} {
 		delete(valid, id)
