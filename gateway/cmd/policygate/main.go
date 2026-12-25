@@ -40,9 +40,6 @@ func run(name string, args []string) int {
 	case "policygate-render":
 		return renderCLI()
 	case "gateway-ctl":
-		if len(args) > 0 && args[0] == "version" {
-			args[0] = "-version"
-		}
 		return gateway.Run(args)
 	}
 	if len(args) >= 2 && args[0] == "remote-access" && args[1] == "emergency-disable" {

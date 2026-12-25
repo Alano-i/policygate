@@ -25,6 +25,8 @@ func TestCLI(t *testing.T) {
 		{binary, []string{"--role=gateway", "version"}, "role=gateway"},
 		{binary, []string{"-version"}, "role=panel"},
 		{filepath.Join(dir, "gateway-ctl"), []string{"-version"}, "gateway-ctl "},
+		{filepath.Join(dir, "gateway-ctl"), []string{"version"}, "gateway-ctl "},
+		{filepath.Join(dir, "gateway-ctl"), []string{"-h"}, "Usage: gateway-ctl"},
 		{binary, []string{"render"}, `"results":{}`},
 		{filepath.Join(dir, "policygate-render"), nil, `"results":{}`},
 	} {
@@ -34,6 +36,26 @@ func TestCLI(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		if err != nil || !bytes.Contains(out, []byte(item.want)) {
 			t.Fatalf("CLI: %v %s", err, out)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"status"}, `unknown command "status"`},
+		{[]string{"healthcheck", "extra"}, `unexpected arguments for "healthcheck"`},
+		{[]string{"version", "extra"}, `unexpected arguments for "version"`},
+		{[]string{"-healthcheck", "status"}, `unexpected arguments with -healthcheck`},
+		{[]string{"-version", "status"}, `unexpected arguments with -version`},
+	} {
+		cmd := exec.Command(filepath.Join(dir, "gateway-ctl"), tc.args...)
+		cmd.Env = []string{"GATEWAY_NETWORK_MODE=side_router"}
+		out, err := cmd.CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte(tc.want)) || !bytes.Contains(out, []byte("Usage: gateway-ctl")) {
+			t.Fatalf("gateway-ctl %v: err=%v out=%s", tc.args, err, out)
+		}
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 {
+			t.Fatalf("gateway-ctl %v: exit=%v, want exit code 2", tc.args, err)
 		}
 	}
 }

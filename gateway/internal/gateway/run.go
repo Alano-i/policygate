@@ -12,12 +12,120 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
 // Version can be overridden at build time via -ldflags "-X main.version=...".
 var Version = "2.0.1"
+
+type cliMode int
+
+const (
+	cliModeServe cliMode = iota
+	cliModeVersion
+	cliModeHealthcheck
+	cliModeHelp
+)
+
+func quoteArgs(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = strconv.Quote(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func parseCLIArgs(args []string, stderr io.Writer) (cliMode, error) {
+	flags := flag.NewFlagSet("gateway-ctl", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		out := flags.Output()
+		fmt.Fprintf(out, "Usage: gateway-ctl [flags] [healthcheck|version]\n\n")
+		fmt.Fprintf(out, "Runs the gateway-ctl control daemon when invoked with no subcommand or action flag.\n\n")
+		fmt.Fprintf(out, "Flags:\n")
+		flags.PrintDefaults()
+	}
+
+	showVersion := flags.Bool("version", false, "print gateway-ctl version and exit")
+	runHealthcheck := flags.Bool("healthcheck", false, "probe local /v1/readyz over UDS or HTTP and exit 0/1")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if *showVersion || *runHealthcheck {
+				err := errors.New("gateway-ctl: -help cannot be combined with other action flags")
+				fmt.Fprintln(stderr, err)
+				return 0, err
+			}
+			if extra := flags.Args(); len(extra) > 0 {
+				err := fmt.Errorf("gateway-ctl: unexpected arguments with -help: %s", quoteArgs(extra))
+				fmt.Fprintln(stderr, err)
+				return 0, err
+			}
+			return cliModeHelp, nil
+		}
+		return 0, err
+	}
+
+	if *showVersion && *runHealthcheck {
+		err := errors.New("gateway-ctl: -version and -healthcheck cannot be used together")
+		fmt.Fprintln(stderr, err)
+		flags.Usage()
+		return 0, err
+	}
+
+	pos := flags.Args()
+	if *showVersion {
+		if len(pos) > 0 {
+			err := fmt.Errorf("gateway-ctl: unexpected arguments with -version: %s", quoteArgs(pos))
+			fmt.Fprintln(stderr, err)
+			flags.Usage()
+			return 0, err
+		}
+		return cliModeVersion, nil
+	}
+
+	if *runHealthcheck {
+		if len(pos) > 0 {
+			err := fmt.Errorf("gateway-ctl: unexpected arguments with -healthcheck: %s", quoteArgs(pos))
+			fmt.Fprintln(stderr, err)
+			flags.Usage()
+			return 0, err
+		}
+		return cliModeHealthcheck, nil
+	}
+
+	switch len(pos) {
+	case 0:
+		return cliModeServe, nil
+	case 1:
+		switch pos[0] {
+		case "healthcheck":
+			return cliModeHealthcheck, nil
+		case "version":
+			return cliModeVersion, nil
+		default:
+			err := fmt.Errorf("gateway-ctl: unknown command %q", pos[0])
+			fmt.Fprintln(stderr, err)
+			flags.Usage()
+			return 0, err
+		}
+	default:
+		switch pos[0] {
+		case "healthcheck", "version":
+			err := fmt.Errorf("gateway-ctl: unexpected arguments for %q: %s", pos[0], quoteArgs(pos[1:]))
+			fmt.Fprintln(stderr, err)
+			flags.Usage()
+			return 0, err
+		default:
+			err := fmt.Errorf("gateway-ctl: unknown command %q (unexpected arguments: %s)", pos[0], quoteArgs(pos))
+			fmt.Fprintln(stderr, err)
+			flags.Usage()
+			return 0, err
+		}
+	}
+}
 
 func Run(args []string) int {
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -27,28 +135,28 @@ func Run(args []string) int {
 
 // RunContext lets a host coordinate gateway shutdown with other services.
 func RunContext(signals context.Context, args []string) int {
-	flags := flag.NewFlagSet("gateway-ctl", flag.ContinueOnError)
-	showVersion := flags.Bool("version", false, "print gateway-ctl version and exit")
-	runHealthcheck := flags.Bool("healthcheck", false, "probe local /v1/readyz over UDS or HTTP and exit 0/1")
-	if err := flags.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			return 0
-		}
+	return runContext(signals, args, os.Stdout, os.Stderr)
+}
+
+func runContext(signals context.Context, args []string, stdout, stderr io.Writer) int {
+	mode, err := parseCLIArgs(args, stderr)
+	if err != nil {
 		return 2
 	}
 
-	if *showVersion {
-		fmt.Printf("gateway-ctl %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+	switch mode {
+	case cliModeHelp:
 		return 0
+	case cliModeVersion:
+		fmt.Fprintf(stdout, "gateway-ctl %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		return 0
+	case cliModeHealthcheck:
+		return Healthcheck(LoadConfig())
 	}
 
 	cfg := LoadConfig()
-	if *runHealthcheck || flags.Arg(0) == "healthcheck" {
-		return Healthcheck(cfg)
-	}
-
 	if err := cfg.Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "gateway-ctl startup error: %v\n", err)
+		fmt.Fprintf(stderr, "gateway-ctl startup error: %v\n", err)
 		return 1
 	}
 
@@ -62,13 +170,13 @@ func RunContext(signals context.Context, args []string) int {
 	initCtx, initCancel := context.WithTimeout(sup.lifecycle, 20*time.Second)
 	if err := sup.Initialize(initCtx); err != nil {
 		initCancel()
-		fmt.Fprintf(os.Stderr, "gateway-ctl initialization error: %v\n", err)
+		fmt.Fprintf(stderr, "gateway-ctl initialization error: %v\n", err)
 		return 1
 	}
 	initCancel()
 
 	if err := sup.startGateway(); err != nil {
-		fmt.Fprintf(os.Stderr, "gateway-ctl startup failed: %v\n", err)
+		fmt.Fprintf(stderr, "gateway-ctl startup failed: %v\n", err)
 		return 1
 	}
 	if sup.certManager != nil {
@@ -79,7 +187,7 @@ func RunContext(signals context.Context, args []string) int {
 
 	if err := srv.dns.Start(); err != nil {
 		sup.Shutdown(context.Background())
-		fmt.Fprintf(os.Stderr, "gateway-ctl DNS startup failed: %v\n", err)
+		fmt.Fprintf(stderr, "gateway-ctl DNS startup failed: %v\n", err)
 		return 1
 	}
 
@@ -90,7 +198,7 @@ func RunContext(signals context.Context, args []string) int {
 		udsLn, err := listenUnixSocket(cfg.SocketPath)
 		if err != nil {
 			sup.Shutdown(context.Background())
-			fmt.Fprintf(os.Stderr, "gateway-ctl UDS listen error (%s): %v\n", cfg.SocketPath, err)
+			fmt.Fprintf(stderr, "gateway-ctl UDS listen error (%s): %v\n", cfg.SocketPath, err)
 			return 1
 		}
 		udsSrv := &http.Server{
@@ -113,7 +221,7 @@ func RunContext(signals context.Context, args []string) int {
 			sup.BeginShutdown()
 			cleanupListeners(httpServers, cfg.SocketPath)
 			sup.Shutdown(context.Background())
-			fmt.Fprintf(os.Stderr, "gateway-ctl HTTP listen error (%s): %v\n", cfg.HTTPListen, err)
+			fmt.Fprintf(stderr, "gateway-ctl HTTP listen error (%s): %v\n", cfg.HTTPListen, err)
 			return 1
 		}
 		tcpSrv := &http.Server{
@@ -135,7 +243,7 @@ func RunContext(signals context.Context, args []string) int {
 		logs.Append("agent", "info", "shutting down gracefully")
 	case srvErr := <-errCh:
 		logs.Append("agent", "error", fmt.Sprintf("control server error: %v", srvErr))
-		fmt.Fprintf(os.Stderr, "gateway-ctl control server error: %v\n", srvErr)
+		fmt.Fprintf(stderr, "gateway-ctl control server error: %v\n", srvErr)
 	}
 
 	sup.BeginShutdown()
