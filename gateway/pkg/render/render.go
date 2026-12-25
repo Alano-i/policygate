@@ -137,7 +137,21 @@ func normalizeLegacySystemGroups(cfg, overlay obj) {
 	}
 	if overlay != nil {
 		for _, g := range overlay.objects("groups") {
+			normField(g, "id")
 			normArray(g, "children")
+		}
+		if surgeOverrides := overlay.sub("group_overrides").sub("surge"); surgeOverrides != nil {
+			for _, k := range slices.Clone(surgeOverrides.keys) {
+				ov := surgeOverrides.sub(k)
+				normArray(ov, "children")
+				if n := NormalizeSystemGroupName(k); n != k {
+					val := surgeOverrides.get(k)
+					surgeOverrides.del(k)
+					if !surgeOverrides.has(n) {
+						surgeOverrides.set(n, val)
+					}
+				}
+			}
 		}
 		for _, r := range overlay.objects("rules_prepend") {
 			normField(r, "outbound")

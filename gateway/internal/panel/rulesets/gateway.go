@@ -84,7 +84,7 @@ func (s *Service) liveRulesets() (int, string) {
 			count++
 		}
 	}
-	if d == "" || d == "DIRECT" {
+	if d == "" || d == "DIRECT" || d == "🎯 全球直连" {
 		d = direct
 	}
 	return count, d

@@ -230,7 +230,11 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
   // Catalog integrity & keyword search (English + Chinese).
   for (const item of SURGE_B1_CURATED) {
     assert.equal(validateSurgeGroupIcon(item.value), true, item.value);
-    assert.match(surgeB1PreviewUrl(item.value), /^https:\/\/img\.icons8\.com\/fluency\/96\/[a-z0-9_-]+\.png$/);
+    assert.equal(
+      surgeB1PreviewUrl(item.value),
+      `https://img.icons8.com/fluency/96/${item.slug}.png`,
+      item.value
+    );
   }
   assert.equal(searchLocalSurgeB1("apple").some((x) => x.value === "B1::Logos::Apple Logo"), true);
   assert.equal(searchLocalSurgeB1("漏网之鱼").some((x) => x.value === "B1::Animals::Clown Fish"), true);

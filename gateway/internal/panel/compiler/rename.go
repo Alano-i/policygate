@@ -334,16 +334,18 @@ func executeRenameGroup(s *api.State, b api.M) (api.M, *api.Failure) {
 		staged = extStaged
 	}
 
-	// 提交写入：先写 policy.yaml，再依次写需要变更的外部关联文件；任何一步失败立即逆序回滚全部已写文件！
+	// 提交写入：先写 policy.yaml，再依次写需要变更的外部关联文件；任何一步失败立即逆序原样回滚全部文件！
+	policyPath := filepath.Join(s.DataDir, "policy.yaml")
 	if err := s.WritePolicy(outPolicyBytes); err != nil {
+		_ = store.AtomicWrite(policyPath, rawBytes)
 		return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "草稿写入失败"}
 	}
 	for i, item := range staged {
 		if err := store.AtomicWrite(item.path, item.nextBytes); err != nil {
-			for j := i - 1; j >= 0; j-- {
+			for j := i; j >= 0; j-- {
 				_ = store.AtomicWrite(staged[j].path, staged[j].origBytes)
 			}
-			_ = s.WritePolicy(rawBytes)
+			_ = store.AtomicWrite(policyPath, rawBytes)
 			return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "关联配置同步写入失败，已回滚本次重命名"}
 		}
 	}

@@ -550,7 +550,8 @@ export function GroupIconModal(
             <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
               填写 <span className="mono">https://...</span> 图片地址时 Surge 与 Clash 同步输出；填写{" "}
               <span className="mono">B1::分类::名称</span>、<span className="mono">EMOJI::表情</span> 或{" "}
-              <span className="mono">SF::globe</span> 时仅 Surge 输出。支持直接粘贴{" "}
+              <span className="mono">SF::globe</span> 时 Surge 原生输出，Clash 按全局开关决定是否映射{" "}
+              <span className="mono">B1::</span> 或回退 Qure。支持直接粘贴{" "}
               <span className="mono">icon-url="..."</span> 自动提取。
             </p>
           </div>

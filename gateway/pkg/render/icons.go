@@ -95,25 +95,63 @@ func validSurgeSFSymbol(sym string) bool {
 	return true
 }
 
+func isEmojiBaseRune(r rune) bool {
+	return (r >= 0x1F1E6 && r <= 0x1F1FF) || // 区域指示符（国旗 Emoji）
+		(r >= 0x1F300 && r <= 0x1FAFF) || // 表情、符号、扩展象形符号（含肤色修饰符）
+		(r >= 0x2600 && r <= 0x27BF) || // 杂项与装饰符号（♻️、⚡、❤️、✨ 等）
+		(r >= 0x2300 && r <= 0x23FF) || // 技术符号（⌚、⏰、⏩ 等）
+		(r >= 0x2B00 && r <= 0x2BFF) || // 箭头与几何符号（⭐、⭕ 等）
+		r == 0x00A9 || r == 0x00AE || // ©️ ®️
+		r == 0x203C || r == 0x2049 || r == 0x2122 || r == 0x2139 ||
+		(r >= 0x2194 && r <= 0x2199) || r == 0x21A9 || r == 0x21AA ||
+		r == 0x24C2 || (r >= 0x25AA && r <= 0x25FE) ||
+		r == 0x2934 || r == 0x2935 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299
+}
+
 func validSurgeEmoji(emoji string) bool {
 	if len(emoji) == 0 || len(emoji) > 64 || !utf8.ValidString(emoji) {
 		return false
 	}
-	hasNonASCII := false
+	hasEmoji := false
+	hasKeycapBase := false
+	hasKeycapMark := false
 	for _, r := range emoji {
-		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\u200b' || r == '\u2028' || r == '\u2029' {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
+		}
+		if r == '\u200d' {
+			// 允许 ZWJ 连接复合 Emoji（如 👨‍👩‍👧、🏳️‍🌈）
+			continue
+		}
+		if unicode.Is(unicode.Cf, r) {
+			// 拒绝其他不可见格式控制字符（如零宽空格 U+200B、双向覆盖 U+202E、BOM U+FEFF 等）
+			return false
+		}
+		if r == '\ufe0e' || r == '\ufe0f' || (r >= 0xE0020 && r <= 0xE007F) {
+			// 允许 Emoji 变体选择符与国旗 Subdivision Tag 序列
+			continue
+		}
+		if r == '\u20e3' {
+			hasKeycapMark = true
+			continue
 		}
 		if r <= 0x7f {
 			// 仅允许数字键帽组合 Emoji（如 1️⃣、#️⃣、*️⃣）中的基字符，阻断任意 ASCII 参数注入。
 			if !(r >= '0' && r <= '9' || r == '#' || r == '*') {
 				return false
 			}
+			hasKeycapBase = true
 			continue
 		}
-		hasNonASCII = true
+		if !isEmojiBaseRune(r) {
+			return false
+		}
+		hasEmoji = true
 	}
-	return hasNonASCII
+	if hasKeycapBase && !hasKeycapMark {
+		return false
+	}
+	return hasEmoji || (hasKeycapBase && hasKeycapMark)
 }
 
 // ValidateSurgeGroupIcon 校验 Surge 原生内置策略组图标语法（B1::<Category>::<Name> / EMOJI::<Emoji> / SF::<Symbol>）。

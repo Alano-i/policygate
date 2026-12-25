@@ -52,7 +52,7 @@ func ForPolicy(state *api.State, policy api.M) Fetcher {
 	}
 	settings := api.Obj(policy["settings"])
 	switch api.S(settings, "ruleset_download_detour") {
-	case "", "DIRECT", direct:
+	case "", "DIRECT", direct, "🎯 全球直连":
 		return f
 	}
 	if prefix := api.S(settings, "gh_proxy"); gwdriver.ValidURL(prefix) {

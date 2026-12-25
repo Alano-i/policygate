@@ -830,6 +830,8 @@ export function RulesWorkbench({
         setFilterKind("all");
         onClearTargetFilter?.();
       }
+    } else if (targetFilter && policy.final !== targetFilter) {
+      onClearTargetFilter?.();
     }
     setHighlightedTarget(target);
     if (highlightTimerRef.current !== null) {
@@ -3803,18 +3805,20 @@ export function RulesWorkbench({
               </tbody>
             </table>
           </div>
-          <div
-            ref={finalRowRef}
-            className="px-4 py-2.5 flex items-center justify-between text-xs transition-colors duration-300"
-            style={{
-              background: highlightedTarget === "final" ? "var(--warning-soft)" : "var(--surface-2)",
-              borderTop: "1px solid var(--border)",
-              boxShadow: highlightedTarget === "final" ? "inset 3px 0 0 var(--warning)" : undefined,
-            }}
-          >
-            <span style={{ color: "var(--text-secondary)" }}>兜底规则（FINAL）</span>
-            <span className="pp-chip pp-chip-scene">{policy.final}</span>
-          </div>
+          {(!targetFilter || policy.final === targetFilter) && (
+            <div
+              ref={finalRowRef}
+              className="px-4 py-2.5 flex items-center justify-between text-xs transition-colors duration-300"
+              style={{
+                background: highlightedTarget === "final" ? "var(--warning-soft)" : "var(--surface-2)",
+                borderTop: "1px solid var(--border)",
+                boxShadow: highlightedTarget === "final" ? "inset 3px 0 0 var(--warning)" : undefined,
+              }}
+            >
+              <span style={{ color: "var(--text-secondary)" }}>兜底规则（FINAL）</span>
+              <span className="pp-chip pp-chip-scene">{policy.final}</span>
+            </div>
+          )}
         </div>
       )}
 

@@ -19,6 +19,7 @@ import (
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/runtime"
+	"policygate/gateway/pkg/render"
 )
 
 const probeTimeout = 4 * time.Second
@@ -284,11 +285,16 @@ func RegisterDomain(m *http.ServeMux, drivers *gwdriver.Manager, idx *rulesets.S
 			policy = api.M{"error": "静态策略暂不可用"}
 		}
 		target := api.S(policy, "target")
-		if target == "DIRECT" && proxies[target] == nil {
-			target = "全球直连"
-			if proxies[target] == nil && proxies["🎯 全球直连"] != nil {
-				target = "🎯 全球直连"
+		if target == "DIRECT" || target == "🎯 全球直连" || target == "全球直连" {
+			if proxies[target] == nil {
+				if proxies["全球直连"] != nil {
+					target = "全球直连"
+				} else if proxies["🎯 全球直连"] != nil {
+					target = "🎯 全球直连"
+				}
 			}
+		} else if norm := render.NormalizeSystemGroupName(target); norm != target && proxies[target] == nil && proxies[norm] != nil {
+			target = norm
 		}
 		now, node, delay := runtime.LiveExit(proxies, target)
 		policy["live_group_now"], policy["live_exit_node"], policy["live_exit_delay_ms"] = now, node, delay

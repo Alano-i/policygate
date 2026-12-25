@@ -66,7 +66,7 @@ group_icons:
 
 - 在 `scenes[]` 或 `regions.list[]` 条目中加上 `icon: "https://cdn.example.test/custom.png"` 或 Surge 原生内置图标（如 `icon: "B1::Logos::Apple Logo"`、`icon: "EMOJI::🇭🇰"`、`icon: "SF::globe"`）即可手动指定，也可在面板图标弹窗中通过分类或关键字可视化点选 Surge 内置图标。内置系统策略组（`手动选择`、`自动选择`、`延迟辅助`、`GLOBAL`、`全球直连`）不再包含名称前缀 Emoji，在 Surge 端默认使用对应的 `EMOJI::🐸` / `EMOJI::♻️` / `EMOJI::🍃` / `EMOJI::🌍` / `EMOJI::🎯` 图标，支持随时通过 `system_overrides` 更换为其他图标或设为 `"none"` 禁用（历史带前缀 Emoji 的旧配置名称仍自动兼容）。优先级依次为单组 `icon`、按组名设置的 `system_overrides`、Qure 匹配、内置系统组默认 Emoji。当使用 `B1::` / `EMOJI::` / `SF::` 等 Surge 专属格式时，默认情况下 Clash 会自动跳过（若开启了 `group_icons.clash_b1_icons: true`，Clash 会将 `B1::` 自动映射为同款 Icons8 Fluency 彩色图标链接；否则若开启了 `auto_match`，Clash 自动回退使用 Qure 图标）。
 - `preset` 可省略，目前只支持 `qure`。默认从 GitHub Raw 的 Qure Color 目录加载，也可选 jsDelivr 镜像或填写自建目录前缀。前缀最长 440 字节，不能带查询参数，图标地址不经过 `settings.gh_proxy`。
-- 自定义外链地址须为 HTTP(S)，最长 512 字节；Surge 内置图标须符合 `B1::<分类>::<名称>`、`EMOJI::<表情>` 或 `SF::<符号名>` 格式。为防止注入，禁止凭据、片段、控制字符、逗号、引号和竖线等。无效图标值会在保存和编译时被拒绝。预览与客户端会直接请求图床，请选择可信来源。预览加载失败时显示本地占位符，不影响保存。
+- 自定义外链地址须为 HTTP(S)，最长 512 字节，并禁止凭据、片段、空白、控制字符、逗号、引号和竖线等；Surge 内置图标须符合 `B1::<分类>::<名称>`、`EMOJI::<表情>` 或 `SF::<符号名>` 格式。无效图标值会在保存和编译时被拒绝。预览与客户端会直接请求图床，请选择可信来源。预览加载失败时显示本地占位符，不影响保存。
 
 ---
 

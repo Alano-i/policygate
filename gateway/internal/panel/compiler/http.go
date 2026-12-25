@@ -270,6 +270,45 @@ func normalizePolicySystemView(p api.M) {
 			}
 		}
 	}
+	// 同步归一化高级 DNS、路由规则集与 HTTP 客户端中的旧系统组别名，与渲染器覆盖范围保持一致。
+	if dns := api.Obj(p["dns"]); dns != nil {
+		if servers := api.Obj(dns["servers"]); servers != nil {
+			for _, raw := range servers {
+				if srv := api.Obj(raw); srv != nil {
+					if d := api.S(srv, "detour"); d != "" {
+						srv["detour"] = render.NormalizeSystemGroupName(d)
+					}
+				}
+			}
+		}
+	}
+	for _, sec := range []string{"route", "dns"} {
+		block := api.Obj(p[sec])
+		if block == nil {
+			continue
+		}
+		for _, raw := range api.Arr(block["rule_set"]) {
+			if rs := api.Obj(raw); rs != nil {
+				if d := api.S(rs, "download_detour"); d != "" {
+					rs["download_detour"] = render.NormalizeSystemGroupName(d)
+				}
+			}
+		}
+		for _, raw := range api.Arr(block["rules"]) {
+			if rr := api.Obj(raw); rr != nil {
+				if ob := api.S(rr, "outbound"); ob != "" {
+					rr["outbound"] = render.NormalizeSystemGroupName(ob)
+				}
+			}
+		}
+	}
+	for _, raw := range api.Arr(p["http_clients"]) {
+		if hc := api.Obj(raw); hc != nil {
+			if d := api.S(hc, "detour"); d != "" {
+				hc["detour"] = render.NormalizeSystemGroupName(d)
+			}
+		}
+	}
 	if gi := api.Obj(p["group_icons"]); gi != nil {
 		if ov := api.Obj(gi["system_overrides"]); ov != nil {
 			normalized := api.M{}

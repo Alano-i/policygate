@@ -284,6 +284,8 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		"EMOJI::",
 		"EMOJI::plain-ascii",
 		"EMOJI::123",
+		"EMOJI::中文",
+		"EMOJI::\u202e",
 		"EMOJI::🇭🇰,hidden=1",
 		"EMOJI::🇭🇰 ",
 		"SF::",
@@ -304,6 +306,7 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		"groups": []fields{
 			{"id": primary, "children": []string{"🇭🇰 香港"}, "icon": "B1::Arrows::Chevron"},
 			{"id": "🍏 Apple", "children": []string{"DIRECT"}, "icon": "B1::Logos::Apple Logo"},
+			{"id": "SFCustom", "children": []string{"DIRECT"}, "icon": "SF::globe"},
 		},
 		"group_icons": fields{
 			"auto_match": false,
@@ -339,6 +342,7 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 	for _, want := range []string{
 		"🚀 默认代理 = select, 🇭🇰 香港, icon-url=B1::Arrows::Chevron\n",
 		"🍏 Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n",
+		"SFCustom = select, DIRECT, icon-url=SF::globe\n",
 		"icon-url=EMOJI::🇭🇰\n",
 		"手动选择 = select, hk-1, icon-url=B1::User Interface::In Progress\n",
 		"icon-url=B1::Arrows::Circular Arrows\n",
@@ -351,7 +355,7 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		}
 	}
 	clashOut := renderTarget("clash")
-	for _, forbidden := range []string{"B1::", "EMOJI::", "icon:"} {
+	for _, forbidden := range []string{"B1::", "EMOJI::", "SF::", "icon:"} {
 		if strings.Contains(clashOut, forbidden) {
 			t.Errorf("clash should omit Surge-only icons when auto_match=false, found %q:\n%s", forbidden, clashOut)
 		}
@@ -361,10 +365,14 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 	cfg["group_icons"].(fields)["auto_match"] = true
 	cfg["group_icons"].(fields)["base_url"] = testIconBase
 	surgeAuto := renderTarget("surge")
-	if !strings.Contains(surgeAuto, "🍏 Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n") {
-		t.Fatalf("surge did not keep explicit B1 icon over auto_match:\n%s", surgeAuto)
+	if !strings.Contains(surgeAuto, "🍏 Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n") ||
+		!strings.Contains(surgeAuto, "SFCustom = select, DIRECT, icon-url=SF::globe\n") {
+		t.Fatalf("surge did not keep explicit B1/SF icon over auto_match:\n%s", surgeAuto)
 	}
 	clashAuto := renderTarget("clash")
+	if strings.Contains(clashAuto, "SF::") {
+		t.Fatalf("clash should never emit Surge SF:: syntax:\n%s", clashAuto)
+	}
 	for _, want := range []string{
 		"icon: '" + testIconBase + "/Proxy.png'",
 		"icon: '" + testIconBase + "/Apple.png'",
