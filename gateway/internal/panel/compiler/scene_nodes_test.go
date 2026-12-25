@@ -151,15 +151,15 @@ func TestSceneManualNodeOptionsCompileRenderAndResolve(t *testing.T) {
 		}
 	}
 
-	// 6. 同名内置出口与旧系统别名不会被自建节点静默遮蔽，始终归一化为内置系统出口
+	// 6. 同名内置出口不会被自建节点静默遮蔽，始终解析为内置系统出口
 	for _, tc := range []struct {
 		tag  string
 		want string
 	}{
-		{"DIRECT", "全球直连"},
+		{"DIRECT", "🎯 全球直连"},
 		{"REJECT", "REJECT"},
-		{"🐸 手动选择", "手动选择"},
-		{"♻️ 自动选择", "自动选择"},
+		{"🐸 手动选择", "🐸 手动选择"},
+		{"♻️ 自动选择", "♻️ 自动选择"},
 	} {
 		shadowNode := api.M{
 			"tag":         tc.tag,
@@ -183,6 +183,29 @@ func TestSceneManualNodeOptionsCompileRenderAndResolve(t *testing.T) {
 		children := groups[0]["children"].([]string)
 		if len(children) != 1 || children[0] != tc.want {
 			t.Fatalf("expected %q to resolve to built-in %q, got %v", tc.tag, tc.want, children)
+		}
+	}
+
+	// 7. 新建地区组或场景组与已启用自建节点重名时必须被编译校验拦截，避免静默遮蔽
+	for _, kind := range []string{"region", "scene"} {
+		pDup := api.M{
+			"version": 1,
+			"regions": api.M{"list": []any{}},
+			"scenes":  []any{api.M{"name": "默认代理", "options": []any{"DIRECT"}}},
+			"routes":  []any{},
+			"final":   "默认代理",
+		}
+		if kind == "region" {
+			pDup["regions"] = api.M{"list": []any{api.M{"name": "Ali-HK-vless", "filter": "HK"}}}
+		} else {
+			pDup["scenes"] = []any{
+				api.M{"name": "默认代理", "options": []any{"DIRECT"}},
+				api.M{"name": "Ali-HK-vless", "options": []any{"DIRECT"}},
+			}
+		}
+		dupRes := ForPublishInventory(pDup, inventory)
+		if dupRes.OK || !strings.Contains(strings.Join(dupRes.Errors, " "), "与已启用自建节点重名") {
+			t.Fatalf("expected %s duplicate with manual node to fail compile, got ok=%v errors=%v", kind, dupRes.OK, dupRes.Errors)
 		}
 	}
 }

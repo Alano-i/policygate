@@ -151,7 +151,7 @@ func (v detourView) checkChanges(s *api.State, p api.M, before, after []api.M, e
 	// 收集场景组直接引用的自建节点（排除系统保留出口与现有地区组/场景组名称）
 	groupNames := map[string]bool{
 		"DIRECT": true, "REJECT": true, "GLOBAL": true,
-		"手动选择": true, "自动选择": true, "延迟辅助": true, "全球直连": true,
+		"🐸 手动选择": true, "♻️ 自动选择": true, "🍃 延迟辅助": true, "🎯 全球直连": true, "🚫 拦截": true,
 	}
 	for _, item := range api.Arr(api.Obj(p["regions"])["list"]) {
 		if n := api.S(api.Obj(item), "name"); n != "" {
@@ -167,8 +167,7 @@ func (v detourView) checkChanges(s *api.State, p api.M, before, after []api.M, e
 	for _, item := range api.Arr(p["scenes"]) {
 		sc := api.Obj(item)
 		scName := api.S(sc, "name")
-		for _, rawOpt := range api.Strings(sc["options"]) {
-			opt := render.NormalizeSystemGroupName(rawOpt)
+		for _, opt := range api.Strings(sc["options"]) {
 			// 编译器区分大小写，此处仅做精确组名排除，避免大小写不同的合法节点引用被漏拦。
 			if !groupNames[opt] && render.NodeDetourTarget(opt) {
 				sceneRefs[opt] = append(sceneRefs[opt], scName)

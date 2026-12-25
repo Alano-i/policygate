@@ -14,6 +14,7 @@ import {
   preferredDefaultSceneTarget,
   searchRegion,
   summarizePolicyGroupRefs,
+  validateNewGroupName,
   validateRenameGroupName,
 } from "../utils/sceneRegions";
 import { Modal } from "../components/Modal";
@@ -324,9 +325,25 @@ export function ScenesRegions({
     if (ok) setNoteModal(null);
   };
 
+  const newSceneNameErr = useMemo(
+    () =>
+      newScene.name.trim()
+        ? validateNewGroupName(newScene.name, policy.regions?.list || [], policy.scenes || [], manualNodeTags)
+        : null,
+    [newScene.name, policy.regions?.list, policy.scenes, manualNodeTags]
+  );
+
+  const newRegionNameErr = useMemo(
+    () =>
+      newRegion.name.trim()
+        ? validateNewGroupName(newRegion.name, policy.regions?.list || [], policy.scenes || [], manualNodeTags)
+        : null,
+    [newRegion.name, policy.regions?.list, policy.scenes, manualNodeTags]
+  );
+
   const createScene = async () => {
     const name = newScene.name.trim();
-    if (!name || saving || !validateGroupIconValue(newScene.icon ?? "")) return;
+    if (!name || newSceneNameErr || saving || !validateGroupIconValue(newScene.icon ?? "")) return;
     const target = candidateOptions.includes(newScene.defaultTarget)
       ? newScene.defaultTarget
       : preferredDefaultSceneTarget(policy.scenes || [], policy.regions?.list || []);
@@ -474,7 +491,15 @@ export function ScenesRegions({
   };
 
   const createRegion = async () => {
-    if (!newRegion.name.trim() || !newRegion.filter.trim() || saving || !validateGroupIconValue(newRegion.icon ?? "")) return;
+    if (
+      !newRegion.name.trim() ||
+      newRegionNameErr ||
+      !newRegion.filter.trim() ||
+      saving ||
+      !validateGroupIconValue(newRegion.icon ?? "")
+    ) {
+      return;
+    }
     const list = [...policy.regions.list, buildRegionConfig(newRegion)];
     const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
     if (ok) {
@@ -1570,9 +1595,15 @@ export function ScenesRegions({
             <input
               className="pp-input w-full"
               placeholder="例如 游戏"
+              aria-invalid={Boolean(newSceneNameErr)}
               value={newScene.name}
               onChange={(e) => setNewScene({ ...newScene, name: e.target.value })}
             />
+            {newSceneNameErr && (
+              <p role="alert" className="mt-1 m-0" style={{ color: "var(--critical-ink)" }}>
+                {newSceneNameErr}
+              </p>
+            )}
           </div>
           <div>
             <label className="block mb-1 font-medium">说明（可选）</label>
@@ -1626,7 +1657,7 @@ export function ScenesRegions({
             <button
               className="pp-btn pp-btn-primary"
               onClick={() => void createScene()}
-              disabled={saving || !newScene.name.trim() || !validateGroupIconValue(newScene.icon ?? "")}
+              disabled={saving || !newScene.name.trim() || Boolean(newSceneNameErr) || !validateGroupIconValue(newScene.icon ?? "")}
             >
               {saving ? "保存中..." : "创建场景"}
             </button>
@@ -1642,9 +1673,15 @@ export function ScenesRegions({
             <input
               className="pp-input w-full"
               placeholder="例如 台湾"
+              aria-invalid={Boolean(newRegionNameErr)}
               value={newRegion.name}
               onChange={(e) => setNewRegion({ ...newRegion, name: e.target.value })}
             />
+            {newRegionNameErr && (
+              <p role="alert" className="mt-1 m-0" style={{ color: "var(--critical-ink)" }}>
+                {newRegionNameErr}
+              </p>
+            )}
           </div>
           <div>
             <label className="block mb-1 font-medium">匹配正则</label>
@@ -1697,6 +1734,7 @@ export function ScenesRegions({
               disabled={
                 saving ||
                 !newRegion.name.trim() ||
+                Boolean(newRegionNameErr) ||
                 !newRegion.filter.trim() ||
                 !validateGroupIconValue(newRegion.icon ?? "")
               }

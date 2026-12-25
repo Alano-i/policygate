@@ -7,6 +7,7 @@ import {
   preferredDefaultSceneTarget,
   searchRegion,
   summarizePolicyGroupRefs,
+  validateNewGroupName,
   validateRenameGroupName,
 } from "../src/utils/sceneRegions.ts";
 
@@ -91,9 +92,12 @@ test("validateRenameGroupName rejects duplicates, reserved exits and unsafe Surg
     ),
     [
       { label: "自建节点", options: ["HuaWei-SG-vless"] },
-      { label: "内置出口", options: ["DIRECT", "REJECT", "手动选择", "自动选择"] },
+      { label: "内置出口", options: ["DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"] },
     ]
   );
+  assert.match(validateNewGroupName("Ali-HK-vless", [], [], manualTags) || "", /自建节点重名/);
+  assert.match(validateNewGroupName("BLOCK", [], [], manualTags) || "", /系统保留/);
+  assert.equal(validateNewGroupName("游戏加速", [], [], manualTags), null);
 });
 
 test("summarizePolicyGroupRefs and preferredDefaultSceneTarget inspect references cleanly", () => {

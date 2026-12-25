@@ -259,22 +259,29 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 	known := map[string]bool{direct: true, "REJECT": true, auto: true, manual: true}
 	region := map[string]bool{auto: true, manual: true}
 	used := map[string]bool{}
+	enabledManual := map[string]bool{}
+	if snapshot != nil {
+		for _, n := range snapshot.Nodes {
+			tag := api.S(n, "tag")
+			if tag != "" && !snapshot.Subscribed[tag] {
+				enabledManual[tag] = true
+			}
+		}
+	}
 	for _, v := range slices.Concat(rs, ss) {
 		n := api.S(api.Obj(v), "name")
 		if n == "" || known[n] {
 			c.bad("名称为空或重名：%s", n)
+		} else if enabledManual[n] {
+			c.bad("策略组「%s」与已启用自建节点重名，请更换名称以避免遮蔽", n)
 		}
 		known[n] = true
 	}
-	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、旧系统别名、非法符号与现有分组重名。
+	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、非法符号与现有分组重名。
 	manualNodes := map[string]bool{}
-	if snapshot != nil {
-		for _, n := range snapshot.Nodes {
-			tag := api.S(n, "tag")
-			normTag := render.NormalizeSystemGroupName(tag)
-			if tag != "" && !snapshot.Subscribed[tag] && !known[tag] && !known[normTag] && render.NodeDetourTarget(tag) {
-				manualNodes[tag] = true
-			}
+	for tag := range enabledManual {
+		if !known[tag] && render.NodeDetourTarget(tag) {
+			manualNodes[tag] = true
 		}
 	}
 	regions, groups, rules := []api.M{}, []api.M{}, []api.M{}

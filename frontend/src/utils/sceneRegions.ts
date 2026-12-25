@@ -65,6 +65,15 @@ export function validateRenameGroupName(
   return null;
 }
 
+export function validateNewGroupName(
+  name: string,
+  regions: RegionConfig[],
+  scenes: SceneConfig[],
+  manualNodes: string[] = []
+): string | null {
+  return validateRenameGroupName(name, "", regions, scenes, manualNodes);
+}
+
 export function summarizePolicyGroupRefs(policy: PolicyDocument, targetName: string): string[] {
   const parts: string[] = [];
   const optionCount = (policy.scenes || []).filter((s) => (s.options || []).includes(targetName)).length;
