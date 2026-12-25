@@ -279,6 +279,25 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
     ""
   );
 
+  // ZWJ Emoji sequences, pasted HTTP icon-url, legacy Emoji-prefixed system_overrides, and invalid-override Surge defaults.
+  assert.equal(validateSurgeGroupIcon("EMOJI::👨‍👩‍👧‍👦"), true);
+  assert.equal(
+    validateGroupIconValue(normalizePastedGroupIcon(' icon-url="https://cdn.example.test/icon.png" ')),
+    true
+  );
+  assert.equal(
+    resolveGroupIcon("手动选择", "service", "", { system_overrides: { "🐸 手动选择": custom } }),
+    custom
+  );
+  assert.equal(
+    resolveGroupIconForTarget("surge", "手动选择", "service", "", {
+      system_overrides: { "🐸 手动选择": "B1::User Interface::In Progress" },
+    }),
+    "B1::User Interface::In Progress"
+  );
+  assert.equal(resolveGroupIconForTarget("surge", "手动选择", "service", "bad|value", {}), "EMOJI::🐸");
+  assert.equal(resolveGroupIconForTarget("clash", "手动选择", "service", "bad|value", {}), "");
+
   // Every curated Surge B1 item preview URL must 1:1 match surgeB1Icons8Url used by Clash export.
   for (const item of SURGE_B1_CURATED) {
     assert.equal(surgeB1Icons8Url(item.value), surgeB1PreviewUrl(item.value), item.value);

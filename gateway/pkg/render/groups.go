@@ -90,7 +90,7 @@ func (j job) final(known set, fallback string) string {
 	if known[v] {
 		return v
 	}
-	for _, p := range []string{primaryAlt, primary} {
+	for _, p := range []string{primaryAlt, primary, "节点选择"} {
 		if known[p] {
 			return p
 		}

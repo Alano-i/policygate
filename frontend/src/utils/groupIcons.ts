@@ -12,6 +12,10 @@ const legacySystemGroupNames = new Map<string, string>([
   ["🎯 全球直连", "全球直连"],
 ]);
 
+const canonicalToLegacySystemName = new Map<string, string>(
+  [...legacySystemGroupNames.entries()].map(([legacy, canon]) => [canon, legacy])
+);
+
 export const defaultSystemGroupIcons = new Map<string, string>([
   ["手动选择", "EMOJI::🐸"],
   ["自动选择", "EMOJI::♻️"],
@@ -76,7 +80,7 @@ function validSurgeEmoji(emoji: string): boolean {
   let hasNonAscii = false;
   for (const ch of emoji) {
     const code = ch.codePointAt(0) ?? 0;
-    if (/\p{C}|\p{Z}/u.test(ch) || code === 0x200b || code === 0x2028 || code === 0x2029) {
+    if (/\p{Cc}|\p{Z}/u.test(ch) || code === 0x200b || code === 0x2028 || code === 0x2029) {
       return false;
     }
     if (code <= 0x7f) {
@@ -300,12 +304,14 @@ export function groupOverride(name: string, cfg?: GroupIconsConfig) {
   if (!overrides) return "";
   const canon = normalizeSystemGroupName(name);
   if (Object.prototype.hasOwnProperty.call(overrides, canon)) return overrides[canon];
-  return Object.prototype.hasOwnProperty.call(overrides, name) ? overrides[name] : "";
+  if (Object.prototype.hasOwnProperty.call(overrides, name)) return overrides[name];
+  const legacy = canonicalToLegacySystemName.get(canon);
+  return legacy && Object.prototype.hasOwnProperty.call(overrides, legacy) ? overrides[legacy] : "";
 }
 
 export function resolveGroupIcon(name: string, kind: GroupKind, explicit?: string, cfg?: GroupIconsConfig) {
   const canon = normalizeSystemGroupName(name);
-  for (const value of [explicit, groupOverride(canon, cfg)]) {
+  for (const value of [explicit, groupOverride(name, cfg)]) {
     if (value != null && value !== "") return validateGroupIconUrl(value) ? value : "";
   }
   if (cfg?.auto_match !== true || (cfg.preset !== undefined && cfg.preset !== "" && cfg.preset !== "qure")) return "";
@@ -326,7 +332,7 @@ export function resolveGroupIconForTarget(
 ): string {
   const canon = normalizeSystemGroupName(name);
   let emojiHint = "";
-  for (const value of [explicit, groupOverride(canon, cfg)]) {
+  for (const value of [explicit, groupOverride(name, cfg)]) {
     if (value == null || value === "") continue;
     if (iconDisabled(value)) return "";
     if (validateGroupIconUrl(value)) return value;
@@ -341,7 +347,7 @@ export function resolveGroupIconForTarget(
       }
       continue;
     }
-    return "";
+    return target === "surge" ? defaultSystemGroupIcon(canon) : "";
   }
   if (cfg?.auto_match === true && (cfg.preset === undefined || cfg.preset === "" || cfg.preset === "qure")) {
     const base = cfg.base_url === undefined || cfg.base_url === "" ? defaultQureBaseUrl : cfg.base_url;

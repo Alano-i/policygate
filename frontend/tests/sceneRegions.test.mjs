@@ -61,6 +61,11 @@ test("validateRenameGroupName rejects duplicates, reserved exits and unsafe Surg
   assert.match(validateRenameGroupName("🐸 手动选择", "🚀 默认代理", regions, scenes) || "", /系统保留/);
   assert.match(validateRenameGroupName("GLOBAL", "🚀 默认代理", regions, scenes) || "", /系统保留/);
   assert.match(validateRenameGroupName("Bad,Name", "🚀 默认代理", regions, scenes) || "", /逗号/);
+  assert.match(validateRenameGroupName("Bad\u0085Name", "🚀 默认代理", regions, scenes) || "", /控制字符/);
+  assert.deepEqual(
+    candidateGroups([], [], { name: "🐸 手动选择", options: [] }, ""),
+    [{ label: "内置出口", options: ["DIRECT", "REJECT", "自动选择"] }]
+  );
 });
 
 test("summarizePolicyGroupRefs and preferredDefaultSceneTarget inspect references cleanly", () => {

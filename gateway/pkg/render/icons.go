@@ -203,6 +203,13 @@ var defaultSystemGroupIcons = map[string]string{
 	direct:   "EMOJI::🎯",
 }
 
+var legacySystemGroupAliases = map[string]string{
+	manual: "🐸 手动选择",
+	auto:   "♻️ 自动选择",
+	helper: "🍃 延迟辅助",
+	direct: "🎯 全球直连",
+}
+
 // DefaultSystemGroupIcon 返回内置系统策略组的默认 Surge EMOJI:: 图标（无默认时返回空字符串）。
 func DefaultSystemGroupIcon(name string) string {
 	return defaultSystemGroupIcons[NormalizeSystemGroupName(name)]
@@ -221,6 +228,11 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 	overrideVal := overrides.get(canonName)
 	if overrideVal == nil {
 		overrideVal = overrides.get(groupName)
+	}
+	if overrideVal == nil {
+		if legacy := legacySystemGroupAliases[canonName]; legacy != "" {
+			overrideVal = overrides.get(legacy)
+		}
 	}
 	var emojiHint string
 	for _, value := range []any{explicitIcon, overrideVal} {

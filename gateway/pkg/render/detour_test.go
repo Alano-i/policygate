@@ -200,3 +200,34 @@ func TestClashPrunedDownloadDetour(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyDetourCanonicalizationAndFinalAlias(t *testing.T) {
+	// 1. 主节点设置历史旧名 "♻️ 自动选择" 时，应先归一化为 "自动选择" 并准确报循环依赖，而非报“不存在”
+	report := AnalyzeDetours(
+		map[string]any{"regions": []any{}, "groups": []any{map[string]any{"id": "节点选择", "children": []any{"DIRECT"}}}},
+		[]map[string]any{
+			{"tag": "HK", "type": "shadowsocks", "server": "192.0.2.1", "server_port": 443, "method": "aes-128-gcm", "password": "p"},
+			{"tag": "US", "type": "shadowsocks", "server": "192.0.2.2", "server_port": 443, "method": "aes-128-gcm", "password": "p", "detour": "♻️ 自动选择"},
+		},
+	)
+	if msg := report.Problems["US"]; !strings.Contains(msg, "循环依赖") {
+		t.Fatalf("expected cyclic dependency diagnostic after canonicalizing legacy detour, got: %q", msg)
+	}
+
+	// 2. overlay 节点使用历史旧名 "🐸 手动选择" 作 dialer-proxy 时应归一化为 "手动选择" 正常输出，且缺省 final 应回退至 "节点选择"
+	raw, err := Render([]byte(`{
+		"target":"clash",
+		"proxies":[{"tag":"HK","type":"shadowsocks","server":"192.0.2.1","server_port":443,"cipher":"aes-128-gcm","password":"p"}],
+		"overlay":{"nodes":{"clash":[{"name":"Overlay-Landing","type":"ss","server":"192.0.2.9","port":443,"cipher":"aes-128-gcm","password":"p","dialer-proxy":"🐸 手动选择"}]}},
+		"config":{"groups":[{"id":"节点选择","children":["HK"]}],"rules":[]}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct{ Content string }
+	if json.Unmarshal(raw, &out) != nil ||
+		!strings.Contains(out.Content, "dialer-proxy: '手动选择'") ||
+		!strings.Contains(out.Content, "MATCH,节点选择") {
+		t.Fatalf("expected canonicalized overlay dialer-proxy and 节点选择 final fallback, got:\n%s", out.Content)
+	}
+}

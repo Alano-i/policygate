@@ -630,7 +630,7 @@ export function ScenesRegions({
                     clearSceneDrag();
                   }}
                   onClick={() => {
-                    if (!saving && !isPlaceholder && oIdx !== 0) {
+                    if (!saving && !isUrlTest && !isPlaceholder && oIdx !== 0) {
                       setSceneDefault(sIdx, opt);
                     }
                   }}
@@ -642,7 +642,7 @@ export function ScenesRegions({
                     saving
                       ? "cursor-default"
                       : isTouchOrCompact
-                        ? oIdx === 0
+                        ? isUrlTest || oIdx === 0
                           ? "cursor-default"
                           : "cursor-pointer active:scale-[0.97]"
                         : "cursor-grab active:cursor-grabbing active:scale-[0.97]"

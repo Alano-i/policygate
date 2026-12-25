@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -109,41 +110,43 @@ func replaceRouteRulesAST(seq *yaml.Node, oldName, newName string) int {
 	return n
 }
 
-func hasActiveDeviceBoostRef(secretsDir, targetName string, now time.Time) bool {
-	var list []struct {
-		Target  string    `json:"target_outbound"`
-		Expires time.Time `json:"expires_at"`
-	}
-	if err := store.ReadJSON(secretsDir, "device_boosts.json", &list); err != nil || len(list) == 0 {
-		return false
-	}
-	for _, item := range list {
-		if strings.TrimSpace(item.Target) == targetName && item.Expires.After(now) {
-			return true
-		}
-	}
-	return false
+type stagedFileWrite struct {
+	path      string
+	origBytes []byte
+	nextBytes []byte
 }
 
-// prepareRenameGroup 在保留原 YAML 注释与排版的前提下生成重命名后的草稿字节，并返回草稿写盘成功后的外部关联文件同步回调。
-func prepareRenameGroup(s *api.State, b api.M) ([]byte, func() api.M, *api.Failure) {
+func marshalIndentedJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// executeRenameGroup 在持锁状态下对草稿与全部关联文件进行两阶段预检暂存与原子写入，任一步骤失败均全量回滚。
+// 调用方已持有 s.Draft.Lock()。
+func executeRenameGroup(s *api.State, b api.M) (api.M, *api.Failure) {
 	rawKind, okKind := b["kind"].(string)
 	rawOld, okOld := b["old_name"].(string)
 	rawNew, okNew := b["new_name"].(string)
 	if !okKind || !okOld || !okNew {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "kind、old_name 与 new_name 必须是字符串"}
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "kind、old_name 与 new_name 必须是字符串"}
 	}
 	groupKind := strings.TrimSpace(rawKind)
 	if groupKind != "scene" && groupKind != "region" {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "kind 必须是 scene 或 region"}
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "kind 必须是 scene 或 region"}
 	}
 	oldName := strings.TrimSpace(rawOld)
 	newName := strings.TrimSpace(rawNew)
 	if oldName == "" {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "old_name 不能为空"}
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "old_name 不能为空"}
 	}
 	if msg := validCustomGroupName(newName); msg != "" {
-		return nil, nil, &api.Failure{Status: http.StatusUnprocessableEntity, Detail: msg}
+		return nil, &api.Failure{Status: http.StatusUnprocessableEntity, Detail: msg}
 	}
 
 	var nextIcon string
@@ -151,32 +154,29 @@ func prepareRenameGroup(s *api.State, b api.M) ([]byte, func() api.M, *api.Failu
 	if hasIcon && b["icon"] != nil {
 		strIcon, ok := b["icon"].(string)
 		if !ok || !render.ValidateGroupIconValue(strIcon) {
-			return nil, nil, &api.Failure{Status: http.StatusUnprocessableEntity, Detail: "策略组图标格式无效"}
+			return nil, &api.Failure{Status: http.StatusUnprocessableEntity, Detail: "策略组图标格式无效"}
 		}
 		nextIcon = normalizedIcon(strings.TrimSpace(strIcon))
 	}
 
-	// 运行态临时加速直接绑定已发布网关配置；若存在未过期加速指向 oldName，先拦截以避免未发布前热重载失败。
-	if newName != oldName && hasActiveDeviceBoostRef(s.SecretsDir, oldName, time.Now().UTC()) {
-		return nil, nil, &api.Failure{
-			Status: http.StatusConflict,
-			Detail: "当前有生效中的设备临时加速正在使用该策略组，请先在设备中心调整或结束后再重命名",
-		}
-	}
+	s.Nodes.Lock()
+	defer s.Nodes.Unlock()
+	s.ConfigWrite.Lock()
+	defer s.ConfigWrite.Unlock()
 
 	rawBytes, err := s.ReadPolicy()
 	if err != nil {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "草稿无效"}
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "草稿无效"}
 	}
 	var doc yaml.Node
 	var parsed api.M
 	dec := yaml.NewDecoder(bytes.NewReader(rawBytes))
 	if dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF || doc.Decode(&parsed) != nil || parsed == nil {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "草稿 YAML 解析失败"}
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "草稿 YAML 解析失败"}
 	}
 	root := yamlMapNode(&doc)
 	if root == nil {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "草稿根节点必须是映射对象"}
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "草稿根节点必须是映射对象"}
 	}
 
 	scenesNode := yamlMapGet(root, "scenes")
@@ -204,13 +204,13 @@ func prepareRenameGroup(s *api.State, b api.M) ([]byte, func() api.M, *api.Failu
 		return nil
 	}
 	if fail := checkList(scenesNode, "scene"); fail != nil {
-		return nil, nil, fail
+		return nil, fail
 	}
 	if fail := checkList(regionsListNode, "region"); fail != nil {
-		return nil, nil, fail
+		return nil, fail
 	}
 	if targetGroupNode == nil {
-		return nil, nil, &api.Failure{Status: http.StatusNotFound, Detail: "未找到要重命名的策略组"}
+		return nil, &api.Failure{Status: http.StatusNotFound, Detail: "未找到要重命名的策略组"}
 	}
 
 	counts := map[string]int{
@@ -283,6 +283,7 @@ func prepareRenameGroup(s *api.State, b api.M) ([]byte, func() api.M, *api.Failu
 					counts["advanced_policy"] += replaceScalarIfMatch(yamlMapGet(item, "download_detour"), oldName, newName)
 				}
 			}
+			counts["advanced_policy"] += replaceRouteRulesAST(yamlMapGet(dnsNode, "rules"), oldName, newName)
 		}
 		if routeNode := yamlMapGet(root, "route"); routeNode != nil {
 			if rs := yamlMapGet(routeNode, "rule_set"); rs != nil && rs.Kind == yaml.SequenceNode {
@@ -302,65 +303,271 @@ func prepareRenameGroup(s *api.State, b api.M) ([]byte, func() api.M, *api.Failu
 	if hasIcon {
 		yamlMapSetOrDeleteScalar(targetGroupNode, "icon", nextIcon)
 	}
+
+	// 先对修改后的结构做类型校验，再做默认空值清理（保持与 PUT /api/policy 完全一致的布尔/URL 校验契约）
+	var preClean api.M
+	if doc.Decode(&preClean) != nil || preClean == nil {
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "更新后的 YAML 解析失败"}
+	}
+	if err := ValidateGroupIcons(preClean); err != nil {
+		return nil, &api.Failure{Status: http.StatusUnprocessableEntity, Detail: err.Error()}
+	}
 	normalizeDraftIcons(root)
 
-	outRaw, err := yaml.Marshal(&doc)
+	outPolicyBytes, err := yaml.Marshal(&doc)
 	if err != nil {
-		return nil, nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "YAML 序列化失败"}
+		return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "YAML 序列化失败"}
+	}
+	var verifyDoc yaml.Node
+	var verifyMap api.M
+	vdec := yaml.NewDecoder(bytes.NewReader(outPolicyBytes))
+	if vdec.Decode(&verifyDoc) != nil || vdec.Decode(new(yaml.Node)) != io.EOF ||
+		verifyDoc.Decode(&verifyMap) != nil || verifyMap == nil {
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "YAML 解析或写入失败"}
 	}
 
-	var verify api.M
-	if yaml.Unmarshal(outRaw, &verify) != nil || verify == nil {
-		return nil, nil, &api.Failure{Status: http.StatusBadRequest, Detail: "更新后的 YAML 解析失败"}
-	}
-	if err := ValidateGroupIcons(verify); err != nil {
-		return nil, nil, &api.Failure{Status: http.StatusUnprocessableEntity, Detail: err.Error()}
+	// 准备外部关联文件暂存事务（全部在内存中完成解析、冲突预检与序列化，未全部通过前不落盘）
+	var staged []stagedFileWrite
+	if newName != oldName {
+		extStaged, fail := stageExternalGroupRename(s, oldName, newName, counts, time.Now().UTC())
+		if fail != nil {
+			return nil, fail
+		}
+		staged = extStaged
 	}
 
-	finalize := func() api.M {
-		if newName != oldName {
-			counts["nodes_detour"] = syncNodesDetourRef(s, oldName, newName)
-			singboxCount, clientCount := syncOverlaysGroupRef(s, oldName, newName)
-			counts["singbox_overlay"] = singboxCount
-			counts["client_overlay"] = clientCount
-			counts["device_boosts"] = syncExpiredDeviceBoostsRef(s, oldName, newName)
-		}
-		totalRefs := 0
-		for _, n := range counts {
-			totalRefs += n
-		}
-		return api.M{
-			"kind":         groupKind,
-			"old_name":     oldName,
-			"new_name":     newName,
-			"total_refs":   totalRefs,
-			"updated_refs": counts,
+	// 提交写入：先写 policy.yaml，再依次写需要变更的外部关联文件；任何一步失败立即逆序回滚全部已写文件！
+	if err := s.WritePolicy(outPolicyBytes); err != nil {
+		return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "草稿写入失败"}
+	}
+	for i, item := range staged {
+		if err := store.AtomicWrite(item.path, item.nextBytes); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				_ = store.AtomicWrite(staged[j].path, staged[j].origBytes)
+			}
+			_ = s.WritePolicy(rawBytes)
+			return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "关联配置同步写入失败，已回滚本次重命名"}
 		}
 	}
-	return outRaw, finalize, nil
+
+	totalRefs := 0
+	for _, n := range counts {
+		totalRefs += n
+	}
+	return api.M{
+		"kind":         groupKind,
+		"old_name":     oldName,
+		"new_name":     newName,
+		"total_refs":   totalRefs,
+		"updated_refs": counts,
+	}, nil
 }
 
-func syncNodesDetourRef(s *api.State, oldName, newName string) int {
-	s.Nodes.Lock()
-	defer s.Nodes.Unlock()
-	var doc api.M
-	if err := store.ReadJSON(s.SecretsDir, "nodes.json", &doc); err != nil || doc == nil {
-		return 0
+func stageOptionalJSONFile(path string, target any) ([]byte, bool, *api.Failure) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
 	}
-	updated := 0
-	for _, item := range api.Arr(doc["nodes"]) {
-		ob := api.Obj(api.Obj(item)["outbound"])
-		if ob != nil && api.S(ob, "detour") == oldName {
-			ob["detour"] = newName
-			updated++
+	if err != nil || json.Unmarshal(raw, target) != nil {
+		return nil, false, &api.Failure{Status: http.StatusInternalServerError, Detail: "读取关联配置文件失败"}
+	}
+	return raw, true, nil
+}
+
+func stageExternalGroupRename(
+	s *api.State,
+	oldName, newName string,
+	counts map[string]int,
+	now time.Time,
+) ([]stagedFileWrite, *api.Failure) {
+	var staged []stagedFileWrite
+
+	// 1. device_boosts.json：检查是否存在未过期的活跃加速引用；仅同步已过期记录
+	boostPath := filepath.Join(s.SecretsDir, "device_boosts.json")
+	var boostList []api.M
+	if origBoost, exists, fail := stageOptionalJSONFile(boostPath, &boostList); fail != nil {
+		return nil, fail
+	} else if exists {
+		boostHits := 0
+		for _, item := range boostList {
+			if item == nil || api.S(item, "target_outbound") != oldName {
+				continue
+			}
+			if expStr := api.S(item, "expires_at"); expStr != "" {
+				if exp, err := time.Parse(time.RFC3339Nano, expStr); err == nil && exp.After(now) {
+					return nil, &api.Failure{
+						Status: http.StatusConflict,
+						Detail: "当前有生效中的设备临时加速正在使用该策略组，请先在设备中心调整或结束后再重命名",
+					}
+				}
+			}
+			item["target_outbound"] = newName
+			boostHits++
+		}
+		if boostHits > 0 {
+			nextBytes, err := marshalIndentedJSON(boostList)
+			if err != nil {
+				return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "序列化临时加速配置失败"}
+			}
+			counts["device_boosts"] = boostHits
+			staged = append(staged, stagedFileWrite{path: boostPath, origBytes: origBoost, nextBytes: nextBytes})
 		}
 	}
-	if updated > 0 {
-		if err := store.WriteJSON(filepath.Join(s.SecretsDir, "nodes.json"), doc); err != nil {
-			return 0
+
+	// 2. nodes.json：节点前置中转 detour
+	nodesPath := filepath.Join(s.SecretsDir, "nodes.json")
+	var nodesDoc api.M
+	if origNodes, exists, fail := stageOptionalJSONFile(nodesPath, &nodesDoc); fail != nil {
+		return nil, fail
+	} else if exists && nodesDoc != nil {
+		nodeHits := 0
+		for _, item := range api.Arr(nodesDoc["nodes"]) {
+			ob := api.Obj(api.Obj(item)["outbound"])
+			if ob != nil && api.S(ob, "detour") == oldName {
+				ob["detour"] = newName
+				nodeHits++
+			}
+		}
+		if nodeHits > 0 {
+			nextBytes, err := marshalIndentedJSON(nodesDoc)
+			if err != nil {
+				return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "序列化节点配置失败"}
+			}
+			counts["nodes_detour"] = nodeHits
+			staged = append(staged, stagedFileWrite{path: nodesPath, origBytes: origNodes, nextBytes: nextBytes})
 		}
 	}
-	return updated
+
+	// 3. singbox-overlay.json（或历史 singbox-momo-overlay.json）
+	overlayPath, err := s.OverlayPath()
+	if err != nil {
+		return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "读取网关覆写路径失败"}
+	}
+	var sbOverlay api.M
+	if origSB, exists, fail := stageOptionalJSONFile(overlayPath, &sbOverlay); fail != nil {
+		return nil, fail
+	} else if exists && sbOverlay != nil {
+		sbHits := 0
+		sbHits += replaceMapRouteRules(api.Arr(sbOverlay["route_prepend_rules"]), oldName, newName)
+		sbHits += replaceMapRouteRules(api.Arr(sbOverlay["rules_prepend"]), oldName, newName)
+		if routeObj := api.Obj(sbOverlay["route"]); routeObj != nil {
+			sbHits += replaceMapRouteRules(api.Arr(routeObj["rules"]), oldName, newName)
+		}
+		for _, item := range api.Arr(sbOverlay["http_clients"]) {
+			if hc := api.Obj(item); hc != nil && api.S(hc, "detour") == oldName {
+				hc["detour"] = newName
+				sbHits++
+			}
+		}
+		if dnsObj := api.Obj(sbOverlay["dns"]); dnsObj != nil {
+			if servers := api.Obj(dnsObj["servers"]); servers != nil {
+				for _, v := range servers {
+					if srv := api.Obj(v); srv != nil && api.S(srv, "detour") == oldName {
+						srv["detour"] = newName
+						sbHits++
+					}
+				}
+			}
+			sbHits += replaceMapRouteRules(api.Arr(dnsObj["rules"]), oldName, newName)
+		}
+		if sbHits > 0 {
+			nextBytes, err := marshalIndentedJSON(sbOverlay)
+			if err != nil {
+				return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "序列化网关覆写配置失败"}
+			}
+			counts["singbox_overlay"] = sbHits
+			staged = append(staged, stagedFileWrite{path: overlayPath, origBytes: origSB, nextBytes: nextBytes})
+		}
+	}
+
+	// 4. client-overlay.json
+	clientPath := filepath.Join(s.SecretsDir, "client-overlay.json")
+	var clientOverlay api.M
+	if origClient, exists, fail := stageOptionalJSONFile(clientPath, &clientOverlay); fail != nil {
+		return nil, fail
+	} else if exists && clientOverlay != nil {
+		clHits := 0
+		for _, item := range api.Arr(clientOverlay["groups"]) {
+			g := api.Obj(item)
+			if g == nil {
+				continue
+			}
+			if api.S(g, "id") == oldName {
+				g["id"] = newName
+				clHits++
+			}
+			if children, n := replaceStringListRef(api.Arr(g["children"]), oldName, newName); n > 0 {
+				g["children"] = children
+				clHits += n
+			}
+		}
+		if gov := api.Obj(clientOverlay["group_overrides"]); gov != nil {
+			for _, target := range []string{"surge", "clash"} {
+				tmap := api.Obj(gov[target])
+				if tmap == nil {
+					continue
+				}
+				if val, hasOld := tmap[oldName]; hasOld {
+					if _, hasNew := tmap[newName]; hasNew {
+						return nil, &api.Failure{
+							Status: http.StatusConflict,
+							Detail: "客户端覆写配置中已存在同名策略组，请先清理冲突覆写后再重命名",
+						}
+					}
+					delete(tmap, oldName)
+					tmap[newName] = val
+					clHits++
+				}
+				for _, v := range tmap {
+					sub := api.Obj(v)
+					if sub == nil {
+						continue
+					}
+					if children, n := replaceStringListRef(api.Arr(sub["children"]), oldName, newName); n > 0 {
+						sub["children"] = children
+						clHits += n
+					}
+				}
+			}
+		}
+		clHits += replaceMapRouteRules(api.Arr(clientOverlay["rules_prepend"]), oldName, newName)
+		clHits += replaceMapRouteRules(api.Arr(clientOverlay["route_prepend_rules"]), oldName, newName)
+		if surgeObj := api.Obj(clientOverlay["surge"]); surgeObj != nil {
+			if extraGroups := api.Arr(surgeObj["extra_groups"]); len(extraGroups) > 0 {
+				for i, raw := range extraGroups {
+					if line, ok := raw.(string); ok {
+						if nextLine, n := rewriteSurgeExtraGroupRef(line, oldName, newName); n > 0 {
+							extraGroups[i] = nextLine
+							clHits += n
+						}
+					}
+				}
+			}
+			for _, ruleKey := range []string{"extra_rules", "extra_rules_prepend", "process_rules"} {
+				ruleLines := api.Arr(surgeObj[ruleKey])
+				for i, raw := range ruleLines {
+					line, ok := raw.(string)
+					if !ok {
+						continue
+					}
+					if nextLine, n := rewriteSurgeExtraRuleRef(line, oldName, newName); n > 0 {
+						ruleLines[i] = nextLine
+						clHits += n
+					}
+				}
+			}
+		}
+		if clHits > 0 {
+			nextBytes, err := marshalIndentedJSON(clientOverlay)
+			if err != nil {
+				return nil, &api.Failure{Status: http.StatusInternalServerError, Detail: "序列化客户端覆写配置失败"}
+			}
+			counts["client_overlay"] = clHits
+			staged = append(staged, stagedFileWrite{path: clientPath, origBytes: origClient, nextBytes: nextBytes})
+		}
+	}
+
+	return staged, nil
 }
 
 func replaceMapRouteRules(list []any, oldName, newName string) int {
@@ -547,131 +754,4 @@ func rewriteSurgeExtraRuleRef(line, oldName, newName string) (string, int) {
 		return strings.Join(parts, ","), 1
 	}
 	return line, 0
-}
-
-func syncOverlaysGroupRef(s *api.State, oldName, newName string) (singboxUpdated int, clientUpdated int) {
-	s.ConfigWrite.Lock()
-	defer s.ConfigWrite.Unlock()
-
-	if sbOverlay, err := s.LoadOverlay(); err == nil && sbOverlay != nil {
-		singboxUpdated += replaceMapRouteRules(api.Arr(sbOverlay["route_prepend_rules"]), oldName, newName)
-		singboxUpdated += replaceMapRouteRules(api.Arr(sbOverlay["rules_prepend"]), oldName, newName)
-		if routeObj := api.Obj(sbOverlay["route"]); routeObj != nil {
-			singboxUpdated += replaceMapRouteRules(api.Arr(routeObj["rules"]), oldName, newName)
-		}
-		for _, item := range api.Arr(sbOverlay["http_clients"]) {
-			if hc := api.Obj(item); hc != nil && api.S(hc, "detour") == oldName {
-				hc["detour"] = newName
-				singboxUpdated++
-			}
-		}
-		if servers := api.Obj(api.Obj(sbOverlay["dns"])["servers"]); servers != nil {
-			for _, v := range servers {
-				if srv := api.Obj(v); srv != nil && api.S(srv, "detour") == oldName {
-					srv["detour"] = newName
-					singboxUpdated++
-				}
-			}
-		}
-		if singboxUpdated > 0 {
-			if s.SaveOverlay(sbOverlay) != nil {
-				singboxUpdated = 0
-			}
-		}
-	}
-
-	var client api.M
-	if err := store.ReadJSON(s.SecretsDir, "client-overlay.json", &client); err == nil && client != nil {
-		for _, item := range api.Arr(client["groups"]) {
-			g := api.Obj(item)
-			if g == nil {
-				continue
-			}
-			if api.S(g, "id") == oldName {
-				g["id"] = newName
-				clientUpdated++
-			}
-			if children, n := replaceStringListRef(api.Arr(g["children"]), oldName, newName); n > 0 {
-				g["children"] = children
-				clientUpdated += n
-			}
-		}
-		if gov := api.Obj(client["group_overrides"]); gov != nil {
-			for _, target := range []string{"surge", "clash"} {
-				tmap := api.Obj(gov[target])
-				if tmap == nil {
-					continue
-				}
-				if val, ok := tmap[oldName]; ok {
-					delete(tmap, oldName)
-					if _, exists := tmap[newName]; !exists {
-						tmap[newName] = val
-					}
-					clientUpdated++
-				}
-				for _, v := range tmap {
-					sub := api.Obj(v)
-					if sub == nil {
-						continue
-					}
-					if children, n := replaceStringListRef(api.Arr(sub["children"]), oldName, newName); n > 0 {
-						sub["children"] = children
-						clientUpdated += n
-					}
-				}
-			}
-		}
-		clientUpdated += replaceMapRouteRules(api.Arr(client["rules_prepend"]), oldName, newName)
-		clientUpdated += replaceMapRouteRules(api.Arr(client["route_prepend_rules"]), oldName, newName)
-		if surgeObj := api.Obj(client["surge"]); surgeObj != nil {
-			if extraGroups := api.Arr(surgeObj["extra_groups"]); len(extraGroups) > 0 {
-				for i, raw := range extraGroups {
-					if line, ok := raw.(string); ok {
-						if nextLine, n := rewriteSurgeExtraGroupRef(line, oldName, newName); n > 0 {
-							extraGroups[i] = nextLine
-							clientUpdated += n
-						}
-					}
-				}
-			}
-			if extraRules := api.Arr(surgeObj["extra_rules"]); len(extraRules) > 0 {
-				for i, raw := range extraRules {
-					if line, ok := raw.(string); ok {
-						if nextLine, n := rewriteSurgeExtraRuleRef(line, oldName, newName); n > 0 {
-							extraRules[i] = nextLine
-							clientUpdated += n
-						}
-					}
-				}
-			}
-		}
-		if clientUpdated > 0 {
-			if store.WriteJSON(filepath.Join(s.SecretsDir, "client-overlay.json"), client) != nil {
-				clientUpdated = 0
-			}
-		}
-	}
-
-	return singboxUpdated, clientUpdated
-}
-
-func syncExpiredDeviceBoostsRef(s *api.State, oldName, newName string) int {
-	var list []api.M
-	err := store.ReadJSON(s.SecretsDir, "device_boosts.json", &list)
-	if errors.Is(err, os.ErrNotExist) || err != nil || len(list) == 0 {
-		return 0
-	}
-	updated := 0
-	for _, item := range list {
-		if item != nil && api.S(item, "target_outbound") == oldName {
-			item["target_outbound"] = newName
-			updated++
-		}
-	}
-	if updated > 0 {
-		if store.WriteJSON(filepath.Join(s.SecretsDir, "device_boosts.json"), list) != nil {
-			return 0
-		}
-	}
-	return updated
 }

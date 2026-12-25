@@ -206,7 +206,7 @@ func (j *job) resolve() map[string]string {
 		if j.target == "clash" && !clashCompatible(n) || j.target == "surge" && !surgeCompatible(n) {
 			continue
 		}
-		d := n.trim("detour")
+		d := NormalizeSystemGroupName(n.trim("detour"))
 		_, isString := n.get("detour").(string)
 		if n.has("detour") && !isString || d != "" && !NodeDetourTarget(d) {
 			problems[n.s("tag")] = fmt.Sprintf("节点「%s」的前置中转必须是有效的节点或分组名称，不能使用系统保留项", n.s("tag"))

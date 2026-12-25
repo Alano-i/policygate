@@ -142,6 +142,15 @@ func minuteValue(v any) int {
 	return int(n)
 }
 
+func canonicalTarget(raw string, options []string) string {
+	if !slices.Contains(options, raw) {
+		if norm := render.NormalizeSystemGroupName(raw); slices.Contains(options, norm) {
+			return norm
+		}
+	}
+	return raw
+}
+
 func edit(r *http.Request, body M, list []DeviceBoost, options []string, now time.Time) ([]DeviceBoost, DeviceBoost, bool, *api.Failure) {
 	bad := func(msg string) ([]DeviceBoost, DeviceBoost, bool, *api.Failure) {
 		return nil, DeviceBoost{}, false, &api.Failure{Status: 400, Detail: msg}
@@ -159,7 +168,7 @@ func edit(r *http.Request, body M, list []DeviceBoost, options []string, now tim
 		}
 		b = DeviceBoost{
 			ID: "boost_" + api.ID(), SourceIP: p.String(), DisplayIP: displayIP(p),
-			DeviceName: api.S(body, "device_name"), Target: api.S(body, "target_outbound"),
+			DeviceName: api.S(body, "device_name"), Target: canonicalTarget(api.S(body, "target_outbound"), options),
 			Minutes: n, Created: now, Expires: now.Add(time.Duration(n) * time.Minute),
 		}
 		if mac := api.S(body, "mac"); mac != "" {
@@ -194,18 +203,15 @@ func edit(r *http.Request, body M, list []DeviceBoost, options []string, now tim
 				b.Expires = limit
 			}
 		}
+		b.Target = canonicalTarget(b.Target, options)
 		if _, ok := body["target_outbound"]; ok {
-			next := api.S(body, "target_outbound")
+			next := canonicalTarget(api.S(body, "target_outbound"), options)
 			reload = b.Target != next
 			b.Target = next
 		}
 	}
 	if !slices.Contains(options, b.Target) {
-		if norm := render.NormalizeSystemGroupName(b.Target); slices.Contains(options, norm) {
-			b.Target = norm
-		} else {
-			return bad("请选择已发布策略中的有效出口")
-		}
+		return bad("请选择已发布策略中的有效出口")
 	}
 	if v, ok := body["note"]; ok {
 		if _, ok := v.(string); !ok {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,6 +73,9 @@ dns:
       type: https
       server: "1.1.1.1"
       detour: "🚀 默认代理"
+  rules:
+    - outbound: "🇭🇰 香港"
+      server: foreign
 route:
   rules:
     - domain: ["vowifi.example.test"]
@@ -115,12 +119,22 @@ route:
 		"route_prepend_rules": []any{
 			api.M{"inbound": "vowifi-hk", "outbound": "🇭🇰 香港"},
 		},
+		"dns": api.M{
+			"rules": []any{
+				api.M{"outbound": "🇭🇰 香港", "server": "foreign"},
+			},
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.WriteJSON(filepath.Join(state.SecretsDir, "client-overlay.json"), api.M{
 		"groups": []any{
 			api.M{"id": "Extra", "children": []any{"🚀 默认代理", "🇭🇰 香港"}},
+		},
+		"group_overrides": api.M{
+			"surge": api.M{
+				"🇭🇰 香港": api.M{"children": []any{"HK-Relay"}},
+			},
 		},
 		"surge": api.M{
 			"extra_groups": []any{
@@ -131,12 +145,24 @@ route:
 				`AND,((DOMAIN,api.example.test),(DST-PORT,443)),🇭🇰 香港,no-resolve`,
 				`FINAL,🐠 漏网之鱼,dns-failed`,
 			},
+			"extra_rules_prepend": []any{
+				`DOMAIN-SUFFIX,prepend.example.test,🇭🇰 香港`,
+			},
+			"process_rules": []any{
+				`PROCESS-NAME, ssh, 🇭🇰 香港`,
+			},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// 已过期的历史临时加速记录允许被同步更新
 	if err := store.WriteJSON(filepath.Join(state.SecretsDir, "device_boosts.json"), []api.M{
-		{"id": "boost_1", "source_ip": "198.51.100.20/32", "target_outbound": "🇭🇰 香港"},
+		{
+			"id":              "boost_expired",
+			"source_ip":       "198.51.100.20/32",
+			"target_outbound": "🇭🇰 香港",
+			"expires_at":      time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -165,14 +191,11 @@ route:
 		t.Fatalf("expected compile ok after scene rename, got: %v", out["compile"])
 	}
 	rawYAML := api.S(out, "raw_yaml")
-	if !strings.Contains(rawYAML, "# 顶层注释应保留") {
-		t.Fatalf("expected YAML comment preserved, got:\n%s", rawYAML)
-	}
-	if strings.Contains(rawYAML, "🚀 默认代理") {
-		t.Fatalf("old scene name leaked in raw_yaml:\n%s", rawYAML)
+	if !strings.Contains(rawYAML, "# 顶层注释应保留") || strings.Contains(rawYAML, "🚀 默认代理") {
+		t.Fatalf("unexpected raw_yaml after scene rename:\n%s", rawYAML)
 	}
 
-	// 2. 重命名地区组并同步 nodes / singbox-overlay / client-overlay / device_boosts
+	// 2. 重命名地区组并精确验证所有内部与外部关联字段（含 dns.rules、extra_rules_prepend、process_rules、group_overrides）
 	rec, out = callRename(api.M{
 		"kind":     "region",
 		"old_name": "🇭🇰 香港",
@@ -185,9 +208,46 @@ route:
 	if api.Obj(out["compile"])["ok"] != true {
 		t.Fatalf("expected compile ok after region rename, got: %v", out["compile"])
 	}
+	if strings.Contains(api.S(out, "raw_yaml"), "🇭🇰 香港") {
+		t.Fatalf("old region name leaked in raw_yaml:\n%s", api.S(out, "raw_yaml"))
+	}
 	refs := api.Obj(api.Obj(out["rename"])["updated_refs"])
-	if api.Int(refs["nodes_detour"]) != 1 || api.Int(refs["singbox_overlay"]) != 1 || api.Int(refs["device_boosts"]) != 1 || api.Int(refs["client_overlay"]) < 2 {
-		t.Fatalf("unexpected external cascade counts: %v", refs)
+	// advanced_policy: dns.rules(1) + route.rules(1) = 2
+	// singbox_overlay: route_prepend_rules(1) + dns.rules(1) = 2
+	// client_overlay: groups.children(1) + group_overrides.surge(1) + extra_groups(2) + extra_rules(1) + extra_rules_prepend(1) + process_rules(1) = 7
+	if api.Int(refs["advanced_policy"]) != 2 ||
+		api.Int(refs["nodes_detour"]) != 1 ||
+		api.Int(refs["singbox_overlay"]) != 2 ||
+		api.Int(refs["device_boosts"]) != 1 ||
+		api.Int(refs["client_overlay"]) != 7 {
+		t.Fatalf("unexpected cascade counts: %v", refs)
+	}
+
+	var nodesAfter api.M
+	if err := store.ReadJSON(state.SecretsDir, "nodes.json", &nodesAfter); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.S(api.Obj(api.Obj(api.Arr(nodesAfter["nodes"])[1])["outbound"]), "detour"); got != "香港" {
+		t.Fatalf("nodes.json detour = %q, want 香港", got)
+	}
+
+	sbAfter, err := state.LoadOverlay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := api.S(api.Obj(api.Arr(sbAfter["route_prepend_rules"])[0]), "outbound"); got != "香港" {
+		t.Fatalf("singbox-overlay route_prepend_rules outbound = %q, want 香港", got)
+	}
+	if got := api.S(api.Obj(api.Arr(api.Obj(sbAfter["dns"])["rules"])[0]), "outbound"); got != "香港" {
+		t.Fatalf("singbox-overlay dns.rules outbound = %q, want 香港", got)
+	}
+
+	var boostsAfter []api.M
+	if err := store.ReadJSON(state.SecretsDir, "device_boosts.json", &boostsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(boostsAfter) != 1 || api.S(boostsAfter[0], "target_outbound") != "香港" {
+		t.Fatalf("device_boosts.json = %v, want target_outbound=香港", boostsAfter)
 	}
 
 	// 3. 重命名 final 兜底场景组
@@ -201,7 +261,73 @@ route:
 		t.Fatalf("rename final scene failed: code=%d out=%v", rec.Code, out)
 	}
 
-	// 4. 重名、保留名、敏感输入不回显与运行态活跃临时加速保护测试
+	var clientAfter api.M
+	if err := store.ReadJSON(state.SecretsDir, "client-overlay.json", &clientAfter); err != nil {
+		t.Fatal(err)
+	}
+	surgeAfter := api.Obj(clientAfter["surge"])
+	if got := api.Obj(api.Obj(clientAfter["group_overrides"])["surge"])["香港"]; got == nil {
+		t.Fatalf("expected group_overrides.surge.香港 migrated, got %v", clientAfter["group_overrides"])
+	}
+	if extraRules := api.Strings(surgeAfter["extra_rules"]); len(extraRules) != 2 ||
+		extraRules[0] != "AND,((DOMAIN,api.example.test),(DST-PORT,443)),香港,no-resolve" ||
+		extraRules[1] != "FINAL,漏网之鱼,dns-failed" {
+		t.Fatalf("unexpected surge.extra_rules: %v", extraRules)
+	}
+	if prep := api.Strings(surgeAfter["extra_rules_prepend"]); len(prep) != 1 || prep[0] != "DOMAIN-SUFFIX,prepend.example.test,香港" {
+		t.Fatalf("unexpected surge.extra_rules_prepend: %v", prep)
+	}
+	if proc := api.Strings(surgeAfter["process_rules"]); len(proc) != 1 || proc[0] != "PROCESS-NAME, ssh, 香港" {
+		t.Fatalf("unexpected surge.process_rules: %v", proc)
+	}
+
+	// 4. group_overrides 键名冲突拒绝且保持草稿原子未变
+	if err := store.WriteJSON(filepath.Join(state.SecretsDir, "client-overlay.json"), api.M{
+		"group_overrides": api.M{
+			"surge": api.M{
+				"香港":  api.M{"children": []any{"HK-Relay"}},
+				"大湾区": api.M{"children": []any{"HK-Relay"}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	draftBeforeConflict, _ := state.ReadPolicy()
+	rec, _ = callRename(api.M{"kind": "region", "old_name": "香港", "new_name": "大湾区"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on group_overrides key collision, got %d: %s", rec.Code, rec.Body.String())
+	}
+	draftAfterConflict, _ := state.ReadPolicy()
+	if !bytes.Equal(draftBeforeConflict, draftAfterConflict) {
+		t.Fatal("draft mutated when external group_overrides preflight failed")
+	}
+
+	// 5. 外部关联文件损坏时整笔重命名事务拒绝，不产生半成品草稿
+	if err := os.WriteFile(filepath.Join(state.SecretsDir, "client-overlay.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ = callRename(api.M{"kind": "region", "old_name": "香港", "new_name": "香江"})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on unreadable external JSON, got %d", rec.Code)
+	}
+	draftAfterCorrupt, _ := state.ReadPolicy()
+	if !bytes.Equal(draftBeforeConflict, draftAfterCorrupt) {
+		t.Fatal("draft mutated when external JSON failed to stage")
+	}
+	_ = store.WriteJSON(filepath.Join(state.SecretsDir, "client-overlay.json"), api.M{})
+
+	// 6. 非布尔 clash_b1_icons: "false" 在重命名期间不得被 normalizeDraftIcons 静默吃掉
+	badDraft := strings.Replace(string(draftBeforeConflict), "version: 1\n", "version: 1\ngroup_icons:\n  clash_b1_icons: \"false\"\n", 1)
+	if err := state.WritePolicy([]byte(badDraft)); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ = callRename(api.M{"kind": "region", "old_name": "香港", "new_name": "香江"})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on string clash_b1_icons during rename, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = state.WritePolicy(draftBeforeConflict)
+
+	// 7. 重名、保留名、敏感输入不回显与运行态活跃临时加速保护测试
 	rec, _ = callRename(api.M{"kind": "scene", "old_name": "默认代理", "new_name": "Google"})
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on duplicate group name, got %d", rec.Code)
@@ -215,18 +341,6 @@ route:
 		t.Fatalf("expected 422 without echoing rejected input, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	var clientAfter api.M
-	if err := store.ReadJSON(state.SecretsDir, "client-overlay.json", &clientAfter); err != nil {
-		t.Fatal(err)
-	}
-	extraRules := api.Strings(api.Obj(clientAfter["surge"])["extra_rules"])
-	if len(extraRules) != 2 ||
-		extraRules[0] != "AND,((DOMAIN,api.example.test),(DST-PORT,443)),香港,no-resolve" ||
-		extraRules[1] != "FINAL,漏网之鱼,dns-failed" {
-		t.Fatalf("unexpected rewritten surge.extra_rules: %v", extraRules)
-	}
-
-	// 当存在尚未过期的活跃设备临时加速指向目标组时，应拒绝草稿期重命名以保护线上网关热重载一致性
 	if err := store.WriteJSON(filepath.Join(state.SecretsDir, "device_boosts.json"), []api.M{
 		{
 			"id":              "boost_active",

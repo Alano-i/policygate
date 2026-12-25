@@ -213,7 +213,7 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 				remove = value.Kind == yaml.MappingNode && len(value.Content) == 0
 			case path == "group_icons" && value.Kind == yaml.ScalarNode:
 				remove = (key == "preset" || key == "base_url") && value.Value == "" ||
-					(key == "auto_match" || key == "clash_b1_icons") && strings.EqualFold(value.Value, "false")
+					(key == "auto_match" || key == "clash_b1_icons") && value.Tag == "!!bool" && strings.EqualFold(value.Value, "false")
 			}
 			if remove {
 				n.Content = slices.Delete(n.Content, i, i+2)
@@ -307,65 +307,59 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			s.Live.RUnlock()
 			res := api.M{}
 			if r.Method != "GET" {
-				var raw []byte
-				var e error
-				var afterWrite func()
-				switch {
-				case r.Method == "PUT":
-					if v, ok := b["raw_yaml"].(string); ok {
-						raw = []byte(v)
-					} else if api.Obj(b["policy"]) != nil {
-						raw, e = marshalPolicy(api.Obj(b["policy"]))
-					} else {
-						return api.Bad("请提供 policy 或 raw_yaml")
-					}
-				case strings.HasSuffix(route, "reset-draft"):
-					if err != nil {
-						return api.Bad("尚无已发布版本，无法重置草稿")
-					}
-					raw = live
-				case strings.HasSuffix(route, "rename-group"):
-					var finalize func() api.M
-					var fail *api.Failure
-					raw, finalize, fail = prepareRenameGroup(s, b)
+				if strings.HasSuffix(route, "rename-group") {
+					summary, fail := executeRenameGroup(s, b)
 					if fail != nil {
 						return nil, fail
 					}
-					afterWrite = func() {
-						res["rename"] = finalize()
+					res["rename"] = summary
+				} else {
+					var raw []byte
+					var e error
+					switch {
+					case r.Method == "PUT":
+						if v, ok := b["raw_yaml"].(string); ok {
+							raw = []byte(v)
+						} else if api.Obj(b["policy"]) != nil {
+							raw, e = marshalPolicy(api.Obj(b["policy"]))
+						} else {
+							return api.Bad("请提供 policy 或 raw_yaml")
+						}
+					case strings.HasSuffix(route, "reset-draft"):
+						if err != nil {
+							return api.Bad("尚无已发布版本，无法重置草稿")
+						}
+						raw = live
+					default:
+						p, _, err := s.Policy()
+						if err != nil || p == nil {
+							return api.Bad("草稿无效")
+						}
+						q, fail := quick(p, b)
+						if fail != nil {
+							return nil, fail
+						}
+						res["quick_add"] = q
+						raw, e = marshalPolicy(p)
 					}
-				default:
-					p, _, err := s.Policy()
-					if err != nil || p == nil {
-						return api.Bad("草稿无效")
+					var doc yaml.Node
+					var valid api.M
+					dec := yaml.NewDecoder(bytes.NewReader(raw))
+					if e != nil || dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+						doc.Decode(&valid) != nil || valid == nil {
+						return api.Bad("YAML 解析或写入失败")
 					}
-					q, fail := quick(p, b)
-					if fail != nil {
-						return nil, fail
+					if r.Method == "PUT" {
+						if err := ValidateGroupIcons(valid); err != nil {
+							return api.Fail(http.StatusUnprocessableEntity, err.Error())
+						}
+						if normalizeDraftIcons(doc.Content[0]) {
+							raw, e = yaml.Marshal(&doc)
+						}
 					}
-					res["quick_add"] = q
-					raw, e = marshalPolicy(p)
-				}
-				var doc yaml.Node
-				var valid api.M
-				dec := yaml.NewDecoder(bytes.NewReader(raw))
-				if e != nil || dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
-					doc.Decode(&valid) != nil || valid == nil {
-					return api.Bad("YAML 解析或写入失败")
-				}
-				if r.Method == "PUT" {
-					if err := ValidateGroupIcons(valid); err != nil {
-						return api.Fail(http.StatusUnprocessableEntity, err.Error())
+					if e != nil || s.WritePolicy(raw) != nil {
+						return api.Bad("YAML 解析或写入失败")
 					}
-					if normalizeDraftIcons(doc.Content[0]) {
-						raw, e = yaml.Marshal(&doc)
-					}
-				}
-				if e != nil || s.WritePolicy(raw) != nil {
-					return api.Bad("YAML 解析或写入失败")
-				}
-				if afterWrite != nil {
-					afterWrite()
 				}
 			}
 			p, raw, e := s.Policy()

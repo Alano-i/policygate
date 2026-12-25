@@ -181,7 +181,7 @@ export function GroupIconsCard({ policy, saving, onSave }: {
         <GroupIconModal
           name={pickerSystemGroup}
           kind="service"
-          icon={overrides[pickerSystemGroup]}
+          icon={groupOverride(pickerSystemGroup, cfg)}
           config={cfg}
           saving={saving}
           onClose={() => setPickerSystemGroup(null)}

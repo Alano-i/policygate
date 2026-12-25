@@ -46,7 +46,7 @@ export function GroupIconField({
         onPaste={(e) => {
           const text = e.clipboardData.getData("text");
           const cleaned = normalizePastedGroupIcon(text);
-          if (cleaned !== text && validateSurgeGroupIcon(cleaned)) {
+          if (cleaned !== text && validateGroupIconValue(cleaned)) {
             e.preventDefault();
             onChange(cleaned);
           }
@@ -160,7 +160,10 @@ export function GroupIconModal(
     return "featured";
   });
   const [query, setQuery] = useState("");
-  const [remoteItems, setRemoteItems] = useState<SurgeB1Item[]>([]);
+  const [remoteResult, setRemoteResult] = useState<{ term: string; items: SurgeB1Item[] }>({
+    term: "",
+    items: [],
+  });
   const [searchingRemote, setSearchingRemote] = useState(false);
   const [emojiCustom, setEmojiCustom] = useState("");
   const [failed, setFailed] = useState(false);
@@ -179,7 +182,7 @@ export function GroupIconModal(
   useEffect(() => {
     const term = query.trim();
     if (tab !== "b1" || term.length < 2) {
-      setRemoteItems([]);
+      setRemoteResult({ term: "", items: [] });
       setSearchingRemote(false);
       return;
     }
@@ -189,12 +192,13 @@ export function GroupIconModal(
       searchRemoteSurgeB1(term, ctl.signal)
         .then((items) => {
           if (!ctl.signal.aborted) {
-            setRemoteItems(items);
+            setRemoteResult({ term, items });
             setSearchingRemote(false);
           }
         })
         .catch(() => {
           if (!ctl.signal.aborted) {
+            setRemoteResult({ term: "", items: [] });
             setSearchingRemote(false);
           }
         });
@@ -207,17 +211,18 @@ export function GroupIconModal(
 
   const b1Items = useMemo(() => {
     const local = searchLocalSurgeB1(query, category);
-    if (!query.trim()) return local;
+    const term = query.trim();
+    if (!term || remoteResult.term !== term) return local;
     const seen = new Set(local.map((x) => x.value.toLowerCase()));
     const merged = [...local];
-    for (const item of remoteItems) {
+    for (const item of remoteResult.items) {
       if (!seen.has(item.value.toLowerCase())) {
         seen.add(item.value.toLowerCase());
         merged.push(item);
       }
     }
     return merged;
-  }, [query, category, remoteItems]);
+  }, [query, category, remoteResult]);
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -569,7 +574,7 @@ export function GroupIconModal(
                 onPaste={(e) => {
                   const text = e.clipboardData.getData("text");
                   const cleaned = normalizePastedGroupIcon(text);
-                  if (cleaned !== text && validateSurgeGroupIcon(cleaned)) {
+                  if (cleaned !== text && validateGroupIconValue(cleaned)) {
                     e.preventDefault();
                     change(cleaned);
                   }

@@ -267,10 +267,16 @@ function pickSmartDefaultExit(policy: PolicyDocument, currentTo?: string, appCat
     }
   }
 
-  if (currentTo === "DIRECT" && nonFinalScenes.length > 0) {
-    return nonFinalScenes[0];
+  const primaryScene = nonFinalScenes.find(
+    (n) => n === "默认代理" || n === "🚀 默认代理" || n === "节点选择"
+  );
+  const fallbackRegion = (policy.regions?.list || [])[0]?.name;
+  const preferredGeneric = primaryScene || nonFinalScenes[0] || fallbackRegion || "DIRECT";
+
+  if (currentTo === "DIRECT" && (primaryScene || nonFinalScenes.length > 0)) {
+    return primaryScene || nonFinalScenes[0];
   }
-  return nonFinalScenes[0] || "DIRECT";
+  return preferredGeneric;
 }
 
 function makeUniqueInlineTag(routes: RouteRule[], preferred: string, fallbackDomain: string): string {

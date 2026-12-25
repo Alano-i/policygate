@@ -148,6 +148,10 @@ func normalizeLegacySystemGroups(cfg, overlay obj) {
 		for _, hc := range overlay.objects("http_clients") {
 			normField(hc, "detour")
 		}
+		for _, n := range overlay.sub("nodes").objects("clash") {
+			normField(n, "dialer-proxy")
+			normField(n, "dialer_proxy")
+		}
 	}
 }
 

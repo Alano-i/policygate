@@ -42,7 +42,7 @@ export function validateRenameGroupName(
     trimmed.endsWith('"') ||
     trimmed.startsWith("'") ||
     trimmed.endsWith("'") ||
-    /[\u0000-\u001F\u007F]/.test(trimmed)
+    /\p{Cc}/u.test(trimmed)
   ) {
     return "策略组名称不能包含逗号、等号、首尾引号或控制字符";
   }
@@ -84,7 +84,7 @@ export function preferredDefaultSceneTarget(scenes: SceneConfig[], regions: Regi
 }
 
 export function candidateGroups(regions: RegionConfig[], scenes: SceneConfig[], scene: SceneConfig, query = "") {
-  const excluded = new Set([scene.name, ...scene.options.map(normalizeSystemGroupName)]);
+  const excluded = new Set([normalizeSystemGroupName(scene.name), ...scene.options.map(normalizeSystemGroupName)]);
   const term = query.trim().toLowerCase();
   return [
     { label: "地区组", options: regions.map((r) => r.name) },
