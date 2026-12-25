@@ -163,6 +163,26 @@ func (j job) ensureSniff(rules []obj) []obj {
 	return append(rules, newObj("action", "sniff"))
 }
 
+// isDedicatedInboundBypass 判断是否为纯专口入站直通规则（仅按非空 inbound 绑定目标 outbound，不依赖协议嗅探，
+// 且不含透明代理、显式启用 sniff 或 hijack-dns 的入站）。
+func isDedicatedInboundBypass(r obj, excluded set) bool {
+	inbounds := r.oneOrMany("inbound")
+	if len(inbounds) == 0 || !r.truth("outbound") {
+		return false
+	}
+	for _, ib := range inbounds {
+		if strings.TrimSpace(ib) == "" || excluded[ib] {
+			return false
+		}
+	}
+	for _, k := range r.keys {
+		if k != "inbound" && k != "outbound" && !(k == "action" && r.s("action") == "route") {
+			return false
+		}
+	}
+	return true
+}
+
 func (j job) singbox(version any, ra, ts obj) obj {
 	c := compatibility(version)
 	outbound := j.outbounds()
@@ -194,8 +214,54 @@ func (j job) singbox(version any, ra, ts obj) obj {
 	}
 	// Mode overrides must see traffic before policy decisions, but never
 	// bypass protocol detection, DNS interception or local destinations.
+	// 当 overlay.route_prepend_rules 将纯专口入站绑定（inbound -> outbound）显式写在 sniff 之前，
+	// 且目标入站既不是透明代理（tproxy/tun/redirect）也未被 sniff.inbound 显式点名时，
+	// 保留其前置顺序以跳过协议嗅探（消除 300ms 延迟与 BT uTP 误判）及后续全局规则抢占。
+	overlayPrepends := j.overlay.objects("route_prepend_rules")
+	firstSniffIdx := -1
+	bypassExcluded := names()
+	if j.overlay.low("proxy_engine") == "tun" {
+		bypassExcluded.add(j.overlay.or("tun_tag", "tun-in"))
+	}
+	for _, ib := range j.overlay.objects("inbounds") {
+		tag := ib.s("tag")
+		if tag == "" {
+			continue
+		}
+		switch ib.low("type") {
+		case "tproxy", "tun", "redirect":
+			bypassExcluded.add(tag)
+		default:
+			if ib.yes("sniff") {
+				bypassExcluded.add(tag)
+			}
+		}
+	}
+	for i, r := range overlayPrepends {
+		switch r.s("action") {
+		case "sniff":
+			if firstSniffIdx < 0 {
+				firstSniffIdx = i
+			}
+			bypassExcluded.add(r.oneOrMany("inbound")...)
+		case "hijack-dns":
+			bypassExcluded.add(r.oneOrMany("inbound")...)
+		}
+	}
 	var rules, policy []obj
-	for _, r := range append(j.overlay.objects("route_prepend_rules"), route.objects("rules")...) {
+	for i, r := range overlayPrepends {
+		if r.truth("outbound") && !valid[r.s("outbound")] {
+			continue
+		}
+		if action := r.s("action"); action == "sniff" || action == "hijack-dns" ||
+			(r.yes("ip_is_private") && r.s("outbound") == direct) ||
+			(firstSniffIdx > i && isDedicatedInboundBypass(r, bypassExcluded)) {
+			rules = append(rules, r)
+		} else {
+			policy = append(policy, r)
+		}
+	}
+	for _, r := range route.objects("rules") {
 		if r.truth("outbound") && !valid[r.s("outbound")] {
 			continue
 		}
