@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="560" viewBox="0 0 1280 560" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<title id="title">PolicyGate 工作流程 · 一份策略统一编译，同步网关与多端</title>
+<desc id="desc">控制面 panel 汇集一份 policy.yaml 和节点来源，预演差异后发布到本地网关 gateway，并通过 /sub 分发客户端配置。Mihomo 和 Surge 可同步策略组图标，sing-box 忽略图标字段。网关向控制面回传遥测。分离部署时，升级或重启 panel 不影响网络转发和 DNS。</desc>
+<defs>
+<linearGradient id="sea" x2="1" y2="0.6"><stop offset="0" stop-color="#f2f8ff"/><stop offset="0.5" stop-color="#f8fbff"/><stop offset="1" stop-color="#edf7fa"/></linearGradient>
+<linearGradient id="card" x2="0.35" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#fcfdff"/></linearGradient>
+<linearGradient id="panel" x2="0" y2="1"><stop offset="0" stop-color="#f7fbff"/><stop offset="0.5" stop-color="#ffffff"/><stop offset="1" stop-color="#f7fbff"/></linearGradient>
+<linearGradient id="gateway" x2="0.65" y2="1"><stop offset="0" stop-color="#f5fffd"/><stop offset="1" stop-color="#ffffff"/></linearGradient>
+<linearGradient id="data" x2="1" y2="0"><stop offset="0" stop-color="#f3fffd"/><stop offset="1" stop-color="#faffff"/></linearGradient>
+<linearGradient id="accent" x2="0.65" y2="1"><stop offset="0" stop-color="#60b4ff"/><stop offset="0.5" stop-color="#2585fc"/><stop offset="1" stop-color="#125ad0"/></linearGradient>
+<linearGradient id="enamel" x2="0.25" y2="1"><stop offset="0" stop-color="#2585fc"/><stop offset="1" stop-color="#125ad0"/></linearGradient>
+<linearGradient id="glass" x2="0.8" y2="1"><stop offset="0" stop-color="#d4e8ff"/><stop offset="1" stop-color="#88c3ff"/></linearGradient>
+<linearGradient id="edge" x2="1" y2="0"><stop offset="0" stop-color="#579cf5"/><stop offset="0.5" stop-color="#88c3ff"/><stop offset="1" stop-color="#579cf5"/></linearGradient>
+<linearGradient id="seaGlass" x2="0.8" y2="1"><stop offset="0" stop-color="#9ee7d5"/><stop offset="1" stop-color="#2aba96"/></linearGradient>
+<linearGradient id="shine" x2="1" y2="0"><stop offset="0" stop-color="#f8ffff" stop-opacity="0"/><stop offset="0.5" stop-color="#f8ffff" stop-opacity="0.85"/><stop offset="1" stop-color="#f8ffff" stop-opacity="0"/></linearGradient>
+<linearGradient id="shineBlue" x2="1" y2="0"><stop offset="0" stop-color="#2585fc" stop-opacity="0"/><stop offset="0.5" stop-color="#2585fc" stop-opacity="0.9"/><stop offset="1" stop-color="#2585fc" stop-opacity="0"/></linearGradient>
+<linearGradient id="shineMint" x2="1" y2="0"><stop offset="0" stop-color="#29cda6" stop-opacity="0"/><stop offset="0.5" stop-color="#29cda6" stop-opacity="0.86"/><stop offset="1" stop-color="#29cda6" stop-opacity="0"/></linearGradient>
+<radialGradient id="halo"><stop stop-color="#3494ff" stop-opacity="0.16"/><stop offset="1" stop-color="#3494ff" stop-opacity="0"/></radialGradient>
+<radialGradient id="flake"><stop stop-color="#2585fc" stop-opacity="0.22"/><stop offset="1" stop-color="#2585fc" stop-opacity="0"/></radialGradient>
+<radialGradient id="pool"><stop stop-color="#29cda6" stop-opacity="0.21"/><stop offset="1" stop-color="#29cda6" stop-opacity="0"/></radialGradient>
+<radialGradient id="spark"><stop stop-color="#8af6d5" stop-opacity="0.55"/><stop offset="1" stop-color="#8af6d5" stop-opacity="0"/></radialGradient>
+<filter id="shade" x="-25%" y="-40%" width="150%" height="180%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#517cb0" flood-opacity="0.1"/></filter>
+<filter id="focus" x="-25%" y="-35%" width="150%" height="170%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="4" stdDeviation="11" flood-color="#3494ff" flood-opacity="0.15"/></filter>
+<pattern id="mesh" patternUnits="userSpaceOnUse" width="18" height="18" x="6" y="6"><circle cx="1" cy="1" r=".86" fill="#8caddb" opacity="0.24"/></pattern>
+</defs>
+<rect x="0.5" y="0.5" width="1279" height="559" rx="22" fill="url(#sea)" stroke="#cfe1f2"/>
+<ellipse cx="538" cy="273" rx="534" ry="266" fill="url(#halo)" opacity="0.62"/><ellipse cx="970" cy="181" rx="309" ry="168" fill="url(#pool)" opacity="0.24"/>
+<rect x="1" y="1" width="1278" height="558" rx="22" fill="url(#mesh)"/>
+<text x="31" y="46" font-size="17" font-weight="650" fill="#1855c4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">01</text><text x="65" y="46" font-size="18" font-weight="650" fill="#0f1d35">一份策略</text>
+<path d="M153 40H283" fill="none" stroke="#d9e5f4" stroke-width="1"/>
+<text x="361" y="46" font-size="17" font-weight="650" fill="#1855c4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">02</text><text x="395" y="46" font-size="18" font-weight="650" fill="#0f1d35">统一编译</text>
+<path d="M483 40H709" fill="none" stroke="#d9e5f4" stroke-width="1"/>
+<text x="849" y="46" font-size="17" font-weight="650" fill="#1855c4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">03</text><text x="883" y="46" font-size="18" font-weight="650" fill="#0f1d35">网关与多端同源</text>
+<path d="M1025 40H1249" fill="none" stroke="#d9e5f4" stroke-width="1"/>
+<rect x="30" y="72" width="254" height="176" rx="16" fill="url(#card)" stroke="#d2e0f3" filter="url(#shade)"/>
+<rect x="46" y="71.5" width="222" height="1" rx="0.5" fill="url(#shineBlue)" opacity="0.48"/>
+<rect x="30" y="266" width="254" height="176" rx="16" fill="url(#card)" stroke="#d2e0f3" filter="url(#shade)"/>
+<rect x="46" y="265.5" width="222" height="1" rx="0.5" fill="url(#shineBlue)" opacity="0.48"/>
+<rect x="360" y="72" width="350" height="370" rx="18" fill="url(#panel)" stroke="#8db8f9" filter="url(#focus)"/>
+<rect x="376" y="71.5" width="318" height="1.75" rx="0.5" fill="url(#shineBlue)" opacity="0.93"/>
+<rect x="848" y="72" width="402" height="202" rx="16" fill="url(#gateway)" stroke="#c5e7e1" filter="url(#shade)"/>
+<rect x="864" y="71.5" width="370" height="1" rx="0.5" fill="url(#shineMint)" opacity="0.48"/>
+<rect x="848" y="292" width="402" height="150" rx="16" fill="url(#card)" stroke="#d2e0f3" filter="url(#shade)"/>
+<rect x="864" y="291.5" width="370" height="1" rx="0.5" fill="url(#shineBlue)" opacity="0.48"/>
+<rect x="30" y="466" width="1220" height="66" rx="15" fill="url(#data)" stroke="#c5e5e2" filter="url(#shade)"/>
+<rect x="46" y="465.5" width="1188" height="1" rx="0.5" fill="url(#shineMint)" opacity="0.48"/>
+<path d="M361 368H709V424Q709 441 692 441H378Q361 441 361 424Z" fill="#daf8ee" opacity="0.45"/>
+<path d="M361 368H709" fill="none" stroke="#c5e5e2" stroke-width="1"/>
+<path d="M52 160h210M52 354h210M384 255h302M870 210h358" fill="none" stroke="#d9e5f4" stroke-width="1"/>
+<path d="M284 160h18q20 0 20 20v154q0 20-20 20h-18M322 255h29" fill="none" stroke="#3480ed" stroke-width="2.25"/><circle cx="284" cy="160" r="5.4" fill="#f2f8ff" stroke="#3480ed" stroke-width="1.6"/><circle cx="284" cy="160" r="2.25" fill="#3480ed"/><circle cx="284" cy="354" r="5.4" fill="#f2f8ff" stroke="#3480ed" stroke-width="1.6"/><circle cx="284" cy="354" r="2.25" fill="#3480ed"/><circle cx="322" cy="255" r="4.25" fill="#3480ed"/><g transform="translate(360 255)">
+<path d="M0 0-12-6-9 0-12 6Z" fill="#3480ed"/>
+</g>
+<path d="M710 139H839M710 368H839" fill="none" stroke="#3480ed" stroke-width="2.25"/><g transform="translate(848 139)">
+<path d="M0 0-12-6-9 0-12 6Z" fill="#3480ed"/>
+</g><g transform="translate(848 368)">
+<path d="M0 0-12-6-9 0-12 6Z" fill="#3480ed"/>
+</g><circle cx="710" cy="139" r="5.4" fill="#f2f8ff" stroke="#3480ed" stroke-width="1.6"/><circle cx="710" cy="139" r="2.25" fill="#3480ed"/><circle cx="710" cy="368" r="5.4" fill="#f2f8ff" stroke="#3480ed" stroke-width="1.6"/><circle cx="710" cy="368" r="2.25" fill="#3480ed"/>
+<path d="M848 210H720" fill="none" stroke="#049a79" stroke-width="2.25" stroke-dasharray="5 6"/><circle cx="848" cy="210" r="5.4" fill="#f2f8ff" stroke="#049a79" stroke-width="1.6"/><circle cx="848" cy="210" r="2.25" fill="#049a79"/><g transform="translate(710 210) scale(-1)">
+<path d="M0 0-12-6-9 0-12 6Z" fill="#049a79"/>
+</g>
+<text x="779" y="123" font-size="16" font-weight="600" fill="#1855c4" text-anchor="middle">下发配置</text><text x="779" y="165" font-size="15" font-weight="500" fill="#495e78" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">UDS + Token</text>
+<text x="779" y="237" font-size="16" font-weight="600" fill="#006f59" text-anchor="middle">遥测回流</text>
+<text x="779" y="350" font-size="16" font-weight="600" fill="#1855c4" text-anchor="middle">生成订阅</text>
+<text x="52" y="505" font-size="17" font-weight="650" fill="#006f59" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">04</text><text x="86" y="505" font-size="18" font-weight="650" fill="#0f1d35">实时观测与运维</text>
+<path d="M244 485v28" fill="none" stroke="#c5e5e2" stroke-width="1.1"/>
+<g transform="translate(50 91)">
+<ellipse cx="24" cy="26" rx="33" ry="30" fill="url(#flake)"/><g transform="rotate(-12,20,23)"><rect x="4" y="7" width="33" height="42" rx="5" fill="url(#glass)" stroke="#2585fc"/></g><path d="M17 2h17l12 12v27q0 5-5 5H17q-5 0-5-5V7q0-5 5-5Z" fill="url(#enamel)" stroke="#60b4ff" stroke-width="1.25"/><path d="M34 2v8q0 4 4 4h8" fill="#60b4ff" stroke="#f8ffff" stroke-width="1.15"/><path d="M24 19q-3 0-3 3v3q0 2-2.5 3 2.5 1 2.5 3v3q0 3 3 3M34 19q3 0 3 3v3q0 2 2.5 3-2.5 1-2.5 3v3q0 3-3 3" fill="none" stroke="#ffffff" stroke-width="2.1"/><circle cx="29" cy="28" r="1.5" fill="#f8ffff"/>
+</g><g transform="translate(48 284)">
+<ellipse cx="26" cy="27" rx="36" ry="32" fill="url(#flake)"/><path d="M26 13 9 38h34L26 13Z" fill="none" stroke="#2585fc" stroke-width="1.85"/><path d="M26 16v12L9 38M26 28l17 10" fill="none" stroke="#2277eb" stroke-width="1.5"/><g transform="translate(26 10)">
+<path d="M-9-5v10l9 5 9-5V-5Z" fill="url(#enamel)" stroke="#60b4ff" stroke-width="1"/><path d="M-9-5 0-10 9-5 0 0Z" fill="#8af6d5" stroke="#f8ffff" stroke-width="0.8"/><path d="M0 0v10" fill="none" stroke="#60b4ff" stroke-width="1"/>
+</g><g transform="translate(9 39)">
+<path d="M-9-5v10l9 5 9-5V-5Z" fill="url(#enamel)" stroke="#60b4ff" stroke-width="1"/><path d="M-9-5 0-10 9-5 0 0Z" fill="#60b4ff" stroke="#f8ffff" stroke-width="0.8"/><path d="M0 0v10" fill="none" stroke="#60b4ff" stroke-width="1"/>
+</g><g transform="translate(43 39)">
+<path d="M-9-5v10l9 5 9-5V-5Z" fill="url(#enamel)" stroke="#60b4ff" stroke-width="1"/><path d="M-9-5 0-10 9-5 0 0Z" fill="#60b4ff" stroke="#f8ffff" stroke-width="0.8"/><path d="M0 0v10" fill="none" stroke="#60b4ff" stroke-width="1"/>
+</g>
+</g><g transform="translate(535 143)">
+<ellipse cx="0" cy="-2" rx="174" ry="70" fill="url(#halo)"/><g transform="scale(1 1)"><path d="M42 -10 80 -25h28l21-8M53-5l25-10h41m-63 19 31-12h40l15-6M60 14l24 10h29l20 7M61 7h57l12-5h27M38 22l33 13h21" fill="none" stroke="#2585fc" stroke-width="1" opacity="0.3"/><path d="M50 -13l30-12h15M64 14l20 10h14M87-8h30" fill="none" stroke="#2585fc" stroke-width="1" opacity="0.72"/><circle cx="131" cy="-34" r="2" fill="#2585fc"/><circle cx="119" cy="-15" r="1.9" fill="#2277eb"/><circle cx="142" cy="-14" r="2.3" fill="#d4e8ff" stroke="#2585fc" stroke-width="0.9"/><circle cx="133" cy="31" r="1.8" fill="#2585fc"/><circle cx="157" cy="2" r="1.8" fill="#2277eb"/><circle cx="92" cy="35" r="2" fill="#2277eb"/><circle cx="80" cy="-25" r="2.2" fill="#60b4ff"/><circle cx="84" cy="24" r="2.3" fill="#60b4ff"/></g><g transform="scale(-1 1)"><path d="M42 -10 80 -25h28l21-8M53-5l25-10h41m-63 19 31-12h40l15-6M60 14l24 10h29l20 7M61 7h57l12-5h27M38 22l33 13h21" fill="none" stroke="#2585fc" stroke-width="1" opacity="0.3"/><path d="M50 -13l30-12h15M64 14l20 10h14M87-8h30" fill="none" stroke="#2585fc" stroke-width="1" opacity="0.72"/><circle cx="131" cy="-34" r="2" fill="#2585fc"/><circle cx="119" cy="-15" r="1.9" fill="#2277eb"/><circle cx="142" cy="-14" r="2.3" fill="#d4e8ff" stroke="#2585fc" stroke-width="0.9"/><circle cx="133" cy="31" r="1.8" fill="#2585fc"/><circle cx="157" cy="2" r="1.8" fill="#2277eb"/><circle cx="92" cy="35" r="2" fill="#2277eb"/><circle cx="80" cy="-25" r="2.2" fill="#60b4ff"/><circle cx="84" cy="24" r="2.3" fill="#60b4ff"/></g><ellipse cx="0" cy="24" rx="100" ry="28" fill="url(#flake)"/><g transform="translate(0 11)" opacity="0.75">
+<path d="M-64 0v6q0 2.5 5 4.5l51 19.8q8 3 16 0l51-19.8Q64 9 64 6V0Z" fill="url(#edge)" stroke="#2585fc" stroke-width="0.85"/><path d="M-59-4.5-8-24q8-3 16 0L59-4.5Q69 0 59 4.5L8 24q-8 3-16 0L-59 4.5Q-69 0-59-4.5Z" fill="url(#glass)" stroke="#2585fc" stroke-width="1.15"/><path d="M-48 8.6-8 24q8 3 16 0L48 8.6" fill="none" stroke="url(#shine)" stroke-width="1.7"/><path d="M-45 14.8l3.4 1.3m3.5 1.3 3.5 1.3" fill="none" stroke="#f8ffff" stroke-width="1.4"/><path d="M36 18.3l7-2.7" fill="none" stroke="#8af6d5" stroke-width="1.6"/>
+</g><g transform="translate(0 1)" opacity="0.9">
+<path d="M-64 0v6q0 2.5 5 4.5l51 19.8q8 3 16 0l51-19.8Q64 9 64 6V0Z" fill="url(#edge)" stroke="#2277eb" stroke-width="0.85"/><path d="M-59-4.5-8-24q8-3 16 0L59-4.5Q69 0 59 4.5L8 24q-8 3-16 0L-59 4.5Q-69 0-59-4.5Z" fill="url(#glass)" stroke="#2277eb" stroke-width="1.15"/><path d="M-48 8.6-8 24q8 3 16 0L48 8.6" fill="none" stroke="url(#shine)" stroke-width="1.7"/><path d="M-45 14.8l3.4 1.3m3.5 1.3 3.5 1.3" fill="none" stroke="#f8ffff" stroke-width="1.4"/><path d="M36 18.3l7-2.7" fill="none" stroke="#8af6d5" stroke-width="1.6"/>
+</g><g transform="translate(0 -9)" opacity="1">
+<path d="M-64 0v6q0 2.5 5 4.5l51 19.8q8 3 16 0l51-19.8Q64 9 64 6V0Z" fill="url(#edge)" stroke="#60b4ff" stroke-width="0.85"/><path d="M-59-4.5-8-24q8-3 16 0L59-4.5Q69 0 59 4.5L8 24q-8 3-16 0L-59 4.5Q-69 0-59-4.5Z" fill="url(#glass)" stroke="#60b4ff" stroke-width="1.15"/><path d="M-48 8.6-8 24q8 3 16 0L48 8.6" fill="none" stroke="url(#shine)" stroke-width="1.7"/><path d="M-45 14.8l3.4 1.3m3.5 1.3 3.5 1.3" fill="none" stroke="#f8ffff" stroke-width="1.4"/><path d="M36 18.3l7-2.7" fill="none" stroke="#8af6d5" stroke-width="1.6"/>
+</g><path d="M-45-9 0 8 45-9 0-26Z" fill="none" stroke="#60b4ff" stroke-width="0.85" opacity="0.7"/><ellipse cx="0" cy="-9" rx="45" ry="17" fill="url(#spark)"/><g transform="translate(-42 -69) scale(0.65625)">
+<path d="M64 17 104 32v27c0 23-14 40-40 52C38 99 24 82 24 59V32z" fill="url(#accent)" stroke="#f8ffff" stroke-width="1.7"/><path d="M64 29 93 40v19c0 17-10 30-29 40-19-10-29-23-29-40V40z" fill="#194cc8"/><path d="M46 74V56a18 18 0 0 1 36 0v18H71V56a7 7 0 0 0-14 0v18z" fill="#ffffff"/><circle cx="64" cy="83" r="6" fill="#29cda6"/>
+</g>
+</g><g transform="translate(861 92)">
+<ellipse cx="61" cy="62" rx="72" ry="53" fill="url(#pool)"/><ellipse cx="61" cy="88" rx="62" ry="21" fill="url(#pool)"/><path d="M10 76l44 19q9 4 18 0l42-19M20 89l30 13q12 5 24 0l31-13" fill="none" stroke="#09aa88" stroke-width="1" opacity="0.5"/><path d="M21 47V13" fill="none" stroke="#09aa88" stroke-width="5"/><path d="M21 47V13" fill="none" stroke="#2aba96" stroke-width="3.1"/><path d="M20.1 36V14" fill="none" stroke="#8af6d5" stroke-width="1"/><path d="M99 47V13" fill="none" stroke="#09aa88" stroke-width="5"/><path d="M99 47V13" fill="none" stroke="#2aba96" stroke-width="3.1"/><path d="M98.1 36V14" fill="none" stroke="#8af6d5" stroke-width="1"/><path d="M7 54v12q0 4 5 6l43 18q6 2.6 12 0l43-18q5-2 5-6V54Z" fill="url(#seaGlass)" stroke="#09aa88" stroke-width="1.35"/><path d="M7 54v12q0 4 5 6l43 18q3 1.2 6 1.2V78Z" fill="#2aba96" opacity="0.78"/><path d="M12 50 55 32q6-2.6 12 0l43 18q10 4 0 8L67 76q-6 2.6-12 0L12 58q-10-4 0-8Z" fill="url(#seaGlass)" stroke="#09aa88" stroke-width="1.6"/><path d="M13 58l42 18q6 2.6 12 0l42-18" fill="none" stroke="url(#shine)" stroke-width="1.9"/><path d="M20 54 61 37 102 54 61 71Z" fill="#09aa88" opacity="0.08"/><path d="M80 77l4-1.7m3.8-1.6 4-1.7m3.8-1.6 4-1.7m3.8-1.6 4-1.7" fill="none" stroke="#078a72" stroke-width="3.2"/><circle cx="19" cy="67" r="1.7" fill="#fff7b0"/><circle cx="26" cy="69.8" r="1.7" fill="#f8ffff"/><circle cx="33" cy="72.6" r="1.7" fill="#f8ffff"/><circle cx="40" cy="75.4" r="1.7" fill="#f8ffff"/><path d="M40 7q21-19 42 0M47 13q14-13 28 0M54 19q7-7 14 0" fill="none" stroke="#059669" stroke-width="3.6"/><circle cx="61" cy="25" r="2.2" fill="#006f59"/><ellipse cx="61" cy="54" rx="7" ry="3" fill="#f8ffff"/><ellipse cx="61" cy="54" rx="12" ry="5" fill="none" stroke="#29cda6"/>
+</g><g transform="translate(859 315)">
+<ellipse cx="62" cy="70" rx="69" ry="49" fill="url(#flake)"/><path d="M11 69l40-20 67 33-38 20q-4 2-9-1L12 74Z" fill="url(#glass)" stroke="#2277eb" stroke-width="1.15"/><path d="M12 69 48 51 118 82 80 98q-4 2-8 0Z" fill="url(#glass)" stroke="#2277eb" stroke-width="1.25"/><path d="M25 69 48 58 99 81 76 92Z" fill="#579cf5" stroke="#2585fc" stroke-width="0.85"/><path d="M30 71l22-11M37 74l22-11M44 77l22-11M51 80l22-11M58 84l22-11M65 87l22-11M72 90l22-11M32 66l51 23M39 63l51 23" fill="none" stroke="#2277eb" stroke-width="0.88"/><path d="M46 51V4q0-5 5-3l62 26q5 2 5 8v47Z" fill="url(#enamel)" stroke="#60b4ff" stroke-width="1.25"/><path d="M50 48V7l64 27v42Z" fill="#d4e8ff" stroke="#60b4ff" stroke-width="1"/><path d="M50 48V7l64 27v42Z" fill="url(#flake)"/><path d="M58 20l24 10M58 27l16 6.7M58 34l10 4.1" fill="none" stroke="#2277eb" stroke-width="2.3"/><path d="M84 48l6 8 12-12" fill="none" stroke="#006f59" stroke-width="2.8"/><path d="M8 33q0-5 5-6l3-1q2-.5 4 .5l17 7.4q4 1.7 4 6v40q0 4-6 6L8 71Z" fill="#125ad0" stroke="#2585fc" stroke-width="1.1"/><path d="M7 34q0-6 6-3.5l20 8.4q4 1.6 4 5.8V83q0 5-5 3L11 77q-4-1.7-4-6Z" fill="#579cf5" stroke="#60b4ff" stroke-width="1.4"/><path d="M10 36 34 46v32L10 68Z" fill="url(#enamel)"/><path d="M16 53l4 6 8-8" fill="none" stroke="#ffffff" stroke-width="2.15"/><path d="M19 75l6 2.6" fill="none" stroke="#f8ffff" stroke-width="1.7"/>
+</g>
+<text x="113" y="123" font-size="18" font-weight="650" fill="#0f1d35" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">policy.yaml</text><text x="113" y="316" font-size="18" font-weight="650" fill="#0f1d35">节点来源</text>
+<g transform="translate(51 175) scale(0.75)">
+<path d="M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="77" y="190" font-size="16" font-weight="400" fill="#30445e">场景组</text>
+<g transform="translate(151 175) scale(0.75)">
+<path d="M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20Z" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="177" y="190" font-size="16" font-weight="400" fill="#30445e">地区组</text>
+<g transform="translate(51 209) scale(0.75)">
+<path d="M3 5h18M3 12h18M3 19h18M8 3v4m8 3v4m-6 3v4" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="77" y="224" font-size="16" font-weight="400" fill="#30445e">分流规则</text>
+<g transform="translate(151 209) scale(0.75)">
+<path d="M3 3h7v7H3ZM14 3h7v7h-7ZM14 14h7v7h-7ZM3 14h7v7H3Z" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="177" y="224" font-size="16" font-weight="400" fill="#30445e">策略组图标</text>
+<g transform="translate(51 369) scale(0.75)">
+<path d="M3 4a17 17 0 0 1 17 17M3 10a11 11 0 0 1 11 11M4 17a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="77" y="384" font-size="16" font-weight="400" fill="#30445e">外部订阅</text>
+<g transform="translate(51 403) scale(0.75)">
+<path d="M3 4h18v6H3ZM3 14h18v6H3ZM6 7h1m-1 10h1" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="77" y="418" font-size="16" font-weight="400" fill="#30445e">自建节点</text>
+<path d="M152 372v13" fill="none" stroke="#d9e5f4" stroke-width="1.3"/><text x="163" y="384" font-size="15" font-weight="400" fill="#495e78">正则过滤去重</text>
+<text x="417" y="211" font-size="18" font-weight="670" fill="#0f1d35">PolicyGate 控制面</text><rect x="582" y="191" width="72" height="27" rx="6" fill="#e5f0ff"/><text x="618" y="210" font-size="15" font-weight="600" fill="#1855c4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">panel</text>
+<text x="535" y="239" font-size="15" font-weight="400" fill="#495e78" text-anchor="middle">独立容器（镜像约 24 MB）或 systemd</text>
+<g transform="translate(392 270) scale(0.8333333333333334)">
+<path d="M7 6l-5 6 5 6m10-12 5 6-5 6m-3-15-4 18" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="424" y="286" font-size="16" font-weight="450" fill="#30445e">统一编译引擎</text>
+<g transform="translate(392 302) scale(0.8333333333333334)">
+<path d="M8 3v7m-3.5-3.5h7m1.5 11h7M4 15v5h5m6-16h5v5" fill="none" stroke="#b05a03" stroke-width="1.9"/>
+</g><text x="424" y="318" font-size="16" font-weight="450" fill="#30445e">结构化 Diff 预演</text>
+<g transform="translate(392 334) scale(0.8333333333333334)">
+<path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2" fill="none" stroke="#1855c4" stroke-width="1.9"/>
+</g><text x="424" y="350" font-size="16" font-weight="450" fill="#30445e">一键回滚至历史版本</text>
+<text x="677" y="286" font-size="15" font-weight="550" fill="#1855c4" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Go · pkg/render</text>
+<g transform="translate(443 380) scale(0.8333333333333334)">
+<path d="M3 5l9-3 9 3v6c0 5-4 9-9 11-5-2-9-6-9-11ZM8 12l3 3 5-6" fill="none" stroke="#006f59" stroke-width="1.9"/>
+</g><text x="472" y="397" font-size="17" font-weight="620" fill="#006f59">控制面与数据面解耦</text>
+<text x="535" y="424" font-size="15" font-weight="400" fill="#30445e" text-anchor="middle">单独升级或重启 panel，转发与 DNS 不中断</text>
+<text x="993" y="116" font-size="18" font-weight="670" fill="#0f1d35">本地网关数据面</text><rect x="1132" y="96" width="93" height="27" rx="6" fill="#daf8ee"/><text x="1178.5" y="115" font-size="15" font-weight="600" fill="#006f59" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">gateway</text>
+<text x="993" y="152" font-size="15.5" font-weight="400" fill="#30445e">sing-box 透明代理 · TProxy / TUN</text>
+<text x="993" y="183" font-size="15.5" font-weight="400" fill="#30445e">内置 :53 DNS · 可选外接 AGH</text>
+<g transform="translate(879 229) scale(0.8333333333333334)">
+<path d="M9 2h6v6H9ZM2 16h6v6H2ZM16 16h6v6h-6ZM5 16v-4h14v4M12 12V8" fill="none" stroke="#006f59" stroke-width="1.9"/>
+</g><text x="912" y="246" font-size="16" font-weight="450" fill="#30445e">主路由 PBR / 旁路由</text>
+<path d="M1078 240h27m-6-5 6 5-6 5" fill="none" stroke="#059669" stroke-width="1.9"/><text x="1123" y="246" font-size="16" font-weight="450" fill="#30445e">局域网设备</text>
+<text x="993" y="334" font-size="18" font-weight="670" fill="#0f1d35">多端订阅分发</text><rect x="1118" y="314" width="65" height="27" rx="6" fill="#e5f0ff"/><text x="1150.5" y="333" font-size="15" font-weight="600" fill="#1855c4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">/sub</text>
+<text x="993" y="370" font-size="17" font-weight="500" fill="#30445e">Mihomo / Surge / sing-box</text>
+<text x="993" y="403" font-size="16" font-weight="400" fill="#30445e">支持跨端策略组图标</text>
+<g transform="translate(285 486) scale(1.0833333333333333)">
+<path d="M3.6 12a8.4 8.4 0 1 0 16.8 0 8.4 8.4 0 1 0-16.8 0M12 3.6c-4.9 4-4.9 12.8 0 16.8 4.9-4 4.9-12.8 0-16.8ZM4 11h16M3 13c-3 5-.6 6.8 8.7 3.4 6.6-2.4 13.7-9.1 9.8-10H20" fill="none" stroke="#006f59" stroke-width="1.75"/>
+</g><text x="322" y="505" font-size="16" font-weight="450" fill="#30445e">暗夜 3D 态势大屏</text>
+<g transform="translate(548 486) scale(1.0833333333333333)">
+<path d="M3 18a3 3 0 1 0 6 0 3 3 0 1 0-6 0M15 6a3 3 0 1 0 6 0 3 3 0 1 0-6 0M9 18h8a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h8" fill="none" stroke="#006f59" stroke-width="1.75"/>
+</g><text x="585" y="505" font-size="16" font-weight="450" fill="#30445e">去程路由体检</text>
+<g transform="translate(770 486) scale(1.0833333333333333)">
+<path d="M3 8h18l-5-5M21 16H3l5 5" fill="none" stroke="#006f59" stroke-width="1.75"/>
+</g><text x="807" y="505" font-size="16" font-weight="450" fill="#30445e">按设备临时切出口</text>
+<g transform="translate(1016 486) scale(1.0833333333333333)">
+<path d="M4 19a10 10 0 1 1 16 0H4ZM12 5v2M6 9l1.5 1.5m9.5-1L12 15M11 15a1 1 0 1 0 2 0 1 1 0 1 0-2 0" fill="none" stroke="#006f59" stroke-width="1.75"/>
+</g><text x="1053" y="505" font-size="16" font-weight="450" fill="#30445e">VPS 流量配额护航</text>
+</svg>

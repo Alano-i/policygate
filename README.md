@@ -11,7 +11,7 @@
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00add8)](gateway/go.mod)
 [![Platform](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-64748b)](docs/INSTALL-MANUAL.md)
 
-[核心特性](#核心特性) · [界面预览](#界面预览) · [配合 AI 助手使用](#配合-ai-助手使用) · [快速部署](#快速部署) · [路由器配置与文档](#路由器配置与文档)
+[核心特性](#核心特性) · [工作流程](#工作流程) · [界面预览](#界面预览) · [配合 AI 助手使用](#配合-ai-助手使用) · [快速部署](#快速部署) · [路由器配置与文档](#路由器配置与文档)
 
 <br />
 
@@ -34,6 +34,18 @@
 - **网关、DNS 与运维能力集成**：集成 TProxy / TUN 透明代理与内置 `:53` DNS（也可按需外接 AdGuard Home），同时提供外部订阅正则过滤去重、UniFi / 爱快设备名同步、按设备 IP 临时切换出口、VPS 流量配额与熔断、NextTrace 出口体检及去程路由追踪。
 - **态势大屏与双主题控制台**：提供适合常驻展示的暗夜 3D 态势大屏，以及支持浅色 / 暗色切换的日常管理控制台；面板支持以 PWA 形式安装到移动设备，并内置可离线查阅的组网排障手册。
 - **面向 AI 助手的标准化部署与运维文档**：仓库内置分阶段部署 Runbook 与 `policygate-ops` 运维 Skill，通过 `[AUTO]` / `[NEED_HUMAN]` 划分自动执行与人工确认边界，使 AI 助手能够规范地协助环境预检、部署联调与只读排障。
+
+---
+
+## 工作流程
+
+单一 `policy.yaml` 经控制面统一编译与 Diff 预演后，同步下发至本地网关数据面并分发多端订阅；升级或重建控制面期间，底层代理与内置 DNS 持续运行。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-light.svg" />
+  <img src="docs/assets/workflow-dark.svg" alt="PolicyGate 工作流程与架构图" width="100%" />
+</picture>
 
 ---
 

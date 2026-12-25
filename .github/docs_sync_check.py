@@ -295,7 +295,8 @@ def check_links_and_assets(errors: list[str]) -> None:
         *sorted((ROOT / "skills").rglob("*.md")),
     ]
     link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-    html_attr_re = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
+    html_attr_re = re.compile(r"""\b(?:src|href)=["']([^"']+)["']""")
+    srcset_re = re.compile(r"""\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')""")
     referenced_assets: set[Path] = set()
 
     for md in md_files:
@@ -309,6 +310,12 @@ def check_links_and_assets(errors: list[str]) -> None:
 
         targets = [m.group(1) for m in link_re.finditer(cleaned)]
         targets.extend(m.group(1) for m in html_attr_re.finditer(cleaned))
+        for m in srcset_re.finditer(cleaned):
+            raw_srcset = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+            for candidate in raw_srcset.split(","):
+                candidate = candidate.strip()
+                if candidate:
+                    targets.append(candidate)
 
         for raw in targets:
             href = raw.strip().split()[0].strip("<>")
