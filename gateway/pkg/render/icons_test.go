@@ -365,9 +365,16 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		}
 	}
 	clashOut := renderTarget("clash")
-	for _, forbidden := range []string{"B1::", "EMOJI::", "SF::", "icon:"} {
+	wantHKTwemoji := "icon: '" + DefaultTwemojiBaseURL + "/1f1ed-1f1f0.png'"
+	if !strings.Contains(clashOut, wantHKTwemoji) {
+		t.Errorf("clash should deterministically bridge EMOJI::🇭🇰 to Twemoji PNG %q:\n%s", wantHKTwemoji, clashOut)
+	}
+	if strings.Count(clashOut, "icon:") != 1 {
+		t.Errorf("clash should emit icon only for bridged EMOJI:: group when auto_match=false, got %d:\n%s", strings.Count(clashOut, "icon:"), clashOut)
+	}
+	for _, forbidden := range []string{"B1::", "EMOJI::", "SF::"} {
 		if strings.Contains(clashOut, forbidden) {
-			t.Errorf("clash should omit Surge-only icons when auto_match=false, found %q:\n%s", forbidden, clashOut)
+			t.Errorf("clash should never leak Surge-only syntax %q:\n%s", forbidden, clashOut)
 		}
 	}
 
@@ -429,6 +436,276 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 	} {
 		if !strings.Contains(clashB1Out, want) {
 			t.Errorf("clash with clash_b1_icons missing %q:\n%s", want, clashB1Out)
+		}
+	}
+}
+
+func TestPresetIconCatalogIntegrity(t *testing.T) {
+	if len(presetIconCatalog) != 106 {
+		t.Fatalf("expected 106 built-in presets, got %d", len(presetIconCatalog))
+	}
+	seen := map[string]bool{}
+	clashVergeCount := 0
+	for _, item := range presetIconCatalog {
+		if item.ID == "" || seen[item.ID] {
+			t.Fatalf("duplicate or empty preset id: %q", item.ID)
+		}
+		seen[item.ID] = true
+		for _, r := range item.ID {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				t.Errorf("preset id %q contains invalid character %q", item.ID, r)
+			}
+		}
+		if !ValidatePresetGroupIcon(GroupIconPresetPrefix + item.ID) {
+			t.Errorf("ValidatePresetGroupIcon rejected %q", item.ID)
+		}
+		if !strings.HasSuffix(item.Qure, ".png") {
+			t.Errorf("preset %q invalid qure filename: %q", item.ID, item.Qure)
+		}
+		if item.ClashVerge != "" {
+			clashVergeCount++
+			if !strings.HasSuffix(item.ClashVerge, ".svg") {
+				t.Errorf("preset %q invalid clashVerge filename: %q", item.ID, item.ClashVerge)
+			}
+		}
+		if !ValidateSurgeGroupIcon(item.SurgeNative) {
+			t.Errorf("preset %q invalid surgeNative: %q", item.ID, item.SurgeNative)
+		}
+		if !ValidateSurgeGroupIcon("EMOJI::" + item.Emoji) {
+			t.Errorf("preset %q invalid emoji: %q", item.ID, item.Emoji)
+		}
+		if u := TwemojiURL(item.Emoji, ""); u == "" {
+			t.Errorf("preset %q failed TwemojiURL for %q", item.ID, item.Emoji)
+		}
+	}
+	if clashVergeCount != 61 {
+		t.Errorf("expected 61 Clash Verge SVG mappings, got %d", clashVergeCount)
+	}
+	for _, bad := range []string{"", "preset:", "preset:YouTube", "preset:unknown", "youtube"} {
+		if ValidatePresetGroupIcon(bad) {
+			t.Errorf("ValidatePresetGroupIcon accepted %q", bad)
+		}
+	}
+}
+
+func TestTwemojiURL(t *testing.T) {
+	cases := []struct {
+		emoji string
+		file  string
+	}{
+		{"🇯🇵", "1f1ef-1f1f5.png"},
+		{"🇭🇰", "1f1ed-1f1f0.png"},
+		{"🇺🇸", "1f1fa-1f1f8.png"},
+		{"🇺🇲", "1f1fa-1f1f2.png"},
+		{"🇪🇺", "1f1ea-1f1fa.png"},
+		{"♻️", "267b.png"},
+		{"🛡️", "1f6e1.png"},
+		{"⬇️", "2b07.png"},
+		{"❤️", "2764.png"},
+		{"🎯", "1f3af.png"},
+		{"🚀", "1f680.png"},
+		{"⚡", "26a1.png"},
+		{"🀄", "1f004.png"},
+		{"🆘", "1f198.png"},
+		{"©️", "a9.png"},
+		{"1️⃣", "31-20e3.png"},
+		{"#️⃣", "23-20e3.png"},
+		{"👨‍💻", "1f468-200d-1f4bb.png"},
+		{"👨‍👩‍👧‍👦", "1f468-200d-1f469-200d-1f467-200d-1f466.png"},
+		{"🏳️‍🌈", "1f3f3-fe0f-200d-1f308.png"},
+		{"❤️‍🔥", "2764-fe0f-200d-1f525.png"},
+		{"🕵️‍♀️", "1f575-fe0f-200d-2640-fe0f.png"},
+		{"🏴‍☠️", "1f3f4-200d-2620-fe0f.png"},
+		{"👍🏽", "1f44d-1f3fd.png"},
+		{"🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1f3f4-e0067-e0062-e0065-e006e-e0067-e007f.png"},
+		{"🏴󠁧󠁢󠁳󠁣󠁴󠁿", "1f3f4-e0067-e0062-e0073-e0063-e0074-e007f.png"},
+		{"❤\ufe0e", "2764.png"},
+	}
+	for _, tc := range cases {
+		want := DefaultTwemojiBaseURL + "/" + tc.file
+		if got := TwemojiURL(tc.emoji, ""); got != want {
+			t.Errorf("TwemojiURL(%q): got %q, want %q", tc.emoji, got, want)
+		}
+	}
+	if got := TwemojiURL("🇯🇵", "https://tw.example.test/assets///"); got != "https://tw.example.test/assets/1f1ef-1f1f5.png" {
+		t.Errorf("custom base TwemojiURL: got %q", got)
+	}
+	for _, bad := range []string{"", "plain", "中文", "🇭"} {
+		if got := TwemojiURL(bad, ""); got != "" {
+			t.Errorf("TwemojiURL(%q) should fail, got %q", bad, got)
+		}
+	}
+	if got := TwemojiURL("🇯🇵", "https://tw.example.test?v=1"); got != "" {
+		t.Errorf("TwemojiURL with query base should fail, got %q", got)
+	}
+}
+
+func TestUnifiedGroupIconTruthTable(t *testing.T) {
+	// Validate preset / surge_mode / split validators.
+	for _, ok := range []string{"", "qure", "clash-verge"} {
+		if !ValidateGroupIconPreset(ok) {
+			t.Errorf("ValidateGroupIconPreset(%q) rejected", ok)
+		}
+	}
+	if ValidateGroupIconPreset("other") {
+		t.Error("ValidateGroupIconPreset accepted invalid value")
+	}
+	for _, ok := range []string{"", "image", "native"} {
+		if !ValidateGroupIconSurgeMode(ok) {
+			t.Errorf("ValidateGroupIconSurgeMode(%q) rejected", ok)
+		}
+	}
+	if ValidateGroupIconSurgeMode("svg") {
+		t.Error("ValidateGroupIconSurgeMode accepted invalid value")
+	}
+	if !ValidateGroupIconValueFor("surge", "SF::sparkles") || !ValidateGroupIconValueFor("surge", "B1::Arrows::Chevron") ||
+		!ValidateGroupIconValueFor("clash", "EMOJI::🇯🇵") || !ValidateGroupIconValueFor("clash", "preset:ai") ||
+		ValidateGroupIconValueFor("clash", "SF::sparkles") || ValidateGroupIconValueFor("clash", "B1::Arrows::Chevron") {
+		t.Fatal("ValidateGroupIconValueFor mismatch")
+	}
+	if !ValidateGroupIconSpec(map[string]any{"surge": "SF::sparkles", "clash": "preset:ai"}) ||
+		!ValidateGroupIconSpec(newObj("surge", "SF::sparkles", "clash", "EMOJI::🇯🇵")) ||
+		!ValidateGroupIconSpec(map[string]any{}) ||
+		ValidateGroupIconSpec(nil) ||
+		ValidateGroupIconSpec(map[string]any{"clash": "SF::sparkles"}) ||
+		ValidateGroupIconSpec(map[string]any{"clash": "B1::Arrows::Chevron"}) ||
+		ValidateGroupIconSpec(map[string]any{"surge": "SF::sparkles", "extra": "none"}) ||
+		ValidateGroupIconSpec(map[string]any{"surge": 123}) {
+		t.Fatal("ValidateGroupIconSpec mismatch")
+	}
+
+	// All 18 rows of Blueprint Section 4.2 Truth Table.
+	rows := []struct {
+		id        int
+		name      string
+		kind      string
+		explicit  any
+		cfg       obj
+		wantSurge string
+		wantClash string
+	}{
+		{1, "YouTube", "service", "", newObj(), "", ""},
+		{2, "YouTube", "service", "none", newObj("auto_match", true), "", ""},
+		{3, "YouTube", "service", "", newObj("auto_match", true), DefaultQureBaseURL + "/YouTube.png", DefaultQureBaseURL + "/YouTube.png"},
+		{4, "Custom", "service", "preset:youtube", newObj(), "B1::Logos::YouTube", DefaultQureBaseURL + "/YouTube.png"},
+		{5, "Custom", "service", "preset:youtube", newObj("surge_mode", "native", "preset", "clash-verge"), "B1::Logos::YouTube", DefaultClashVergeBaseURL + "/youtube.svg"},
+		{6, "Custom", "service", "preset:youtube", newObj("surge_mode", "image", "preset", "qure", "base_url", "https://m.test"), "https://m.test/YouTube.png", "https://m.test/YouTube.png"},
+		{7, "Custom", "service", "preset:emby", newObj("preset", "clash-verge", "surge_mode", "image", "base_url", "https://cv.test"), DefaultQureFallbackBaseURL + "/Emby.png", DefaultQureFallbackBaseURL + "/Emby.png"},
+		{8, "日本", "region", "EMOJI::🇯🇵", newObj("auto_match", false), "EMOJI::🇯🇵", DefaultTwemojiBaseURL + "/1f1ef-1f1f5.png"},
+		{9, "日本", "region", "EMOJI::🇯🇵", newObj("auto_match", true, "preset", "qure", "base_url", "https://q.test"), "EMOJI::🇯🇵", "https://q.test/Japan.png"},
+		{10, "日本", "region", "EMOJI::🇯🇵", newObj("auto_match", true, "preset", "clash-verge"), "EMOJI::🇯🇵", DefaultClashVergeBaseURL + "/flags/jp.svg"},
+		{11, "其他地区", "region", "EMOJI::🦄", newObj("auto_match", true, "preset", "qure"), "EMOJI::🦄", DefaultTwemojiBaseURL + "/1f984.png"},
+		{12, "日本", "region", "EMOJI::🇯🇵", newObj("auto_match", true, "emoji_base_url", "https://tw.test"), "EMOJI::🇯🇵", "https://tw.test/1f1ef-1f1f5.png"},
+		{13, "Custom", "service", "SF::sparkles", newObj("auto_match", false), "SF::sparkles", ""},
+		{14, "AI", "service", "SF::sparkles", newObj("auto_match", true), "SF::sparkles", DefaultQureBaseURL + "/AI.png"},
+		{15, "AI", "service", newObj("surge", "SF::sparkles"), newObj("auto_match", true), "SF::sparkles", DefaultQureBaseURL + "/AI.png"},
+		{16, "AI", "service", newObj("surge", "SF::sparkles", "clash", "none"), newObj("auto_match", true), "SF::sparkles", ""},
+		{17, "Custom", "service", newObj("clash", "EMOJI::🇯🇵"), newObj("auto_match", false), "", DefaultTwemojiBaseURL + "/1f1ef-1f1f5.png"},
+		{18, "YouTube", "service", "preset:unknown", newObj("auto_match", true), "", ""},
+	}
+	for _, tc := range rows {
+		gotS := resolveGroupIconFor("surge", tc.name, tc.kind, tc.explicit, tc.cfg)
+		gotC := resolveGroupIconFor("clash", tc.name, tc.kind, tc.explicit, tc.cfg)
+		if gotS != tc.wantSurge || gotC != tc.wantClash {
+			t.Errorf("truth row #%d (%s): surge=%q (want %q), clash=%q (want %q)", tc.id, tc.name, gotS, tc.wantSurge, gotC, tc.wantClash)
+		}
+	}
+
+	// Extra edge: clash-verge + surge_mode: "image" + custom base_url on an SVG-covered preset (youtube)
+	// must protect Surge iOS with Qure PNG fallback while Clash uses custom base_url SVG.
+	cfgCVImg := newObj("preset", "clash-verge", "surge_mode", "image", "base_url", "https://cv.test")
+	if got := resolveGroupIconFor("surge", "YouTube", "service", "preset:youtube", cfgCVImg); got != DefaultQureFallbackBaseURL+"/YouTube.png" {
+		t.Errorf("clash-verge + surge_mode=image surge fallback = %q", got)
+	}
+	if got := resolveGroupIconFor("clash", "YouTube", "service", "preset:youtube", cfgCVImg); got != "https://cv.test/youtube.svg" {
+		t.Errorf("clash-verge + surge_mode=image clash svg = %q", got)
+	}
+
+	// Extra edge: clash-verge + omitted surge_mode + auto_match=true gives Surge native and Clash Verge SVG.
+	cfgCVAuto := newObj("auto_match", true, "preset", "clash-verge")
+	if got := resolveGroupIconFor("surge", "YouTube", "service", "", cfgCVAuto); got != "B1::Logos::YouTube" {
+		t.Errorf("clash-verge auto_match surge = %q, want B1::Logos::YouTube", got)
+	}
+	if got := resolveGroupIconFor("clash", "YouTube", "service", "", cfgCVAuto); got != DefaultClashVergeBaseURL+"/youtube.svg" {
+		t.Errorf("clash-verge auto_match clash = %q", got)
+	}
+
+	// Extra edge: invalid URL fails closed even when auto_match=true.
+	if got := resolveGroupIconFor("surge", "YouTube", "service", "https://a,b=1", newObj("auto_match", true)); got != "" {
+		t.Errorf("invalid URL should fail closed, got %q", got)
+	}
+	if got := resolveGroupIconFor("clash", "YouTube", "service", newObj("surge", "SF::globe", "clash", "SF::globe"), newObj("auto_match", true)); got != "" {
+		t.Errorf("clash SF:: in split object should fail closed, got %q", got)
+	}
+
+	// End-to-end Render with split icons, presets, clash-verge, and sing-box invariance check.
+	type fields = map[string]any
+	baseCfg := fields{
+		"regions": []fields{{"id": "🇯🇵 日本", "filter": ".*", "type": "fallback"}},
+		"groups": []fields{
+			{"id": "AI", "children": []string{"🇯🇵 日本"}},
+			{"id": "YouTube", "children": []string{"🇯🇵 日本"}},
+		},
+	}
+	renderJSON := func(target string, cfg fields) string {
+		t.Helper()
+		req, err := json.Marshal(fields{
+			"target":  target,
+			"config":  cfg,
+			"proxies": []fields{{"tag": "jp-1", "type": "trojan", "server": "192.0.2.1", "server_port": 443, "password": "p"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Render(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res struct{ Content string }
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.Content
+	}
+	singboxBaseline := renderJSON("singbox", baseCfg)
+
+	unifiedCfg := fields{
+		"regions": []fields{{"id": "🇯🇵 日本", "filter": ".*", "type": "fallback", "icon": "preset:jp"}},
+		"groups": []fields{
+			{"id": "AI", "children": []string{"🇯🇵 日本"}, "icon": fields{"surge": "SF::sparkles", "clash": "preset:ai"}},
+			{"id": "YouTube", "children": []string{"🇯🇵 日本"}, "icon": "preset:youtube"},
+		},
+		"group_icons": fields{
+			"auto_match": true,
+			"preset":     "clash-verge",
+			"system_overrides": fields{
+				"GLOBAL": fields{"surge": "SF::globe", "clash": "preset:global"},
+			},
+		},
+	}
+	if renderJSON("singbox", unifiedCfg) != singboxBaseline {
+		t.Fatal("sing-box output changed when unified group icons were configured")
+	}
+	surgeUnified := renderJSON("surge", unifiedCfg)
+	for _, want := range []string{
+		"AI = select, 🇯🇵 日本, icon-url=SF::sparkles\n",
+		"YouTube = select, 🇯🇵 日本, icon-url=B1::Logos::YouTube\n",
+		"icon-url=EMOJI::🇯🇵\n",
+		"GLOBAL = select, jp-1, icon-url=SF::globe\n",
+	} {
+		if !strings.Contains(surgeUnified, want) {
+			t.Errorf("surge unified output missing %q:\n%s", want, surgeUnified)
+		}
+	}
+	clashUnified := renderJSON("clash", unifiedCfg)
+	for _, want := range []string{
+		"icon: '" + DefaultQureFallbackBaseURL + "/AI.png'",
+		"icon: '" + DefaultClashVergeBaseURL + "/youtube.svg'",
+		"icon: '" + DefaultClashVergeBaseURL + "/flags/jp.svg'",
+		"icon: '" + DefaultClashVergeBaseURL + "/flags/un.svg'",
+	} {
+		if !strings.Contains(clashUnified, want) {
+			t.Errorf("clash unified output missing %q:\n%s", want, clashUnified)
 		}
 	}
 }

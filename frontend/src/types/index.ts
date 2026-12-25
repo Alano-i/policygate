@@ -1,15 +1,26 @@
 export type RegionGroupType = "fallback" | "urltest" | "selector";
 
+export interface SplitGroupIcon {
+  surge?: string;
+  clash?: string;
+}
+
+export type GroupIconValue = string | SplitGroupIcon;
+export type GroupIconPreset = "" | "qure" | "clash-verge";
+export type GroupIconSurgeMode = "" | "image" | "native";
+
 export interface GroupIconsConfig {
   auto_match?: boolean;
   clash_b1_icons?: boolean;
-  preset?: "" | "qure";
+  preset?: GroupIconPreset;
   base_url?: string;
-  system_overrides?: Record<string, string>;
+  surge_mode?: GroupIconSurgeMode;
+  emoji_base_url?: string;
+  system_overrides?: Record<string, GroupIconValue>;
 }
 
 export interface RegionConfig {
-  icon?: string;
+  icon?: GroupIconValue;
   name: string;
   filter: string;
   prefer?: string;
@@ -17,7 +28,7 @@ export interface RegionConfig {
 }
 
 export interface SceneConfig {
-  icon?: string;
+  icon?: GroupIconValue;
   name: string;
   note?: string;
   type?: RegionGroupType;

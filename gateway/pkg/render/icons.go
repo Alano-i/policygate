@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -11,12 +12,21 @@ import (
 )
 
 const (
-	DefaultQureBaseURL   = "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color"
-	DefaultIcons8BaseURL = "https://img.icons8.com/fluency/96"
-	GroupIconPresetQure  = "qure"
-	GroupIconNone        = "none"
-	maxGroupIconURLLen   = 512
-	maxGroupIconBaseLen  = 440
+	DefaultQureBaseURL         = "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color"
+	DefaultQureFallbackBaseURL = "https://fastly.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color"
+	DefaultClashVergeBaseURL   = "https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons"
+	DefaultTwemojiBaseURL      = "https://fastly.jsdelivr.net/gh/jdecked/twemoji@v17.0.3/assets/72x72"
+	DefaultIcons8BaseURL       = "https://img.icons8.com/fluency/96"
+
+	GroupIconPresetQure       = "qure"
+	GroupIconPresetClashVerge = "clash-verge"
+	GroupIconSurgeModeImage   = "image"
+	GroupIconSurgeModeNative  = "native"
+	GroupIconNone             = "none"
+	GroupIconPresetPrefix     = "preset:"
+
+	maxGroupIconURLLen  = 512
+	maxGroupIconBaseLen = 440
 )
 
 var iconHostLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
@@ -255,9 +265,230 @@ func SurgeB1Icons8URL(raw string) string {
 	return u
 }
 
-// ValidateGroupIconValue also permits inheritance, explicit suppression, and Surge built-in icons.
+// ValidateGroupIconPreset validates group_icons.preset ("" | "qure" | "clash-verge").
+func ValidateGroupIconPreset(raw string) bool {
+	return raw == "" || raw == GroupIconPresetQure || raw == GroupIconPresetClashVerge
+}
+
+// ValidateGroupIconSurgeMode validates group_icons.surge_mode ("" | "image" | "native").
+func ValidateGroupIconSurgeMode(raw string) bool {
+	return raw == "" || raw == GroupIconSurgeModeImage || raw == GroupIconSurgeModeNative
+}
+
+// ValidatePresetGroupIcon validates built-in preset references ("preset:<id>").
+func ValidatePresetGroupIcon(raw string) bool {
+	if !strings.HasPrefix(raw, GroupIconPresetPrefix) {
+		return false
+	}
+	id := raw[len(GroupIconPresetPrefix):]
+	if id == "" {
+		return false
+	}
+	_, ok := lookupPresetIcon(id)
+	return ok
+}
+
+// ValidateGroupIconValue validates scalar group icon declarations (including Surge built-ins and presets).
 func ValidateGroupIconValue(raw string) bool {
-	return raw == "" || strings.EqualFold(raw, GroupIconNone) || ValidateGroupIconURL(raw) || ValidateSurgeGroupIcon(raw)
+	return raw == "" ||
+		strings.EqualFold(raw, GroupIconNone) ||
+		ValidateGroupIconURL(raw) ||
+		ValidatePresetGroupIcon(raw) ||
+		ValidateSurgeGroupIcon(raw)
+}
+
+// ValidateGroupIconValueFor validates a target-specific scalar icon value.
+// On Clash, Surge-only syntaxes (SF:: and B1::) are explicitly rejected.
+func ValidateGroupIconValueFor(target, raw string) bool {
+	if raw == "" ||
+		strings.EqualFold(raw, GroupIconNone) ||
+		ValidateGroupIconURL(raw) ||
+		ValidatePresetGroupIcon(raw) {
+		return true
+	}
+	switch target {
+	case "surge":
+		return ValidateSurgeGroupIcon(raw)
+	case "clash":
+		return strings.HasPrefix(raw, "EMOJI::") && ValidateSurgeGroupIcon(raw)
+	default:
+		return false
+	}
+}
+
+// ValidateGroupIconSpec validates a single group icon value, accepting either
+// a scalar string or a per-client split object ({ surge?, clash? }).
+func ValidateGroupIconSpec(v any) bool {
+	switch val := v.(type) {
+	case string:
+		return ValidateGroupIconValue(val)
+	case obj:
+		if val == nil {
+			return false
+		}
+		for _, k := range val.keys {
+			if k != "surge" && k != "clash" {
+				return false
+			}
+			s, ok := val.get(k).(string)
+			if !ok || !ValidateGroupIconValueFor(k, s) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		if val == nil {
+			return false
+		}
+		for k, item := range val {
+			if k != "surge" && k != "clash" {
+				return false
+			}
+			s, ok := item.(string)
+			if !ok || !ValidateGroupIconValueFor(k, s) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func twemojiCodepoints(emoji string) string {
+	runes := []rune(emoji)
+	hasZWJ := slices.Contains(runes, '\u200d')
+	parts := make([]string, 0, len(runes))
+	for _, r := range runes {
+		if r == '\ufe0e' || (r == '\ufe0f' && !hasZWJ) {
+			continue
+		}
+		parts = append(parts, strconv.FormatInt(int64(r), 16))
+	}
+	return strings.Join(parts, "-")
+}
+
+// TwemojiURL deterministically converts a valid Emoji into a Twemoji 72x72 PNG URL.
+func TwemojiURL(emoji, baseURL string) string {
+	if !ValidateSurgeGroupIcon("EMOJI::" + emoji) {
+		return ""
+	}
+	base := baseURL
+	if base == "" {
+		base = DefaultTwemojiBaseURL
+	}
+	if !ValidateGroupIconBaseURL(base) {
+		return ""
+	}
+	cp := twemojiCodepoints(emoji)
+	if cp == "" {
+		return ""
+	}
+	u := strings.TrimRight(base, "/") + "/" + cp + ".png"
+	if !ValidateGroupIconURL(u) {
+		return ""
+	}
+	return u
+}
+
+func activeGroupIconPreset(cfg obj) (string, bool) {
+	if cfg == nil || !cfg.has("preset") || cfg.get("preset") == nil || cfg.get("preset") == "" {
+		return GroupIconPresetQure, true
+	}
+	s, ok := cfg.get("preset").(string)
+	if !ok || !ValidateGroupIconPreset(s) {
+		return "", false
+	}
+	if s == "" {
+		return GroupIconPresetQure, true
+	}
+	return s, true
+}
+
+func effectiveSurgeMode(cfg obj, activePack string) (string, bool) {
+	var raw string
+	if cfg != nil && cfg.has("surge_mode") && cfg.get("surge_mode") != nil {
+		s, ok := cfg.get("surge_mode").(string)
+		if !ok || !ValidateGroupIconSurgeMode(s) {
+			return "", false
+		}
+		raw = s
+	}
+	if raw == GroupIconSurgeModeNative || raw == GroupIconSurgeModeImage {
+		return raw, true
+	}
+	if cfg != nil && cfg.yes("auto_match") && activePack == GroupIconPresetQure {
+		return GroupIconSurgeModeImage, true
+	}
+	return GroupIconSurgeModeNative, true
+}
+
+func extractSplitIconSide(value any, target string) (side string, isSplit bool, valid bool) {
+	switch m := value.(type) {
+	case obj:
+		if m == nil {
+			return "", false, false
+		}
+		for _, k := range m.keys {
+			if k != "surge" && k != "clash" {
+				return "", true, false
+			}
+			if _, ok := m.get(k).(string); !ok {
+				return "", true, false
+			}
+		}
+		if m.has(target) {
+			s, _ := m.get(target).(string)
+			return s, true, true
+		}
+		return "", true, true
+	case map[string]any:
+		if m == nil {
+			return "", false, false
+		}
+		for k, item := range m {
+			if k != "surge" && k != "clash" {
+				return "", true, false
+			}
+			if _, ok := item.(string); !ok {
+				return "", true, false
+			}
+		}
+		if item, exists := m[target]; exists {
+			s, _ := item.(string)
+			return s, true, true
+		}
+		return "", true, true
+	default:
+		return "", false, false
+	}
+}
+
+func cfgEmojiBaseURL(cfg obj) (base string, configured bool, valid bool) {
+	if cfg == nil || !cfg.has("emoji_base_url") || cfg.get("emoji_base_url") == nil || cfg.get("emoji_base_url") == "" {
+		return "", false, true
+	}
+	s, ok := cfg.get("emoji_base_url").(string)
+	if !ok || !ValidateGroupIconBaseURL(s) {
+		return "", true, false
+	}
+	return s, true, true
+}
+
+func resolveClashEmojiIcon(emoji, kind string, cfg obj, fromSplit bool) string {
+	emojiBase, hasCustomEmojiBase, emojiBaseOK := cfgEmojiBaseURL(cfg)
+	if !emojiBaseOK {
+		return ""
+	}
+	if fromSplit || hasCustomEmojiBase {
+		return TwemojiURL(emoji, emojiBase)
+	}
+	if cfg != nil && cfg.yes("auto_match") {
+		if id := autoMatchPresetIDWithFallback(emoji, kind, false); id != "" {
+			return resolvePresetFor("clash", id, cfg)
+		}
+	}
+	return TwemojiURL(emoji, DefaultTwemojiBaseURL)
 }
 
 func resolveGroupIcon(groupName, kind string, explicitIcon any, cfg obj) string {
@@ -269,11 +500,38 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 		return ""
 	}
 	overrideVal := cfg.sub("system_overrides").get(groupName)
-	var emojiHint string
 	for _, value := range []any{explicitIcon, overrideVal} {
 		if value == nil || value == "" {
 			continue
 		}
+		if side, isSplit, ok := extractSplitIconSide(value, target); isSplit {
+			if !ok {
+				return ""
+			}
+			if side == "" {
+				continue
+			}
+			if strings.EqualFold(side, GroupIconNone) {
+				return ""
+			}
+			if ValidateGroupIconURL(side) {
+				return side
+			}
+			if ValidatePresetGroupIcon(side) {
+				return resolvePresetFor(target, side[len(GroupIconPresetPrefix):], cfg)
+			}
+			if ValidateSurgeGroupIcon(side) {
+				if target == "surge" {
+					return side
+				}
+				if strings.HasPrefix(side, "EMOJI::") {
+					return resolveClashEmojiIcon(side[len("EMOJI::"):], kind, cfg, true)
+				}
+				return ""
+			}
+			return ""
+		}
+
 		icon, ok := value.(string)
 		if !ok {
 			return ""
@@ -284,166 +542,30 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 		if ValidateGroupIconURL(icon) {
 			return icon
 		}
+		if ValidatePresetGroupIcon(icon) {
+			return resolvePresetFor(target, icon[len(GroupIconPresetPrefix):], cfg)
+		}
 		if ValidateSurgeGroupIcon(icon) {
 			if target == "surge" {
 				return icon
+			}
+			if strings.HasPrefix(icon, "EMOJI::") {
+				return resolveClashEmojiIcon(icon[len("EMOJI::"):], kind, cfg, false)
 			}
 			if cfg.yes("clash_b1_icons") {
 				if mapped := SurgeB1Icons8URL(icon); mapped != "" {
 					return mapped
 				}
 			}
-			if emojiHint == "" && strings.HasPrefix(icon, "EMOJI::") {
-				emojiHint = icon[len("EMOJI::"):]
-			}
-			// Clash 不支持 Surge 内置前缀；未映射时允许在开启 auto_match 时继续回退 Qure 图床。
+			// Clash 不支持未开启复用的 B1:: 与 SF::，继续尝试下一槽位或自动匹配。
 			continue
 		}
 		return ""
 	}
-	if cfg.yes("auto_match") && (!cfg.has("preset") || cfg.get("preset") == "" || cfg.get("preset") == GroupIconPresetQure) {
-		file := qureFile(groupName, kind)
-		if (file == "" || kind == "region" && file == "World_Map.png") && emojiHint != "" {
-			if hinted := qureFile(emojiHint, kind); hinted != "" {
-				file = hinted
-			}
+	if cfg != nil && cfg.yes("auto_match") {
+		if id := autoMatchPresetID(groupName, kind); id != "" {
+			return resolvePresetFor(target, id, cfg)
 		}
-		if file != "" {
-			base := DefaultQureBaseURL
-			if cfg.has("base_url") && cfg.get("base_url") != "" {
-				var ok bool
-				base, ok = cfg.get("base_url").(string)
-				if !ok || !ValidateGroupIconBaseURL(base) {
-					return ""
-				}
-			}
-			icon := strings.TrimRight(base, "/") + "/" + file
-			if ValidateGroupIconURL(icon) {
-				return icon
-			}
-		}
-	}
-	return ""
-}
-
-type qureRule struct {
-	match *regexp.Regexp
-	file  string
-}
-
-// Keep the ordered, case-sensitive filenames in sync with utils/groupIcons.ts.
-var qureServices = []qureRule{
-	{regexp.MustCompile(`\byoutube\b|油管`), "YouTube.png"},
-	{regexp.MustCompile(`\bnetflix\b|奈飞|网飞`), "Netflix.png"},
-	{regexp.MustCompile(`\bdisney\b|迪士尼`), "Disney.png"},
-	{regexp.MustCompile(`\btiktok\b`), "TikTok.png"},
-	{regexp.MustCompile(`\bspotify\b`), "Spotify.png"},
-	{regexp.MustCompile(`\bbilibili\b|哔哩哔哩|b站`), "bilibili.png"},
-	{regexp.MustCompile(`\bemby\b`), "Emby.png"},
-	{regexp.MustCompile(`\bbahamut\b|巴哈姆特`), "Bahamut.png"},
-	{regexp.MustCompile(`港台媒体|港澳台`), "HKMTMedia.png"},
-	{regexp.MustCompile(`国内媒体|国内影音`), "DomesticMedia.png"},
-	{regexp.MustCompile(`\b(streaming|media)\b|流媒体|国际媒体|海外媒体|国外媒体|📺`), "Streaming.png"},
-	{regexp.MustCompile(`\b(ai|openai|llm|bot|gpt|anthropic|perplexity)\b|人工智能|大模型|🧠|🤖`), "AI.png"},
-	{regexp.MustCompile(`\bonedrive\b`), "OneDrive.png"},
-	{regexp.MustCompile(`\bdownload\b|下载|网盘|⬇️`), "Download.png"},
-	{regexp.MustCompile(`\bicloud\b`), "iCloud.png"},
-	{regexp.MustCompile(`\bapple\b|苹果|🍏|🍎`), "Apple.png"},
-	{regexp.MustCompile(`\b(final|fallback)\b|漏网之鱼|兜底|🐠`), "Final.png"},
-	{regexp.MustCompile(`\b(adblock|advertising)\b|广告`), "Advertising.png"},
-	{regexp.MustCompile(`\breject\b|拦截|拒绝|🛑`), "Reject.png"},
-	{regexp.MustCompile(`\b(telegram|tg)\b|电报`), "Telegram.png"},
-	{regexp.MustCompile(`\bgoogle\b|谷歌`), "Google.png"},
-	{regexp.MustCompile(`\bgithub\b`), "GitHub.png"},
-	{regexp.MustCompile(`\bmicrosoft\b|微软`), "Microsoft.png"},
-	{regexp.MustCompile(`\bsteam\b`), "Steam.png"},
-	{regexp.MustCompile(`\bnintendo\b|任天堂`), "Nintendo.png"},
-	{regexp.MustCompile(`\b(playstation|psn)\b`), "PlayStation.png"},
-	{regexp.MustCompile(`\bxbox\b`), "Xbox.png"},
-	{regexp.MustCompile(`\bgame\b|游戏|🎮`), "Game.png"},
-	{regexp.MustCompile(`\btwitter\b|推特`), "Twitter.png"},
-	{regexp.MustCompile(`\bdiscord\b`), "Discord.png"},
-	{regexp.MustCompile(`\binstagram\b`), "Instagram.png"},
-	{regexp.MustCompile(`\bfacebook\b`), "Facebook.png"},
-	{regexp.MustCompile(`\bpaypal\b|支付|金融`), "PayPal.png"},
-	{regexp.MustCompile(`\bscholar\b|学术`), "Scholar.png"},
-	{regexp.MustCompile(`自动测速`), "Auto.png"}, // More specific than 测速.
-	{regexp.MustCompile(`\bspeedtest\b|延迟辅助|测速`), "Speedtest.png"},
-	{regexp.MustCompile(`\bdirect\b|全球直连|国内直连|直连|🎯`), "Direct.png"},
-	{regexp.MustCompile(`\bauto\b|自动选择|♻️|⚡`), "Auto.png"},
-	{regexp.MustCompile(`\bmanual\b|手动选择|节点切换|🐸`), "Static.png"},
-	{regexp.MustCompile(`\bglobal\b|全局`), "Global.png"},
-	{regexp.MustCompile(`\bproxy\b|默认代理|节点选择|代理|🚀`), "Proxy.png"},
-	{regexp.MustCompile(`\b(home|lan)\b|回家|内网|🏠`), "WiFi.png"},
-}
-
-var qureRegions = []qureRule{
-	{regexp.MustCompile(`\b(hong kong|hongkong|hk)\b|香港|🇭🇰`), "Hong_Kong.png"},
-	{regexp.MustCompile(`\b(taiwan|tw)\b|台湾|台灣|🇹🇼`), "Taiwan.png"},
-	{regexp.MustCompile(`\b(japan|tokyo|osaka|jp)\b|日本|东京|大阪|🇯🇵`), "Japan.png"},
-	{regexp.MustCompile(`\b(singapore|sg)\b|新加坡|狮城|🇸🇬`), "Singapore.png"},
-	{regexp.MustCompile(`\b(united states|america|usa?)\b|美国|美國|🇺🇸|🇺🇲`), "United_States.png"},
-	{regexp.MustCompile(`\b(korea|seoul|kr)\b|韩国|韓國|🇰🇷`), "Korea.png"},
-	{regexp.MustCompile(`\b(united kingdom|britain|london|uk|gb)\b|英国|英國|🇬🇧`), "United_Kingdom.png"},
-	{regexp.MustCompile(`\b(germany|frankfurt|de)\b|德国|德國|🇩🇪`), "Germany.png"},
-	{regexp.MustCompile(`\b(france|paris|fr)\b|法国|法國|🇫🇷`), "France.png"},
-	{regexp.MustCompile(`\b(canada|ca)\b|加拿大|🇨🇦`), "Canada.png"},
-	{regexp.MustCompile(`\b(australia|sydney|au)\b|澳大利亚|澳洲|🇦🇺`), "Australia.png"},
-	{regexp.MustCompile(`\b(russia|ru)\b|俄罗斯|俄羅斯|🇷🇺`), "Russia.png"},
-	{regexp.MustCompile(`\bindia\b|印度|🇮🇳`), "India.png"},
-	{regexp.MustCompile(`\b(turkey|tr)\b|土耳其|🇹🇷`), "Turkey.png"},
-	{regexp.MustCompile(`\bmalaysia\b|马来西亚|馬來西亞|🇲🇾`), "Malaysia.png"},
-	{regexp.MustCompile(`\b(thailand|th)\b|泰国|泰國|🇹🇭`), "Thailand.png"},
-	{regexp.MustCompile(`\bphilippines\b|菲律宾|菲律賓|🇵🇭`), "Philippines.png"},
-	{regexp.MustCompile(`\bbrazil\b|巴西|🇧🇷`), "Brazil.png"},
-	{regexp.MustCompile(`\bargentina\b|阿根廷|🇦🇷`), "Argentina.png"},
-	{regexp.MustCompile(`\bfinland\b|芬兰|🇫🇮`), "Finland.png"},
-	{regexp.MustCompile(`\bukraine\b|乌克兰|🇺🇦`), "Ukraine.png"},
-	{regexp.MustCompile(`\b(macao|macau)\b|澳门|澳門|🇲🇴`), "Macao.png"},
-	{regexp.MustCompile(`\b(china|cn)\b|中国|中國|🇨🇳`), "China.png"},
-	{regexp.MustCompile(`\b(europe|eu)\b|欧洲|歐洲|🇪🇺`), "Europe_Map.png"},
-	{regexp.MustCompile(`\basia\b|亚洲|亞洲`), "Asia_Map.png"},
-	{regexp.MustCompile(`美洲`), "America_Map.png"},
-	{regexp.MustCompile(`\boceania\b|大洋洲`), "Oceania_Map.png"},
-	{regexp.MustCompile(`\bafrica\b|非洲`), "Africa_Map.png"},
-}
-
-func qureFile(name, kind string) string {
-	switch name {
-	case primary, primaryAlt:
-		return "Proxy.png"
-	case manual:
-		return "Static.png"
-	case auto:
-		return "Auto.png"
-	case helper:
-		return "Speedtest.png"
-	case "GLOBAL":
-		return "Global.png"
-	case direct:
-		return "Direct.png"
-	case "🐠 漏网之鱼", "漏网之鱼":
-		return "Final.png"
-	case "🏠 Home":
-		return "WiFi.png"
-	}
-	if strings.HasPrefix(name, "🏠 Home (") {
-		return "WiFi.png"
-	}
-	first, second := qureServices, qureRegions
-	if kind == "region" {
-		first, second = second, first
-	}
-	lower := strings.ToLower(name)
-	for _, rules := range [][]qureRule{first, second} {
-		for _, rule := range rules {
-			if rule.match.MatchString(lower) {
-				return rule.file
-			}
-		}
-	}
-	if kind == "region" {
-		return "World_Map.png"
 	}
 	return ""
 }

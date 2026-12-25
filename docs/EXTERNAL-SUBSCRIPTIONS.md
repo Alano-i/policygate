@@ -50,26 +50,34 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 
 ## 策略组图标（Surge `icon-url` 与 Clash `icon`）
 
-在「场景与地区」展开「策略组图标」可启用 Qure 自动匹配，或点击组名旁的图片按钮单独设置。保存只更新草稿，预演并发布后订阅才会更新。默认不加载外部图标，sing-box 始终忽略图标配置。
+在「场景与地区」展开「策略组图标」可选择图标包自动匹配（`Qure Color` 彩色 PNG 或 `Clash Verge` 极简 SVG），或点击组名旁的图标按钮在 4 个分组（通用图标 / Emoji / Surge 原生 / 自定义与分端）中单独设置。保存只更新草稿，预演并发布后订阅才会更新。关闭自动匹配保证未手动设图标的策略组列表零外链请求；手动预设、Emoji 桥接及打开弹窗浏览缩略图仍按需加载对应图床。sing-box 始终忽略图标配置。
 
 `policy.yaml` 的可选配置示例（合并到现有策略中）：
 
 ```yaml
 group_icons:
   auto_match: true
-  clash_b1_icons: true
-  preset: qure
-  base_url: https://cdn.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color
+  preset: clash-verge               # "" | "qure"（默认）| "clash-verge"
+  surge_mode: native                # ""（智能默认）| "image" | "native"
+  base_url: https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons
+  emoji_base_url: ""                # 留空自动；填镜像前缀则强制 Clash 端 EMOJI:: 走 Twemoji
+  clash_b1_icons: false             # 兼容选项：仅将直接填写的顶层 B1:: 映射为 Icons8 PNG
   system_overrides:
-    "♻️ 自动选择": "B1::Arrows::Circular Arrows"
+    "♻️ 自动选择": "preset:auto"
     "🍃 延迟辅助": "none"
+    "GLOBAL":
+      surge: "SF::globe"
+      clash: "preset:global"
 ```
 
-- 在 `scenes[]` 或 `regions.list[]` 条目中加上 `icon: "https://cdn.example.test/custom.png"` 或 Surge 原生内置图标（如 `icon: "B1::Logos::Apple Logo"`、`icon: "EMOJI::🇭🇰"`、`icon: "SF::globe"`）即可手动指定，也可在面板图标弹窗中按分类浏览或输入关键字点选（输入 2 个以上字符时会向 `search.icons8.com` 发起在线检索，仅在选中保存后写入本地配置）。
-- 5 个内置系统策略组（`🐸 手动选择`、`♻️ 自动选择`、`🍃 延迟辅助`、`GLOBAL`、`🎯 全球直连`）保留原有名称；未启用 `auto_match` 且未手动覆写时保持 0 外链，可随时通过 `system_overrides` 为任意系统组指定图标或设为 `"none"` 禁用。优先级依次为单组 `icon`、`system_overrides`、Qure 自动匹配。
-- 使用 `B1::` / `EMOJI::` / `SF::` 等 Surge 原生格式时：Surge 原样输出；Clash 端若开启 `group_icons.clash_b1_icons: true` 会将 `B1::` 映射为同款 Icons8 Fluency 彩色图标链接，其余内置格式（或未开启复用时）仅在启用 `auto_match` 时按组名或 `EMOJI::` 提示回退 Qure 图标，否则自动跳过。
-- `preset` 可省略，目前只支持 `qure`。默认从 GitHub Raw 的 Qure Color 目录加载，也可选 jsDelivr 镜像或填写自建目录前缀。前缀最长 440 字节，不能带查询参数，图标地址不经过 `settings.gh_proxy`。
-- 自定义外链地址须为 HTTP(S)，最长 512 字节，并禁止凭据、片段、空白、控制字符、逗号、引号和竖线等；Surge 内置图标须符合 `B1::<分类>::<名称>`、`EMOJI::<表情>` 或 `SF::<符号名>` 格式。无效图标值会在保存和编译时被拒绝。预览与客户端会直接请求图床，请选择可信来源。预览加载失败时显示本地占位符，不影响保存。
+- **106 项通用内置预设（`preset:<id>`）**：在 `scenes[]`、`regions.list[]` 或 `system_overrides` 中配置如 `icon: "preset:youtube"` / `"preset:jp"`，可自动双端分发——Clash 侧输出当前所选图标包（`qure` PNG 或 `clash-verge` SVG，Clash Verge 未覆盖项自动回退至 Fastly jsDelivr 上的 Qure PNG，不混拼自定义前缀）；Surge 侧按 `surge_mode` 输出原生内置 `B1::`/`EMOJI::`（0 外链）或光栅 Qure PNG（当 `preset: clash-verge` 且 `surge_mode: image` 时自动使用 Qure PNG 保护 Surge iOS 兼容性）。
+- **Emoji 双端确定性桥接（`EMOJI::<表情>`）**：Surge 原样输出 `EMOJI::`；Clash 侧规则区分标量与分端：
+  - **顶层标量 `EMOJI::`**：未显式配置 `emoji_base_url` 且开启 `auto_match: true` 时，词表命中的常见国旗/场景表情优先随当前图标包（`qure` / `clash-verge`）输出，未命中表情回退为默认 `Twemoji` 72×72 PNG（`jdecked/twemoji@v17.0.3`）；一旦显式填写 `emoji_base_url`，则强制走所填 Twemoji 镜像。
+  - **分端 `{ clash: "EMOJI::..." }`**：无论是否开启 `auto_match`，均固定桥接为 Twemoji PNG（优先使用 `emoji_base_url`，未配置时使用默认 Twemoji 镜像）。
+- **可选分端覆写（`{ surge, clash }`）**：当需要为两套客户端分别定制时，可在 `icon` 或 `system_overrides` 写入对象形式（例如 `{ surge: "SF::sparkles", clash: "preset:ai" }`）。任一侧留空将继续继承系统覆写或全局自动匹配；设为 `"none"` 表示仅禁用该端；`clash` 侧明确拒绝 Surge 专有的 `SF::` 与 `B1::` 语法（HTTP 422）。
+- **Surge 原生图标库与显式在线搜索**：面板「通用图标」与「Emoji」均纯本地瞬时检索；「Surge 原生」内置 96 项本地精选 `B1::` 图标与 `SF::` 输入区，输入关键词仅在本地筛选，**仅在用户主动点击「在线搜索」按钮时**才会向 `search.icons8.com` 发起扩展检索。
+- **5 个内置系统策略组**（`🐸 手动选择`、`♻️ 自动选择`、`🍃 延迟辅助`、`GLOBAL`、`🎯 全球直连`）保留原有名称；未启用 `auto_match` 且未手动覆写时保持 0 外链，优先级依次为单组 `icon`、`system_overrides`、全局自动匹配。
+- **校验与安全边界**：`base_url` 与 `emoji_base_url` 最长 440 字节、禁止查询参数，图标地址不经过 `settings.gh_proxy`；自定义外链须为 HTTP(S) 且最长 512 字节，禁止凭据、片段、空白、控制字符、逗号、引号和竖线等；`preset:<id>` 须在 106 项内置清单内；非法值在保存、重命名与编译时均会被拒绝（HTTP 422 且不回显用户输入）。预览图加载受限会自动降级为本地 Emoji 或徽章，不影响保存。
 
 ## 场景组策略类型、自建节点直选与策略组级联重命名
 

@@ -1,4 +1,5 @@
 import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
+import { isGroupIconEmpty } from "./groupIcons.ts";
 
 export type OptimisticMode = "inherit" | "on" | "off";
 
@@ -154,7 +155,7 @@ export function normalizeRegionType(value?: string): RegionGroupType {
 
 export function applyRegionPatch(region: RegionConfig, patch: Partial<RegionConfig>): RegionConfig {
   const next: RegionConfig = { ...region, ...patch };
-  if ("icon" in patch && !next.icon) delete next.icon;
+  if ("icon" in patch && isGroupIconEmpty(next.icon)) delete next.icon;
   if ("prefer" in patch && !next.prefer) {
     delete next.prefer;
   }
@@ -174,7 +175,7 @@ export function buildRegionConfig(draft: RegionConfig): RegionConfig {
     name: draft.name.trim(),
     filter: draft.filter.trim(),
   };
-  if (draft.icon) next.icon = draft.icon;
+  if (!isGroupIconEmpty(draft.icon)) next.icon = draft.icon;
   const prefer = draft.prefer?.trim();
   if (prefer) {
     next.prefer = prefer;
@@ -195,7 +196,7 @@ export function normalizeSceneType(value?: string): RegionGroupType {
 
 export function applyScenePatch(scene: SceneConfig, patch: Partial<SceneConfig>): SceneConfig {
   const next: SceneConfig = { ...scene, ...patch };
-  if ("icon" in patch && !next.icon) {
+  if ("icon" in patch && isGroupIconEmpty(next.icon)) {
     delete next.icon;
   }
   if ("note" in patch) {

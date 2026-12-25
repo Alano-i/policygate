@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import { GroupIconsCard } from "../components/GroupIconsCard";
 import { GroupIconField, GroupIconModal } from "../components/GroupIconModal";
 import { GroupIconButton } from "../components/GroupIconPreview";
-import { cleanGroupIcons, validateGroupIconValue } from "../utils/groupIcons";
+import { cleanGroupIcons, hasExplicitGroupIcon, validateGroupIconValue } from "../utils/groupIcons";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   BUILTIN_EXITS,
@@ -20,7 +20,7 @@ import {
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
-import type { NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
+import type { GroupIconValue, NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
 import {
   applyRegionPatch,
   applyScenePatch,
@@ -110,7 +110,7 @@ export function ScenesRegions({
     kind: "scene" | "region";
     oldName: string;
     newName: string;
-    currentIcon?: string;
+    currentIcon?: GroupIconValue;
     migrateEmojiToIcon: boolean;
   } | null>(null);
 
@@ -368,7 +368,7 @@ export function ScenesRegions({
     }
   };
 
-  const openRenameModal = (kind: "scene" | "region", oldName: string, currentIcon?: string) => {
+  const openRenameModal = (kind: "scene" | "region", oldName: string, currentIcon?: GroupIconValue) => {
     if (saving) {
       flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
       return;
@@ -380,7 +380,7 @@ export function ScenesRegions({
       oldName,
       newName: oldName,
       currentIcon,
-      migrateEmojiToIcon: !currentIcon,
+      migrateEmojiToIcon: !hasExplicitGroupIcon(currentIcon),
     });
   };
 
@@ -398,7 +398,7 @@ export function ScenesRegions({
     const leading = extractLeadingEmoji(renameState.oldName);
     const shouldMigrateIcon =
       Boolean(leading) &&
-      !renameState.currentIcon &&
+      !hasExplicitGroupIcon(renameState.currentIcon) &&
       renameState.migrateEmojiToIcon &&
       trimmed === leading?.cleanName;
     if (trimmed === renameState.oldName && !shouldMigrateIcon) {
@@ -408,7 +408,7 @@ export function ScenesRegions({
 
     setLocalSaving(true);
     try {
-      const payload: { kind: "scene" | "region"; old_name: string; new_name: string; icon?: string } = {
+      const payload: { kind: "scene" | "region"; old_name: string; new_name: string; icon?: GroupIconValue } = {
         kind: renameState.kind,
         old_name: renameState.oldName,
         new_name: trimmed,
@@ -496,7 +496,7 @@ export function ScenesRegions({
       newRegionNameErr ||
       !newRegion.filter.trim() ||
       saving ||
-      !validateGroupIconValue(newRegion.icon ?? "")
+      !validateGroupIconValue(typeof newRegion.icon === "string" ? newRegion.icon : "")
     ) {
       return;
     }
@@ -1720,7 +1720,7 @@ export function ScenesRegions({
             </select>
           </div>
           <GroupIconField
-            value={newRegion.icon}
+            value={typeof newRegion.icon === "string" ? newRegion.icon : ""}
             disabled={saving}
             onChange={(icon) => setNewRegion({ ...newRegion, icon })}
           />
@@ -1736,7 +1736,7 @@ export function ScenesRegions({
                 !newRegion.name.trim() ||
                 Boolean(newRegionNameErr) ||
                 !newRegion.filter.trim() ||
-                !validateGroupIconValue(newRegion.icon ?? "")
+                !validateGroupIconValue(typeof newRegion.icon === "string" ? newRegion.icon : "")
               }
             >
               {saving ? "保存中..." : "创建地区"}
@@ -1807,7 +1807,7 @@ export function ScenesRegions({
                         去除前缀 Emoji → {leading.cleanName}
                       </button>
                     )}
-                    {!renameState.currentIcon && trimmed === leading.cleanName && (
+                    {!hasExplicitGroupIcon(renameState.currentIcon) && trimmed === leading.cleanName && (
                       <label className="flex items-center gap-2 cursor-pointer">
                         <input
                           type="checkbox"
@@ -1815,7 +1815,7 @@ export function ScenesRegions({
                           style={{ accentColor: "var(--accent)" }}
                           onChange={(e) => setRenameState({ ...renameState, migrateEmojiToIcon: e.target.checked })}
                         />
-                        <span>同时将前缀 Emoji 设为组图标（EMOJI::{leading.emoji}）</span>
+                        <span>同时将前缀 Emoji 设为组图标（EMOJI::{leading.emoji}，双端生效）</span>
                       </label>
                     )}
                   </div>

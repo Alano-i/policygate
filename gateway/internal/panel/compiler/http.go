@@ -3,9 +3,11 @@ package compiler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -167,6 +169,80 @@ func marshalPolicy(p api.M) ([]byte, error) {
 	return yaml.Marshal(&root)
 }
 
+func appendYAMLComment(head, addition string) string {
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return head
+	}
+	if head == "" {
+		return addition
+	}
+	return head + "\n" + addition
+}
+
+// sanitizeFlowCollectionComments migrates trailing line comments off flow-style
+// mappings/sequences onto their parent key's head comment before clearing FlowStyle.
+// Otherwise yaml.v3 drops or misattaches the comment onto the next sibling node when
+// store.CanonicalYAML converts the tree to block style, which can corrupt following YAML.
+func sanitizeFlowCollectionComments(root *yaml.Node) bool {
+	changed := false
+	var walk func(*yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k, v := n.Content[i], n.Content[i+1]
+				if (v.Kind == yaml.MappingNode || v.Kind == yaml.SequenceNode) &&
+					v.Style&yaml.FlowStyle != 0 && v.LineComment != "" {
+					k.HeadComment = appendYAMLComment(k.HeadComment, v.LineComment)
+					v.LineComment = ""
+					v.Style &^= yaml.FlowStyle
+					changed = true
+				}
+				walk(v)
+			}
+			return
+		}
+		if n.Kind == yaml.SequenceNode {
+			for _, child := range n.Content {
+				if (child.Kind == yaml.MappingNode || child.Kind == yaml.SequenceNode) &&
+					child.Style&yaml.FlowStyle != 0 && child.LineComment != "" {
+					child.HeadComment = appendYAMLComment(child.HeadComment, child.LineComment)
+					child.LineComment = ""
+					child.Style &^= yaml.FlowStyle
+					changed = true
+				}
+				walk(child)
+			}
+			return
+		}
+		for _, child := range n.Content {
+			walk(child)
+		}
+	}
+	walk(root)
+	return changed
+}
+
+// canonicalizeAndVerifyPolicy converts raw YAML through store.CanonicalYAML and
+// verifies the exact output bytes parse back cleanly as a single YAML mapping.
+func canonicalizeAndVerifyPolicy(raw []byte) ([]byte, error) {
+	canonical, err := store.CanonicalYAML(raw)
+	if err != nil {
+		return nil, err
+	}
+	var verifyDoc yaml.Node
+	var verifyMap api.M
+	dec := yaml.NewDecoder(bytes.NewReader(canonical))
+	if dec.Decode(&verifyDoc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+		verifyDoc.Decode(&verifyMap) != nil || verifyMap == nil {
+		return nil, errors.New("canonical YAML round-trip verification failed")
+	}
+	return canonical, nil
+}
+
 // Edit only icon fields in the YAML tree so a raw draft keeps comments,
 // ordering and quoting. Leave anchors and merged mappings intact: deleting
 // an explicit false or empty value there could expose an inherited URL.
@@ -197,10 +273,28 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 			case path == "group" && key == "icon", path == "group_icons.system_overrides":
 				if value.Kind == yaml.ScalarNode {
 					remove = value.Value == ""
-					if normalized := normalizedIcon(value.Value); normalized != value.Value {
+					if normalized := normalizedIconString(value.Value); normalized != value.Value {
 						value.Value = normalized
 						changed = true
 					}
+				} else if value.Kind == yaml.MappingNode && value.Anchor == "" &&
+					!slices.ContainsFunc(value.Content, func(c *yaml.Node) bool { return c.Tag == "!!merge" }) {
+					for j := len(value.Content) - 2; j >= 0; j -= 2 {
+						sk, sv := value.Content[j], value.Content[j+1]
+						if sk.Anchor != "" || sv.Anchor != "" {
+							continue
+						}
+						if (sk.Value == "surge" || sk.Value == "clash") && sv.Kind == yaml.ScalarNode {
+							if sv.Value == "" {
+								value.Content = slices.Delete(value.Content, j, j+2)
+								changed = true
+							} else if normalized := normalizedIconString(sv.Value); normalized != sv.Value {
+								sv.Value = normalized
+								changed = true
+							}
+						}
+					}
+					remove = len(value.Content) == 0
 				}
 			case path == "" && (key == "scenes" || key == "regions" || key == "group_icons"):
 				clean(value, key)
@@ -211,7 +305,7 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 				clean(value, "group_icons.system_overrides")
 				remove = value.Kind == yaml.MappingNode && len(value.Content) == 0
 			case path == "group_icons" && value.Kind == yaml.ScalarNode:
-				remove = (key == "preset" || key == "base_url") && value.Value == "" ||
+				remove = (key == "preset" || key == "base_url" || key == "surge_mode" || key == "emoji_base_url") && value.Value == "" ||
 					(key == "auto_match" || key == "clash_b1_icons") && value.Tag == "!!bool" && strings.EqualFold(value.Value, "false")
 			}
 			if remove {
@@ -221,6 +315,9 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 		}
 	}
 	clean(root, "")
+	if sanitizeFlowCollectionComments(root) {
+		changed = true
+	}
 	return changed
 }
 
@@ -298,8 +395,14 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 						if normalizeDraftIcons(doc.Content[0]) {
 							raw, e = yaml.Marshal(&doc)
 						}
+					} else if sanitizeFlowCollectionComments(doc.Content[0]) {
+						raw, e = yaml.Marshal(&doc)
 					}
-					if e != nil || s.WritePolicy(raw) != nil {
+					var canonical []byte
+					if e == nil {
+						canonical, e = canonicalizeAndVerifyPolicy(raw)
+					}
+					if e != nil || store.AtomicWrite(filepath.Join(s.DataDir, "policy.yaml"), canonical) != nil {
 						return api.Bad("YAML 解析或写入失败")
 					}
 				}

@@ -38,6 +38,7 @@ import type {
   GatewayOverlayResponse,
   GatewayTestResponse,
   GeositePreviewResponse,
+  GroupIconValue,
   HistoryCommit,
   IPTVStatus,
   IssueRemoteAccessTokenRequest,
@@ -421,7 +422,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  renameGroup: (payload: { kind: "scene" | "region"; old_name: string; new_name: string; icon?: string }) =>
+  renameGroup: (payload: { kind: "scene" | "region"; old_name: string; new_name: string; icon?: GroupIconValue }) =>
     req<PolicyResponse>("/api/policy/rename-group", {
       method: "POST",
       body: JSON.stringify(payload),

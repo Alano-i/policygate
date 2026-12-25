@@ -187,4 +187,19 @@ test("scene group types default to selector and omit default fields cleanly", ()
     name: "YouTube",
     options: ["香港", "新加坡"],
   });
+
+  // Split object icons are preserved on patch/build and stripped cleanly when emptied.
+  const splitIcon = { surge: "SF::sparkles", clash: "preset:ai" };
+  const withSplit = applyScenePatch(base, { icon: splitIcon });
+  assert.deepEqual(withSplit.icon, splitIcon);
+  assert.equal("icon" in applyScenePatch(withSplit, { icon: { surge: "", clash: "" } }), false);
+  assert.deepEqual(buildRegionConfig({ name: "日本", filter: "JP", icon: { surge: "EMOJI::🇯🇵", clash: "preset:jp" } }), {
+    name: "日本",
+    filter: "JP",
+    icon: { surge: "EMOJI::🇯🇵", clash: "preset:jp" },
+  });
+  assert.deepEqual(buildRegionConfig({ name: "日本", filter: "JP", icon: {} }), {
+    name: "日本",
+    filter: "JP",
+  });
 });

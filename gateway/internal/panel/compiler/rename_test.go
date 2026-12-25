@@ -370,3 +370,701 @@ route:
 		t.Fatalf("expected 409 when active device boost references old_name, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestRenameGroupWithSplitObjectIconsAndOverrides(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	mux := http.NewServeMux()
+	idx := rulesets.Register(mux, state, nil)
+	Register(mux, state, idx, nil)
+
+	const draftYAML = `# 顶层注释保留
+version: 1
+group_icons:
+  auto_match: true
+  preset: clash-verge
+  system_overrides:
+    # 自定义覆写注释
+    "🧠 AI":
+      surge: "SF::sparkles"
+      clash: "preset:ai"
+    "ConflictTarget": "preset:bot"
+regions:
+  list:
+    - name: "🇯🇵 日本"
+      filter: "JP"
+      # 地区图标注释
+      icon:
+        surge: "EMOJI::🇯🇵"
+        clash: "preset:jp"
+scenes:
+  - name: "🧠 AI"
+    # 场景分端注释
+    icon:
+      surge: "SF::sparkles"
+      clash: "preset:ai"
+    options:
+      - "🇯🇵 日本"
+      - "DIRECT"
+routes:
+  - geosite: openai
+    to: "🧠 AI"
+final: "🧠 AI"
+`
+	if err := state.WritePolicy([]byte(draftYAML)); err != nil {
+		t.Fatal(err)
+	}
+
+	callRename := func(payload api.M) (*httptest.ResponseRecorder, api.M) {
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/policy/rename-group", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out api.M
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec, out
+	}
+
+	// 1. Renaming into a name that collides in system_overrides returns 409 and leaves draft untouched.
+	origBytes, _ := state.ReadPolicy()
+	rec, _ := callRename(api.M{"kind": "scene", "old_name": "🧠 AI", "new_name": "ConflictTarget"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on system_overrides collision, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cur, _ := state.ReadPolicy(); !bytes.Equal(origBytes, cur) {
+		t.Fatal("draft mutated on system_overrides collision")
+	}
+
+	// 2. Reject invalid split icon (clash SF::) with 422 without mutating draft.
+	rec, _ = callRename(api.M{
+		"kind":     "scene",
+		"old_name": "🧠 AI",
+		"new_name": "AI",
+		"icon":     api.M{"surge": "SF::sparkles", "clash": "SF::sparkles"},
+	})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid split icon, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cur, _ := state.ReadPolicy(); !bytes.Equal(origBytes, cur) {
+		t.Fatal("draft mutated on invalid split icon")
+	}
+
+	// 3. Rename without passing icon: preserves existing split icon, comments, and migrates system_overrides key.
+	rec, out := callRename(api.M{
+		"kind":     "scene",
+		"old_name": "🧠 AI",
+		"new_name": "AI",
+	})
+	if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+		t.Fatalf("rename scene with split icon failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	raw := api.S(out, "raw_yaml")
+	for _, want := range []string{"# 顶层注释保留", "# 自定义覆写注释", "# 场景分端注释", "SF::sparkles", "preset:ai"} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("missing %q after split-icon rename:\n%s", want, raw)
+		}
+	}
+	overrides := api.Obj(api.Obj(api.Obj(out["policy"])["group_icons"])["system_overrides"])
+	if overrides["🧠 AI"] != nil || api.Obj(overrides["AI"])["surge"] != "SF::sparkles" || api.Obj(overrides["AI"])["clash"] != "preset:ai" {
+		t.Fatalf("system_overrides not migrated cleanly: %+v", overrides)
+	}
+
+	// 4. Rename region while explicitly supplying a new split object icon.
+	rec, out = callRename(api.M{
+		"kind":     "region",
+		"old_name": "🇯🇵 日本",
+		"new_name": "日本",
+		"icon":     api.M{"surge": "EMOJI::🇯🇵", "clash": "NoNe"},
+	})
+	if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+		t.Fatalf("rename region with split icon failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	regIcon := api.Obj(api.Obj(api.Arr(api.Obj(api.Obj(out["policy"])["regions"])["list"])[0])["icon"])
+	if regIcon["surge"] != "EMOJI::🇯🇵" || regIcon["clash"] != "none" {
+		t.Fatalf("unexpected region split icon after rename: %+v", regIcon)
+	}
+	if !strings.Contains(api.S(out, "raw_yaml"), "# 地区图标注释") {
+		t.Fatalf("lost region icon comment:\n%s", api.S(out, "raw_yaml"))
+	}
+
+	// 5. Clearing icon via nil removes icon key cleanly.
+	rec, out = callRename(api.M{
+		"kind":     "region",
+		"old_name": "日本",
+		"new_name": "东京",
+		"icon":     nil,
+	})
+	if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+		t.Fatalf("rename region clearing icon failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	if _, exists := api.Obj(api.Arr(api.Obj(api.Obj(out["policy"])["regions"])["list"])[0])["icon"]; exists {
+		t.Fatalf("expected icon to be removed when nil passed:\n%s", api.S(out, "raw_yaml"))
+	}
+}
+
+func TestRenameGroupFlowCommentsMergeOverridesAndAnchorPreservation(t *testing.T) {
+	newEnv := func(t *testing.T) (*api.State, *http.ServeMux, func(api.M) (*httptest.ResponseRecorder, api.M)) {
+		t.Helper()
+		st, err := store.New(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}
+		state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+		mux := http.NewServeMux()
+		idx := rulesets.Register(mux, state, nil)
+		Register(mux, state, idx, nil)
+		call := func(payload api.M) (*httptest.ResponseRecorder, api.M) {
+			body, _ := json.Marshal(payload)
+			req := httptest.NewRequest(http.MethodPost, "/api/policy/rename-group", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			var out api.M
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			return rec, out
+		}
+		return state, mux, call
+	}
+
+	// 1. P0-1: Raw valid draft with flow split icon + trailing line comment before routes: [] + node detour.
+	t.Run("flow_split_comment_rename_and_readback", func(t *testing.T) {
+		state, mux, callRename := newEnv(t)
+		rawDraft := `version: 1
+regions: {list: []}
+scenes:
+  - name: Old
+    options: [DIRECT]
+    icon: {surge: 'SF::globe', clash: 'preset:ai'} # keep-all
+routes: []
+final: Old
+`
+		// Write raw valid draft directly (bypassing PUT) to mirror on-disk pre-existing draft.
+		if err := os.WriteFile(filepath.Join(state.DataDir, "policy.yaml"), []byte(rawDraft), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteJSON(filepath.Join(state.SecretsDir, "nodes.json"), api.M{
+			"nodes": []any{
+				api.M{
+					"id":      "n1",
+					"enabled": true,
+					"outbound": api.M{
+						"type":        "ss",
+						"tag":         "Relay-1",
+						"server":      "192.0.2.10",
+						"server_port": 443,
+						"method":      "aes-128-gcm",
+						"password":    "fixture",
+						"detour":      "Old",
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		rec, out := callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+		if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+			t.Fatalf("rename with flow comment failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		getRec := httptest.NewRecorder()
+		mux.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/policy", nil))
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/policy after rename failed (%d): %s", getRec.Code, getRec.Body.String())
+		}
+		savedBytes, err := state.ReadPolicy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := string(savedBytes)
+		if !strings.Contains(saved, "# keep-all\n    icon:") || strings.Contains(saved, "routes: # keep-all") {
+			t.Fatalf("comment misplaced after rename:\n%s", saved)
+		}
+		var nodesAfter api.M
+		if err := store.ReadJSON(state.SecretsDir, "nodes.json", &nodesAfter); err != nil {
+			t.Fatal(err)
+		}
+		if got := api.S(api.Obj(api.Obj(api.Arr(nodesAfter["nodes"])[0])["outbound"]), "detour"); got != "New" {
+			t.Fatalf("expected nodes.json detour=New, got %q", got)
+		}
+	})
+
+	// 2. P0-1 rollback: if staged write fails on a later external file, both policy.yaml and nodes.json
+	// roll back byte-for-byte to their original contents.
+	t.Run("rollback_draft_and_nodes_on_staged_write_error", func(t *testing.T) {
+		state, _, callRename := newEnv(t)
+		origPolicy := []byte(`version: 1
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`)
+		if err := state.WritePolicy(origPolicy); err != nil {
+			t.Fatal(err)
+		}
+		origPolicy, _ = state.ReadPolicy()
+		nodesPath := filepath.Join(state.SecretsDir, "nodes.json")
+		if err := store.WriteJSON(nodesPath, api.M{
+			"nodes": []any{
+				api.M{
+					"id":      "n1",
+					"enabled": true,
+					"outbound": api.M{
+						"type":        "ss",
+						"tag":         "Relay-1",
+						"server":      "192.0.2.10",
+						"server_port": 443,
+						"method":      "aes-128-gcm",
+						"password":    "fixture",
+						"detour":      "Old",
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		origNodes, _ := os.ReadFile(nodesPath)
+
+		// 2a. DataDir 只读导致 policy.yaml 写入失败：原草稿与 nodes.json 均逐字节不变。
+		if err := os.Chmod(state.DataDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(state.DataDir, 0o700)
+
+		rec, _ := callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 when policy write fails, got %d: %s", rec.Code, rec.Body.String())
+		}
+		_ = os.Chmod(state.DataDir, 0o700)
+		gotPolicy, _ := state.ReadPolicy()
+		gotNodes, _ := os.ReadFile(nodesPath)
+		if !bytes.Equal(origPolicy, gotPolicy) {
+			t.Fatalf("policy.yaml changed on policy write failure:\n%s", string(gotPolicy))
+		}
+		if !bytes.Equal(origNodes, gotNodes) {
+			t.Fatalf("nodes.json changed on policy write failure:\n%s", string(gotNodes))
+		}
+
+		// 2b. SecretsDir 只读导致外部节点文件提交失败：已写入的 policy.yaml 必须逆序回滚为原字节。
+		if err := os.Chmod(state.SecretsDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(state.SecretsDir, 0o700)
+
+		rec, _ = callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 when nodes.json staged write fails, got %d: %s", rec.Code, rec.Body.String())
+		}
+		_ = os.Chmod(state.SecretsDir, 0o700)
+		gotPolicy, _ = state.ReadPolicy()
+		gotNodes, _ = os.ReadFile(nodesPath)
+		if !bytes.Equal(origPolicy, gotPolicy) {
+			t.Fatalf("policy.yaml not rolled back when staged nodes write failed:\n%s", string(gotPolicy))
+		}
+		if !bytes.Equal(origNodes, gotNodes) {
+			t.Fatalf("nodes.json changed on staged write failure:\n%s", string(gotNodes))
+		}
+	})
+
+	// 3. P1-3: YAML merge <<: *ovr target conflict (409) & inherited Old migration without mutating &ovr.
+	t.Run("system_overrides_yaml_merge_conflict_and_migration", func(t *testing.T) {
+		state, _, callRename := newEnv(t)
+		conflictYAML := `version: 1
+overrideBase: &ovr
+  New: none
+group_icons:
+  system_overrides:
+    <<: *ovr
+    Old:
+      clash: preset:ai
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`
+		if err := state.WritePolicy([]byte(conflictYAML)); err != nil {
+			t.Fatal(err)
+		}
+		beforeConflict, _ := state.ReadPolicy()
+		rec, _ := callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 when New exists via <<: *ovr, got %d: %s", rec.Code, rec.Body.String())
+		}
+		afterConflict, _ := state.ReadPolicy()
+		if !bytes.Equal(beforeConflict, afterConflict) {
+			t.Fatal("draft mutated on merged system_overrides conflict")
+		}
+
+		// Inherited Old via <<: *ovr (not a direct key): migrate to New at current layer, leave &ovr intact.
+		inheritYAML := `version: 1
+overrideBase: &ovr
+  Old:
+    clash: preset:ai
+group_icons:
+  system_overrides:
+    <<: *ovr
+    GLOBAL: none
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`
+		if err := state.WritePolicy([]byte(inheritYAML)); err != nil {
+			t.Fatal(err)
+		}
+		rec, out := callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+		if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+			t.Fatalf("expected 200 migrating inherited override, got %d: %s", rec.Code, rec.Body.String())
+		}
+		p, raw, err := state.Policy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Shared anchor &ovr must still contain Old untouched.
+		if api.Obj(api.Obj(p["overrideBase"])["Old"])["clash"] != "preset:ai" {
+			t.Fatalf("shared anchor &ovr was mutated: %+v\nraw:\n%s", p["overrideBase"], raw)
+		}
+		// Effective system_overrides has New with migrated value and shadows Old with empty string.
+		ov := api.Obj(api.Obj(p["group_icons"])["system_overrides"])
+		if api.Obj(ov["New"])["clash"] != "preset:ai" || ov["Old"] != "" || ov["GLOBAL"] != "none" {
+			t.Fatalf("unexpected effective system_overrides after merge migration: %+v\nraw:\n%s", ov, raw)
+		}
+		compiled := Compile(p)
+		compOv := api.Obj(api.Obj(compiled.Rules["group_icons"])["system_overrides"])
+		if api.Obj(compOv["New"])["clash"] != "preset:ai" || compOv["Old"] != nil {
+			t.Fatalf("compiled system_overrides leaked Old or lost New: %+v", compOv)
+		}
+	})
+
+	// 4. P2-1: Explicit split object update preserves child comments on exact sides and protects referenced anchors.
+	t.Run("explicit_split_update_preserves_child_comments_and_anchors", func(t *testing.T) {
+		state, _, callRename := newEnv(t)
+		commentedYAML := `version: 1
+regions:
+  list: []
+scenes:
+  - name: Old
+    icon:
+      # label
+      surge: SF::bolt # A
+      clash: preset:ai # B
+    options:
+      - DIRECT
+  - name: AnchorOwner
+    icon: &shared
+      surge: SF::globe
+      clash: preset:global
+    options:
+      - DIRECT
+  - name: AnchorUser
+    icon: *shared
+    options:
+      - DIRECT
+routes: []
+final: Old
+`
+		if err := state.WritePolicy([]byte(commentedYAML)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Update clash side while keeping surge side: all three comments must stay on their exact sides.
+		rec, out := callRename(api.M{
+			"kind":     "scene",
+			"old_name": "Old",
+			"new_name": "New",
+			"icon":     api.M{"surge": "SF::bolt", "clash": "preset:jp"},
+		})
+		if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+			t.Fatalf("explicit split update failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		raw := api.S(out, "raw_yaml")
+		for _, want := range []string{"# label\n      surge: SF::bolt # A", "clash: preset:jp # B"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("lost child comment %q in:\n%s", want, raw)
+			}
+		}
+
+		// Semantically identical update on AnchorOwner preserves &shared anchor intact.
+		rec, out = callRename(api.M{
+			"kind":     "scene",
+			"old_name": "AnchorOwner",
+			"new_name": "AnchorOwner2",
+			"icon":     api.M{"surge": "SF::globe", "clash": "preset:global"},
+		})
+		if rec.Code != http.StatusOK || !strings.Contains(api.S(out, "raw_yaml"), "&shared") {
+			t.Fatalf("equal update broke &shared anchor (%d): %s", rec.Code, rec.Body.String())
+		}
+
+		// Distinct update on AnchorOwner2 promotes &shared to AnchorUser so no dangling alias occurs.
+		rec, out = callRename(api.M{
+			"kind":     "scene",
+			"old_name": "AnchorOwner2",
+			"new_name": "AnchorOwner3",
+			"icon":     "preset:youtube",
+		})
+		if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+			t.Fatalf("updating anchored owner failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		p, _, err := state.Policy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scenes := api.Arr(p["scenes"])
+		if api.Obj(scenes[1])["icon"] != "preset:youtube" {
+			t.Fatalf("expected AnchorOwner3 icon=preset:youtube, got %+v", api.Obj(scenes[1])["icon"])
+		}
+		if api.Obj(api.Obj(scenes[2])["icon"])["surge"] != "SF::globe" || api.Obj(api.Obj(scenes[2])["icon"])["clash"] != "preset:global" {
+			t.Fatalf("AnchorUser lost shared icon after owner changed: %+v", api.Obj(scenes[2])["icon"])
+		}
+	})
+
+	// 5. P1-3b: Round-trip Old -> New -> Old with empty shadow "" succeeds without 409 or duplicate keys.
+	t.Run("system_overrides_roundtrip_rename_with_empty_shadow", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			yaml string
+		}{
+			{
+				name: "merge_overrides",
+				yaml: `version: 1
+overrideBase: &ovr
+  Old: preset:ai
+  GLOBAL: none
+group_icons:
+  system_overrides:
+    <<: *ovr
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`,
+			},
+			{
+				name: "alias_overrides",
+				yaml: `version: 1
+overrideBase: &ovr
+  Old: preset:ai
+  GLOBAL: none
+group_icons:
+  system_overrides: *ovr
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state, _, callRename := newEnv(t)
+				if err := state.WritePolicy([]byte(tc.yaml)); err != nil {
+					t.Fatal(err)
+				}
+				rec, out := callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+				if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+					t.Fatalf("Old->New failed (%d): %s", rec.Code, rec.Body.String())
+				}
+				// Now rename back New -> Old: empty shadow "Old: \"\"" must not trigger 409 or duplicate keys.
+				rec, out = callRename(api.M{"kind": "scene", "old_name": "New", "new_name": "Old"})
+				if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+					t.Fatalf("New->Old round-trip failed (%d): %s", rec.Code, rec.Body.String())
+				}
+				p, raw, err := state.Policy()
+				if err != nil {
+					t.Fatal(err)
+				}
+				ov := api.Obj(api.Obj(p["group_icons"])["system_overrides"])
+				if ov["Old"] != "preset:ai" || ov["GLOBAL"] != "none" || ov["New"] != nil {
+					t.Fatalf("unexpected system_overrides after round-trip: %+v\nraw:\n%s", ov, raw)
+				}
+				if api.Obj(p["overrideBase"])["Old"] != "preset:ai" {
+					t.Fatalf("&ovr mutated during round-trip:\n%s", raw)
+				}
+			})
+		}
+	})
+
+	// 6. P1-3a: Parent-level group_icons: {<<: *base} (and direct group_icons: *base) inherited system_overrides.
+	t.Run("group_icons_parent_merge_inherits_system_overrides", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			yaml string
+		}{
+			{
+				name: "group_icons_merge",
+				yaml: `version: 1
+overrideBase: &ovr
+  Old: preset:ai
+  GLOBAL: none
+base: &base
+  auto_match: true
+  system_overrides: *ovr
+group_icons:
+  <<: *base
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`,
+			},
+			{
+				name: "group_icons_alias",
+				yaml: `version: 1
+overrideBase: &ovr
+  Old: preset:ai
+  GLOBAL: none
+base: &base
+  auto_match: true
+  system_overrides: *ovr
+group_icons: *base
+regions:
+  list: []
+scenes:
+  - name: Old
+    options:
+      - DIRECT
+routes: []
+final: Old
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state, _, callRename := newEnv(t)
+				if err := state.WritePolicy([]byte(tc.yaml)); err != nil {
+					t.Fatal(err)
+				}
+				rec, out := callRename(api.M{"kind": "scene", "old_name": "Old", "new_name": "New"})
+				if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+					t.Fatalf("rename with parent group_icons merge failed (%d): %s", rec.Code, rec.Body.String())
+				}
+				p, raw, err := state.Policy()
+				if err != nil {
+					t.Fatal(err)
+				}
+				gi := api.Obj(p["group_icons"])
+				ov := api.Obj(gi["system_overrides"])
+				if gi["auto_match"] != true {
+					t.Fatalf("lost inherited auto_match=true:\n%s", raw)
+				}
+				if ov["New"] != "preset:ai" || ov["GLOBAL"] != "none" || ov["Old"] != nil {
+					t.Fatalf("unexpected local system_overrides: %+v\nraw:\n%s", ov, raw)
+				}
+				// Shared &ovr and &base anchors must remain untouched.
+				if api.Obj(p["overrideBase"])["Old"] != "preset:ai" || api.Obj(p["overrideBase"])["New"] != nil {
+					t.Fatalf("&ovr mutated:\n%s", raw)
+				}
+				if api.Obj(api.Obj(p["base"])["system_overrides"])["Old"] != "preset:ai" {
+					t.Fatalf("&base mutated:\n%s", raw)
+				}
+			})
+		}
+	})
+
+	// 7. P2-1: Split mapping child anchor (surge: &shared SF::bolt) must not mutate Peer referencing *shared.
+	t.Run("split_child_anchor_protects_peer_on_modify_and_delete", func(t *testing.T) {
+		state, _, callRename := newEnv(t)
+		childAnchorYAML := `version: 1
+regions:
+  list: []
+scenes:
+  - name: Old
+    icon:
+      surge: &shared SF::bolt
+      clash: preset:ai
+    options:
+      - DIRECT
+  - name: Peer
+    icon:
+      surge: *shared
+      clash: preset:bot
+    options:
+      - DIRECT
+  - name: DropOwner
+    icon:
+      surge: &shared2 SF::globe
+      clash: preset:global
+    options:
+      - DIRECT
+  - name: DropPeer
+    icon:
+      surge: *shared2
+    options:
+      - DIRECT
+routes: []
+final: Old
+`
+		if err := state.WritePolicy([]byte(childAnchorYAML)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Modify Old's surge side: Peer must keep SF::bolt.
+		rec, out := callRename(api.M{
+			"kind":     "scene",
+			"old_name": "Old",
+			"new_name": "New",
+			"icon":     api.M{"surge": "SF::globe", "clash": "preset:ai"},
+		})
+		if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+			t.Fatalf("modify child-anchored surge failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		p, raw, err := state.Policy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scenes := api.Arr(p["scenes"])
+		if api.Obj(api.Obj(scenes[0])["icon"])["surge"] != "SF::globe" {
+			t.Fatalf("New.icon.surge = %v, want SF::globe\n%s", api.Obj(scenes[0])["icon"], raw)
+		}
+		if api.Obj(api.Obj(scenes[1])["icon"])["surge"] != "SF::bolt" {
+			t.Fatalf("Peer.icon.surge was mutated to %v, want SF::bolt\n%s", api.Obj(scenes[1])["icon"], raw)
+		}
+
+		// Delete DropOwner's surge side: DropPeer must keep SF::globe without dangling alias.
+		rec, out = callRename(api.M{
+			"kind":     "scene",
+			"old_name": "DropOwner",
+			"new_name": "DropOwner2",
+			"icon":     api.M{"clash": "preset:global"},
+		})
+		if rec.Code != http.StatusOK || api.Obj(out["compile"])["ok"] != true {
+			t.Fatalf("drop child-anchored surge failed (%d): %s", rec.Code, rec.Body.String())
+		}
+		p, raw, err = state.Policy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scenes = api.Arr(p["scenes"])
+		if api.Obj(api.Obj(scenes[2])["icon"])["surge"] != nil || api.Obj(api.Obj(scenes[2])["icon"])["clash"] != "preset:global" {
+			t.Fatalf("DropOwner2 icon unexpected: %+v\n%s", api.Obj(scenes[2])["icon"], raw)
+		}
+		if api.Obj(api.Obj(scenes[3])["icon"])["surge"] != "SF::globe" {
+			t.Fatalf("DropPeer lost SF::globe after owner dropped surge: %+v\n%s", api.Obj(scenes[3])["icon"], raw)
+		}
+	})
+}
