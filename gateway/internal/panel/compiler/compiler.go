@@ -266,12 +266,13 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		}
 		known[n] = true
 	}
-	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、非法符号与现有分组重名。
+	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、旧系统别名、非法符号与现有分组重名。
 	manualNodes := map[string]bool{}
 	if snapshot != nil {
 		for _, n := range snapshot.Nodes {
 			tag := api.S(n, "tag")
-			if tag != "" && !snapshot.Subscribed[tag] && !known[tag] && render.NodeDetourTarget(tag) {
+			normTag := render.NormalizeSystemGroupName(tag)
+			if tag != "" && !snapshot.Subscribed[tag] && !known[tag] && !known[normTag] && render.NodeDetourTarget(tag) {
 				manualNodes[tag] = true
 			}
 		}

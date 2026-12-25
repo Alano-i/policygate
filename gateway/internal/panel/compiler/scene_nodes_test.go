@@ -130,22 +130,59 @@ func TestSceneManualNodeOptionsCompileRenderAndResolve(t *testing.T) {
 		t.Fatalf("expected cyclic dependency error for scene -> manual node -> scene, got ok=%v errors=%v", cyclicRes.OK, cyclicRes.Errors)
 	}
 
-	// 5. 拒绝包含 Surge 非法分隔符或系统保留名的自建节点标签
-	badTagNode := api.M{
-		"tag":         "Bad,Node",
-		"type":        "trojan",
-		"server":      "198.51.100.40",
-		"server_port": 443,
-		"password":    "fixture",
+	// 5. 拒绝包含 Surge 非法分隔符或不可选系统保留名的自建节点标签
+	for _, badTag := range []string{"Bad,Node", "BLOCK", "GLOBAL", "COMPATIBLE", "PASS"} {
+		badTagNode := api.M{
+			"tag":         badTag,
+			"type":        "trojan",
+			"server":      "198.51.100.40",
+			"server_port": 443,
+			"password":    "fixture",
+		}
+		pBadTag := api.M{
+			"version": 1,
+			"regions": api.M{"list": []any{}},
+			"scenes":  []any{api.M{"name": "默认代理", "options": []any{badTag}}},
+			"routes":  []any{},
+			"final":   "默认代理",
+		}
+		if bad := ForPublishInventory(pBadTag, nodeparser.Inventory{Nodes: []api.M{badTagNode}}); bad.OK {
+			t.Fatalf("expected manual node with unsafe or reserved tag %q to be rejected", badTag)
+		}
 	}
-	pBadTag := api.M{
-		"version": 1,
-		"regions": api.M{"list": []any{}},
-		"scenes":  []any{api.M{"name": "默认代理", "options": []any{"Bad,Node"}}},
-		"routes":  []any{},
-		"final":   "默认代理",
-	}
-	if bad := ForPublishInventory(pBadTag, nodeparser.Inventory{Nodes: []api.M{badTagNode}}); bad.OK {
-		t.Fatal("expected manual node with unsafe Surge separator to be rejected")
+
+	// 6. 同名内置出口与旧系统别名不会被自建节点静默遮蔽，始终归一化为内置系统出口
+	for _, tc := range []struct {
+		tag  string
+		want string
+	}{
+		{"DIRECT", "全球直连"},
+		{"REJECT", "REJECT"},
+		{"🐸 手动选择", "手动选择"},
+		{"♻️ 自动选择", "自动选择"},
+	} {
+		shadowNode := api.M{
+			"tag":         tc.tag,
+			"type":        "trojan",
+			"server":      "198.51.100.41",
+			"server_port": 443,
+			"password":    "fixture",
+		}
+		pShadow := api.M{
+			"version": 1,
+			"regions": api.M{"list": []any{}},
+			"scenes":  []any{api.M{"name": "默认代理", "options": []any{tc.tag}}},
+			"routes":  []any{},
+			"final":   "默认代理",
+		}
+		resShadow := ForPublishInventory(pShadow, nodeparser.Inventory{Nodes: []api.M{shadowNode}})
+		if !resShadow.OK {
+			t.Fatalf("built-in exit %q should compile cleanly, got errors=%v", tc.tag, resShadow.Errors)
+		}
+		groups := resShadow.Rules["groups"].([]api.M)
+		children := groups[0]["children"].([]string)
+		if len(children) != 1 || children[0] != tc.want {
+			t.Fatalf("expected %q to resolve to built-in %q, got %v", tc.tag, tc.want, children)
+		}
 	}
 }

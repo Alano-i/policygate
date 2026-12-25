@@ -8,6 +8,7 @@ const RESERVED_UPPER_NAMES = new Set([
   "REJECT-DROP",
   "REJECT-TINYGIF",
   "REJECT-NO-DROP",
+  "BLOCK",
   "COMPATIBLE",
   "PASS",
   "GLOBAL",
