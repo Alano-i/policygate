@@ -143,4 +143,6 @@ CT10_DOCKER=1 go test -v -count=1 -run TestCT10 ./test/contract/...
 
 面板直接调用 [render.Render](gateway/pkg/render/)。容器内 `policygate-render` 指向同一程序。渲染输入和输出可能含凭据，请勿记录真实配置。
 
+欢迎提交 Issue 与 PR，参与贡献请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 [GNU AGPL-3.0](LICENSE)
