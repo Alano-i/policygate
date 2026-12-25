@@ -69,7 +69,7 @@ func TestSelectableDownloadOptions(t *testing.T) {
 	if !strings.Contains(strings.Join(resolved.Warnings, " "), "外部订阅") {
 		t.Fatal("missing warning for broken subscription node")
 	}
-	if !resolved.OK || !slices.Equal(opts.Groups, []string{auto, primary, manual, "west", "media", "GLOBAL", "延迟辅助"}) || !slices.Equal(opts.Nodes, []string{"edge", "edge #2"}) {
+	if !resolved.OK || !slices.Equal(opts.Groups, []string{auto, primary, manual, "west", "media", "GLOBAL", "🍃 延迟辅助"}) || !slices.Equal(opts.Nodes, []string{"edge", "edge #2"}) {
 		t.Fatalf("unexpected options %+v: %v", opts, resolved.Errors)
 	}
 	for _, tag := range slices.Concat(opts.Groups, opts.Nodes) {
@@ -90,7 +90,7 @@ func TestSelectableDownloadOptions(t *testing.T) {
 	delete(settings, "ruleset_download_detour")
 	p["scenes"] = []any{api.M{"name": primary, "options": []any{"west"}}}
 	opts = Compile(p, nil).downloadOptions
-	if !slices.Equal(opts.Groups, []string{auto, manual, "GLOBAL", "延迟辅助"}) || opts.Nodes == nil || len(opts.Nodes) != 0 {
+	if !slices.Equal(opts.Groups, []string{auto, manual, "GLOBAL", "🍃 延迟辅助"}) || opts.Nodes == nil || len(opts.Nodes) != 0 {
 		t.Fatalf("unexpected empty snapshot %+v", opts)
 	}
 }

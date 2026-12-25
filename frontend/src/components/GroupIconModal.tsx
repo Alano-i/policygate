@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Grid2x2, List, Search, X } from "lucide-react";
 import {
-  defaultSystemGroupIcon,
   groupOverride,
   iconDisabled,
   normalizePastedGroupIcon,
@@ -366,6 +365,9 @@ export function GroupIconModal(
                 </button>
               )}
             </div>
+            <p className="m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              输入 2 个以上字符时会向 <span className="mono">search.icons8.com</span> 发起在线图标检索，仅在选中保存后写入本地配置。
+            </p>
 
             {!query.trim() && b1View === "categories" ? (
               /* 仿 Surge 图标库分类目录列表视图 */
@@ -551,7 +553,8 @@ export function GroupIconModal(
               填写 <span className="mono">https://...</span> 图片地址时 Surge 与 Clash 同步输出；填写{" "}
               <span className="mono">B1::分类::名称</span>、<span className="mono">EMOJI::表情</span> 或{" "}
               <span className="mono">SF::globe</span> 时 Surge 原生输出。Clash 端开启「复用 Surge B1 图标」时会将{" "}
-              <span className="mono">B1::</span> 映射为 Icons8，其余内置格式（或未开启复用时）仅在启用「Qure 自动匹配」时按组名回退 Qure，否则自动跳过。支持直接粘贴{" "}
+              <span className="mono">B1::</span> 映射为 Icons8；其余内置格式（或未开启复用时）仅在启用「Qure 自动匹配」时按组名或{" "}
+              <span className="mono">EMOJI::</span> 提示回退 Qure，否则自动跳过。支持直接粘贴{" "}
               <span className="mono">icon-url="..."</span> 自动提取。
             </p>
           </div>
@@ -590,7 +593,7 @@ export function GroupIconModal(
           </div>
         )}
 
-        {(props.config?.auto_match || Boolean(defaultSystemGroupIcon(props.name)) || off || groupOverride(props.name, props.config)) && (
+        {(props.config?.auto_match || off || groupOverride(props.name, props.config)) && (
           <label className="flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
@@ -599,7 +602,7 @@ export function GroupIconModal(
               style={{ accentColor: "var(--accent)" }}
               onChange={(e) => change(e.target.checked ? "none" : "")}
             />
-            不启用默认/自动图标（显式禁用该组图标）
+            不启用自动匹配图标（显式禁用该组图标）
           </label>
         )}
 

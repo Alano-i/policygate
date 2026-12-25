@@ -60,10 +60,10 @@ func propagate(known set, parents graph) {
 	}
 }
 
-var omitDetour = names("direct", direct, "🎯 全球直连", "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block")
+var omitDetour = names("direct", direct, "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block")
 
 func detour(raw string) string {
-	s := NormalizeSystemGroupName(strings.TrimSpace(raw))
+	s := strings.TrimSpace(raw)
 	if omitDetour[strings.ToLower(s)] || strings.ContainsAny(s, ",=") || strings.IndexFunc(s, func(c rune) bool { return c < 32 }) >= 0 {
 		return ""
 	}
@@ -73,12 +73,11 @@ func detour(raw string) string {
 // NodeDetourTarget excludes system policies and names that cannot be
 // represented as a single underlying-proxy value.
 func NodeDetourTarget(tag string) bool {
-	norm := NormalizeSystemGroupName(tag)
-	switch strings.ToLower(norm) {
-	case "", "global", "compatible", "pass", "🚫 拦截", "拦截", helper:
+	switch strings.ToLower(tag) {
+	case "", "global", "compatible", "pass", "🚫 拦截", helper:
 		return false
 	}
-	return detour(tag) == norm
+	return detour(tag) == tag
 }
 
 type proxyRef struct {
@@ -206,7 +205,7 @@ func (j *job) resolve() map[string]string {
 		if j.target == "clash" && !clashCompatible(n) || j.target == "surge" && !surgeCompatible(n) {
 			continue
 		}
-		d := NormalizeSystemGroupName(n.trim("detour"))
+		d := n.trim("detour")
 		_, isString := n.get("detour").(string)
 		if n.has("detour") && !isString || d != "" && !NodeDetourTarget(d) {
 			problems[n.s("tag")] = fmt.Sprintf("节点「%s」的前置中转必须是有效的节点或分组名称，不能使用系统保留项", n.s("tag"))

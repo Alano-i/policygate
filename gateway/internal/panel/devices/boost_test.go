@@ -57,21 +57,6 @@ func TestBoostInput(t *testing.T) {
 			t.Fatal("extension cap")
 		}
 	}
-	// Legacy Emoji-prefixed target updates that canonicalize to the same active target must not trigger reload.
-	sysOptions := []string{"手动选择", "自动选择"}
-	sysList, sysBoost, _, sysFail := edit(create, M{
-		"source_ip":        "192.0.2.55",
-		"target_outbound":  "🐸 手动选择",
-		"duration_minutes": float64(15),
-	}, nil, sysOptions, now)
-	if sysFail != nil || sysBoost.Target != "手动选择" {
-		t.Fatalf("expected canonicalized POST target, got %+v %v", sysBoost, sysFail)
-	}
-	sysPatch := httptest.NewRequest("PATCH", "/", nil)
-	sysPatch.SetPathValue("id", sysBoost.ID)
-	if _, patched, reload, f := edit(sysPatch, M{"target_outbound": "🐸 手动选择"}, sysList, sysOptions, now); f != nil || reload || patched.Target != "手动选择" {
-		t.Fatalf("expected no reload when legacy alias canonicalizes to same target, got reload=%v target=%s fail=%v", reload, patched.Target, f)
-	}
 	if _, _, _, f := edit(create, body(), make([]DeviceBoost, 64), options, now); f == nil {
 		t.Fatal("limit")
 	}
@@ -142,7 +127,7 @@ func TestDeviceOverview(t *testing.T) {
 				t.Fatal(d)
 			}
 		case "media":
-			if d.Kind != "container" || !d.Shared || d.Permanent != "全球直连" || d.Connections != 1 {
+			if d.Kind != "container" || !d.Shared || d.Permanent != "🎯 全球直连" || d.Connections != 1 {
 				t.Fatal(d)
 			}
 		case "10.0.0.1":

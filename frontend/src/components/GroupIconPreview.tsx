@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Image, ImageOff, Sparkles } from "lucide-react";
 import {
-  defaultSystemGroupIcon,
   groupOverride,
   iconDisabled,
   parseSurgeGroupIcon,
@@ -115,24 +114,20 @@ export function iconStatus({ name, kind, icon, config }: IconTarget) {
   const manual = icon || groupOverride(name, config);
   const disabled = iconDisabled(manual);
   const parsed = parseSurgeGroupIcon(surgeIcon);
-  const sysDefault = defaultSystemGroupIcon(name);
-  const isSystemDefault = !disabled && !manual && !config?.auto_match && Boolean(sysDefault && surgeIcon === sysDefault);
   const label = disabled
     ? "已禁用"
     : !surgeIcon
       ? "未设置"
-      : isSystemDefault && parsed?.kind === "emoji"
-        ? `默认 Emoji · ${parsed.emoji}`
-        : parsed
-          ? parsed.kind === "b1"
-            ? `Surge 内置 · ${parsed.name}`
-            : parsed.kind === "emoji"
-              ? `Surge Emoji · ${parsed.emoji}`
-              : `SF Symbol · ${parsed.symbol}`
-          : manual
-            ? "手动指定"
-            : "Qure 自动匹配";
-  return { url: surgeIcon, surgeIcon, clashIcon, parsed, disabled, isSystemDefault, label };
+      : parsed
+        ? parsed.kind === "b1"
+          ? `Surge 内置 · ${parsed.name}`
+          : parsed.kind === "emoji"
+            ? `Surge Emoji · ${parsed.emoji}`
+            : `SF Symbol · ${parsed.symbol}`
+        : manual
+          ? "手动指定"
+          : "Qure 自动匹配";
+  return { url: surgeIcon, surgeIcon, clashIcon, parsed, disabled, label };
 }
 
 export function GroupIconButton(

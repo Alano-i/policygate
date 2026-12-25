@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cleanGroupIcons, defaultQureBaseUrl, defaultSystemGroupIcon, normalizePastedGroupIcon, parseSurgeGroupIcon,
+  cleanGroupIcons, defaultQureBaseUrl, normalizePastedGroupIcon, parseSurgeGroupIcon,
   resolveGroupIcon, resolveGroupIconForTarget, surgeB1Icons8Url, systemGroups,
   validateGroupIconBaseUrl, validateGroupIconUrl, validateGroupIconValue, validateSurgeGroupIcon,
 } from "../src/utils/groupIcons.ts";
@@ -216,6 +216,10 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
     "EMOJI::中文",
     "EMOJI::\u202e",
     "EMOJI::\u200b",
+    "EMOJI::\u20e31",
+    "EMOJI::\u200d🚀",
+    "EMOJI::🚀\u200d",
+    "EMOJI::🇭",
     "EMOJI::🇭🇰,hidden=1",
     "SF::bad space",
   ]) {
@@ -256,7 +260,7 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
 
   // With clash_b1_icons enabled, Clash reuses the exact Icons8 Fluency URL even for custom groups outside Qure.
   assert.equal(
-    resolveGroupIconForTarget("clash", "安安", "service", "B1::Baby::Fairytale", { clash_b1_icons: true }),
+    resolveGroupIconForTarget("clash", "CustomGroup", "service", "B1::Baby::Fairytale", { clash_b1_icons: true }),
     "https://img.icons8.com/fluency/96/fairytale.png"
   );
   assert.equal(
@@ -269,45 +273,33 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
     defaultQureBaseUrl + "/Hong_Kong.png"
   );
 
-  // Built-in system groups have clean Emoji-free names, default EMOJI:: icons in Surge, and can be overridden or disabled.
-  assert.deepEqual(systemGroups, ["手动选择", "自动选择", "延迟辅助", "GLOBAL", "全球直连"]);
-  assert.equal(defaultSystemGroupIcon("手动选择"), "EMOJI::🐸");
-  assert.equal(defaultSystemGroupIcon("GLOBAL"), "EMOJI::🌍");
-  assert.equal(resolveGroupIconForTarget("surge", "手动选择", "service", "", {}), "EMOJI::🐸");
-  assert.equal(resolveGroupIconForTarget("surge", "GLOBAL", "service", "", {}), "EMOJI::🌍");
-  assert.equal(resolveGroupIconForTarget("clash", "手动选择", "service", "", {}), "");
-  assert.equal(resolveGroupIconForTarget("clash", "GLOBAL", "service", "", {}), "");
+  // Built-in system groups preserve original names and keep 0 external requests when auto_match=false, while supporting Surge built-in overrides.
+  assert.deepEqual(systemGroups, ["🐸 手动选择", "♻️ 自动选择", "🍃 延迟辅助", "GLOBAL", "🎯 全球直连"]);
+  assert.equal(resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "", {}), "");
+  assert.equal(resolveGroupIconForTarget("surge", "GLOBAL", "service", "", {}), "");
+  assert.equal(resolveGroupIconForTarget("clash", "🐸 手动选择", "service", "", {}), "");
   assert.equal(
-    resolveGroupIconForTarget("surge", "手动选择", "service", "", {
-      system_overrides: { 手动选择: "B1::User Interface::In Progress" },
+    resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "", {
+      system_overrides: { "🐸 手动选择": "B1::User Interface::In Progress" },
     }),
     "B1::User Interface::In Progress"
   );
   assert.equal(
-    resolveGroupIconForTarget("surge", "手动选择", "service", "", {
-      system_overrides: { 手动选择: "none" },
+    resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "", {
+      auto_match: true,
+      system_overrides: { "🐸 手动选择": "none" },
     }),
     ""
   );
 
-  // ZWJ Emoji sequences, pasted HTTP icon-url, legacy Emoji-prefixed system_overrides, and invalid-override Surge defaults.
+  // ZWJ Emoji sequences, pasted HTTP icon-url, and invalid override safety.
   assert.equal(validateSurgeGroupIcon("EMOJI::👨‍👩‍👧‍👦"), true);
   assert.equal(
     validateGroupIconValue(normalizePastedGroupIcon(' icon-url="https://cdn.example.test/icon.png" ')),
     true
   );
-  assert.equal(
-    resolveGroupIcon("手动选择", "service", "", { system_overrides: { "🐸 手动选择": custom } }),
-    custom
-  );
-  assert.equal(
-    resolveGroupIconForTarget("surge", "手动选择", "service", "", {
-      system_overrides: { "🐸 手动选择": "B1::User Interface::In Progress" },
-    }),
-    "B1::User Interface::In Progress"
-  );
-  assert.equal(resolveGroupIconForTarget("surge", "手动选择", "service", "bad|value", {}), "EMOJI::🐸");
-  assert.equal(resolveGroupIconForTarget("clash", "手动选择", "service", "bad|value", {}), "");
+  assert.equal(resolveGroupIconForTarget("surge", "🐸 手动选择", "service", "bad|value", {}), "");
+  assert.equal(resolveGroupIconForTarget("clash", "🐸 手动选择", "service", "bad|value", {}), "");
 
   // Every curated Surge B1 item preview URL must 1:1 match surgeB1Icons8Url used by Clash export.
   for (const item of SURGE_B1_CURATED) {

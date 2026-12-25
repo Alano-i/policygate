@@ -713,7 +713,7 @@ class SmokeRunner:
                 "Did not observe real client sourceIP 172.28.10.88 in /api/clash/connections during active TProxy flow"
             )
         chains = observed_conn.get("chains") or []
-        if not chains or any(c in ("DIRECT", "全球直连", "🎯 全球直连") for c in chains):
+        if not chains or any(c in ("DIRECT", "🎯 全球直连") for c in chains):
             raise AssertionError(f"Expected encrypted proxy chain, got chains={chains}")
 
         return f"sourceIP=172.28.10.88 (no NAT), exit={echo_json['remote_ip']}, chains={chains}"

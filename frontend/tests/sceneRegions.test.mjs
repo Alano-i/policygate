@@ -35,7 +35,7 @@ test("candidate groups exclude self, duplicates and configured exits across sear
   assert.deepEqual(groups(""), [
     { label: "地区组", options: ["North"] },
     { label: "场景组", options: ["Music"] },
-    { label: "内置出口", options: ["REJECT", "手动选择", "自动选择"] },
+    { label: "内置出口", options: ["REJECT", "🐸 手动选择", "♻️ 自动选择"] },
   ]);
   assert.deepEqual(groups(" REj "), [{ label: "内置出口", options: ["REJECT"] }]);
   assert.deepEqual(groups("work"), []);
@@ -57,14 +57,13 @@ test("validateRenameGroupName rejects duplicates, reserved exits and unsafe Surg
   assert.equal(validateRenameGroupName("🚀 默认代理", "🚀 默认代理", regions, scenes), null);
   assert.match(validateRenameGroupName("", "🚀 默认代理", regions, scenes) || "", /不能为空/);
   assert.match(validateRenameGroupName("Google", "🚀 默认代理", regions, scenes) || "", /已存在/);
-  assert.match(validateRenameGroupName("手动选择", "🚀 默认代理", regions, scenes) || "", /系统保留/);
   assert.match(validateRenameGroupName("🐸 手动选择", "🚀 默认代理", regions, scenes) || "", /系统保留/);
   assert.match(validateRenameGroupName("GLOBAL", "🚀 默认代理", regions, scenes) || "", /系统保留/);
   assert.match(validateRenameGroupName("Bad,Name", "🚀 默认代理", regions, scenes) || "", /逗号/);
   assert.match(validateRenameGroupName("Bad\u0085Name", "🚀 默认代理", regions, scenes) || "", /控制字符/);
   assert.deepEqual(
     candidateGroups([], [], { name: "🐸 手动选择", options: [] }, ""),
-    [{ label: "内置出口", options: ["DIRECT", "REJECT", "自动选择"] }]
+    [{ label: "内置出口", options: ["DIRECT", "REJECT", "♻️ 自动选择"] }]
   );
 });
 

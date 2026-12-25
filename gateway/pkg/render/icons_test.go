@@ -290,6 +290,10 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		"EMOJI::123",
 		"EMOJI::中文",
 		"EMOJI::\u202e",
+		"EMOJI::\u20e31",
+		"EMOJI::\u200d🚀",
+		"EMOJI::🚀\u200d",
+		"EMOJI::🇭",
 		"EMOJI::🇭🇰,hidden=1",
 		"EMOJI::🇭🇰 ",
 		"SF::",
@@ -341,21 +345,23 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		return res.Content
 	}
 
-	// 未开启 auto_match 时：Surge 输出原生 B1:: / EMOJI::（未覆写的系统组输出默认 EMOJI::），Clash 自动跳过不裂图。
+	// 未开启 auto_match 时：Surge 输出显式指定的原生 B1:: / EMOJI:: / SF::（未覆写的系统组保持 0 外链不强加图标），Clash 自动跳过不裂图。
 	surgeOut := renderTarget("surge")
 	for _, want := range []string{
 		"🚀 默认代理 = select, 🇭🇰 香港, icon-url=B1::Arrows::Chevron\n",
 		"🍏 Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n",
 		"SFCustom = select, DIRECT, icon-url=SF::globe\n",
 		"icon-url=EMOJI::🇭🇰\n",
-		"手动选择 = select, hk-1, icon-url=B1::User Interface::In Progress\n",
-		"icon-url=B1::Arrows::Circular Arrows\n",
-		"icon-url=EMOJI::🍃\n",
-		"GLOBAL = select, hk-1, icon-url=EMOJI::🌍\n",
-		"全球直连 = select, DIRECT, icon-url=EMOJI::🎯\n",
+		"🐸 手动选择 = select, hk-1, icon-url=B1::User Interface::In Progress\n",
+		"♻️ 自动选择 = url-test, hk-1, url = http://cp.cloudflare.com/generate_204, interval = 600, tolerance = 100, icon-url=B1::Arrows::Circular Arrows\n",
 	} {
 		if !strings.Contains(surgeOut, want) {
 			t.Errorf("surge missing %q:\n%s", want, surgeOut)
+		}
+	}
+	for _, forbidden := range []string{"icon-url=EMOJI::🍃", "icon-url=EMOJI::🌍", "icon-url=EMOJI::🎯"} {
+		if strings.Contains(surgeOut, forbidden) {
+			t.Errorf("unoverridden system groups should not inject extra default emoji when auto_match=false, found %q:\n%s", forbidden, surgeOut)
 		}
 	}
 	clashOut := renderTarget("clash")
@@ -394,7 +400,7 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 	// 且去掉前缀 Emoji 的纯文字地区组（如 "香港" / "HK_Zone"）通过 EMOJI::🇭🇰 也能命中 Qure 旗帜。
 	cfg["regions"] = []fields{{"id": "HKZone", "filter": ".*", "type": "fallback", "icon": "EMOJI::🇭🇰"}}
 	cfg["groups"] = []fields{
-		{"id": "安安", "children": []string{"DIRECT"}, "icon": "B1::Baby::Fairytale"},
+		{"id": "CustomGroup", "children": []string{"DIRECT"}, "icon": "B1::Baby::Fairytale"},
 		{"id": "Apple", "children": []string{"DIRECT"}, "icon": "B1::Logos::Apple Logo"},
 		{"id": "TMDB", "children": []string{"DIRECT"}, "icon": "B1::Folders::Movies Folder(2)"},
 	}
@@ -405,7 +411,7 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 	}
 	surgeB1Out := renderTarget("surge")
 	for _, want := range []string{
-		"安安 = select, DIRECT, icon-url=B1::Baby::Fairytale\n",
+		"CustomGroup = select, DIRECT, icon-url=B1::Baby::Fairytale\n",
 		"Apple = select, DIRECT, icon-url=B1::Logos::Apple Logo\n",
 		"TMDB = select, DIRECT, icon-url=B1::Folders::Movies Folder(2)\n",
 		"icon-url=EMOJI::🇭🇰\n",

@@ -11,30 +11,14 @@ import (
 )
 
 const (
-	manual     = "手动选择"
-	auto       = "自动选择"
-	helper     = "延迟辅助"
-	direct     = "全球直连"
+	manual     = "🐸 手动选择"
+	auto       = "♻️ 自动选择"
+	helper     = "🍃 延迟辅助"
+	direct     = "🎯 全球直连"
 	primary    = "🚀 默认代理"
 	primaryAlt = "默认代理"
 	defaultURL = "http://cp.cloudflare.com/generate_204"
 )
-
-// NormalizeSystemGroupName 将历史带前缀 Emoji 的内置系统策略组名透明升级为纯文字系统组名。
-func NormalizeSystemGroupName(s string) string {
-	switch s {
-	case "🐸 手动选择":
-		return manual
-	case "♻️ 自动选择":
-		return auto
-	case "🍃 延迟辅助":
-		return helper
-	case "🎯 全球直连":
-		return direct
-	default:
-		return s
-	}
-}
 
 func isPrimaryGroup(id string) bool {
 	return id == primary || id == primaryAlt || id == "节点选择"
@@ -80,7 +64,7 @@ func find(items []obj, key, value string) obj {
 }
 
 func (j job) final(known set, fallback string) string {
-	v := NormalizeSystemGroupName(j.cfg.s("final"))
+	v := j.cfg.s("final")
 	if v == "" {
 		if known["漏网之鱼"] {
 			return "漏网之鱼"

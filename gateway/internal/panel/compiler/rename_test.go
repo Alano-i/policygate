@@ -43,7 +43,7 @@ scenes:
     options:
       - "🇭🇰 香港"
       - "🇸🇬 新加坡"
-      - "手动选择"
+      - "🐸 手动选择"
   - name: "Google"
     icon: "B1::Logos::Google"
     options:
@@ -119,9 +119,17 @@ route:
 		"route_prepend_rules": []any{
 			api.M{"inbound": "vowifi-hk", "outbound": "🇭🇰 香港"},
 		},
+		"route": api.M{
+			"rule_set": []any{
+				api.M{"tag": "custom-route", "download_detour": "🇭🇰 香港"},
+			},
+		},
 		"dns": api.M{
 			"rules": []any{
 				api.M{"outbound": "🇭🇰 香港", "server": "foreign"},
+			},
+			"rule_set": []any{
+				api.M{"tag": "custom-dns", "download_detour": "🇭🇰 香港"},
 			},
 		},
 	}); err != nil {
@@ -241,6 +249,12 @@ route:
 	if got := api.S(api.Obj(api.Arr(api.Obj(sbAfter["dns"])["rules"])[0]), "outbound"); got != "香港" {
 		t.Fatalf("singbox-overlay dns.rules outbound = %q, want 香港", got)
 	}
+	if got := api.S(api.Obj(api.Arr(api.Obj(sbAfter["route"])["rule_set"])[0]), "download_detour"); got != "香港" {
+		t.Fatalf("singbox-overlay route.rule_set download_detour = %q, want 香港", got)
+	}
+	if got := api.S(api.Obj(api.Arr(api.Obj(sbAfter["dns"])["rule_set"])[0]), "download_detour"); got != "香港" {
+		t.Fatalf("singbox-overlay dns.rule_set download_detour = %q, want 香港", got)
+	}
 
 	var boostsAfter []api.M
 	if err := store.ReadJSON(state.SecretsDir, "device_boosts.json", &boostsAfter); err != nil {
@@ -332,7 +346,7 @@ route:
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on duplicate group name, got %d", rec.Code)
 	}
-	rec, _ = callRename(api.M{"kind": "scene", "old_name": "默认代理", "new_name": "手动选择"})
+	rec, _ = callRename(api.M{"kind": "scene", "old_name": "默认代理", "new_name": "🐸 手动选择"})
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 on reserved system group name, got %d", rec.Code)
 	}

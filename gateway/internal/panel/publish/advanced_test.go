@@ -54,7 +54,7 @@ final: DIRECT
 			t.Fatal(err)
 		}
 		raw := api.S(response, "content")
-		const direct = "全球直连"
+		const direct = "🎯 全球直连"
 		if target == "singbox" {
 			doc := singbox(raw, api.M{})
 			rules := api.Arr(api.Obj(doc["route"])["rules"])

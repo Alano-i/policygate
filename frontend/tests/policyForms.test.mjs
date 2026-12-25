@@ -54,7 +54,7 @@ test("client route targets normalize aliases and preserve unknown names", () => 
   assert.equal(clientTarget("direct"), "DIRECT");
   assert.equal(clientTarget("reject"), "REJECT");
   assert.equal(clientTarget("custom"), "custom");
-  assert.deepEqual(clientTargets(["direct", "DIRECT"]), ["DIRECT", "REJECT", "手动选择", "自动选择"]);
+  assert.deepEqual(clientTargets(["direct", "DIRECT"]), ["DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"]);
 });
 
 test("public listeners require an effective secret", () => {

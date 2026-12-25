@@ -3,34 +3,7 @@ import type { GroupIconsConfig, PolicyDocument } from "../types";
 export type GroupKind = "service" | "region" | "overlay";
 export const defaultQureBaseUrl = "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color";
 export const defaultIcons8BaseUrl = "https://img.icons8.com/fluency/96";
-export const systemGroups = ["手动选择", "自动选择", "延迟辅助", "GLOBAL", "全球直连"];
-
-const legacySystemGroupNames = new Map<string, string>([
-  ["🐸 手动选择", "手动选择"],
-  ["♻️ 自动选择", "自动选择"],
-  ["🍃 延迟辅助", "延迟辅助"],
-  ["🎯 全球直连", "全球直连"],
-]);
-
-const canonicalToLegacySystemName = new Map<string, string>(
-  [...legacySystemGroupNames.entries()].map(([legacy, canon]) => [canon, legacy])
-);
-
-export const defaultSystemGroupIcons = new Map<string, string>([
-  ["手动选择", "EMOJI::🐸"],
-  ["自动选择", "EMOJI::♻️"],
-  ["延迟辅助", "EMOJI::🍃"],
-  ["GLOBAL", "EMOJI::🌍"],
-  ["全球直连", "EMOJI::🎯"],
-]);
-
-export function normalizeSystemGroupName(name: string): string {
-  return legacySystemGroupNames.get(name) || name;
-}
-
-export function defaultSystemGroupIcon(name: string): string {
-  return defaultSystemGroupIcons.get(normalizeSystemGroupName(name)) || "";
-}
+export const systemGroups = ["🐸 手动选择", "♻️ 自动选择", "🍃 延迟辅助", "GLOBAL", "🎯 全球直连"];
 
 const utf8 = new TextEncoder();
 
@@ -77,8 +50,9 @@ function validSurgeSfSymbol(sym: string): boolean {
 
 function isEmojiBaseCode(code: number): boolean {
   return (
-    (code >= 0x1f000 && code <= 0x1f2ff) ||
-    (code >= 0x1f300 && code <= 0x1faff) ||
+    (code >= 0x1f000 && code <= 0x1f1e5) ||
+    (code >= 0x1f200 && code <= 0x1f2ff) ||
+    (code >= 0x1f300 && code <= 0x1faff && !(code >= 0x1f3fb && code <= 0x1f3ff)) ||
     (code >= 0x2600 && code <= 0x27bf) ||
     (code >= 0x2300 && code <= 0x23ff) ||
     (code >= 0x2b00 && code <= 0x2bff) ||
@@ -102,37 +76,55 @@ function isEmojiBaseCode(code: number): boolean {
   );
 }
 
+function isRegionalIndicator(code: number): boolean {
+  return code >= 0x1f1e6 && code <= 0x1f1ff;
+}
+
+function isSkinToneModifier(code: number): boolean {
+  return code >= 0x1f3fb && code <= 0x1f3ff;
+}
+
 function validSurgeEmoji(emoji: string): boolean {
   if (!emoji || utf8.encode(emoji).length > 64) return false;
-  let hasEmoji = false;
-  let hasKeycapBase = false;
-  let hasKeycapMark = false;
-  for (const ch of emoji) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (/\p{Cc}|\p{Z}/u.test(ch)) {
+  const chars = [...emoji];
+  const codes = chars.map((ch) => ch.codePointAt(0) ?? 0);
+  let i = 0;
+  let units = 0;
+  while (i < codes.length) {
+    const code = codes[i];
+    if (/\p{Cc}|\p{Z}/u.test(chars[i])) return false;
+    if (code === 0x200d) {
+      if (units === 0 || i + 1 >= codes.length || codes[i + 1] === 0x200d) return false;
+      i++;
+      continue;
+    }
+    if (code <= 0x7f && /^[0-9#*]$/.test(chars[i])) {
+      i++;
+      if (i < codes.length && codes[i] === 0xfe0f) i++;
+      if (i >= codes.length || codes[i] !== 0x20e3) return false;
+      i++;
+    } else if (isRegionalIndicator(code)) {
+      if (i + 1 >= codes.length || !isRegionalIndicator(codes[i + 1])) return false;
+      i += 2;
+    } else if (code === 0x1f3f4 && i + 1 < codes.length && codes[i + 1] >= 0xe0020 && codes[i + 1] <= 0xe007e) {
+      i++;
+      let tags = 0;
+      while (i < codes.length && codes[i] >= 0xe0020 && codes[i] <= 0xe007e) {
+        tags++;
+        i++;
+      }
+      if (tags === 0 || i >= codes.length || codes[i] !== 0xe007f) return false;
+      i++;
+    } else if (isEmojiBaseCode(code)) {
+      i++;
+      if (i < codes.length && (codes[i] === 0xfe0e || codes[i] === 0xfe0f)) i++;
+      if (i < codes.length && isSkinToneModifier(codes[i])) i++;
+    } else {
       return false;
     }
-    // 允许 ZWJ、变体选择符与国旗 Subdivision Tag（Tag 属于 Cf，须在通用 Cf 拒绝前放行）
-    if (code === 0x200d || code === 0xfe0e || code === 0xfe0f || (code >= 0xe0020 && code <= 0xe007f)) {
-      continue;
-    }
-    if (/\p{Cf}/u.test(ch)) {
-      return false;
-    }
-    if (code === 0x20e3) {
-      hasKeycapMark = true;
-      continue;
-    }
-    if (code <= 0x7f) {
-      if (!/^[0-9#*]$/.test(ch)) return false;
-      hasKeycapBase = true;
-      continue;
-    }
-    if (!isEmojiBaseCode(code)) return false;
-    hasEmoji = true;
+    units++;
   }
-  if (hasKeycapBase && !hasKeycapMark) return false;
-  return hasEmoji || (hasKeycapBase && hasKeycapMark);
+  return units > 0;
 }
 
 // 校验 Surge 原生内置策略组图标（与 Go 端 ValidateSurgeGroupIcon 1:1 对齐）。
@@ -345,22 +337,17 @@ function qureFile(name: string, kind: GroupKind) {
 export function groupOverride(name: string, cfg?: GroupIconsConfig) {
   const overrides = cfg?.system_overrides;
   if (!overrides) return "";
-  const canon = normalizeSystemGroupName(name);
-  if (Object.prototype.hasOwnProperty.call(overrides, canon)) return overrides[canon];
-  if (Object.prototype.hasOwnProperty.call(overrides, name)) return overrides[name];
-  const legacy = canonicalToLegacySystemName.get(canon);
-  return legacy && Object.prototype.hasOwnProperty.call(overrides, legacy) ? overrides[legacy] : "";
+  return Object.prototype.hasOwnProperty.call(overrides, name) ? overrides[name] : "";
 }
 
 export function resolveGroupIcon(name: string, kind: GroupKind, explicit?: string, cfg?: GroupIconsConfig) {
-  const canon = normalizeSystemGroupName(name);
   for (const value of [explicit, groupOverride(name, cfg)]) {
     if (value != null && value !== "") return validateGroupIconUrl(value) ? value : "";
   }
   if (cfg?.auto_match !== true || (cfg.preset !== undefined && cfg.preset !== "" && cfg.preset !== "qure")) return "";
   const base = cfg.base_url === undefined || cfg.base_url === "" ? defaultQureBaseUrl : cfg.base_url;
   if (!validateGroupIconBaseUrl(base)) return "";
-  const file = qureFile(canon, kind);
+  const file = qureFile(name, kind);
   if (!file) return "";
   const url = base.replace(/\/+$/, "") + "/" + file;
   return validateGroupIconUrl(url) ? url : "";
@@ -373,7 +360,6 @@ export function resolveGroupIconForTarget(
   explicit?: string,
   cfg?: GroupIconsConfig
 ): string {
-  const canon = normalizeSystemGroupName(name);
   let emojiHint = "";
   for (const value of [explicit, groupOverride(name, cfg)]) {
     if (value == null || value === "") continue;
@@ -390,12 +376,12 @@ export function resolveGroupIconForTarget(
       }
       continue;
     }
-    return target === "surge" ? defaultSystemGroupIcon(canon) : "";
+    return "";
   }
   if (cfg?.auto_match === true && (cfg.preset === undefined || cfg.preset === "" || cfg.preset === "qure")) {
     const base = cfg.base_url === undefined || cfg.base_url === "" ? defaultQureBaseUrl : cfg.base_url;
     if (!validateGroupIconBaseUrl(base)) return "";
-    let file = qureFile(canon, kind);
+    let file = qureFile(name, kind);
     if ((!file || (kind === "region" && file === "World_Map.png")) && emojiHint) {
       const hinted = qureFile(emojiHint, kind);
       if (hinted) file = hinted;
@@ -403,9 +389,6 @@ export function resolveGroupIconForTarget(
     if (!file) return "";
     const url = base.replace(/\/+$/, "") + "/" + file;
     return validateGroupIconUrl(url) ? url : "";
-  }
-  if (target === "surge") {
-    return defaultSystemGroupIcon(canon);
   }
   return "";
 }
@@ -420,10 +403,7 @@ export function cleanGroupIcons(policy: PolicyDocument): PolicyDocument {
   }
   const next = {
     ...policy,
-    scenes: policy.scenes.map((sc) => ({
-      ...clean(sc),
-      options: sc.options.map(normalizeSystemGroupName),
-    })),
+    scenes: policy.scenes.map(clean),
     regions: { ...policy.regions, list: policy.regions.list.map(clean) },
   };
   const cfg = { ...policy.group_icons };
@@ -431,18 +411,13 @@ export function cleanGroupIcons(policy: PolicyDocument): PolicyDocument {
   if (!cfg.clash_b1_icons) delete cfg.clash_b1_icons;
   if (!cfg.preset) delete cfg.preset;
   if (!cfg.base_url) delete cfg.base_url;
-  const rawOverrides = cfg.system_overrides || {};
-  const normalizedOverrides: Record<string, string> = {};
-  for (const [k, v] of Object.entries(rawOverrides)) {
-    const canon = normalizeSystemGroupName(k);
-    if (canon !== k && Object.prototype.hasOwnProperty.call(rawOverrides, canon)) {
-      continue;
-    }
-    if (!v) continue;
-    normalizedOverrides[canon] = iconDisabled(v) ? "none" : v;
-  }
-  if (Object.keys(normalizedOverrides).length) {
-    cfg.system_overrides = normalizedOverrides;
+  const overrides = Object.fromEntries(
+    Object.entries(cfg.system_overrides || {})
+      .filter(([, v]) => v)
+      .map(([k, v]) => [k, iconDisabled(v) ? "none" : v])
+  );
+  if (Object.keys(overrides).length) {
+    cfg.system_overrides = overrides;
   } else delete cfg.system_overrides;
   if (Object.keys(cfg).length) next.group_icons = cfg;
   else delete next.group_icons;

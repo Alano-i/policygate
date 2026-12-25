@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ChevronDown, Image, Sparkles } from "lucide-react";
 import type { GroupIconsConfig, PolicyDocument } from "../types";
 import {
-  defaultQureBaseUrl, defaultSystemGroupIcon, groupOverride, iconDisabled, normalizeSystemGroupName, resolveGroupIconForTarget, systemGroups,
+  defaultQureBaseUrl, groupOverride, iconDisabled, resolveGroupIconForTarget, systemGroups,
   validateGroupIconBaseUrl, validateGroupIconUrl, validateGroupIconValue, validateSurgeGroupIcon,
 } from "../utils/groupIcons";
 import { GroupIconModal } from "./GroupIconModal";
@@ -49,19 +49,11 @@ export function GroupIconsCard({ policy, saving, onSave }: {
   const count = systemGroups.filter((name) => groupOverride(name, cfg)).length;
   const invalidBase = Boolean(cfg.base_url && !validateGroupIconBaseUrl(cfg.base_url));
   const invalid = invalidBase || Object.values(overrides).some((v) => !validateGroupIconValue(v));
-  const setOverride = (name: string, value: string) => {
-    const nextOverrides: Record<string, string> = {};
-    for (const [k, v] of Object.entries(overrides)) {
-      if (normalizeSystemGroupName(k) !== name) {
-        nextOverrides[k] = v;
-      }
-    }
-    nextOverrides[name] = value;
-    setDraft({ ...cfg, system_overrides: nextOverrides });
-  };
+  const setOverride = (name: string, value: string) =>
+    setDraft({ ...cfg, system_overrides: { ...overrides, [name]: value } });
   const reset = () => {
     const remaining = Object.fromEntries(
-      Object.entries(overrides).filter(([name]) => !systemGroups.includes(normalizeSystemGroupName(name)))
+      Object.entries(overrides).filter(([name]) => !systemGroups.includes(name))
     );
     setDraft({ system_overrides: remaining });
   };
@@ -130,14 +122,13 @@ export function GroupIconsCard({ policy, saving, onSave }: {
                 {systemGroups.map((name, index) => {
                   const value = groupOverride(name, cfg);
                   const off = iconDisabled(value);
-                  const sysDefault = defaultSystemGroupIcon(name);
                   const url = resolveGroupIconForTarget("surge", name, "service", value, cfg);
                   const bad = !validateGroupIconValue(value);
-                  const defaultHint = cfg.auto_match ? "留空继承 Qure" : sysDefault ? `默认 ${sysDefault}` : "留空无图标";
+                  const defaultHint = cfg.auto_match ? "留空继承 Qure" : "留空无图标";
                   return (
                     <div key={name}>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <label htmlFor={"icon-" + index} className="w-28 flex items-center gap-2 font-medium">
+                        <label htmlFor={"icon-" + index} className="w-32 flex items-center gap-2 font-medium">
                           {url && <GroupIconPreview url={url} size={20} />}{name}
                         </label>
                         <input id={"icon-" + index} className="pp-input mono min-w-0 flex-1 basis-44"
@@ -154,7 +145,7 @@ export function GroupIconsCard({ policy, saving, onSave }: {
                         </button>
                         <label
                           className="inline-flex shrink-0 gap-1 items-center cursor-pointer"
-                          title="显式禁用该组图标（输出时不生成默认 Emoji 或自动匹配图标）"
+                          title="显式禁用该组图标（输出时不生成自动匹配图标）"
                         >
                           <input type="checkbox" checked={off} aria-label={"禁用 " + name + " 图标"}
                             style={{ accentColor: "var(--accent)" }} onChange={(e) => setOverride(name, e.target.checked ? "none" : "")} />

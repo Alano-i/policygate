@@ -57,16 +57,24 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 ```yaml
 group_icons:
   auto_match: true
+  clash_b1_icons: true
   preset: qure
   base_url: https://cdn.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color
   system_overrides:
-    "自动选择": "https://cdn.example.test/auto.png?v=1"
-    "延迟辅助": "none"
+    "♻️ 自动选择": "B1::Arrows::Circular Arrows"
+    "🍃 延迟辅助": "none"
 ```
 
-- 在 `scenes[]` 或 `regions.list[]` 条目中加上 `icon: "https://cdn.example.test/custom.png"` 或 Surge 原生内置图标（如 `icon: "B1::Logos::Apple Logo"`、`icon: "EMOJI::🇭🇰"`、`icon: "SF::globe"`）即可手动指定，也可在面板图标弹窗中通过分类或关键字可视化点选 Surge 内置图标。内置系统策略组（`手动选择`、`自动选择`、`延迟辅助`、`GLOBAL`、`全球直连`）不再包含名称前缀 Emoji，在 Surge 端默认使用对应的 `EMOJI::🐸` / `EMOJI::♻️` / `EMOJI::🍃` / `EMOJI::🌍` / `EMOJI::🎯` 图标，支持随时通过 `system_overrides` 更换为其他图标或设为 `"none"` 禁用（历史带前缀 Emoji 的旧配置名称仍自动兼容）。优先级依次为单组 `icon`、按组名设置的 `system_overrides`、Qure 匹配、内置系统组默认 Emoji。当使用 `B1::` / `EMOJI::` / `SF::` 等 Surge 专属格式时，默认情况下 Clash 会自动跳过（若开启了 `group_icons.clash_b1_icons: true`，Clash 会将 `B1::` 自动映射为同款 Icons8 Fluency 彩色图标链接；否则若开启了 `auto_match`，Clash 自动回退使用 Qure 图标）。
+- 在 `scenes[]` 或 `regions.list[]` 条目中加上 `icon: "https://cdn.example.test/custom.png"` 或 Surge 原生内置图标（如 `icon: "B1::Logos::Apple Logo"`、`icon: "EMOJI::🇭🇰"`、`icon: "SF::globe"`）即可手动指定，也可在面板图标弹窗中按分类浏览或输入关键字点选（输入 2 个以上字符时会向 `search.icons8.com` 发起在线检索，仅在选中保存后写入本地配置）。
+- 5 个内置系统策略组（`🐸 手动选择`、`♻️ 自动选择`、`🍃 延迟辅助`、`GLOBAL`、`🎯 全球直连`）保留原有名称；未启用 `auto_match` 且未手动覆写时保持 0 外链，可随时通过 `system_overrides` 为任意系统组指定图标或设为 `"none"` 禁用。优先级依次为单组 `icon`、`system_overrides`、Qure 自动匹配。
+- 使用 `B1::` / `EMOJI::` / `SF::` 等 Surge 原生格式时：Surge 原样输出；Clash 端若开启 `group_icons.clash_b1_icons: true` 会将 `B1::` 映射为同款 Icons8 Fluency 彩色图标链接，其余内置格式（或未开启复用时）仅在启用 `auto_match` 时按组名或 `EMOJI::` 提示回退 Qure 图标，否则自动跳过。
 - `preset` 可省略，目前只支持 `qure`。默认从 GitHub Raw 的 Qure Color 目录加载，也可选 jsDelivr 镜像或填写自建目录前缀。前缀最长 440 字节，不能带查询参数，图标地址不经过 `settings.gh_proxy`。
 - 自定义外链地址须为 HTTP(S)，最长 512 字节，并禁止凭据、片段、空白、控制字符、逗号、引号和竖线等；Surge 内置图标须符合 `B1::<分类>::<名称>`、`EMOJI::<表情>` 或 `SF::<符号名>` 格式。无效图标值会在保存和编译时被拒绝。预览与客户端会直接请求图床，请选择可信来源。预览加载失败时显示本地占位符，不影响保存。
+
+## 场景组策略类型与策略组级联重命名
+
+- **场景组策略类型（`scenes[].type`）**：支持 `selector`（默认，省略字段）、`urltest`（自动测速）与 `fallback`（故障转移），可在「场景与地区」卡片右上角 `⋯` 菜单中切换；卡片上的「N 条规则」徽章支持一键跳转「路由规则工作台」并自动按该目标组筛选。
+- **策略组级联重命名（`POST /api/policy/rename-group`）**：支持在卡片标题或 `⋯` 菜单中重命名场景组/地区组（可选一键去除前缀 Emoji 并迁移为 `EMOJI::` 图标），自动事务化同步 `policy.yaml`（场景候选、分流规则、设备分流、高级 DNS/路由/HTTP 客户端、图标覆写与 `final`）、`nodes.json` 中转、`device_boosts.json`、`singbox-overlay.json`（含 `route/dns` 规则与 `rule_set[].download_detour`）以及 `client-overlay.json` 关联引用；失败时自动回滚，完成后仍需预演并发布生效。
 
 ---
 

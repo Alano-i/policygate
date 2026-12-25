@@ -1,7 +1,6 @@
 import type { PolicyDocument, RegionConfig, SceneConfig } from "../types";
-import { normalizeSystemGroupName } from "./groupIcons.ts";
 
-export const BUILTIN_EXITS = ["DIRECT", "REJECT", "手动选择", "自动选择"];
+export const BUILTIN_EXITS = ["DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"];
 
 const RESERVED_UPPER_NAMES = new Set([
   "DIRECT",
@@ -14,7 +13,7 @@ const RESERVED_UPPER_NAMES = new Set([
   "GLOBAL",
 ]);
 
-const RESERVED_SYSTEM_NAMES = new Set(["手动选择", "自动选择", "延迟辅助", "全球直连"]);
+const RESERVED_SYSTEM_NAMES = new Set(["🐸 手动选择", "♻️ 自动选择", "🍃 延迟辅助", "🎯 全球直连", "🚫 拦截"]);
 
 const LEADING_EMOJI_RE =
   /^((?:[\u{1F1E6}-\u{1F1FF}]{2}|(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\u{1F3FB}|\u{1F3FC}|\u{1F3FD}|\u{1F3FE}|\u{1F3FF})?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F)?)*))\s+(.+)$/u;
@@ -46,15 +45,14 @@ export function validateRenameGroupName(
   ) {
     return "策略组名称不能包含逗号、等号、首尾引号或控制字符";
   }
-  const normed = normalizeSystemGroupName(trimmed);
-  if (RESERVED_SYSTEM_NAMES.has(normed) || RESERVED_UPPER_NAMES.has(normed.toUpperCase())) {
+  if (RESERVED_SYSTEM_NAMES.has(trimmed) || RESERVED_UPPER_NAMES.has(trimmed.toUpperCase())) {
     return "不能使用系统保留策略组或出口名称";
   }
   if (trimmed !== oldName) {
     for (const g of [...regions, ...scenes]) {
       const existing = g.name.trim();
       if (existing === oldName) continue;
-      if (existing === trimmed || normalizeSystemGroupName(existing) === trimmed) {
+      if (existing === trimmed) {
         return "策略组名称已存在，请换用其他名称";
       }
     }
@@ -80,11 +78,11 @@ export function preferredDefaultSceneTarget(scenes: SceneConfig[], regions: Regi
   for (const cand of ["默认代理", "🚀 默认代理", "节点选择"]) {
     if (sceneNames.includes(cand)) return cand;
   }
-  return sceneNames[0] || regions[0]?.name || "手动选择";
+  return sceneNames[0] || regions[0]?.name || "🐸 手动选择";
 }
 
 export function candidateGroups(regions: RegionConfig[], scenes: SceneConfig[], scene: SceneConfig, query = "") {
-  const excluded = new Set([normalizeSystemGroupName(scene.name), ...scene.options.map(normalizeSystemGroupName)]);
+  const excluded = new Set([scene.name, ...scene.options]);
   const term = query.trim().toLowerCase();
   return [
     { label: "地区组", options: regions.map((r) => r.name) },

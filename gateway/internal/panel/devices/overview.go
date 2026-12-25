@@ -11,7 +11,6 @@ import (
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/runtime"
 	"policygate/gateway/internal/panel/store"
-	"policygate/gateway/pkg/render"
 )
 
 type boostView struct {
@@ -252,9 +251,9 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 			if slices.ContainsFunc(api.Strings(match["source_ip_cidr"]), func(x string) bool { return prefix(x).Contains(addr) }) ||
 				slices.ContainsFunc(api.Strings(match["source_mac_address"]), func(x string) bool { return d.MAC != "" && strings.EqualFold(x, d.MAC) }) ||
 				slices.ContainsFunc(api.Strings(match["source_hostname"]), func(x string) bool { return d.Hostname != "" && strings.EqualFold(x, d.Hostname) }) {
-				d.Permanent = render.NormalizeSystemGroupName(api.Or(api.S(rule, "to"), api.S(rule, "outbound")))
+				d.Permanent = api.Or(api.S(rule, "to"), api.S(rule, "outbound"))
 				if strings.EqualFold(d.Permanent, "direct") {
-					d.Permanent = "全球直连"
+					d.Permanent = "🎯 全球直连"
 				}
 				break
 			}

@@ -96,8 +96,9 @@ func validSurgeSFSymbol(sym string) bool {
 }
 
 func isEmojiBaseRune(r rune) bool {
-	return (r >= 0x1F000 && r <= 0x1F2FF) || // 麻将、扑克、区域指示符（国旗）与封闭表意文字 Emoji（🀄、🃏、🆘、🇭🇰 等）
-		(r >= 0x1F300 && r <= 0x1FAFF) || // 表情、符号、扩展象形符号（含肤色修饰符）
+	return (r >= 0x1F000 && r <= 0x1F1E5) || // 麻将、扑克与封闭表意文字（🀄、🃏、🆘 等）
+		(r >= 0x1F200 && r <= 0x1F2FF) || // 封闭表意文字补充块
+		(r >= 0x1F300 && r <= 0x1FAFF && !(r >= 0x1F3FB && r <= 0x1F3FF)) || // 表情、符号、扩展象形符号（排除孤立肤色修饰符）
 		(r >= 0x2600 && r <= 0x27BF) || // 杂项与装饰符号（♻️、⚡、❤️、✨ 等）
 		(r >= 0x2300 && r <= 0x23FF) || // 技术符号（⌚、⏰、⏩ 等）
 		(r >= 0x2B00 && r <= 0x2BFF) || // 箭头与几何符号（⭐、⭕ 等）
@@ -108,46 +109,76 @@ func isEmojiBaseRune(r rune) bool {
 		r == 0x2934 || r == 0x2935 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299
 }
 
+func isRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+func isSkinToneModifier(r rune) bool {
+	return r >= 0x1F3FB && r <= 0x1F3FF
+}
+
 func validSurgeEmoji(emoji string) bool {
 	if len(emoji) == 0 || len(emoji) > 64 || !utf8.ValidString(emoji) {
 		return false
 	}
-	hasEmoji := false
-	hasKeycapBase := false
-	hasKeycapMark := false
-	for _, r := range emoji {
+	runes := []rune(emoji)
+	i, units := 0, 0
+	for i < len(runes) {
+		r := runes[i]
 		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
-		if r == '\u200d' || r == '\ufe0e' || r == '\ufe0f' || (r >= 0xE0020 && r <= 0xE007F) {
-			// 允许 ZWJ、变体选择符与国旗 Subdivision Tag 序列（Tag 属于 Cf，须在通用 Cf 拒绝之前放行）
-			continue
-		}
-		if unicode.Is(unicode.Cf, r) {
-			// 拒绝其他不可见格式控制字符（如零宽空格 U+200B、双向覆盖 U+202E、BOM U+FEFF 等）
-			return false
-		}
-		if r == '\u20e3' {
-			hasKeycapMark = true
-			continue
-		}
-		if r <= 0x7f {
-			// 仅允许数字键帽组合 Emoji（如 1️⃣、#️⃣、*️⃣）中的基字符，阻断任意 ASCII 参数注入。
-			if !(r >= '0' && r <= '9' || r == '#' || r == '*') {
+		if r == '\u200d' {
+			// ZWJ 只能连接两个合法 Emoji 单元，禁止在首尾或连续出现。
+			if units == 0 || i+1 >= len(runes) || runes[i+1] == '\u200d' {
 				return false
 			}
-			hasKeycapBase = true
+			i++
 			continue
 		}
-		if !isEmojiBaseRune(r) {
+		switch {
+		case r <= 0x7f && (r >= '0' && r <= '9' || r == '#' || r == '*'):
+			// 键帽 Emoji 序列：[0-9#*] + 可选 U+FE0F + U+20E3
+			i++
+			if i < len(runes) && runes[i] == '\ufe0f' {
+				i++
+			}
+			if i >= len(runes) || runes[i] != '\u20e3' {
+				return false
+			}
+			i++
+		case isRegionalIndicator(r):
+			// 国旗区域指示符必须成对出现
+			if i+1 >= len(runes) || !isRegionalIndicator(runes[i+1]) {
+				return false
+			}
+			i += 2
+		case r == 0x1F3F4 && i+1 < len(runes) && runes[i+1] >= 0xE0020 && runes[i+1] <= 0xE007E:
+			// 黑旗 Subdivision Tag 序列：U+1F3F4 + 若干 Tag (U+E0020..U+E007E) + 结束符 U+E007F
+			i++
+			tags := 0
+			for i < len(runes) && runes[i] >= 0xE0020 && runes[i] <= 0xE007E {
+				tags++
+				i++
+			}
+			if tags == 0 || i >= len(runes) || runes[i] != 0xE007F {
+				return false
+			}
+			i++
+		case isEmojiBaseRune(r):
+			i++
+			if i < len(runes) && (runes[i] == '\ufe0e' || runes[i] == '\ufe0f') {
+				i++
+			}
+			if i < len(runes) && isSkinToneModifier(runes[i]) {
+				i++
+			}
+		default:
 			return false
 		}
-		hasEmoji = true
+		units++
 	}
-	if hasKeycapBase && !hasKeycapMark {
-		return false
-	}
-	return hasEmoji || (hasKeycapBase && hasKeycapMark)
+	return units > 0
 }
 
 // ValidateSurgeGroupIcon 校验 Surge 原生内置策略组图标语法（B1::<Category>::<Name> / EMOJI::<Emoji> / SF::<Symbol>）。
@@ -229,26 +260,6 @@ func ValidateGroupIconValue(raw string) bool {
 	return raw == "" || strings.EqualFold(raw, GroupIconNone) || ValidateGroupIconURL(raw) || ValidateSurgeGroupIcon(raw)
 }
 
-var defaultSystemGroupIcons = map[string]string{
-	manual:   "EMOJI::🐸",
-	auto:     "EMOJI::♻️",
-	helper:   "EMOJI::🍃",
-	"GLOBAL": "EMOJI::🌍",
-	direct:   "EMOJI::🎯",
-}
-
-var legacySystemGroupAliases = map[string]string{
-	manual: "🐸 手动选择",
-	auto:   "♻️ 自动选择",
-	helper: "🍃 延迟辅助",
-	direct: "🎯 全球直连",
-}
-
-// DefaultSystemGroupIcon 返回内置系统策略组的默认 Surge EMOJI:: 图标（无默认时返回空字符串）。
-func DefaultSystemGroupIcon(name string) string {
-	return defaultSystemGroupIcons[NormalizeSystemGroupName(name)]
-}
-
 func resolveGroupIcon(groupName, kind string, explicitIcon any, cfg obj) string {
 	return resolveGroupIconFor("surge", groupName, kind, explicitIcon, cfg)
 }
@@ -257,17 +268,7 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 	if target != "clash" && target != "surge" {
 		return ""
 	}
-	canonName := NormalizeSystemGroupName(groupName)
-	overrides := cfg.sub("system_overrides")
-	overrideVal := overrides.get(canonName)
-	if overrideVal == nil {
-		overrideVal = overrides.get(groupName)
-	}
-	if overrideVal == nil {
-		if legacy := legacySystemGroupAliases[canonName]; legacy != "" {
-			overrideVal = overrides.get(legacy)
-		}
-	}
+	overrideVal := cfg.sub("system_overrides").get(groupName)
 	var emojiHint string
 	for _, value := range []any{explicitIcon, overrideVal} {
 		if value == nil || value == "" {
@@ -275,9 +276,6 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 		}
 		icon, ok := value.(string)
 		if !ok {
-			if target == "surge" {
-				return defaultSystemGroupIcons[canonName]
-			}
 			return ""
 		}
 		if strings.EqualFold(icon, GroupIconNone) {
@@ -301,13 +299,10 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 			// Clash 不支持 Surge 内置前缀；未映射时允许在开启 auto_match 时继续回退 Qure 图床。
 			continue
 		}
-		if target == "surge" {
-			return defaultSystemGroupIcons[canonName]
-		}
 		return ""
 	}
 	if cfg.yes("auto_match") && (!cfg.has("preset") || cfg.get("preset") == "" || cfg.get("preset") == GroupIconPresetQure) {
-		file := qureFile(canonName, kind)
+		file := qureFile(groupName, kind)
 		if (file == "" || kind == "region" && file == "World_Map.png") && emojiHint != "" {
 			if hinted := qureFile(emojiHint, kind); hinted != "" {
 				file = hinted
@@ -327,10 +322,6 @@ func resolveGroupIconFor(target, groupName, kind string, explicitIcon any, cfg o
 				return icon
 			}
 		}
-		return ""
-	}
-	if target == "surge" {
-		return defaultSystemGroupIcons[canonName]
 	}
 	return ""
 }
@@ -418,7 +409,7 @@ var qureRegions = []qureRule{
 }
 
 func qureFile(name, kind string) string {
-	switch NormalizeSystemGroupName(name) {
+	switch name {
 	case primary, primaryAlt:
 		return "Proxy.png"
 	case manual:

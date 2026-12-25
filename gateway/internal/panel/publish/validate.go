@@ -180,7 +180,7 @@ func surge(raw, ip string) bool {
 			if sec == "Proxy" && option && strings.EqualFold(strings.TrimSpace(k), "underlying-proxy") {
 				target := surgeValue(y)
 				switch strings.ToLower(target) {
-				case "", "direct", "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block", "compatible", "全球直连", "🎯 全球直连":
+				case "", "direct", "reject", "reject-drop", "reject-tinygif", "reject-no-drop", "block", "compatible", "🎯 全球直连":
 					return false
 				}
 				graph[name] = append(graph[name], target)

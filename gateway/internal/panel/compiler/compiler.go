@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	direct = "全球直连"
-	manual = "手动选择"
-	auto   = "自动选择"
-	helper = "延迟辅助"
+	direct = "🎯 全球直连"
+	manual = "🐸 手动选择"
+	auto   = "♻️ 自动选择"
+	helper = "🍃 延迟辅助"
 )
 
 var fields = []string{"domain", "domain_suffix", "domain_keyword"}
@@ -36,7 +36,7 @@ func norm(t string) string {
 	if t == "DIRECT" {
 		return direct
 	}
-	return render.NormalizeSystemGroupName(t)
+	return t
 }
 
 func kind(m api.M) string {
@@ -186,13 +186,7 @@ func compiledIcons(cfg api.M) api.M {
 	overrides := api.M{}
 	for name, value := range api.Obj(cfg["system_overrides"]) {
 		if icon := normalizedIcon(value); icon != "" {
-			canon := render.NormalizeSystemGroupName(name)
-			if canon != name {
-				if _, hasCanon := api.Obj(cfg["system_overrides"])[canon]; hasCanon {
-					continue
-				}
-			}
-			overrides[canon] = icon
+			overrides[name] = icon
 		}
 	}
 	if len(overrides) != 0 {
@@ -432,7 +426,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		}
 	}
 	const key = "ruleset_download_detour"
-	d := render.NormalizeSystemGroupName(api.S(settings, key))
+	d := api.S(settings, key)
 	if raw, exists := settings[key]; exists {
 		if _, ok := raw.(string); !ok {
 			c.bad("settings.%s 必须是字符串", key)
@@ -477,7 +471,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		if !valid || d == "REJECT" {
 			c.bad("settings.%s 必须指向可用策略组或已启用节点，不能使用 REJECT、空组或不存在的出口", key)
 		} else if single {
-			c.Warnings = append(c.Warnings, "settings.ruleset_download_detour 指向单个节点，节点不可用时可能阻塞冷启动，建议选择 自动选择 或 🚀 默认代理")
+			c.Warnings = append(c.Warnings, "settings.ruleset_download_detour 指向单个节点，节点不可用时可能阻塞冷启动，建议选择 ♻️ 自动选择 或 🚀 默认代理")
 		}
 		used[d] = true
 	}
@@ -524,7 +518,7 @@ func (c *Result) clients(p api.M, known, used map[string]bool) []api.M {
 	for _, v := range c.list(p, "client_routes", false) {
 		m := api.Obj(v)
 		tag := api.S(m, "tag")
-		t := norm(api.S(m, "to"))
+		t := api.S(m, "to")
 		if strings.EqualFold(t, "direct") || strings.EqualFold(t, "reject") {
 			t = norm(strings.ToUpper(t))
 		}

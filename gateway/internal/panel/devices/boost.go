@@ -142,15 +142,6 @@ func minuteValue(v any) int {
 	return int(n)
 }
 
-func canonicalTarget(raw string, options []string) string {
-	if !slices.Contains(options, raw) {
-		if norm := render.NormalizeSystemGroupName(raw); slices.Contains(options, norm) {
-			return norm
-		}
-	}
-	return raw
-}
-
 func edit(r *http.Request, body M, list []DeviceBoost, options []string, now time.Time) ([]DeviceBoost, DeviceBoost, bool, *api.Failure) {
 	bad := func(msg string) ([]DeviceBoost, DeviceBoost, bool, *api.Failure) {
 		return nil, DeviceBoost{}, false, &api.Failure{Status: 400, Detail: msg}
@@ -168,7 +159,7 @@ func edit(r *http.Request, body M, list []DeviceBoost, options []string, now tim
 		}
 		b = DeviceBoost{
 			ID: "boost_" + api.ID(), SourceIP: p.String(), DisplayIP: displayIP(p),
-			DeviceName: api.S(body, "device_name"), Target: canonicalTarget(api.S(body, "target_outbound"), options),
+			DeviceName: api.S(body, "device_name"), Target: api.S(body, "target_outbound"),
 			Minutes: n, Created: now, Expires: now.Add(time.Duration(n) * time.Minute),
 		}
 		if mac := api.S(body, "mac"); mac != "" {
@@ -203,9 +194,8 @@ func edit(r *http.Request, body M, list []DeviceBoost, options []string, now tim
 				b.Expires = limit
 			}
 		}
-		b.Target = canonicalTarget(b.Target, options)
 		if _, ok := body["target_outbound"]; ok {
-			next := canonicalTarget(api.S(body, "target_outbound"), options)
+			next := api.S(body, "target_outbound")
 			reload = b.Target != next
 			b.Target = next
 		}

@@ -199,7 +199,7 @@ func (j job) homeGroup(ra obj, injected []string, wg bool) string {
 		typ = strings.ToLower(strings.TrimSpace(typ))
 		hasDirect := false
 		for _, s := range append(children, override.list("children")...) {
-			s = NormalizeSystemGroupName(strings.TrimSpace(s))
+			s = strings.TrimSpace(s)
 			if strings.EqualFold(s, "direct") || s == direct {
 				hasDirect = true
 			}

@@ -319,7 +319,7 @@ export function ScenesRegions({
         icon: newScene.icon,
         note: newScene.note,
         type: newScene.type,
-        options: [target, "手动选择"].filter((v, i, a) => a.indexOf(v) === i),
+        options: [target, "🐸 手动选择"].filter((v, i, a) => a.indexOf(v) === i),
       },
       { icon: newScene.icon, note: newScene.note, type: newScene.type }
     );
@@ -964,7 +964,8 @@ export function ScenesRegions({
                           全部 {activeOptions.length} 个候选
                         </div>
                         <div className="text-xs leading-snug" style={{ color: "var(--text-muted)" }}>
-                          直接拖动调整顺序{isUrlTest ? "" : " · 点击置顶"}
+                          {isTouchOrCompact ? "使用 ← / → 调整顺序" : "直接拖动调整顺序"}
+                          {isUrlTest ? "" : " · 点击置顶"}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">

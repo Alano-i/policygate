@@ -36,7 +36,7 @@ func validCustomGroupName(name string) string {
 		return "策略组名称不能包含逗号、等号、首尾引号或控制字符"
 	}
 	normed := norm(name)
-	if normed == direct || normed == manual || normed == auto || normed == helper {
+	if normed == direct || normed == manual || normed == auto || normed == helper || normed == "🚫 拦截" {
 		return "不能使用内置系统策略组名称"
 	}
 	switch strings.ToUpper(normed) {
@@ -452,6 +452,12 @@ func stageExternalGroupRename(
 		sbHits += replaceMapRouteRules(api.Arr(sbOverlay["rules_prepend"]), oldName, newName)
 		if routeObj := api.Obj(sbOverlay["route"]); routeObj != nil {
 			sbHits += replaceMapRouteRules(api.Arr(routeObj["rules"]), oldName, newName)
+			for _, item := range api.Arr(routeObj["rule_set"]) {
+				if rs := api.Obj(item); rs != nil && api.S(rs, "download_detour") == oldName {
+					rs["download_detour"] = newName
+					sbHits++
+				}
+			}
 		}
 		for _, item := range api.Arr(sbOverlay["http_clients"]) {
 			if hc := api.Obj(item); hc != nil && api.S(hc, "detour") == oldName {
@@ -469,6 +475,12 @@ func stageExternalGroupRename(
 				}
 			}
 			sbHits += replaceMapRouteRules(api.Arr(dnsObj["rules"]), oldName, newName)
+			for _, item := range api.Arr(dnsObj["rule_set"]) {
+				if rs := api.Obj(item); rs != nil && api.S(rs, "download_detour") == oldName {
+					rs["download_detour"] = newName
+					sbHits++
+				}
+			}
 		}
 		if sbHits > 0 {
 			nextBytes, err := marshalIndentedJSON(sbOverlay)

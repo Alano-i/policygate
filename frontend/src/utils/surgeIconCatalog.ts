@@ -42,14 +42,14 @@ const RAW_CURATED: [category: string, name: string, slug: string, keywords: stri
   ["Arrows", "Chevron", "chevron", "默认代理 节点选择 箭头 向上", true],
   ["Arrows", "Return", "return", "自动切换 返回 回退", true],
   ["Arrows", "Circular Arrows", "circular-arrows", "自动选择 循环 刷新 轮询", true],
-  ["Arrows", "No Rotation", "rotate-right-1-1-1", "运营商劫持 禁止旋转 拦截", true],
+  ["Arrows", "No Rotation", "rotate-right-1-1-1", "禁止旋转 拦截 限制 锁定", true],
   ["Arrows", "Synchronize", "synchronize", "同步 更新 自动"],
   ["Arrows", "Forward", "forward", "转发 前进 代理"],
   ["Arrows", "Sort", "sort", "排序 分流"],
   ["Arrows", "Shuffle", "shuffle", "负载均衡 随机"],
 
   // Logos
-  ["Logos", "Apple Logo", "mac-os", "苹果 apple ios macos 苹果服务 苹果ai", true],
+  ["Logos", "Apple Logo", "mac-os", "苹果 apple ios macos 苹果服务", true],
   ["Logos", "Apple TV", "apple-tv", "苹果电视 appletv 流媒体", true],
   ["Logos", "iCloud", "icloud", "苹果云盘 同步 备份"],
   ["Logos", "App Store", "apple-app-store", "苹果商店 应用"],
@@ -77,15 +77,15 @@ const RAW_CURATED: [category: string, name: string, slug: string, keywords: stri
   ["Logos", "Nintendo Switch", "nintendo-switch-logo", "任天堂 switch 游戏"],
 
   // Maps
-  ["Maps", "America", "america", "自建 地球 美洲 全球 节点", true],
-  ["Maps", "Around the Globe", "around-the-globe", "家宽专线 环球 全球 漫游", true],
+  ["Maps", "America", "america", "地球 美洲 全球 节点", true],
+  ["Maps", "Around the Globe", "around-the-globe", "环球 全球 漫游 专线", true],
   ["Maps", "Asia", "globe-asia", "亚洲 地球 亚太"],
   ["Maps", "Europe", "europe", "欧洲 地球"],
   ["Maps", "Compass", "compass", "指南针 路由 导航"],
   ["Maps", "Marker", "marker", "定位 地区 坐标"],
 
   // Security & Network
-  ["Security", "Smart Home Checked", "smart-home-checked", "在家直连 回家 安全内网 家庭", true],
+  ["Security", "Smart Home Checked", "smart-home-checked", "回家 安全内网 家庭 直连", true],
   ["Security", "Shield", "shield", "防护 防火墙 安全 隐私", true],
   ["Security", "Protect", "security-checked", "保护 验证 安全"],
   ["Security", "Lock", "lock", "加密 锁 专线"],
@@ -108,22 +108,22 @@ const RAW_CURATED: [category: string, name: string, slug: string, keywords: stri
   // Household & City
   ["Household", "Smart Home", "smart-home-automation", "回家 home 智能家居 内网", true],
   ["Household", "Home", "home", "家庭 住宅 局域网"],
-  ["City", "Bank Building", "bank-building", "香港银行 金融 银行 大厦", true],
+  ["City", "Bank Building", "bank-building", "银行 金融 大厦 理财", true],
   ["City", "City Buildings", "city-buildings", "城市 商业"],
 
   // Business & Ecommerce
-  ["Business", "Notification", "appointment-reminders", "apns推送 通知 提醒 铃铛", true],
-  ["Business", "Accuracy", "accuracy", "区域过滤 靶心 精准 命中", true],
+  ["Business", "Notification", "appointment-reminders", "通知 推送 提醒 铃铛", true],
+  ["Business", "Accuracy", "accuracy", "靶心 精准 命中 过滤", true],
   ["Business", "Bullish", "bullish", "行情 股票 趋势"],
   ["Business", "Idea", "idea", "智能 灵感 ai"],
   ["Business", "Organization", "organization", "企业 团队 组织"],
-  ["Ecommerce", "PayPal", "paypal", "支付 talkatone 美区 钱包", true],
+  ["Ecommerce", "PayPal", "paypal", "支付 钱包 跨境 金融", true],
   ["Ecommerce", "Bitcoin", "bitcoin", "加密货币 比特币 区块链 web3", true],
   ["Ecommerce", "Bank Cards", "bank-cards", "银行卡 信用卡 外币"],
   ["Ecommerce", "Shopping Cart", "shopping-cart", "海淘 购物 电商"],
 
   // Messaging & Folders & Cinema
-  ["Messaging", "Chat Message Sent", "chat-message-sent", "对话 ai 助手 消息 气泡 muse", true],
+  ["Messaging", "Chat Message Sent", "chat-message-sent", "对话 ai 助手 消息 气泡", true],
   ["Messaging", "Speech Bubble", "speech-bubble", "聊天 客服 评论"],
   ["Messaging", "Mail", "mail", "邮件 邮箱"],
   ["Folders", "Movies Folder(2)", "movies-folder--v2", "tmdb 影视库 电影 媒体夹", true],
@@ -137,7 +137,7 @@ const RAW_CURATED: [category: string, name: string, slug: string, keywords: stri
   ["Transport", "Rocket", "rocket", "火箭 默认代理 起飞 加速", true],
   ["Transport", "Airplane Take Off", "airplane-take-off", "出海 国际 漫游"],
   ["Computer Hardware", "Apple Watch", "apple-watch", "苹果手表 穿戴 apple"],
-  ["Computer Hardware", "AI Computer", "ai-computer", "人工智能 算力 大模型 ai openai", true],
+  ["Computer Hardware", "AI Computer", "ai-computer", "人工智能 算力 大模型 ai", true],
   ["Computer Hardware", "Workstation", "workstation", "电脑 主机 桌面"],
   ["Computer Hardware", "Router", "router", "路由器 网关 旁路由"],
   ["Computer Hardware", "Console", "console", "终端 命令行 ssh"],
@@ -147,7 +147,7 @@ const RAW_CURATED: [category: string, name: string, slug: string, keywords: stri
   ["Animals", "Cat", "cat", "猫咪 宠物"],
   ["Animals", "Dolphin", "dolphin", "海豚 海洋"],
   ["Hands", "Hand", "hand-cursor", "广告 拦截 阻止 手势", true],
-  ["Baby", "Fairytale", "fairytale", "童话 安安 亲子 城堡", true],
+  ["Baby", "Fairytale", "fairytale", "童话 亲子 城堡 故事", true],
   ["Plants", "Apple Fruit", "apple", "红苹果 水果 apple"],
   ["Plants", "Bitten Apple", "bitten-apple", "咬一口苹果 水果 apple"],
   ["Plants", "Pineapple", "pineapple", "菠萝 水果 apple"],

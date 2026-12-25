@@ -130,15 +130,13 @@ export function saveDnsForm(dns: PolicyDnsConfig, form: ReturnType<typeof readDn
 
 export function clientTarget(value: string) {
   const target = text(value);
-  if (target === "全球直连" || target === "🎯 全球直连" || target.toLowerCase() === "direct") return "DIRECT";
-  if (target === "手动选择" || target === "🐸 手动选择") return "手动选择";
-  if (target === "自动选择" || target === "♻️ 自动选择") return "自动选择";
+  if (target === "🎯 全球直连" || target.toLowerCase() === "direct") return "DIRECT";
   if (target.toLowerCase() === "reject") return "REJECT";
   return target;
 }
 
 export function clientTargets(targets: string[]) {
-  return [...new Set([...targets.map(clientTarget), "DIRECT", "REJECT", "手动选择", "自动选择"])];
+  return [...new Set([...targets.map(clientTarget), "DIRECT", "REJECT", "🐸 手动选择", "♻️ 自动选择"])];
 }
 
 export const draftWarning = "草稿已保存但存在编译错误，修正后方可发布";

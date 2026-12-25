@@ -1,8 +1,8 @@
 import type { DetourOption, DetourOptions, MaskedNode } from "../types";
 
 const reserved = new Set([
-  "DIRECT", "REJECT", "GLOBAL", "全球直连", "🎯 全球直连", "🚫 拦截", "拦截", "延迟辅助", "🍃 延迟辅助",
-  "自动选择", "♻️ 自动选择", "手动选择", "🐸 手动选择",
+  "DIRECT", "REJECT", "GLOBAL", "🎯 全球直连", "🚫 拦截", "🍃 延迟辅助",
+  "♻️ 自动选择", "🐸 手动选择",
   "BLOCK", "PASS", "COMPATIBLE", "REJECT-DROP", "REJECT-TINYGIF", "REJECT-NO-DROP",
 ]);
 

@@ -126,7 +126,7 @@ func TestRulesetProxyFallback(t *testing.T) {
 	g := call(t, s, "GET", "rulesets/status", nil)["gateway_rulesets"].(object)
 	check(t, g, "source", "legacy_ssh")
 	check(t, g, "available", false)
-	check(t, g, "download_detour", "全球直连")
+	check(t, g, "download_detour", "🎯 全球直连")
 	refresh := call(t, s, "POST", "rulesets/refresh", object{})
 	check(t, refresh, "geosite_ready", true)
 	check(t, refresh, "surge_ready", true)
@@ -161,7 +161,7 @@ func TestDownloadDetourOptions(t *testing.T) {
 	}
 	call(t, s, "POST", "nodes", object{"tag": "edge", "type": "trojan", "server": "manual.example", "server_port": 443, "password": "private-value"})
 	const primary = "🚀 默认代理"
-	const manual = "手动选择"
+	const manual = "🐸 手动选择"
 	settings := object{}
 	p := object{"version": 1, "settings": settings, "final": primary, "routes": []any{},
 		"regions": object{"list": []object{
@@ -174,7 +174,7 @@ func TestDownloadDetourOptions(t *testing.T) {
 			{"name": "dead", "options": []string{"empty", "pruned"}},
 			{"name": primary, "options": []string{manual, "media", "dead"}},
 		}}
-	groups := []string{"自动选择", primary, manual, "west", "media", "GLOBAL", "延迟辅助"}
+	groups := []string{"♻️ 自动选择", primary, manual, "west", "media", "GLOBAL", "🍃 延迟辅助"}
 	nodes := []string{"edge", "edge #2", "feed-only"}
 	want := body(object{"groups": groups, "nodes": nodes})
 	assertOptions := func(r object) {

@@ -17,7 +17,6 @@ import (
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
-	"policygate/gateway/pkg/render"
 )
 
 func coverage(r api.M) (bool, string) {
@@ -225,107 +224,6 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 	return changed
 }
 
-// normalizePolicySystemView 在不改动磁盘 raw_yaml 字节与 dirty 判定的前提下，将返回给前端视图中的历史带 Emoji 内置系统组引用归一化。
-func normalizePolicySystemView(p api.M) {
-	if p == nil {
-		return
-	}
-	if v := api.S(p, "final"); v != "" {
-		p["final"] = render.NormalizeSystemGroupName(v)
-	}
-	if settings := api.Obj(p["settings"]); settings != nil {
-		if d := api.S(settings, "ruleset_download_detour"); d != "" {
-			settings["ruleset_download_detour"] = render.NormalizeSystemGroupName(d)
-		}
-	}
-	for _, item := range api.Arr(p["scenes"]) {
-		sc := api.Obj(item)
-		if sc == nil {
-			continue
-		}
-		if opts := api.Arr(sc["options"]); opts != nil {
-			seen := map[string]bool{}
-			next := make([]any, 0, len(opts))
-			for _, raw := range opts {
-				if s, ok := raw.(string); ok {
-					n := render.NormalizeSystemGroupName(s)
-					if seen[n] {
-						continue
-					}
-					seen[n] = true
-					next = append(next, n)
-				} else {
-					next = append(next, raw)
-				}
-			}
-			sc["options"] = next
-		}
-	}
-	for _, key := range []string{"routes", "client_routes"} {
-		for _, item := range api.Arr(p[key]) {
-			if r := api.Obj(item); r != nil {
-				if to := api.S(r, "to"); to != "" {
-					r["to"] = render.NormalizeSystemGroupName(to)
-				}
-			}
-		}
-	}
-	// 同步归一化高级 DNS、路由规则集与 HTTP 客户端中的旧系统组别名，与渲染器覆盖范围保持一致。
-	if dns := api.Obj(p["dns"]); dns != nil {
-		if servers := api.Obj(dns["servers"]); servers != nil {
-			for _, raw := range servers {
-				if srv := api.Obj(raw); srv != nil {
-					if d := api.S(srv, "detour"); d != "" {
-						srv["detour"] = render.NormalizeSystemGroupName(d)
-					}
-				}
-			}
-		}
-	}
-	for _, sec := range []string{"route", "dns"} {
-		block := api.Obj(p[sec])
-		if block == nil {
-			continue
-		}
-		for _, raw := range api.Arr(block["rule_set"]) {
-			if rs := api.Obj(raw); rs != nil {
-				if d := api.S(rs, "download_detour"); d != "" {
-					rs["download_detour"] = render.NormalizeSystemGroupName(d)
-				}
-			}
-		}
-		for _, raw := range api.Arr(block["rules"]) {
-			if rr := api.Obj(raw); rr != nil {
-				if ob := api.S(rr, "outbound"); ob != "" {
-					rr["outbound"] = render.NormalizeSystemGroupName(ob)
-				}
-			}
-		}
-	}
-	for _, raw := range api.Arr(p["http_clients"]) {
-		if hc := api.Obj(raw); hc != nil {
-			if d := api.S(hc, "detour"); d != "" {
-				hc["detour"] = render.NormalizeSystemGroupName(d)
-			}
-		}
-	}
-	if gi := api.Obj(p["group_icons"]); gi != nil {
-		if ov := api.Obj(gi["system_overrides"]); ov != nil {
-			normalized := api.M{}
-			for k, v := range ov {
-				canon := render.NormalizeSystemGroupName(k)
-				if canon != k {
-					if _, exists := ov[canon]; exists {
-						continue
-					}
-				}
-				normalized[canon] = v
-			}
-			gi["system_overrides"] = normalized
-		}
-	}
-}
-
 func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChanged func() bool) {
 	api.Bind(m, "POST /api/policy/probe-ruleset", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return probe(r, b, rulesets.NewFetcher(s))
@@ -410,7 +308,6 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			if e != nil {
 				return api.Bad("读取草稿失败")
 			}
-			normalizePolicySystemView(p)
 			res["policy"] = p
 			res["raw_yaml"] = raw
 			inventory, errNodes := nodeparser.SnapshotWithSources(s)
