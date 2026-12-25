@@ -148,7 +148,33 @@ func (v detourView) checkChanges(s *api.State, p api.M, before, after []api.M, e
 			}
 		}
 	}
-	if len(refs) == 0 {
+	// 收集场景组直接引用的自建节点（排除系统保留出口与现有地区组/场景组名称）
+	groupNames := map[string]bool{
+		"DIRECT": true, "REJECT": true, "GLOBAL": true,
+		"🐸 手动选择": true, "♻️ 自动选择": true, "🍃 延迟辅助": true, "🎯 全球直连": true, "🚫 拦截": true,
+	}
+	for _, item := range api.Arr(api.Obj(p["regions"])["list"]) {
+		if n := api.S(api.Obj(item), "name"); n != "" {
+			groupNames[n] = true
+		}
+	}
+	for _, item := range api.Arr(p["scenes"]) {
+		if n := api.S(api.Obj(item), "name"); n != "" {
+			groupNames[n] = true
+		}
+	}
+	sceneRefs := map[string][]string{}
+	for _, item := range api.Arr(p["scenes"]) {
+		sc := api.Obj(item)
+		scName := api.S(sc, "name")
+		for _, opt := range api.Strings(sc["options"]) {
+			// 编译器区分大小写，此处仅做精确组名排除，避免大小写不同的合法节点引用被漏拦。
+			if !groupNames[opt] && render.NodeDetourTarget(opt) {
+				sceneRefs[opt] = append(sceneRefs[opt], scName)
+			}
+		}
+	}
+	if len(refs) == 0 && len(sceneRefs) == 0 {
 		return ""
 	}
 	prev, err := merge(s, before)
@@ -159,6 +185,9 @@ func (v detourView) checkChanges(s *api.State, p api.M, before, after []api.M, e
 	for id, tag := range oldTags {
 		if v.tags[id] != tag && len(refs[tag]) != 0 {
 			return fmt.Sprintf("节点「%s」正被「%s」用作前置中转，请先修改这些节点的中转设置", tag, strings.Join(refs[tag], "」「"))
+		}
+		if v.tags[id] != tag && len(sceneRefs[tag]) != 0 {
+			return fmt.Sprintf("节点「%s」正被场景组「%s」直接引用为候选出口，请先从这些场景组移除后再修改、停用或删除", tag, strings.Join(api.Unique(sceneRefs[tag]), "」「"))
 		}
 	}
 	// A newly added or renamed manual node can also displace a subscribed

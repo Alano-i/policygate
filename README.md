@@ -14,7 +14,7 @@ PolicyGate 是统一网关控制与策略中心，用一份 `policy.yaml` 管理
 
 - **Tailscale 无公网接入**。在「系统设置」为原生网关填写 Auth Key 和家庭网段，预演发布后在控制台批准路由。需要 sing-box 1.12+ 和 `with_tailscale`，出口节点默认关闭。可选填 Headscale 控制地址。
 - **规则集冷启动**。在网关持久卷的 `/var/lib/policygate-gateway/rulesets/` 放入与规则集标签同名的二进制文件（如 `geosite-cn.srs`），刷新内核探测并发布。1.14+ 可通过 `initial_path` 先加载本地种子，再在线更新。
-- **[策略组图标与场景管理](docs/EXTERNAL-SUBSCRIPTIONS.md#策略组图标surge-icon-url-与-clash-icon)**。在「场景与地区」为 Surge 和 Clash 指定外链或 Surge 原生内置图标（`B1::` / `EMOJI::` / `SF::`，支持可视化图标库、`clash_b1_icons` 复用 Icons8 与默认关闭的 Qure 自动匹配，sing-box 自动忽略），并支持场景组策略类型切换（`selector` / `urltest` / `fallback`）与策略组原子级联重命名。
+- **[策略组图标与场景管理](docs/EXTERNAL-SUBSCRIPTIONS.md#策略组图标surge-icon-url-与-clash-icon)**。在「场景与地区」为 Surge 和 Clash 指定外链或 Surge 原生内置图标（`B1::` / `EMOJI::` / `SF::`，支持可视化图标库、`clash_b1_icons` 复用 Icons8 与默认关闭的 Qure 自动匹配，sing-box 自动忽略），支持场景组策略类型切换（`selector` / `urltest` / `fallback`）、直选已启用自建节点、地区组统一卡片管理匹配规则及策略组原子级联重命名。
 - **配置快照**。管理员可在「系统设置」导出 JSON、校验并预览恢复内容。敏感凭据需单独勾选，含密钥的文件请离线保管。恢复保留当前登录口令和订阅令牌，需另行预演发布。网关独立管理的 DNS 重写、缓存和临时加速不随面板迁移。
 - **移动端 PWA**。通过 HTTPS 打开面板并添加到主屏幕，首次在线加载后可在离线时从首页查阅组网排障手册。
 

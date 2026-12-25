@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -414,16 +415,35 @@ func stageExternalGroupRename(
 		}
 	}
 
-	// 2. nodes.json：节点前置中转 detour
+	// 2. nodes.json：校验不与已启用自建节点（含重名后缀有效标签）重名，并同步节点前置中转 detour
 	nodesPath := filepath.Join(s.SecretsDir, "nodes.json")
 	var nodesDoc api.M
 	if origNodes, exists, fail := stageOptionalJSONFile(nodesPath, &nodesDoc); fail != nil {
 		return nil, fail
 	} else if exists && nodesDoc != nil {
 		nodeHits := 0
+		seenManualTags := map[string]bool{}
 		for _, item := range api.Arr(nodesDoc["nodes"]) {
-			ob := api.Obj(api.Obj(item)["outbound"])
-			if ob != nil && api.S(ob, "detour") == oldName {
+			rec := api.Obj(item)
+			ob := api.Obj(rec["outbound"])
+			if ob == nil {
+				continue
+			}
+			if rec["enabled"] != false {
+				base := api.Or(api.S(ob, "tag"), "node")
+				effTag := base
+				for i := 2; seenManualTags[effTag]; i++ {
+					effTag = fmt.Sprintf("%s #%d", base, i)
+				}
+				seenManualTags[effTag] = true
+				if effTag == newName {
+					return nil, &api.Failure{
+						Status: http.StatusConflict,
+						Detail: "该名称与现有自建节点重名，请换用其他名称",
+					}
+				}
+			}
+			if api.S(ob, "detour") == oldName {
 				ob["detour"] = newName
 				nodeHits++
 			}

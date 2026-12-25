@@ -432,12 +432,17 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 }
 
 func resolve(p api.M, t string, nodes []api.M, client string) api.M {
-	regions, scenes := map[string]api.M{}, map[string]api.M{}
+	regions, scenes, nodeByTag := map[string]api.M{}, map[string]api.M{}, map[string]api.M{}
 	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
 		regions[api.S(api.Obj(x), "name")] = api.Obj(x)
 	}
 	for _, x := range api.Arr(p["scenes"]) {
 		scenes[api.S(api.Obj(x), "name")] = api.Obj(x)
+	}
+	for _, n := range nodes {
+		if tag := api.S(n, "tag"); tag != "" && nodeByTag[tag] == nil {
+			nodeByTag[tag] = n
+		}
 	}
 	chain := []string{}
 	res := api.M{"status": "ok", "note": ""}
@@ -452,11 +457,24 @@ func resolve(p api.M, t string, nodes []api.M, client string) api.M {
 		}
 		if s := scenes[t]; s != nil {
 			t = ""
-			for _, o := range api.Strings(s["options"]) {
-				if regions[o] == nil || len(nodeparser.Match(regions[o], nodes, client)) > 0 {
-					t = o
-					break
+			for _, rawOpt := range api.Strings(s["options"]) {
+				o := norm(rawOpt)
+				if regions[o] != nil {
+					if len(nodeparser.Match(regions[o], nodes, client)) > 0 {
+						t = o
+						break
+					}
+					continue
 				}
+				if scenes[o] == nil && o != direct && o != "REJECT" && o != manual && o != auto {
+					if n := nodeByTag[o]; n != nil && nodeparser.Compat(n)[client] == true {
+						t = o
+						break
+					}
+					continue
+				}
+				t = o
+				break
 			}
 			if t != "" {
 				continue
