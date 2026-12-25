@@ -173,6 +173,23 @@
   box-sizing: border-box;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
+/* Full-viewport dashboard manages its own surface & theme without a reserved console gutter */
+html:has(.pg-dashboard) {
+  scrollbar-gutter: auto;
+}
+
+.pg-scroll-stable {
+  scrollbar-gutter: stable;
+}
+
+.pg-scroll-stable-both {
+  scrollbar-gutter: stable both-edges;
+}
+
 body {
   margin: 0;
   font-family: var(--font-sans);

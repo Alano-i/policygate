@@ -30,7 +30,7 @@ export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }:
             <X size={16} />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto">{children}</div>
+        <div className="p-5 overflow-y-auto pg-scroll-stable-both">{children}</div>
       </div>
     </div>
   );

@@ -573,7 +573,7 @@ export function GroupIconModal(
             )}
 
             {presetItems.length > 0 ? (
-              <div className="grid grid-cols-5 gap-2 max-h-60 overflow-y-auto pr-0.5">
+              <div className="grid grid-cols-5 gap-2 max-h-60 overflow-y-auto pg-scroll-stable pr-0.5">
                 {presetItems.map((item) => {
                   const presetVal = `${groupIconPresetPrefix}${item.id}`;
                   return (
@@ -602,7 +602,7 @@ export function GroupIconModal(
         {/* Tab 2: Emoji（纯本地 Unicode 网格 0 外链请求 + Twemoji 实时桥接） */}
         {tab === "emoji" && (
           <div className="space-y-3">
-            <div className="grid grid-cols-6 sm:grid-cols-9 gap-1.5 max-h-52 overflow-y-auto pr-0.5">
+            <div className="grid grid-cols-6 sm:grid-cols-9 gap-1.5 max-h-52 overflow-y-auto pg-scroll-stable pr-0.5">
               {SURGE_EMOJI_CATALOG.map((item) => {
                 const selected = !isSplit && !off && scalarVal === item.value;
                 return (
@@ -726,7 +726,7 @@ export function GroupIconModal(
 
             {!b1Query.trim() && b1View === "categories" ? (
               <div
-                className="max-h-52 overflow-y-auto rounded-xl divide-y"
+                className="max-h-52 overflow-y-auto pg-scroll-stable rounded-xl divide-y"
                 style={{
                   background: "var(--surface-2)",
                   border: "1px solid var(--border)",
@@ -811,7 +811,7 @@ export function GroupIconModal(
                 )}
 
                 {b1Items.length > 0 ? (
-                  <div className="grid grid-cols-5 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                  <div className="grid grid-cols-5 gap-2 max-h-44 overflow-y-auto pg-scroll-stable pr-0.5">
                     {b1Items.map((item) => (
                       <B1GridTile
                         key={item.value}

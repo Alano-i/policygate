@@ -539,7 +539,7 @@ export function NetworkingGuideModal({
         </div>
 
         {/* Scrollable Body */}
-        <div className="p-4 sm:p-5 overflow-y-auto space-y-4 min-h-0">
+        <div className="p-4 sm:p-5 overflow-y-auto pg-scroll-stable-both space-y-4 min-h-0">
           {/* ==================== TAB 1: TOPOLOGY & MODES ==================== */}
           {tab === "topology" && (
             <div className="space-y-4">
