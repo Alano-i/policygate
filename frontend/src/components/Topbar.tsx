@@ -1,7 +1,8 @@
 import React, { useState } from "react";
-import { Compass, Globe, HelpCircle, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
+import { Globe, HelpCircle, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
 import { api } from "../api/client";
 import type { DomainTestResponse } from "../types";
+import { BrandLogo } from "./BrandLogo";
 import { ModeSwitch, type ModeControl } from "./ModeSwitch";
 
 interface TopbarProps {
@@ -62,7 +63,7 @@ export function Topbar({
       style={{ borderBottom: "1px solid var(--border)" }}
     >
       <div className="flex items-center gap-2 shrink-0">
-        <Compass size={19} style={{ color: "var(--accent)" }} />
+        <BrandLogo size={22} />
         <span className="font-semibold text-[15px] tracking-tight">PolicyGate</span>
         <span className="hidden lg:inline text-xs" style={{ color: "var(--text-muted)" }}>
           统一网关控制与策略中心

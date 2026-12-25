@@ -133,12 +133,29 @@ function measureLayout(panorama: HTMLElement): Layout | null {
     controls: bounds(panorama.querySelector(".switch")!),
   };
 }
+function sameBox(a: number[], b: number[]) {
+  return a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) < 0.1);
+}
+function sameLayout(a: Layout | null, b: Layout | null) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.w - b.w) < 0.1 &&
+    Math.abs(a.h - b.h) < 0.1 &&
+    Math.abs(a.cx - b.cx) < 0.1 &&
+    Math.abs(a.inset - b.inset) < 0.1 &&
+    a.dpr === b.dpr &&
+    sameBox(a.meter, b.meter) &&
+    sameBox(a.controls, b.controls)
+  );
+}
 function projectionFrame(layout: Layout, zoom: number): Frame {
   const { w, h, cx, inset } = layout;
   const space = cx - inset,
     side = Math.min(w, h);
-  const globalR = Math.min((w < 580 ? 0.66 : 0.79) * side, space * 0.98);
-  const focusR = Math.min(0.89 * side, space);
+  const railPad = w < 580 ? 0 : clamp((space - 440) * 0.25, 0, 56);
+  const globalR = Math.min((w < 580 ? 0.66 : 0.79) * side, space * 0.98 - railPad, 660);
+  const focusR = Math.min(0.89 * side, space - railPad * 0.5, 720);
   const r = globalR + (focusR - globalR) * zoom;
   const globalY = w < 580 ? globalR + 32 : Math.max(globalR + 42, 0.51 * h + 0.43 * globalR);
   const cy = globalY * (1 - zoom) + 0.58 * h * zoom;
@@ -1100,7 +1117,10 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
   const canFocus = map.pops.some((p) => p.primary && p.point);
   useLayoutEffect(() => {
     const el = root.current!;
-    const resize = () => setLayout(measureLayout(el));
+    const resize = () => {
+      const next = measureLayout(el);
+      setLayout((prev) => (sameLayout(prev, next) ? prev : next));
+    };
     const observer = new ResizeObserver(resize);
     for (const sel of [".geoScene", ".rail.left", ".ping", ".panorama .switch"])
       observer.observe(el.parentElement!.querySelector(sel)!);
@@ -1118,7 +1138,8 @@ export function DashboardGlobe({ map, paused, dark, showOriginSetup, children, .
   }, []);
   // Focus moves the meter without changing its size.
   useLayoutEffect(() => {
-    setLayout(measureLayout(root.current!));
+    const next = measureLayout(root.current!);
+    setLayout((prev) => (sameLayout(prev, next) ? prev : next));
   }, [focus]);
   useLayoutEffect(() => {
     if (!frame) return;

@@ -34,6 +34,7 @@ import type {
   DiagnosticsRunResponse,
   VPSMonitor,
 } from "../types";
+import { BrandLogo } from "../components/BrandLogo";
 import { DashboardGlobe } from "../components/DashboardGlobe";
 import { DashboardDrawer, checkStatus } from "../components/DashboardDrawer";
 import { emptyTraffic, indexExits, rateLabel, sampleTraffic } from "../utils/dashboardTraffic";
@@ -47,7 +48,6 @@ import {
   ms,
   pushRate,
   stripLeadingFlagEmoji,
-  testLabel,
   trafficLabel,
 } from "../utils/dashboardFormat";
 import { formatDiagnosticSummary, formatDiagnosticTitle } from "../utils/diagnosticsView";
@@ -149,16 +149,6 @@ function Clock() {
         second: "2-digit",
       })}
     </time>
-  );
-}
-function DashboardEmblem() {
-  return (
-    <svg className="emblem" viewBox="17 12 94 104" aria-hidden="true">
-      <path fill="currentColor" d="M64 17 104 32v27c0 23-14 40-40 52C38 99 24 82 24 59V32z" />
-      <path fill="var(--pgd-logo)" d="M64 29 93 40v19c0 17-10 30-29 40-19-10-29-23-29-40V40z" />
-      <path fill="var(--pgd-arch)" d="M46 74V56a18 18 0 0 1 36 0v18H71V56a7 7 0 0 0-14 0v18z" />
-      <circle fill="var(--pgd-mint)" cx="64" cy="83" r="6" />
-    </svg>
   );
 }
 function Flag({ code }: { code: string }) {
@@ -801,6 +791,17 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
   const used = memory ?? (g?.memory_bytes && g.memory_bytes > 0 ? g.memory_bytes : null);
   const main = map.pops.find((p) => p.primary);
   const primaryName = primary && stripLeadingFlagEmoji(primary.node);
+  const primaryConns = primary ? (traffic.nodes.get(primary.node)?.activeConns ?? 0) : 0;
+  const clashMode = (g?.clash_mode || "").toLowerCase();
+  const clashModeLabel =
+    clashMode === "global" ? "全局代理" : clashMode === "direct" ? "直连模式" : "规则分流";
+  const primaryStatus = !primary
+    ? "暂无出口延迟"
+    : !primary.alive
+      ? "链路未确认"
+      : primaryConns > 0
+        ? `节点在线 · ${primaryConns} 条活跃连接`
+        : `节点在线 · ${clashModeLabel}`;
   const monitors = (data?.vps.monitors ?? []).filter((m) => m.enabled);
   const fault =
     g?.dataplane_ready === false ||
@@ -853,7 +854,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
       <header>
         <div className="top">
           <div className="brand">
-            <DashboardEmblem />
+            <BrandLogo className="emblem" variant="dashboard" />
             <span>
               PolicyGate<small>统一网关控制与策略中心</small>
             </span>
@@ -931,9 +932,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
               </b>
               <span data-status={primary?.alive ? "ok" : "skipped"}>
                 <i className="statusPoint" />
-                {primary
-                  ? `${testLabel(primary.test_url || g?.delay_test_url)} · ${primary.alive ? "在线" : "未确认"}`
-                  : "暂无出口延迟"}
+                {primaryStatus}
               </span>
             </button>
           </DashboardGlobe>
@@ -1063,9 +1062,9 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
             <DNS d={data?.dns} open={() => open("dns")} />
           </aside>
         </section>
-        <div className="summary">
+        <div className={"summary" + (monitors.length === 0 ? " summary-2col" : "")}>
           <Latency data={data} />
-          <Quota monitors={monitors} open={() => open("quota")} />
+          {monitors.length > 0 && <Quota monitors={monitors} open={() => open("quota")} />}
           <Health result={data?.diagnostics} run={run} open={() => open("checks")} />
         </div>
       </main>
