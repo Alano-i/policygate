@@ -47,6 +47,7 @@ import type {
   SettingSource,
   TargetSingBoxVersion,
   UniFiTestResponse,
+  IkuaiTestResponse,
 } from "../types";
 import {
   BUILTIN_DNS_ENABLE_ENV,
@@ -202,6 +203,18 @@ export function SystemSettings({
   const [deletingUnifi, setDeletingUnifi] = useState(false);
   const [unifiTestRes, setUnifiTestRes] = useState<UniFiTestResponse | null>(null);
 
+  const [ikuaiUrl, setIkuaiUrl] = useState("");
+  const [ikuaiUsername, setIkuaiUsername] = useState("");
+  const [ikuaiPassword, setIkuaiPassword] = useState("");
+  const [ikuaiHasPassword, setIkuaiHasPassword] = useState(false);
+  const [ikuaiConfigured, setIkuaiConfigured] = useState(false);
+  const [ikuaiVerifySsl, setIkuaiVerifySsl] = useState(false);
+  const [ikuaiSyncedCount, setIkuaiSyncedCount] = useState(0);
+  const [testingIkuai, setTestingIkuai] = useState(false);
+  const [savingIkuai, setSavingIkuai] = useState(false);
+  const [deletingIkuai, setDeletingIkuai] = useState(false);
+  const [ikuaiTestRes, setIkuaiTestRes] = useState<IkuaiTestResponse | null>(null);
+
   // Section 6: Diagnostics Parameters
   const [delayTestUrl, setDelayTestUrl] = useState("");
   const [savedDelayTestUrl, setSavedDelayTestUrl] = useState("");
@@ -306,12 +319,13 @@ export function SystemSettings({
   const loadAll = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [settings, overlay, ssh, dnsCfg, unifiCfg] = await Promise.all([
+      const [settings, overlay, ssh, dnsCfg, unifiCfg, ikuaiCfg] = await Promise.all([
         api.getRuntimeSettings(),
         api.getGatewayOverlay(),
         api.getSshSettings(),
         api.getDnsConfig(),
         api.getUnifiSettings(),
+        api.getIkuaiSettings(),
       ]);
 
       applyRuntimeSettings(settings, overlay.preset);
@@ -336,6 +350,13 @@ export function SystemSettings({
       setUnifiSite(unifiCfg.site || "default");
       setUnifiVerifySsl(Boolean(unifiCfg.verify_ssl));
       setUnifiSyncedCount(unifiCfg.synced_count || 0);
+
+      setIkuaiUrl(ikuaiCfg.url || "");
+      setIkuaiUsername(ikuaiCfg.username || "");
+      setIkuaiHasPassword(ikuaiCfg.has_password);
+      setIkuaiConfigured(ikuaiCfg.configured);
+      setIkuaiVerifySsl(Boolean(ikuaiCfg.verify_ssl));
+      setIkuaiSyncedCount(ikuaiCfg.synced_count || 0);
     } catch (ex) {
       flash("error", `加载系统设置失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
@@ -883,6 +904,103 @@ export function SystemSettings({
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setDeletingUnifi(false);
+    }
+  };
+
+  const handleTestIkuai = async () => {
+    if (!ikuaiUrl.trim()) {
+      flash("warn", "请先填写爱快管理地址");
+      return;
+    }
+    setTestingIkuai(true);
+    setIkuaiTestRes(null);
+    try {
+      const res = await api.testIkuaiSettings({
+        url: ikuaiUrl.trim(),
+        username: ikuaiUsername.trim() || undefined,
+        password: ikuaiPassword || undefined,
+        use_saved_password: !ikuaiPassword && ikuaiHasPassword,
+        verify_ssl: ikuaiVerifySsl,
+      });
+      setIkuaiTestRes(res);
+      if (res.ok) {
+        flash("ok", `爱快连接正常，获取到 ${res.device_count} 台终端设备记录`);
+      } else {
+        flash("error", res.error || "爱快连接测试失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setTestingIkuai(false);
+    }
+  };
+
+  const handleSaveIkuai = async () => {
+    if (!ikuaiUrl.trim()) {
+      flash("warn", "请先填写爱快管理地址");
+      return;
+    }
+    if (!ikuaiUsername.trim()) {
+      flash("warn", "请先填写爱快账号");
+      return;
+    }
+    if (!ikuaiHasPassword && !ikuaiPassword) {
+      flash("warn", "首次配置请填写爱快登录密码");
+      return;
+    }
+    setSavingIkuai(true);
+    try {
+      const res = await api.saveIkuaiSettings({
+        url: ikuaiUrl.trim(),
+        username: ikuaiUsername.trim(),
+        password: ikuaiPassword || undefined,
+        verify_ssl: ikuaiVerifySsl,
+      });
+      setIkuaiUrl(res.url || ikuaiUrl.trim());
+      setIkuaiConfigured(res.configured);
+      setIkuaiHasPassword(res.has_password);
+      setIkuaiSyncedCount(res.synced_count || 0);
+      setIkuaiPassword("");
+      await onSettingsChanged();
+      if (res.configured) {
+        try {
+          const syncRes = await api.syncIkuaiDevices();
+          if (syncRes.ok) {
+            setIkuaiSyncedCount(syncRes.synced_count || 0);
+            flash("ok", `爱快配置已保存并立即同步了 ${syncRes.synced_count} 台终端设备`);
+          } else {
+            flash("warn", `爱快配置已保存，首次同步失败：${syncRes.error || "请检查网络或账号密码"}`);
+          }
+        } catch (syncEx) {
+          flash("warn", `爱快配置已保存，首次同步失败：${syncEx instanceof Error ? syncEx.message : String(syncEx)}`);
+        }
+      } else {
+        flash("ok", "爱快配置已保存");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingIkuai(false);
+    }
+  };
+
+  const handleDeleteIkuai = async () => {
+    setDeletingIkuai(true);
+    try {
+      const res = await api.deleteIkuaiSettings();
+      setIkuaiConfigured(res.configured);
+      setIkuaiUrl("");
+      setIkuaiUsername("");
+      setIkuaiPassword("");
+      setIkuaiHasPassword(false);
+      setIkuaiSyncedCount(0);
+      setIkuaiTestRes(null);
+      await onSettingsChanged();
+      flash("ok", "已移除爱快设备同步配置");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setDeletingIkuai(false);
     }
   };
 
@@ -2065,6 +2183,109 @@ export function SystemSettings({
               {unifiTestRes.ok
                 ? `连接正常：获取到 ${unifiTestRes.device_count} 台客户端记录（${unifiTestRes.latency_ms} ms）`
                 : unifiTestRes.error}
+            </div>
+          )}
+        </div>
+
+        {/* 爱快 iKuai */}
+        <div
+          className="rounded-xl p-4 space-y-3"
+          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold">爱快 (iKuai) 设备名称同步（ikuai.env）</span>
+              <span
+                className="pp-chip text-[11px]"
+                style={{
+                  background: ikuaiConfigured ? "var(--good-soft)" : "var(--chip)",
+                  color: ikuaiConfigured ? "var(--good-ink)" : "var(--text-muted)",
+                }}
+              >
+                {ikuaiConfigured ? `已配置 · 已同步 ${ikuaiSyncedCount} 台` : "未配置"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {ikuaiConfigured && (
+                <button
+                  type="button"
+                  className="pp-btn pp-btn-danger text-xs"
+                  disabled={deletingIkuai}
+                  onClick={() => void handleDeleteIkuai()}
+                >
+                  <Trash2 size={13} /> 移除
+                </button>
+              )}
+              <button
+                type="button"
+                className="pp-btn text-xs"
+                disabled={testingIkuai || !ikuaiUrl.trim()}
+                onClick={() => void handleTestIkuai()}
+              >
+                {testingIkuai ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                测试爱快
+              </button>
+              <button
+                type="button"
+                className="pp-btn pp-btn-primary text-xs"
+                disabled={savingIkuai || !ikuaiUrl.trim() || !ikuaiUsername.trim() || (!ikuaiHasPassword && !ikuaiPassword)}
+                onClick={() => void handleSaveIkuai()}
+              >
+                {savingIkuai ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                保存爱快
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <input
+              type="text"
+              className="pp-input mono"
+              placeholder="https://192.168.1.1（兼容 3.x / 4.x）"
+              value={ikuaiUrl}
+              onChange={(e) => setIkuaiUrl(e.target.value)}
+            />
+            <input
+              type="text"
+              className="pp-input mono"
+              placeholder="爱快账号（如 admin）"
+              value={ikuaiUsername}
+              onChange={(e) => setIkuaiUsername(e.target.value)}
+            />
+            <input
+              type="password"
+              className="pp-input mono"
+              placeholder={ikuaiHasPassword ? "已保存密码（留空保留）" : "爱快登录密码"}
+              value={ikuaiPassword}
+              onChange={(e) => setIkuaiPassword(e.target.value)}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+              <input
+                type="checkbox"
+                checked={ikuaiVerifySsl}
+                onChange={(e) => setIkuaiVerifySsl(e.target.checked)}
+              />
+              校验爱快 HTTPS 证书（自签证书请保持不勾选）
+            </label>
+            <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              仅只读同步终端备注名、主机名与 DHCP 租约，每 10 分钟自动刷新
+            </span>
+          </div>
+
+          {ikuaiTestRes && (
+            <div
+              className="rounded-lg px-3 py-2 text-xs"
+              style={{
+                background: ikuaiTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                color: ikuaiTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+              }}
+            >
+              {ikuaiTestRes.ok
+                ? `连接正常：获取到 ${ikuaiTestRes.device_count} 台终端记录（${ikuaiTestRes.latency_ms} ms）`
+                : ikuaiTestRes.error}
             </div>
           )}
         </div>

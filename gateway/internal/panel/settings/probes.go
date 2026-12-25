@@ -6,7 +6,7 @@ import (
 	"net/http"
 
 	"os"
-
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -282,6 +282,100 @@ func (s *Service) unifi(r *http.Request, b api.M) (api.M, *api.Failure) {
 	out := api.M{"ok": err == nil, "device_count": len(clients), "latency_ms": time.Since(start).Milliseconds(), "error": nil}
 	if err != nil {
 		out["error"] = "无法连接 UniFi 控制器"
+	}
+	return out, nil
+}
+
+func (s *Service) ikuai(r *http.Request, b api.M) (api.M, *api.Failure) {
+	path := s.Config.IkuaiEnvPath
+	if path == "" && s.SecretsDir != "" {
+		path = filepath.Join(s.SecretsDir, "ikuai.env")
+	}
+	if r.Method != "POST" {
+		s.ConfigWrite.Lock()
+		defer s.ConfigWrite.Unlock()
+	}
+	if r.Method == "GET" {
+		return s.Devices.IkuaiView(), nil
+	}
+	if r.Method == "DELETE" {
+		existed := false
+		if _, stErr := os.Stat(path); stErr == nil {
+			existed = true
+		}
+		e := os.Remove(path)
+		if e != nil && !os.IsNotExist(e) {
+			return api.Fail(500, "删除失败")
+		}
+		// 若删除文件后环境变量 IKUAI_* 仍会触发自动生效，写入空配置屏蔽文件以真正停用同步。
+		if path != "" && devices.LoadIkuai(path).Configured() {
+			if config.WriteEnv(path, "IKUAI_HOST=", "IKUAI_USERNAME=", "IKUAI_PASSWORD=", "IKUAI_VERIFY_SSL=false") != nil {
+				return api.Fail(500, "清除环境变量回退失败")
+			}
+			existed = true
+		}
+		s.Devices.ClearIkuai()
+		out := s.Devices.IkuaiView()
+		out["ok"] = true
+		out["deleted"] = existed
+		return out, nil
+	}
+	if config.Unsafe(b) {
+		return api.Bad("参数包含非法控制字符")
+	}
+	saved := devices.LoadIkuai(path)
+	old := saved.Host
+	host := strings.TrimRight(api.S(b, "url"), "/")
+	if host != "" && !strings.Contains(host, "://") {
+		host = "http://" + host
+	}
+	username := api.S(b, "username")
+	password := api.S(b, "password")
+	verify := b["verify_ssl"] == true
+	if r.Method == "POST" {
+		host = api.Or(host, old)
+		username = api.Or(username, saved.Username)
+		if b["verify_ssl"] == nil {
+			verify = saved.Verify
+		}
+	} else {
+		if host == "" {
+			return api.Fail(422, "请填写爱快管理地址")
+		}
+		if username == "" {
+			return api.Fail(422, "请填写爱快账号")
+		}
+	}
+	if !gwdriver.ValidURL(host) {
+		return api.Bad("爱快管理地址无效")
+	}
+	if b["clear_password"] == true {
+		password = ""
+	} else if password == "" && b["use_saved_password"] != false && saved.Password != "" {
+		if host != old || username != saved.Username {
+			return api.Bad("更换爱快地址或账号时需显式输入密码")
+		}
+		password = saved.Password
+	}
+	if r.Method == "PUT" {
+		if config.WriteEnv(path, "IKUAI_HOST="+host, "IKUAI_USERNAME="+username, "IKUAI_PASSWORD="+password, "IKUAI_VERIFY_SSL="+strconv.FormatBool(verify)) != nil {
+			return api.Fail(500, "写入失败")
+		}
+		if old != host || saved.Username != username || password == "" {
+			s.Devices.ClearIkuai()
+		}
+		return s.Devices.IkuaiView(), nil
+	}
+	if username == "" || password == "" {
+		return api.Bad("请先填写爱快账号和密码")
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	clients, err := (devices.Ikuai{Host: host, Username: username, Password: password, Verify: verify}).Clients(ctx)
+	out := api.M{"ok": err == nil, "device_count": len(clients), "latency_ms": time.Since(start).Milliseconds(), "error": nil}
+	if err != nil {
+		out["error"] = err.Error()
 	}
 	return out, nil
 }

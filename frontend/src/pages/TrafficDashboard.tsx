@@ -350,6 +350,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingUnifi, setSyncingUnifi] = useState(false);
+  const [syncingIkuai, setSyncingIkuai] = useState(false);
   const { flash } = useToast();
 
   // Alias modal state
@@ -472,6 +473,23 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSyncingUnifi(false);
+    }
+  };
+
+  const handleSyncIkuai = async () => {
+    setSyncingIkuai(true);
+    try {
+      const res = await api.syncIkuaiDevices();
+      if (res.ok) {
+        flash("ok", `爱快设备名同步完成（共同步 ${res.synced_count} 条 IP 映射）`);
+        await refreshAll(true);
+      } else {
+        flash("error", res.error || "爱快同步失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSyncingIkuai(false);
     }
   };
 
@@ -1453,11 +1471,12 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </div>
       </div>
 
-      {/* Compact Footer Bar: gated behind conn-agent / UniFi configuration */}
+      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai configuration */}
       {(() => {
         const showAgents = Boolean(features?.conn_agents_configured || agents.length > 0);
         const showUnifi = Boolean(features?.unifi_configured || devicesInfo?.unifi_configured);
-        if (!showAgents && !showUnifi) return null;
+        const showIkuai = Boolean(features?.ikuai_configured || devicesInfo?.ikuai_configured);
+        if (!showAgents && !showUnifi && !showIkuai) return null;
         return (
           <div className="pp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
             {showAgents && (
@@ -1494,22 +1513,44 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               </div>
             )}
 
-            {showUnifi && (
-              <div className="flex items-center gap-2 ml-auto">
-                {devicesInfo && (
-                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    UniFi: 已缓存 {devicesInfo.unifi_count} 台
-                  </span>
+            {(showUnifi || showIkuai) && (
+              <div className="flex items-center gap-3 ml-auto flex-wrap">
+                {showUnifi && (
+                  <div className="flex items-center gap-2">
+                    {devicesInfo && (
+                      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        UniFi: 已缓存 {devicesInfo.unifi_count} 台
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pp-btn !py-1 !px-2.5 text-[11px]"
+                      disabled={syncingUnifi}
+                      onClick={() => void handleSyncUnifi()}
+                    >
+                      <RefreshCw size={11} className={syncingUnifi ? "animate-spin" : ""} />
+                      {syncingUnifi ? "同步中..." : "同步 UniFi 设备名"}
+                    </button>
+                  </div>
                 )}
-                <button
-                  type="button"
-                  className="pp-btn !py-1 !px-2.5 text-[11px]"
-                  disabled={syncingUnifi}
-                  onClick={() => void handleSyncUnifi()}
-                >
-                  <RefreshCw size={11} className={syncingUnifi ? "animate-spin" : ""} />
-                  {syncingUnifi ? "同步中..." : "同步 UniFi 设备名"}
-                </button>
+                {showIkuai && (
+                  <div className="flex items-center gap-2">
+                    {devicesInfo && (
+                      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        爱快: 已缓存 {devicesInfo.ikuai_count ?? 0} 台
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pp-btn !py-1 !px-2.5 text-[11px]"
+                      disabled={syncingIkuai}
+                      onClick={() => void handleSyncIkuai()}
+                    >
+                      <RefreshCw size={11} className={syncingIkuai ? "animate-spin" : ""} />
+                      {syncingIkuai ? "同步中..." : "同步爱快设备名"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1525,7 +1566,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       >
         <form onSubmit={handleSaveAlias} className="space-y-3 text-xs">
           <div>
-            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / WireGuard）</label>
+            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / WireGuard）</label>
             <input
               className="pp-input w-full"
               placeholder="例如：客厅 Apple TV / 主控 Mac mini"

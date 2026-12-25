@@ -715,6 +715,7 @@ export interface FeatureFlags {
   embedded_gateway?: boolean;
   iptv_enabled: boolean;
   unifi_configured: boolean;
+  ikuai_configured?: boolean;
   conn_agents_configured: boolean;
   conn_agents_count?: number;
   agh_configured: boolean;
@@ -1109,7 +1110,7 @@ export interface TrafficClientRow {
   container_name: string;
   display_name: string;
   device_name: string;
-  device_source: "container" | "manual" | "unifi" | "wireguard" | "ip";
+  device_source: "container" | "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
   upload_bytes: number;
   download_bytes: number;
   total_bytes: number;
@@ -1271,11 +1272,13 @@ export interface QuotaForecastResponse {
 export interface TrafficDeviceItem {
   ip: string;
   display_name: string;
-  source: "manual" | "unifi" | "wireguard" | "ip";
+  source: "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
   manual_alias: string;
   manual_note: string;
   unifi_name: string;
   unifi_hostname: string;
+  ikuai_name?: string;
+  ikuai_hostname?: string;
   mac: string;
   wg_name: string;
 }
@@ -1286,9 +1289,22 @@ export interface TrafficDevicesResponse {
   unifi_synced_at: string | null;
   unifi_count: number;
   unifi_last_error: string | null;
+  ikuai_configured?: boolean;
+  ikuai_synced_at?: string | null;
+  ikuai_count?: number;
+  ikuai_last_error?: string | null;
 }
 
 export interface UniFiSyncResponse {
+  ok: boolean;
+  configured: boolean;
+  cached?: boolean;
+  synced_count: number;
+  updated_at: string | null;
+  error: string | null;
+}
+
+export interface IkuaiSyncResponse {
   ok: boolean;
   configured: boolean;
   cached?: boolean;
@@ -1745,6 +1761,24 @@ export interface UniFiSettingsResponse {
 }
 
 export interface UniFiTestResponse {
+  ok: boolean;
+  device_count: number;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface IkuaiSettingsResponse {
+  configured: boolean;
+  url: string;
+  username: string;
+  verify_ssl: boolean;
+  has_password: boolean;
+  synced_count: number;
+  synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface IkuaiTestResponse {
   ok: boolean;
   device_count: number;
   latency_ms: number;

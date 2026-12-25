@@ -22,6 +22,7 @@ func (c *TrafficCollector) Register(m *http.ServeMux) {
 		"PUT /api/traffic/devices/{ip}",
 		"DELETE /api/traffic/devices/{ip}",
 		"POST /api/traffic/devices/sync-unifi",
+		"POST /api/traffic/devices/sync-ikuai",
 		"GET /api/traffic/agents",
 		"POST /api/traffic/enrich-connections",
 	} {
@@ -71,9 +72,15 @@ func (c *TrafficCollector) handle(r *http.Request, b M) (M, *api.Failure) {
 		}
 		return c.Enrich(r.Context(), items), nil
 	case "/api/traffic/devices/sync-unifi":
-		if r.Method == "POST" {
-			return c.devices.Sync(r.Context(), true), nil
+		if r.Method != "POST" {
+			return api.Fail(405, "Method Not Allowed")
 		}
+		return c.devices.Sync(r.Context(), true), nil
+	case "/api/traffic/devices/sync-ikuai":
+		if r.Method != "POST" {
+			return api.Fail(405, "Method Not Allowed")
+		}
+		return c.devices.SyncIkuai(r.Context(), true), nil
 	}
 	ip := r.PathValue("ip")
 	if r.Method != "GET" {
