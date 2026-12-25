@@ -1,4 +1,4 @@
-# PolicyGate v2.0
+# PolicyGate v2.1
 
 PolicyGate 是统一网关控制与策略中心，用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-box、Mihomo 和 Surge 配置。Web 面板提供发布预演、历史回滚、DNS 管理和流量统计。
 
@@ -6,7 +6,7 @@ PolicyGate 是统一网关控制与策略中心，用一份 `policy.yaml` 管理
 
 缺少本地网关起点时，支持 NextTrace 的原生网关会自动追踪前 6 跳，使用首个有坐标的公网跳点估算起点。NextTrace 可能联网解析跳点归属地，面板的地理缓存不保存 IP 地址。自动起点缓存 30 天，失败后 30 分钟内不重试。也可在「核心网关 → 本地网关起点」离线选择城市。手动起点会一直保留，直到选择「恢复自动校准」。
 
-**设备中心**（`/devices`）汇总 UniFi 设备、容器、实时连接与固定策略。管理员可按 IP 或网段临时切换网关出口（5 分钟至 24 小时），随时续期或恢复，到期自动还原。临时加速仅作用于已同步的网关，不改写 `policy.yaml` 或 Mihomo、Surge 订阅。仅客户端模式可查看设备。切换与恢复会重载网关，可能短暂中断其他连接，续期无需重载。
+**设备中心**（`/devices`）汇总 UniFi / 爱快设备、容器、实时连接与固定策略。管理员可按 IP 或网段临时切换网关出口（5 分钟至 24 小时），随时续期或恢复，到期自动还原。临时加速仅作用于已同步的网关，不改写 `policy.yaml` 或 Mihomo、Surge 订阅。仅客户端模式可查看设备。切换与恢复会重载网关，可能短暂中断其他连接，续期无需重载。
 
 在 AIO 或原生双容器部署中，打开「节点与订阅」，点击自建节点或订阅节点旁的「出口体检」。隔离探针沿节点的中转路径检查公网 IP、地区、ASN 和流媒体及 AI 服务可达性，不切换在线策略组。中转指向分组时取首个可用节点。结果在面板内存中保留 30 分钟，单节点下载测速需手动启动，每次约消耗 10 MB 流量。
 
@@ -29,9 +29,9 @@ PolicyGate 是统一网关控制与策略中心，用一份 `policy.yaml` 管理
 | **AIO 单容器** | [`docker-compose.aio.yml`](docker-compose.aio.yml) | `--role=aio`（约 120 MB），单容器双进程（PolicyGate + sing-box 1.14.9），内置 Go DNS 监听 TCP/UDP `:53`。 | 单机最简体验，进程内控制无需网关令牌；重启容器会短暂中断转发和 DNS。 |
 | **推荐：双容器分离部署（stack）** | [`docker-compose.stack.yml`](docker-compose.stack.yml) | 默认仅启动 `gateway`（内置 `:53` DNS + TProxy）与 `panel`（约 24 MB，`cap_drop: [ALL]`），UDS + 令牌通信；外接 AdGuard Home（`--profile agh`）与 `conn-agent`（`--profile conn-agent`）按需开启。 | 生产推荐；支持 `pbr_return` 与 `side_router`，**单独升级 `panel` 期间全屋转发与 DNS 零中断**。 |
 
-> 新手与进阶组网选型、6 大主流路由器（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）分步图解及断网 3 分钟离线自救，请参阅 [**图文组网与排障手册**](docs/NETWORKING-GUIDE.md)。六大路由器均完整支持数据面组网，其中 **UniFi** 额外内置只读 API 联动（实时连接 / 流量大盘 / DNS 查询日志 / 设备中心 4 页自动同步设备名 + DDNS 直读主路由 WAN 口 IP，可在面板「系统设置」热配生效，详见 [UniFi 配置指南](docs/routers/unifi.md)）。
+> 新手与进阶组网选型、6 大主流路由器（UniFi / 爱快 / OpenWrt / RouterOS / OPNsense / 家用硬路由）分步图解及断网 3 分钟离线自救，请参阅 [**图文组网与排障手册**](docs/NETWORKING-GUIDE.md)。六大路由器均完整支持数据面组网，其中 **UniFi** 额外内置只读 API 联动（实时连接 / 流量大盘 / DNS 查询日志 / 设备中心 4 页自动同步设备名 + DDNS 直读主路由 WAN 口 IP，可在面板「系统设置」热配生效，详见 [UniFi 配置指南](docs/routers/unifi.md)），**爱快（iKuai）**亦支持 3.x / 4.x 只读设备名同步（详见 [爱快配置指南](docs/routers/ikuai.md)）。
 
-发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.1` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。Compose 默认使用这些预构建镜像。用 `POLICYGATE_VERSION` 统一选版本，或用 `GATEWAY_IMAGE`、`PANEL_IMAGE`、`AIO_IMAGE` 指定含标签的完整镜像引用。旧版分开填写仓库和标签的用户请合并为 `GATEWAY_IMAGE=仓库:标签`，该变量优先于 `GATEWAY_IMAGE_TAG`。
+发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.1.0` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。Compose 默认使用这些预构建镜像。用 `POLICYGATE_VERSION` 统一选版本，或用 `GATEWAY_IMAGE`、`PANEL_IMAGE`、`AIO_IMAGE` 指定含标签的完整镜像引用。旧版分开填写仓库和标签的用户请合并为 `GATEWAY_IMAGE=仓库:标签`，该变量优先于 `GATEWAY_IMAGE_TAG`。
 
 默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。前端在构建阶段编译。需要本地 Mihomo 校验时，在对应环境文件中设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。AIO 与独立网关默认使用经 SHA256 校验的官方 sing-box 1.14.9 静态 musl 构建。
 
@@ -48,7 +48,7 @@ umask 077
 mkdir -p data secrets
 cp -n .env.aio.example .env.aio
 # 编辑 .env.aio，设置 ADMIN_TOKEN 和客户端可达的 SUB_BASE_URL
-# 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
+# 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 # 如需本地源码构建，改用：docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 curl -fsS 'http://127.0.0.1:8080/health?ready=1'
@@ -76,7 +76,7 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
    cp -n .env.stack.example .env.stack
    openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
    # 将 .env.aio 中的网络模式、网卡与 ADMIN_TOKEN 对齐写入 .env.stack 后切换容器：
-   # 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   # 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
    docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
    docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
    docker compose -f docker-compose.stack.yml --env-file .env.stack up -d

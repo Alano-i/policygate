@@ -1,4 +1,4 @@
-# PolicyGate v2.0 手动安装指南
+# PolicyGate v2.1 手动安装指南
 
 ## 部署方式
 
@@ -30,7 +30,7 @@ PolicyGate 用一个 Go 二进制文件运行三种角色。以下命令均在�
 从 v1.x 升级时沿用原部署方式，先不要切换拓扑。
 
 1. 停止旧面板（独立面板执行 `docker compose stop policygate`，分离栈执行 `docker compose -f docker-compose.stack.yml --env-file .env.stack stop panel`）。备份原镜像、编排、环境文件及所有卷。完整保留 `./data` 和 `./secrets`，包括隐藏目录 `.git`、SQLite 的 WAL 文件、SSH 密钥和远程接入私有目录。禁止两个版本同时写入。
-2. 更新到 v2.0 源码，保留项目名、管理员令牌和挂载点 `/data`、`/secrets`。旧环境中若固定了 `POLICYGATE_VERSION`，改为 `2.0.1`。自定义面板服务将 `build: .` 改为以下形式，移除旧启动命令和入口覆盖。根 Dockerfile 默认目标为 AIO。
+2. 更新到 v2.0 源码，保留项目名、管理员令牌和挂载点 `/data`、`/secrets`。旧环境中若固定了 `POLICYGATE_VERSION`，改为 `2.1.0`。自定义面板服务将 `build: .` 改为以下形式，移除旧启动命令和入口覆盖。根 Dockerfile 默认目标为 AIO。
 
    ```yaml
    build:
@@ -66,7 +66,7 @@ mkdir -p data secrets && chmod 700 secrets
 cp -n .env.aio.example .env.aio
 # 在本地设置 SUB_BASE_URL（以及远程/局域网直连所需的 ADMIN_TOKEN）
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-# 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
+# 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 # 如需本地源码构建，改用：docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 ```
@@ -155,7 +155,7 @@ dig +short +time=2 @127.0.0.1 example.com || nslookup example.com 127.0.0.1
 ```bash
 docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
 docker compose -f docker-compose.stack.yml --env-file .env.stack config --services   # 默认仅输出 gateway 和 panel
-# 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
+# 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
 # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 docker compose -f docker-compose.stack.yml --env-file .env.stack ps
@@ -186,7 +186,7 @@ cp -n .env.stack.example .env.stack
 openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
 
 # 3. 停用 AIO 并拉起双容器分离栈（默认 Clash API 仅监听 127.0.0.1:9095，桥接 panel 无法经 host.docker.internal 触达回环；请按图文组网手册 3.4 节选择让 panel 同走 host 网络或配置受保护的 Clash API 监听与强密钥）
-# 默认用 GHCR 2.0.1 预构建镜像，免编译（ARM64 实测约 17 秒）。
+# 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
 docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
 docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
@@ -212,7 +212,7 @@ umask 077
 mkdir -p data secrets
 cp -n .env.example .env
 # 编辑 .env 后启动
-# 默认用 GHCR 2.0.1 面板镜像，免编译。
+# 默认用 GHCR 2.1.0 面板镜像，免编译。
 docker compose up -d
 # 如需本地源码构建，改用：docker compose up -d --build
 ```

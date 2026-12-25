@@ -5,7 +5,7 @@ services:
       target: gateway
       args:
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
-        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.1}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.1.0}"
     image: policygate-sandbox-gateway-native:local
     container_name: sandbox-gateway
     restart: unless-stopped

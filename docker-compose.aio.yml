@@ -7,10 +7,10 @@ services:
       context: .
       target: aio
       args:
-        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.1}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.1.0}"
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
         INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
-    image: "${AIO_IMAGE:-ghcr.io/jsl9208/policygate:${POLICYGATE_VERSION:-2.0.1}}"
+    image: "${AIO_IMAGE:-ghcr.io/jsl9208/policygate:${POLICYGATE_VERSION:-2.1.0}}"
     container_name: policygate
     restart: unless-stopped
     network_mode: host

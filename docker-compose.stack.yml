@@ -9,8 +9,8 @@ services:
       args:
         SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
         SINGBOX_SHA256: "${SINGBOX_SHA256:-}"
-        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.1}"
-    image: "${GATEWAY_IMAGE:-ghcr.io/jsl9208/policygate-gateway:${GATEWAY_IMAGE_TAG:-${POLICYGATE_VERSION:-2.0.1}}}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.1.0}"
+    image: "${GATEWAY_IMAGE:-ghcr.io/jsl9208/policygate-gateway:${GATEWAY_IMAGE_TAG:-${POLICYGATE_VERSION:-2.1.0}}}"
     container_name: policygate-gateway
     restart: unless-stopped
     network_mode: host
@@ -92,9 +92,9 @@ services:
       context: .
       target: panel
       args:
-        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.0.1}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.1.0}"
         INCLUDE_MIHOMO: "${INCLUDE_MIHOMO:-0}"
-    image: "${PANEL_IMAGE:-ghcr.io/jsl9208/policygate-panel:${POLICYGATE_VERSION:-2.0.1}}"
+    image: "${PANEL_IMAGE:-ghcr.io/jsl9208/policygate-panel:${POLICYGATE_VERSION:-2.1.0}}"
     container_name: policygate-panel
     restart: unless-stopped
     networks:
@@ -135,7 +135,7 @@ services:
     profiles:
       - conn-agent
     build: ./extras/conn-agent
-    image: "policygate-conn-agent:${POLICYGATE_VERSION:-2.0.1}"
+    image: "policygate-conn-agent:${POLICYGATE_VERSION:-2.1.0}"
     container_name: policygate-conn-agent
     restart: unless-stopped
     network_mode: host
