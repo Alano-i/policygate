@@ -96,7 +96,7 @@ func validSurgeSFSymbol(sym string) bool {
 }
 
 func isEmojiBaseRune(r rune) bool {
-	return (r >= 0x1F1E6 && r <= 0x1F1FF) || // 区域指示符（国旗 Emoji）
+	return (r >= 0x1F000 && r <= 0x1F2FF) || // 麻将、扑克、区域指示符（国旗）与封闭表意文字 Emoji（🀄、🃏、🆘、🇭🇰 等）
 		(r >= 0x1F300 && r <= 0x1FAFF) || // 表情、符号、扩展象形符号（含肤色修饰符）
 		(r >= 0x2600 && r <= 0x27BF) || // 杂项与装饰符号（♻️、⚡、❤️、✨ 等）
 		(r >= 0x2300 && r <= 0x23FF) || // 技术符号（⌚、⏰、⏩ 等）
@@ -119,17 +119,13 @@ func validSurgeEmoji(emoji string) bool {
 		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
-		if r == '\u200d' {
-			// 允许 ZWJ 连接复合 Emoji（如 👨‍👩‍👧、🏳️‍🌈）
+		if r == '\u200d' || r == '\ufe0e' || r == '\ufe0f' || (r >= 0xE0020 && r <= 0xE007F) {
+			// 允许 ZWJ、变体选择符与国旗 Subdivision Tag 序列（Tag 属于 Cf，须在通用 Cf 拒绝之前放行）
 			continue
 		}
 		if unicode.Is(unicode.Cf, r) {
 			// 拒绝其他不可见格式控制字符（如零宽空格 U+200B、双向覆盖 U+202E、BOM U+FEFF 等）
 			return false
-		}
-		if r == '\ufe0e' || r == '\ufe0f' || (r >= 0xE0020 && r <= 0xE007F) {
-			// 允许 Emoji 变体选择符与国旗 Subdivision Tag 序列
-			continue
 		}
 		if r == '\u20e3' {
 			hasKeycapMark = true

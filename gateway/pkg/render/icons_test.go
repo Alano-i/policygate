@@ -260,6 +260,10 @@ func TestSurgeBuiltinGroupIcons(t *testing.T) {
 		"EMOJI::🇨🇳",
 		"EMOJI::🚀",
 		"EMOJI::1️⃣",
+		"EMOJI::🀄",
+		"EMOJI::🃏",
+		"EMOJI::🆘",
+		"EMOJI::🏴󠁧󠁢󠁥󠁮󠁧󠁿",
 		"SF::globe",
 		"SF::paperplane.fill",
 	}

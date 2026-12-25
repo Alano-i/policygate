@@ -287,10 +287,11 @@ func RegisterDomain(m *http.ServeMux, drivers *gwdriver.Manager, idx *rulesets.S
 		target := api.S(policy, "target")
 		if target == "DIRECT" || target == "🎯 全球直连" || target == "全球直连" {
 			if proxies[target] == nil {
-				if proxies["全球直连"] != nil {
-					target = "全球直连"
-				} else if proxies["🎯 全球直连"] != nil {
-					target = "🎯 全球直连"
+				for _, cand := range []string{"全球直连", "🎯 全球直连", "DIRECT"} {
+					if proxies[cand] != nil {
+						target = cand
+						break
+					}
 				}
 			}
 		} else if norm := render.NormalizeSystemGroupName(target); norm != target && proxies[target] == nil && proxies[norm] != nil {

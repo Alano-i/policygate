@@ -153,6 +153,49 @@ func normalizeLegacySystemGroups(cfg, overlay obj) {
 				}
 			}
 		}
+		if extraGroups := overlay.sub("surge").arr("extra_groups"); extraGroups != nil {
+			for i, raw := range extraGroups {
+				line, ok := raw.(string)
+				if !ok {
+					continue
+				}
+				lhs, rhs, hasEq := CutSurgeField(line, '=')
+				if !hasEq {
+					continue
+				}
+				id := strings.TrimSpace(lhs)
+				normID := NormalizeSystemGroupName(id)
+				var parts []string
+				changed := normID != id
+				rest := rhs
+				for idx := 0; rest != ""; idx++ {
+					tok, tail, more := CutSurgeField(rest, ',')
+					t := strings.TrimSpace(tok)
+					if idx > 0 && t != "" {
+						if k, v, isKV := CutSurgeField(t, '='); isKV {
+							if strings.EqualFold(strings.TrimSpace(k), "default") {
+								nv := NormalizeSystemGroupName(strings.TrimSpace(v))
+								if nv != strings.TrimSpace(v) {
+									t = strings.TrimSpace(k) + "=" + nv
+									changed = true
+								}
+							}
+						} else if nt := NormalizeSystemGroupName(t); nt != t {
+							t = nt
+							changed = true
+						}
+					}
+					parts = append(parts, t)
+					if !more {
+						break
+					}
+					rest = tail
+				}
+				if changed {
+					extraGroups[i] = normID + " = " + strings.Join(parts, ", ")
+				}
+			}
+		}
 		for _, r := range overlay.objects("rules_prepend") {
 			normField(r, "outbound")
 		}

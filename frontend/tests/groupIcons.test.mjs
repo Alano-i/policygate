@@ -193,6 +193,10 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
     "EMOJI::🇭🇰",
     "EMOJI::🇨🇳",
     "EMOJI::1️⃣",
+    "EMOJI::🀄",
+    "EMOJI::🃏",
+    "EMOJI::🆘",
+    "EMOJI::🏴󠁧󠁢󠁥󠁮󠁧󠁿",
     "SF::globe",
     "SF::paperplane.fill",
   ]) {
@@ -209,6 +213,9 @@ test("Surge built-in icons (B1 / EMOJI / SF) validate strictly, support catalog 
     "B1::Arrows::Comma,Inject",
     'B1::Arrows::Quote"Inject',
     "EMOJI::plain",
+    "EMOJI::中文",
+    "EMOJI::\u202e",
+    "EMOJI::\u200b",
     "EMOJI::🇭🇰,hidden=1",
     "SF::bad space",
   ]) {

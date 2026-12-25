@@ -75,21 +75,64 @@ function validSurgeSfSymbol(sym: string): boolean {
   return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sym);
 }
 
+function isEmojiBaseCode(code: number): boolean {
+  return (
+    (code >= 0x1f000 && code <= 0x1f2ff) ||
+    (code >= 0x1f300 && code <= 0x1faff) ||
+    (code >= 0x2600 && code <= 0x27bf) ||
+    (code >= 0x2300 && code <= 0x23ff) ||
+    (code >= 0x2b00 && code <= 0x2bff) ||
+    code === 0x00a9 ||
+    code === 0x00ae ||
+    code === 0x203c ||
+    code === 0x2049 ||
+    code === 0x2122 ||
+    code === 0x2139 ||
+    (code >= 0x2194 && code <= 0x2199) ||
+    code === 0x21a9 ||
+    code === 0x21aa ||
+    code === 0x24c2 ||
+    (code >= 0x25aa && code <= 0x25fe) ||
+    code === 0x2934 ||
+    code === 0x2935 ||
+    code === 0x3030 ||
+    code === 0x303d ||
+    code === 0x3297 ||
+    code === 0x3299
+  );
+}
+
 function validSurgeEmoji(emoji: string): boolean {
   if (!emoji || utf8.encode(emoji).length > 64) return false;
-  let hasNonAscii = false;
+  let hasEmoji = false;
+  let hasKeycapBase = false;
+  let hasKeycapMark = false;
   for (const ch of emoji) {
     const code = ch.codePointAt(0) ?? 0;
-    if (/\p{Cc}|\p{Z}/u.test(ch) || code === 0x200b || code === 0x2028 || code === 0x2029) {
+    if (/\p{Cc}|\p{Z}/u.test(ch)) {
       return false;
+    }
+    // 允许 ZWJ、变体选择符与国旗 Subdivision Tag（Tag 属于 Cf，须在通用 Cf 拒绝前放行）
+    if (code === 0x200d || code === 0xfe0e || code === 0xfe0f || (code >= 0xe0020 && code <= 0xe007f)) {
+      continue;
+    }
+    if (/\p{Cf}/u.test(ch)) {
+      return false;
+    }
+    if (code === 0x20e3) {
+      hasKeycapMark = true;
+      continue;
     }
     if (code <= 0x7f) {
       if (!/^[0-9#*]$/.test(ch)) return false;
+      hasKeycapBase = true;
       continue;
     }
-    hasNonAscii = true;
+    if (!isEmojiBaseCode(code)) return false;
+    hasEmoji = true;
   }
-  return hasNonAscii;
+  if (hasKeycapBase && !hasKeycapMark) return false;
+  return hasEmoji || (hasKeycapBase && hasKeycapMark);
 }
 
 // 校验 Surge 原生内置策略组图标（与 Go 端 ValidateSurgeGroupIcon 1:1 对齐）。
