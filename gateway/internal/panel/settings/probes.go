@@ -309,7 +309,15 @@ func (s *Service) ikuai(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		// 若删除文件后环境变量 IKUAI_* 仍会触发自动生效，写入空配置屏蔽文件以真正停用同步。
 		if path != "" && devices.LoadIkuai(path).Configured() {
-			if config.WriteEnv(path, "IKUAI_HOST=", "IKUAI_USERNAME=", "IKUAI_PASSWORD=", "IKUAI_VERIFY_SSL=false") != nil {
+			if config.WriteEnv(path,
+				"IKUAI_AUTH_MODE=",
+				"IKUAI_HOST=",
+				"IKUAI_API_TOKEN=",
+				"IKUAI_TOKEN=",
+				"IKUAI_USERNAME=",
+				"IKUAI_PASSWORD=",
+				"IKUAI_VERIFY_SSL=false",
+			) != nil {
 				return api.Fail(500, "清除环境变量回退失败")
 			}
 			existed = true
@@ -325,43 +333,129 @@ func (s *Service) ikuai(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	saved := devices.LoadIkuai(path)
 	old := saved.Host
-	host := strings.TrimRight(api.S(b, "url"), "/")
-	if host != "" && !strings.Contains(host, "://") {
-		host = "http://" + host
+	oldMode := saved.EffectiveAuthMode()
+
+	rawMode := strings.TrimSpace(api.S(b, "auth_mode"))
+	mode := devices.NormalizeIkuaiAuthMode(rawMode)
+	if rawMode != "" && mode == "" {
+		return api.Bad("不支持的爱快认证模式")
 	}
+	token := strings.TrimSpace(api.Or(api.S(b, "api_token"), api.S(b, "token")))
 	username := api.S(b, "username")
 	password := api.S(b, "password")
+	if mode == "" {
+		switch {
+		case token != "" || b["use_saved_token"] == true || b["clear_token"] == true:
+			mode = devices.IkuaiAuthModeToken
+		case username != "" || password != "" || b["use_saved_password"] == true || b["clear_password"] == true:
+			mode = devices.IkuaiAuthModePassword
+		case saved.Configured():
+			mode = oldMode
+		default:
+			mode = devices.IkuaiAuthModePassword
+		}
+	}
+
+	host := strings.TrimRight(api.S(b, "url"), "/")
+	if host != "" && !strings.Contains(host, "://") {
+		if mode == devices.IkuaiAuthModeToken {
+			host = "https://" + host
+		} else {
+			host = "http://" + host
+		}
+	}
 	verify := b["verify_ssl"] == true
 	if r.Method == "POST" {
 		host = api.Or(host, old)
-		username = api.Or(username, saved.Username)
+		if mode == devices.IkuaiAuthModePassword {
+			username = api.Or(username, saved.Username)
+		}
 		if b["verify_ssl"] == nil {
 			verify = saved.Verify
 		}
-	} else {
-		if host == "" {
-			return api.Fail(422, "请填写爱快管理地址")
-		}
-		if username == "" {
-			return api.Fail(422, "请填写爱快账号")
-		}
+	} else if host == "" {
+		return api.Fail(422, "请填写爱快管理地址")
 	}
 	if !gwdriver.ValidURL(host) {
 		return api.Bad("爱快管理地址无效")
 	}
+
+	if mode == devices.IkuaiAuthModeToken {
+		if b["clear_token"] == true {
+			token = ""
+		} else if token == "" && b["use_saved_token"] != false && saved.Token != "" {
+			if host != old || oldMode != devices.IkuaiAuthModeToken {
+				return api.Bad("更换爱快地址时需重新输入 API 令牌")
+			}
+			token = saved.Token
+		}
+		if r.Method == "PUT" {
+			if token == "" {
+				return api.Fail(422, "请填写爱快个人 API 令牌")
+			}
+			if config.WriteEnv(path,
+				"IKUAI_AUTH_MODE="+devices.IkuaiAuthModeToken,
+				"IKUAI_HOST="+host,
+				"IKUAI_API_TOKEN="+token,
+				"IKUAI_VERIFY_SSL="+strconv.FormatBool(verify),
+			) != nil {
+				return api.Fail(500, "写入失败")
+			}
+			if old != host || oldMode != devices.IkuaiAuthModeToken {
+				s.Devices.ClearIkuai()
+			}
+			return s.Devices.IkuaiView(), nil
+		}
+		if token == "" {
+			return api.Bad("请先填写爱快个人 API 令牌")
+		}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		clients, err := (devices.Ikuai{
+			Host:     host,
+			AuthMode: devices.IkuaiAuthModeToken,
+			Token:    token,
+			Verify:   verify,
+		}).Clients(ctx)
+		out := api.M{
+			"ok":           err == nil,
+			"auth_mode":    devices.IkuaiAuthModeToken,
+			"device_count": len(clients),
+			"latency_ms":   time.Since(start).Milliseconds(),
+			"error":        nil,
+		}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		return out, nil
+	}
+
+	if r.Method == "PUT" && username == "" {
+		return api.Fail(422, "请填写爱快账号")
+	}
 	if b["clear_password"] == true {
 		password = ""
 	} else if password == "" && b["use_saved_password"] != false && saved.Password != "" {
-		if host != old || username != saved.Username {
+		if host != old || username != saved.Username || oldMode != devices.IkuaiAuthModePassword {
 			return api.Bad("更换爱快地址或账号时需显式输入密码")
 		}
 		password = saved.Password
 	}
 	if r.Method == "PUT" {
-		if config.WriteEnv(path, "IKUAI_HOST="+host, "IKUAI_USERNAME="+username, "IKUAI_PASSWORD="+password, "IKUAI_VERIFY_SSL="+strconv.FormatBool(verify)) != nil {
+		if password == "" && b["clear_password"] != true {
+			return api.Fail(422, "请填写爱快登录密码")
+		}
+		if config.WriteEnv(path,
+			"IKUAI_AUTH_MODE="+devices.IkuaiAuthModePassword,
+			"IKUAI_HOST="+host,
+			"IKUAI_USERNAME="+username,
+			"IKUAI_PASSWORD="+password,
+			"IKUAI_VERIFY_SSL="+strconv.FormatBool(verify),
+		) != nil {
 			return api.Fail(500, "写入失败")
 		}
-		if old != host || saved.Username != username || password == "" {
+		if old != host || oldMode != devices.IkuaiAuthModePassword || saved.Username != username || password == "" {
 			s.Devices.ClearIkuai()
 		}
 		return s.Devices.IkuaiView(), nil
@@ -372,8 +466,20 @@ func (s *Service) ikuai(r *http.Request, b api.M) (api.M, *api.Failure) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	clients, err := (devices.Ikuai{Host: host, Username: username, Password: password, Verify: verify}).Clients(ctx)
-	out := api.M{"ok": err == nil, "device_count": len(clients), "latency_ms": time.Since(start).Milliseconds(), "error": nil}
+	clients, err := (devices.Ikuai{
+		Host:     host,
+		AuthMode: devices.IkuaiAuthModePassword,
+		Username: username,
+		Password: password,
+		Verify:   verify,
+	}).Clients(ctx)
+	out := api.M{
+		"ok":           err == nil,
+		"auth_mode":    devices.IkuaiAuthModePassword,
+		"device_count": len(clients),
+		"latency_ms":   time.Since(start).Milliseconds(),
+		"error":        nil,
+	}
 	if err != nil {
 		out["error"] = err.Error()
 	}

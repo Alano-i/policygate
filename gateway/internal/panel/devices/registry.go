@@ -320,11 +320,21 @@ func (d *DeviceRegistry) IkuaiView() M {
 	ik := LoadIkuai(d.ikuaiEnvPath())
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	authMode := ik.EffectiveAuthMode()
+	if !ik.Configured() {
+		if m := NormalizeIkuaiAuthMode(ik.AuthMode); m != "" {
+			authMode = m
+		} else {
+			authMode = IkuaiAuthModeToken
+		}
+	}
 	return M{
 		"configured":   ik.Configured(),
+		"auth_mode":    authMode,
 		"url":          ik.Host,
 		"username":     ik.Username,
 		"verify_ssl":   ik.Verify,
+		"has_token":    ik.Token != "",
 		"has_password": ik.Password != "",
 		"synced_count": len(d.ikuaiClients),
 		"synced_at":    d.ikuaiUpdated,
@@ -338,7 +348,7 @@ func (d *DeviceRegistry) SyncIkuai(ctx context.Context, force bool) M {
 	result := M{"ok": false, "configured": ik.Configured(), "synced_count": len(d.ikuaiClients), "updated_at": d.ikuaiUpdated, "error": nil}
 	if !ik.Configured() {
 		d.mu.Unlock()
-		result["error"] = "未配置 SECRETS_DIR/ikuai.env（IKUAI_HOST / IKUAI_USERNAME / IKUAI_PASSWORD）"
+		result["error"] = "未配置 SECRETS_DIR/ikuai.env（爱快地址与 API 令牌或账号密码）"
 		return result
 	}
 	if !force && float64(time.Now().Unix())-d.ikuaiTimestamp < 600 {

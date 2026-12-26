@@ -31,7 +31,7 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 			values = append(values, v)
 		}
 	}
-	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY"), env("IKUAI_PASSWORD")} {
+	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY"), env("IKUAI_PASSWORD"), env("IKUAI_API_TOKEN"), env("IKUAI_TOKEN")} {
 		add(v)
 	}
 	var visit func(string, any)

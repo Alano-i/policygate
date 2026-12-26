@@ -6,8 +6,11 @@ import {
   ChevronRight,
   Compass,
   Copy,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
+  Lock,
   Network,
   Plus,
   Radar,
@@ -47,6 +50,7 @@ import type {
   SettingSource,
   TargetSingBoxVersion,
   UniFiTestResponse,
+  IkuaiAuthMode,
   IkuaiTestResponse,
 } from "../types";
 import {
@@ -203,8 +207,15 @@ export function SystemSettings({
   const [deletingUnifi, setDeletingUnifi] = useState(false);
   const [unifiTestRes, setUnifiTestRes] = useState<UniFiTestResponse | null>(null);
 
+  const [ikuaiAuthMode, setIkuaiAuthMode] = useState<IkuaiAuthMode>("token");
+  const [ikuaiSavedAuthMode, setIkuaiSavedAuthMode] = useState<IkuaiAuthMode>("token");
   const [ikuaiUrl, setIkuaiUrl] = useState("");
+  const [ikuaiSavedUrl, setIkuaiSavedUrl] = useState("");
+  const [ikuaiApiToken, setIkuaiApiToken] = useState("");
+  const [ikuaiHasToken, setIkuaiHasToken] = useState(false);
+  const [ikuaiShowToken, setIkuaiShowToken] = useState(false);
   const [ikuaiUsername, setIkuaiUsername] = useState("");
+  const [ikuaiSavedUsername, setIkuaiSavedUsername] = useState("");
   const [ikuaiPassword, setIkuaiPassword] = useState("");
   const [ikuaiHasPassword, setIkuaiHasPassword] = useState(false);
   const [ikuaiConfigured, setIkuaiConfigured] = useState(false);
@@ -351,9 +362,15 @@ export function SystemSettings({
       setUnifiVerifySsl(Boolean(unifiCfg.verify_ssl));
       setUnifiSyncedCount(unifiCfg.synced_count || 0);
 
+      const ikMode: IkuaiAuthMode = ikuaiCfg.auth_mode === "password" ? "password" : "token";
+      setIkuaiAuthMode(ikMode);
+      setIkuaiSavedAuthMode(ikMode);
       setIkuaiUrl(ikuaiCfg.url || "");
+      setIkuaiSavedUrl(ikuaiCfg.url || "");
+      setIkuaiHasToken(Boolean(ikuaiCfg.has_token));
       setIkuaiUsername(ikuaiCfg.username || "");
-      setIkuaiHasPassword(ikuaiCfg.has_password);
+      setIkuaiSavedUsername(ikuaiCfg.username || "");
+      setIkuaiHasPassword(Boolean(ikuaiCfg.has_password));
       setIkuaiConfigured(ikuaiCfg.configured);
       setIkuaiVerifySsl(Boolean(ikuaiCfg.verify_ssl));
       setIkuaiSyncedCount(ikuaiCfg.synced_count || 0);
@@ -908,20 +925,31 @@ export function SystemSettings({
   };
 
   const handleTestIkuai = async () => {
-    if (!ikuaiUrl.trim()) {
+    const url = ikuaiUrl.trim();
+    if (!url) {
       flash("warn", "请先填写爱快管理地址");
       return;
     }
     setTestingIkuai(true);
     setIkuaiTestRes(null);
     try {
-      const res = await api.testIkuaiSettings({
-        url: ikuaiUrl.trim(),
-        username: ikuaiUsername.trim() || undefined,
-        password: ikuaiPassword || undefined,
-        use_saved_password: !ikuaiPassword && ikuaiHasPassword,
-        verify_ssl: ikuaiVerifySsl,
-      });
+      const res =
+        ikuaiAuthMode === "token"
+          ? await api.testIkuaiSettings({
+              auth_mode: "token",
+              url,
+              api_token: ikuaiApiToken.trim() || undefined,
+              use_saved_token: !ikuaiApiToken.trim() && ikuaiHasToken && ikuaiSavedAuthMode === "token",
+              verify_ssl: ikuaiVerifySsl,
+            })
+          : await api.testIkuaiSettings({
+              auth_mode: "password",
+              url,
+              username: ikuaiUsername.trim() || undefined,
+              password: ikuaiPassword || undefined,
+              use_saved_password: !ikuaiPassword && ikuaiHasPassword && ikuaiSavedAuthMode === "password",
+              verify_ssl: ikuaiVerifySsl,
+            });
       setIkuaiTestRes(res);
       if (res.ok) {
         flash("ok", `爱快连接正常，获取到 ${res.device_count} 台终端设备记录`);
@@ -936,31 +964,66 @@ export function SystemSettings({
   };
 
   const handleSaveIkuai = async () => {
-    if (!ikuaiUrl.trim()) {
+    const url = ikuaiUrl.trim();
+    const normalizedUrl = url.replace(/\/+$/, "");
+    const normalizedSavedUrl = ikuaiSavedUrl.trim().replace(/\/+$/, "");
+    if (!normalizedUrl) {
       flash("warn", "请先填写爱快管理地址");
       return;
     }
-    if (!ikuaiUsername.trim()) {
-      flash("warn", "请先填写爱快账号");
-      return;
-    }
-    if (!ikuaiHasPassword && !ikuaiPassword) {
-      flash("warn", "首次配置请填写爱快登录密码");
-      return;
+    if (ikuaiAuthMode === "token") {
+      const canReuseToken = ikuaiHasToken && ikuaiSavedAuthMode === "token" && normalizedUrl === normalizedSavedUrl;
+      if (!canReuseToken && !ikuaiApiToken.trim()) {
+        flash("warn", "请填写爱快个人 API 令牌");
+        return;
+      }
+    } else {
+      if (!ikuaiUsername.trim()) {
+        flash("warn", "请先填写爱快账号");
+        return;
+      }
+      const canReusePassword =
+        ikuaiHasPassword &&
+        ikuaiSavedAuthMode === "password" &&
+        normalizedUrl === normalizedSavedUrl &&
+        ikuaiUsername.trim() === ikuaiSavedUsername.trim();
+      if (!canReusePassword && !ikuaiPassword) {
+        flash("warn", "请填写爱快登录密码");
+        return;
+      }
     }
     setSavingIkuai(true);
     try {
-      const res = await api.saveIkuaiSettings({
-        url: ikuaiUrl.trim(),
-        username: ikuaiUsername.trim(),
-        password: ikuaiPassword || undefined,
-        verify_ssl: ikuaiVerifySsl,
-      });
-      setIkuaiUrl(res.url || ikuaiUrl.trim());
+      const res =
+        ikuaiAuthMode === "token"
+          ? await api.saveIkuaiSettings({
+              auth_mode: "token",
+              url,
+              api_token: ikuaiApiToken.trim() || undefined,
+              verify_ssl: ikuaiVerifySsl,
+            })
+          : await api.saveIkuaiSettings({
+              auth_mode: "password",
+              url,
+              username: ikuaiUsername.trim(),
+              password: ikuaiPassword || undefined,
+              verify_ssl: ikuaiVerifySsl,
+            });
+      const nextMode: IkuaiAuthMode = res.auth_mode === "password" ? "password" : "token";
+      setIkuaiAuthMode(nextMode);
+      setIkuaiSavedAuthMode(nextMode);
+      setIkuaiUrl(res.url || url);
+      setIkuaiSavedUrl(res.url || url);
       setIkuaiConfigured(res.configured);
-      setIkuaiHasPassword(res.has_password);
+      setIkuaiHasToken(Boolean(res.has_token));
+      setIkuaiUsername(res.username || "");
+      setIkuaiSavedUsername(res.username || "");
+      setIkuaiHasPassword(Boolean(res.has_password));
       setIkuaiSyncedCount(res.synced_count || 0);
+      setIkuaiApiToken("");
       setIkuaiPassword("");
+      setIkuaiShowToken(false);
+      setIkuaiTestRes(null);
       await onSettingsChanged();
       if (res.configured) {
         try {
@@ -969,7 +1032,10 @@ export function SystemSettings({
             setIkuaiSyncedCount(syncRes.synced_count || 0);
             flash("ok", `爱快配置已保存并立即同步了 ${syncRes.synced_count} 台终端设备`);
           } else {
-            flash("warn", `爱快配置已保存，首次同步失败：${syncRes.error || "请检查网络或账号密码"}`);
+            flash(
+              "warn",
+              `爱快配置已保存，首次同步失败：${syncRes.error || (nextMode === "token" ? "请检查网络或 API 令牌" : "请检查网络或账号密码")}`,
+            );
           }
         } catch (syncEx) {
           flash("warn", `爱快配置已保存，首次同步失败：${syncEx instanceof Error ? syncEx.message : String(syncEx)}`);
@@ -989,8 +1055,15 @@ export function SystemSettings({
     try {
       const res = await api.deleteIkuaiSettings();
       setIkuaiConfigured(res.configured);
+      setIkuaiAuthMode("token");
+      setIkuaiSavedAuthMode("token");
       setIkuaiUrl("");
+      setIkuaiSavedUrl("");
+      setIkuaiApiToken("");
+      setIkuaiHasToken(false);
+      setIkuaiShowToken(false);
       setIkuaiUsername("");
+      setIkuaiSavedUsername("");
       setIkuaiPassword("");
       setIkuaiHasPassword(false);
       setIkuaiSyncedCount(0);
@@ -2188,107 +2261,246 @@ export function SystemSettings({
         </div>
 
         {/* 爱快 iKuai */}
-        <div
-          className="rounded-xl p-4 space-y-3"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-        >
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold">爱快 (iKuai) 设备名称同步（ikuai.env）</span>
-              <span
-                className="pp-chip text-[11px]"
-                style={{
-                  background: ikuaiConfigured ? "var(--good-soft)" : "var(--chip)",
-                  color: ikuaiConfigured ? "var(--good-ink)" : "var(--text-muted)",
-                }}
-              >
-                {ikuaiConfigured ? `已配置 · 已同步 ${ikuaiSyncedCount} 台` : "未配置"}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              {ikuaiConfigured && (
-                <button
-                  type="button"
-                  className="pp-btn pp-btn-danger text-xs"
-                  disabled={deletingIkuai}
-                  onClick={() => void handleDeleteIkuai()}
-                >
-                  <Trash2 size={13} /> 移除
-                </button>
-              )}
-              <button
-                type="button"
-                className="pp-btn text-xs"
-                disabled={testingIkuai || !ikuaiUrl.trim()}
-                onClick={() => void handleTestIkuai()}
-              >
-                {testingIkuai ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                测试爱快
-              </button>
-              <button
-                type="button"
-                className="pp-btn pp-btn-primary text-xs"
-                disabled={savingIkuai || !ikuaiUrl.trim() || !ikuaiUsername.trim() || (!ikuaiHasPassword && !ikuaiPassword)}
-                onClick={() => void handleSaveIkuai()}
-              >
-                {savingIkuai ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-                保存爱快
-              </button>
-            </div>
-          </div>
+        {(() => {
+          const normalizedUrl = ikuaiUrl.trim().replace(/\/+$/, "");
+          const normalizedSavedUrl = ikuaiSavedUrl.trim().replace(/\/+$/, "");
+          const isTokenMode = ikuaiAuthMode === "token";
+          const canReuseSavedToken =
+            ikuaiHasToken && ikuaiSavedAuthMode === "token" && normalizedUrl === normalizedSavedUrl;
+          const canReuseSavedPassword =
+            ikuaiHasPassword &&
+            ikuaiSavedAuthMode === "password" &&
+            normalizedUrl === normalizedSavedUrl &&
+            ikuaiUsername.trim() === ikuaiSavedUsername.trim();
+          const canSaveIkuai = isTokenMode
+            ? Boolean(normalizedUrl && (ikuaiApiToken.trim() || canReuseSavedToken))
+            : Boolean(normalizedUrl && ikuaiUsername.trim() && (ikuaiPassword || canReuseSavedPassword));
+          const switchingIkuaiMode = ikuaiConfigured && ikuaiSavedAuthMode !== ikuaiAuthMode;
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <input
-              type="text"
-              className="pp-input mono"
-              placeholder="https://192.168.1.1（兼容 3.x / 4.x）"
-              value={ikuaiUrl}
-              onChange={(e) => setIkuaiUrl(e.target.value)}
-            />
-            <input
-              type="text"
-              className="pp-input mono"
-              placeholder="爱快账号（如 admin）"
-              value={ikuaiUsername}
-              onChange={(e) => setIkuaiUsername(e.target.value)}
-            />
-            <input
-              type="password"
-              className="pp-input mono"
-              placeholder={ikuaiHasPassword ? "已保存密码（留空保留）" : "爱快登录密码"}
-              value={ikuaiPassword}
-              onChange={(e) => setIkuaiPassword(e.target.value)}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
-              <input
-                type="checkbox"
-                checked={ikuaiVerifySsl}
-                onChange={(e) => setIkuaiVerifySsl(e.target.checked)}
-              />
-              校验爱快 HTTPS 证书（自签证书请保持不勾选）
-            </label>
-            <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-              仅只读同步终端备注名、主机名与 DHCP 租约，每 10 分钟自动刷新
-            </span>
-          </div>
-
-          {ikuaiTestRes && (
+          return (
             <div
-              className="rounded-lg px-3 py-2 text-xs"
-              style={{
-                background: ikuaiTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                color: ikuaiTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-              }}
+              className="rounded-xl p-4 space-y-3"
+              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
             >
-              {ikuaiTestRes.ok
-                ? `连接正常：获取到 ${ikuaiTestRes.device_count} 台终端记录（${ikuaiTestRes.latency_ms} ms）`
-                : ikuaiTestRes.error}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold">爱快 (iKuai) 设备名称同步（ikuai.env）</span>
+                  <span
+                    className="pp-chip text-[11px]"
+                    style={{
+                      background: ikuaiConfigured ? "var(--good-soft)" : "var(--chip)",
+                      color: ikuaiConfigured ? "var(--good-ink)" : "var(--text-muted)",
+                    }}
+                  >
+                    {ikuaiConfigured
+                      ? `已配置 · ${ikuaiSavedAuthMode === "token" ? "API 令牌" : "账号密码"} · 已同步 ${ikuaiSyncedCount} 台`
+                      : "未配置"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {ikuaiConfigured && (
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-danger text-xs"
+                      disabled={deletingIkuai}
+                      onClick={() => void handleDeleteIkuai()}
+                    >
+                      <Trash2 size={13} /> 移除
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pp-btn text-xs"
+                    disabled={testingIkuai || !normalizedUrl}
+                    onClick={() => void handleTestIkuai()}
+                  >
+                    {testingIkuai ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                    测试爱快
+                  </button>
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-primary text-xs"
+                    disabled={savingIkuai || !canSaveIkuai}
+                    onClick={() => void handleSaveIkuai()}
+                  >
+                    {savingIkuai ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                    保存爱快
+                  </button>
+                </div>
+              </div>
+
+              {/* 认证方式分段切换 */}
+              <div className="flex items-center gap-3 flex-wrap">
+                <div
+                  className="inline-flex items-center p-[3px] rounded-[9px] gap-0.5"
+                  role="tablist"
+                  aria-label="爱快认证方式"
+                  style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isTokenMode}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
+                    style={{
+                      background: isTokenMode ? "var(--surface-1)" : "transparent",
+                      color: isTokenMode ? "var(--text-primary)" : "var(--text-secondary)",
+                      fontWeight: isTokenMode ? 600 : 500,
+                      boxShadow: isTokenMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
+                      border: "none",
+                    }}
+                    onClick={() => {
+                      setIkuaiAuthMode("token");
+                      setIkuaiTestRes(null);
+                    }}
+                  >
+                    <KeyRound size={13} />
+                    <span>API 令牌</span>
+                    <span
+                      className="text-[10px] font-semibold px-1.5 py-[1px] rounded"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      4.0+ 推荐
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!isTokenMode}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
+                    style={{
+                      background: !isTokenMode ? "var(--surface-1)" : "transparent",
+                      color: !isTokenMode ? "var(--text-primary)" : "var(--text-secondary)",
+                      fontWeight: !isTokenMode ? 600 : 500,
+                      boxShadow: !isTokenMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
+                      border: "none",
+                    }}
+                    onClick={() => {
+                      setIkuaiAuthMode("password");
+                      setIkuaiShowToken(false);
+                      setIkuaiTestRes(null);
+                    }}
+                  >
+                    <Lock size={13} />
+                    <span>账号密码</span>
+                    <span
+                      className="text-[10px] font-medium px-1.5 py-[1px] rounded"
+                      style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                    >
+                      3.x / 4.x
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {switchingIkuaiMode && (
+                <div
+                  className="rounded-lg px-3 py-2 text-xs"
+                  style={{
+                    background: "var(--warning-soft)",
+                    border: "1px solid color-mix(in srgb, var(--warning) 35%, transparent)",
+                    color: "var(--warning-ink)",
+                  }}
+                >
+                  {isTokenMode
+                    ? `当前仍在使用「账号密码」模式同步（已同步 ${ikuaiSyncedCount} 台）；填入个人 API 令牌并保存后将平滑切换至 4.0 令牌模式。`
+                    : `当前正在使用「API 令牌」模式同步（已同步 ${ikuaiSyncedCount} 台）；填写账号密码并保存后将切回兼容模式。`}
+                </div>
+              )}
+
+              {isTokenMode ? (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <input
+                    type="text"
+                    className="pp-input mono sm:col-span-5"
+                    placeholder="https://192.168.1.1（爱快 4.0+，支持自签 HTTPS）"
+                    value={ikuaiUrl}
+                    onChange={(e) => setIkuaiUrl(e.target.value)}
+                  />
+                  <div className="relative flex items-center sm:col-span-7">
+                    <input
+                      type={ikuaiShowToken ? "text" : "password"}
+                      className="pp-input mono w-full pr-9"
+                      placeholder={
+                        ikuaiHasToken && ikuaiSavedAuthMode === "token"
+                          ? "已保存 API 令牌（留空保留）"
+                          : "粘贴爱快 4.0 个人 API 令牌（Bearer Token）"
+                      }
+                      value={ikuaiApiToken}
+                      onChange={(e) => setIkuaiApiToken(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="absolute right-2 p-1 rounded cursor-pointer"
+                      style={{ color: "var(--text-muted)", background: "transparent", border: "none" }}
+                      title={ikuaiShowToken ? "隐藏令牌" : "显示令牌"}
+                      aria-label={ikuaiShowToken ? "隐藏令牌" : "显示令牌"}
+                      onClick={() => setIkuaiShowToken((v) => !v)}
+                    >
+                      {ikuaiShowToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    className="pp-input mono"
+                    placeholder="https://192.168.1.1（兼容 3.x / 4.x）"
+                    value={ikuaiUrl}
+                    onChange={(e) => setIkuaiUrl(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="pp-input mono"
+                    placeholder="爱快账号（如 admin）"
+                    value={ikuaiUsername}
+                    onChange={(e) => setIkuaiUsername(e.target.value)}
+                  />
+                  <input
+                    type="password"
+                    className="pp-input mono"
+                    placeholder={
+                      ikuaiHasPassword && ikuaiSavedAuthMode === "password"
+                        ? "已保存密码（留空保留）"
+                        : "爱快登录密码"
+                    }
+                    value={ikuaiPassword}
+                    onChange={(e) => setIkuaiPassword(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+                  <input
+                    type="checkbox"
+                    checked={ikuaiVerifySsl}
+                    onChange={(e) => setIkuaiVerifySsl(e.target.checked)}
+                  />
+                  校验爱快 HTTPS 证书（自签证书请保持不勾选）
+                </label>
+                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  仅只读同步终端备注名、主机名与 DHCP 租约，每 10 分钟自动刷新
+                </span>
+              </div>
+
+              {ikuaiTestRes && (
+                <div
+                  className="rounded-lg px-3 py-2 text-xs"
+                  style={{
+                    background: ikuaiTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                    color: ikuaiTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                  }}
+                >
+                  {ikuaiTestRes.ok
+                    ? `连接正常（${ikuaiTestRes.auth_mode === "token" ? "v4.0 API 令牌" : "账号密码"}）：获取到 ${ikuaiTestRes.device_count} 台终端记录（${ikuaiTestRes.latency_ms} ms）`
+                    : ikuaiTestRes.error}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
 
         {/* CONN_AGENTS */}
         <div className="space-y-2.5">

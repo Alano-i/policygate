@@ -1796,11 +1796,15 @@ export interface UniFiTestResponse {
   error: string | null;
 }
 
+export type IkuaiAuthMode = "token" | "password";
+
 export interface IkuaiSettingsResponse {
   configured: boolean;
+  auth_mode: IkuaiAuthMode;
   url: string;
   username: string;
   verify_ssl: boolean;
+  has_token: boolean;
   has_password: boolean;
   synced_count: number;
   synced_at: string | null;
@@ -1809,6 +1813,7 @@ export interface IkuaiSettingsResponse {
 
 export interface IkuaiTestResponse {
   ok: boolean;
+  auth_mode?: IkuaiAuthMode;
   device_count: number;
   latency_ms: number;
   error: string | null;
