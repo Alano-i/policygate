@@ -24,6 +24,7 @@ For Debian or Ubuntu VM/LXC without Docker, follow the [systemd runbook](../../d
 1. Verify the installer and archive against the release SHA256SUMS. Run `sudo bash policygate-systemd.sh preflight`. Report port 53 owners, LXC capability gaps and sysctl changes. Offer `--disable-dns` to preserve the existing resolver.
 2. After approval for host changes, use `sudo bash policygate-systemd.sh install --mode stack` and check `sudo policygate-manage status`. Keep the network mode at `none` until interfaces and return routes are confirmed. Never display `/etc/policygate` credentials.
 3. Use `sudo policygate-manage upgrade --panel-only` for a split panel update. Compare gateway and sing-box PIDs and verify DNS. Schedule `upgrade --full` or `rollback` during maintenance. Failed activation triggers automatic recovery. Keep data with `uninstall --keep-data` after removing upstream traffic steering.
+4. Native systemd installs also ship on-demand `policygate-updater.path` / `policygate-updater.service` units for Web UI self-updates (`System Settings -> System Update`, backed by admin-only `/api/system/update*` endpoints). Web upgrades run `upgrade --full` with independent root-side official `SHA256SUMS` verification and briefly restart gateway/panel; inspect `journalctl -u policygate-updater` when troubleshooting. Docker deployments stay read-only in this drawer and only check releases / show the Compose pull command.
 
 ## Workflow 1: Pre-Flight Host & Router Environment Detection (`[AUTO]` Read-Only)
 

@@ -159,6 +159,15 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 	return b, nil
 }
 
+// ExportSnapshot 导出序列化后的策略配置快照，供系统升级前自动归档复用。
+func (s *Service) ExportSnapshot(withSecrets bool) ([]byte, error) {
+	b, err := s.export(withSecrets)
+	if err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(b, "", "  ")
+}
+
 func (s *Service) validate(b Bundle) (api.M, error) {
 	if b.Schema != 1 || b.Product != "policygate" || b.Exported.IsZero() || b.Version == "" || len(b.Files) == 0 || checksum(b.Files) != b.Hash {
 		return nil, invalid

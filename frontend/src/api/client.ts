@@ -89,6 +89,7 @@ import type {
   SubscriptionSyncResult,
   SurgeVerifyResponse,
   SystemStatus,
+  SystemUpdateStatusResponse,
   TargetSingBoxVersion,
   TrafficDevicesResponse,
   TrafficLeaksResponse,
@@ -1059,6 +1060,37 @@ export const api = {
       method: "POST",
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({}),
+    }),
+
+  // System online update & rollback (admin only)
+  getSystemUpdate: () => req<SystemUpdateStatusResponse>("/api/system/update"),
+
+  checkSystemUpdate: () =>
+    req<SystemUpdateStatusResponse>("/api/system/update/check", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({}),
+    }),
+
+  updateSystemUpdateSettings: (autoUpdate: boolean) =>
+    req<SystemUpdateStatusResponse>("/api/system/update/settings", {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({ auto_update: autoUpdate }),
+    }),
+
+  applySystemUpdate: (version?: string) =>
+    req<SystemUpdateStatusResponse>("/api/system/update/apply", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(version ? { version } : {}),
+    }),
+
+  rollbackSystemUpdate: (snapshotId?: string) =>
+    req<SystemUpdateStatusResponse>("/api/system/update/rollback", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
     }),
 };
 

@@ -2684,3 +2684,51 @@ export interface DashboardLatencyHistoryResponse {
     points: { ts: number; delay_ms: number | null; ok: boolean }[];
   }[];
 }
+
+// ---------------- System Online Update & Rollback ----------------
+
+export interface SystemUpdateReleaseNotes {
+  tag: string;
+  version: string;
+  published_at: string;
+  body: string;
+}
+
+export interface SystemUpdateTask {
+  id: string;
+  action: "upgrade" | "rollback" | "";
+  state: "idle" | "running" | "succeeded" | "failed";
+  target: string;
+  progress: number;
+  message: string;
+  source?: "manual" | "auto" | "";
+  rolled_back?: boolean;
+  error?: string;
+  updated_at?: string;
+}
+
+export interface SystemUpdateBackupSlot {
+  id: string;
+  version: string;
+  created_at: string;
+}
+
+export interface SystemUpdateStatusResponse {
+  current_version: string;
+  arch: string;
+  deployment_kind: "systemd" | "docker";
+  can_self_update: boolean;
+  self_update_reason?: string;
+  docker_upgrade_cmd?: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  checked_at: string;
+  check_error?: string;
+  release_notes: SystemUpdateReleaseNotes | null;
+  auto_update: boolean;
+  auto_update_hour: number;
+  skipped_version?: string;
+  task: SystemUpdateTask;
+  previous_backup: SystemUpdateBackupSlot | null;
+}

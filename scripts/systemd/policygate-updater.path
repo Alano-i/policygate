@@ -1,0 +1,10 @@
+[Unit]
+Description=PolicyGate self-update request watcher
+After=local-fs.target
+
+[Path]
+PathExists=/var/lib/policygate/data/updater/request.env
+Unit=policygate-updater.service
+
+[Install]
+WantedBy=multi-user.target

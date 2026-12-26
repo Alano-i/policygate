@@ -31,6 +31,7 @@ import { NotificationsCard } from "../components/NotificationsCard";
 import { TailscaleCard } from "../components/TailscaleCard";
 import { BackupRestoreCard } from "../components/BackupRestoreCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
+import { SystemUpdateDrawer } from "../components/SystemUpdateDrawer";
 import { useToast } from "../components/ToastProvider";
 import type {
   ConnAgentEntry,
@@ -48,6 +49,7 @@ import type {
   SSHSettingsResponse,
   SSHTestResponse,
   SettingSource,
+  SystemUpdateStatusResponse,
   TargetSingBoxVersion,
   UniFiTestResponse,
   IkuaiAuthMode,
@@ -116,6 +118,10 @@ export function SystemSettings({
   const [sources, setSources] = useState<Record<string, SettingSource>>({});
   const [embeddedGateway, setEmbeddedGateway] = useState<boolean | null>(null);
   const [raRefreshSignal, setRaRefreshSignal] = useState(0);
+  const [sysUpdate, setSysUpdate] = useState<SystemUpdateStatusResponse | null>(null);
+  const [sysUpdateLoading, setSysUpdateLoading] = useState(false);
+  const [sysUpdateError, setSysUpdateError] = useState("");
+  const [sysUpdateOpen, setSysUpdateOpen] = useState(false);
 
   // Section 1: Basic & Mode
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>("pbr_router");
@@ -384,6 +390,33 @@ export function SystemSettings({
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const loadSystemUpdate = useCallback(async () => {
+    if (!admin) return;
+    setSysUpdateLoading(true);
+    try {
+      const res = await api.getSystemUpdate();
+      setSysUpdate(res);
+      setSysUpdateError("");
+    } catch (ex) {
+      setSysUpdateError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSysUpdateLoading(false);
+    }
+  }, [admin]);
+
+  const handleSystemUpdateUpdated = useCallback((next: SystemUpdateStatusResponse) => {
+    setSysUpdate(next);
+    setSysUpdateError("");
+  }, []);
+
+  const handleCloseSystemUpdate = useCallback(() => {
+    setSysUpdateOpen(false);
+  }, []);
+
+  useEffect(() => {
+    void loadSystemUpdate();
+  }, [loadSystemUpdate]);
 
   const gatewayHost = useMemo(() => extractHostFromUrl(gatewayApiUrl), [gatewayApiUrl]);
   const loopbackHint = useMemo(() => isLoopbackUrl(subBaseUrl), [subBaseUrl]);
@@ -1126,12 +1159,64 @@ export function SystemSettings({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {admin && (
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              style={
+                sysUpdate?.task?.state === "running"
+                  ? {
+                      borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border))",
+                      color: "var(--accent)",
+                    }
+                  : sysUpdate?.has_update
+                    ? {
+                        borderColor: "color-mix(in srgb, var(--good) 40%, var(--border))",
+                        background: "color-mix(in srgb, var(--good-soft) 55%, var(--surface-1))",
+                      }
+                    : undefined
+              }
+              onClick={() => {
+                setSysUpdateOpen(true);
+                if (!sysUpdate) void loadSystemUpdate();
+              }}
+            >
+              {sysUpdate?.task?.state === "running" ? (
+                <span>系统更新中 ({Math.max(0, Math.min(100, sysUpdate.task.progress))}%)</span>
+              ) : sysUpdate?.has_update && sysUpdate.latest_tag ? (
+                <>
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: "var(--good)" }}
+                  />
+                  <span>系统更新</span>
+                  <span
+                    className="mono text-[10.5px] font-semibold px-1.5 py-px rounded-full"
+                    style={{ background: "var(--good)", color: "#ffffff" }}
+                  >
+                    {sysUpdate.latest_tag}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span>系统更新</span>
+                  {sysUpdate?.current_version && (
+                    <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      {sysUpdate.current_version.startsWith("v") || sysUpdate.current_version === "dev"
+                        ? sysUpdate.current_version
+                        : `v${sysUpdate.current_version}`}
+                    </span>
+                  )}
+                </>
+              )}
+            </button>
+          )}
           {admin && onLogoutAll && (
             <button type="button" className="pp-btn text-xs" onClick={onLogoutAll}>
               使所有已登录设备下线
             </button>
           )}
-          <button type="button" className="pp-btn text-xs" onClick={() => void loadAll()}>
+          <button type="button" className="pp-btn text-xs" onClick={() => { void loadAll(); void loadSystemUpdate(); }}>
             <RefreshCw size={13} /> 刷新状态
           </button>
           <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={onOpenWizard}>
@@ -2718,6 +2803,17 @@ export function SystemSettings({
         setRaRefreshSignal(n => n + 1);
         await Promise.all([loadAll(true), onSettingsChanged()]);
       }} />}
+      {admin && (
+        <SystemUpdateDrawer
+          open={sysUpdateOpen}
+          data={sysUpdate}
+          loading={sysUpdateLoading}
+          error={sysUpdateError}
+          onRetry={loadSystemUpdate}
+          onClose={handleCloseSystemUpdate}
+          onUpdated={handleSystemUpdateUpdated}
+        />
+      )}
     </div>
   );
 }
