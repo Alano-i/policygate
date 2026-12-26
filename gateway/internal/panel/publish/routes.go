@@ -17,6 +17,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
 	"policygate/gateway/internal/panel/compiler"
@@ -323,6 +324,11 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	res["embedded_gateway"] = s.Config.Embedded
 	res["gateway_kernel"] = kernel
 	res["settings_generation"] = s.Settings.Generation()
+	appVersion := strings.TrimSpace(gateway.Version)
+	if appVersion == "" {
+		appVersion = "dev"
+	}
+	res["app_version"] = appVersion
 	res["features"] = features
 	res["dirty"] = dirty
 	res["has_live"] = m != nil

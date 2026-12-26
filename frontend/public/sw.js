@@ -1,5 +1,5 @@
-const CACHE = "policygate-pwa-v1";
-const files = ["/manifest.webmanifest", "/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/apple-touch-icon.png"];
+const CACHE = "policygate-pwa-v2";
+const files = ["/theme-init.js", "/manifest.webmanifest", "/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/apple-touch-icon.png"];
 const asset = /^\/assets\/[\w.-]+-[\w-]{8,}\.(js|css|woff2?|png|svg)$/;
 
 async function update(cache, path) {

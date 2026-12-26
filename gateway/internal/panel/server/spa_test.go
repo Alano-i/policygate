@@ -17,7 +17,7 @@ func TestPWAAssets(t *testing.T) {
 	if e := os.Mkdir(filepath.Join(root, "icons"), 0755); e != nil {
 		t.Fatal(e)
 	}
-	for _, name := range []string{"index.html", "manifest.webmanifest", "sw.js", "icons/icon-192.png"} {
+	for _, name := range []string{"index.html", "theme-init.js", "manifest.webmanifest", "sw.js", "icons/icon-192.png"} {
 		if e := os.WriteFile(filepath.Join(root, name), []byte(name), 0644); e != nil {
 			t.Fatal(e)
 		}
@@ -28,7 +28,7 @@ func TestPWAAssets(t *testing.T) {
 	if w.Code != 200 || w.Body.String() != "index.html" {
 		t.Fatalf("dashboard fallback: %d %q", w.Code, w.Body.String())
 	}
-	for name, mime := range map[string]string{"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icons/icon-192.png": "image/png", "icons/absent": ""} {
+	for name, mime := range map[string]string{"theme-init.js": "text/javascript", "manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icons/icon-192.png": "image/png", "icons/absent": ""} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", "/"+name, nil))
 		if mime == "" {
@@ -42,6 +42,9 @@ func TestPWAAssets(t *testing.T) {
 		}
 		if name == "sw.js" && w.Header().Get("Cache-Control") != "no-cache, no-store, must-revalidate" {
 			t.Fatal("worker can go stale")
+		}
+		if name == "theme-init.js" && w.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatal("theme-init.js should revalidate")
 		}
 	}
 }

@@ -44,6 +44,45 @@ import {
   type RouteState,
   type TabId,
 } from "./utils/router";
+import {
+  createDelayedLoadingController,
+  DASHBOARD_BG_SURFACES,
+  LOADING_REVEAL_DELAY_MS,
+  persistAppTheme,
+  readDashboardTheme,
+  readInitialDarkTheme,
+  resolvePanelLoadingCardClassName,
+  resolveStartupViewState,
+  syncDashboardDocumentTheme,
+  syncPanelDocumentTheme,
+  THEME_BG_COLORS,
+} from "./utils/startup";
+import { displayVer } from "./utils/systemUpdate";
+
+function useDelayedLoading(
+  active: boolean,
+  delayMs = LOADING_REVEAL_DELAY_MS,
+  initialVisible = false
+): boolean {
+  const [visible, setVisible] = useState(() => Boolean(active && initialVisible));
+  const controllerRef = useRef<ReturnType<typeof createDelayedLoadingController> | null>(null);
+
+  useEffect(() => {
+    const controller = createDelayedLoadingController(setVisible, delayMs, undefined, initialVisible);
+    controllerRef.current = controller;
+    controller.update(active);
+    return () => {
+      controller.dispose();
+      controllerRef.current = null;
+    };
+  }, [delayMs, initialVisible]);
+
+  useEffect(() => {
+    controllerRef.current?.update(active);
+  }, [active]);
+
+  return active && visible;
+}
 
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
 
@@ -61,10 +100,15 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
 
 export function App() {
   const logoutBusyRef = useRef(false);
+  const authLoadingRevealedRef = useRef(false);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loginGuideOpen, setLoginGuideOpen] = useState(false);
+  const showAuthLoading = useDelayedLoading(!auth && !error);
+  if (showAuthLoading) {
+    authLoadingRevealedRef.current = true;
+  }
 
   useEffect(() => {
     let revision = 0;
@@ -104,20 +148,38 @@ export function App() {
     return () => window.removeEventListener("policygate:unauthorized", lock);
   }, [auth]);
 
-  if (!auth) return (
-    <main className="p-8 text-center text-sm">
-      {error || "正在连接 PolicyGate..."}
-      {error && (
-        <div className="mt-4 flex gap-2 flex-wrap justify-center">
-          <button className="pp-btn" onClick={() => location.reload()}>重试</button>
-          <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
-          <NetworkingGuideModal offline open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
-        </div>
-      )}
-    </main>
-  );
+  if (!auth) {
+    const authView = resolveStartupViewState({
+      loading: true,
+      error,
+      delayedLoadingVisible: showAuthLoading,
+    });
+    if (authView === "blank") {
+      return <main className="min-h-screen pg-app-shell" aria-busy="true" />;
+    }
+    return (
+      <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+        {authView === "error" ? (
+          <div className="pp-card pg-page-enter p-6 text-center text-sm max-w-sm w-full">
+            <div style={{ color: "var(--critical-ink)" }}>{error}</div>
+            <div className="mt-4 flex gap-2 flex-wrap justify-center">
+              <button className="pp-btn" onClick={() => location.reload()}>重试</button>
+              <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
+            </div>
+            <NetworkingGuideModal offline open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
+          </div>
+        ) : (
+          <div className="pp-card pg-page-enter px-6 py-4 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+            正在连接 PolicyGate...
+          </div>
+        )}
+      </main>
+    );
+  }
 
-  if (auth.auth_required && !auth.authenticated) return (
+  if (auth.auth_required && !auth.authenticated) {
+    authLoadingRevealedRef.current = false;
+    return (
     <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
       <form className="pp-card pg-page-enter p-8 space-y-5 w-full max-w-sm" onSubmit={async (event) => {
         event.preventDefault();
@@ -162,13 +224,15 @@ export function App() {
         initialTab="rescue"
       />
     </main>
-  );
+    );
+  }
 
   const logout = async (all: boolean) => {
     if (logoutBusyRef.current) return;
     logoutBusyRef.current = true;
     try {
       await api.logout({ all });
+      authLoadingRevealedRef.current = false;
       setError("");
       setAuth({ auth_required: true, authenticated: false });
     } catch {
@@ -180,6 +244,7 @@ export function App() {
   return (
     <ToastProvider>
       <Panel
+        initialLoadingVisible={authLoadingRevealedRef.current}
         onLogout={auth.auth_required ? () => logout(false) : undefined}
         onLogoutAll={auth.auth_required ? () => logout(true) : undefined}
       />
@@ -187,18 +252,23 @@ export function App() {
   );
 }
 
-function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?: () => void }) {
+function Panel({
+  initialLoadingVisible = false,
+  onLogout,
+  onLogoutAll,
+}: {
+  initialLoadingVisible?: boolean;
+  onLogout?: () => void;
+  onLogoutAll?: () => void;
+}) {
   const router = useMemo(() => createBrowserRouter(window), []);
   const [route, setRoute] = useState<RouteState>(
     () => parseRoute(window.location.pathname, window.location.search).route
   );
   const tab = route.tab;
   const onDashboard = tab === "dashboard";
-  const [dark, setDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem("pp-theme");
-    if (saved === "dark" || saved === "light") return saved === "dark";
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
-  });
+  const dashboardTheme = onDashboard ? readDashboardTheme() : null;
+  const [dark, setDark] = useState<boolean>(() => readInitialDarkTheme());
 
   const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
   const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
@@ -209,6 +279,11 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   const [guideInitialTab, setGuideInitialTab] = useState<GuideTabId>("topology");
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
+  const showPanelLoading = useDelayedLoading(
+    loading && !loadErr,
+    LOADING_REVEAL_DELAY_MS,
+    initialLoadingVisible
+  );
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
   const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const hasPolicyDataRef = useRef(false);
@@ -259,11 +334,14 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
     });
   }, [router]);
 
-  useEffect(() => {
-    if (onDashboard) return;
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-    localStorage.setItem("pp-theme", dark ? "dark" : "light");
-  }, [dark, onDashboard]);
+  useLayoutEffect(() => {
+    if (onDashboard) {
+      syncDashboardDocumentTheme(dashboardTheme ?? "dark");
+      return;
+    }
+    syncPanelDocumentTheme(dark);
+    persistAppTheme(dark);
+  }, [dark, onDashboard, dashboardTheme]);
 
   const syncCoordinatorFlags = useCallback(() => {
     const coordinator = policyCoordinatorRef.current;
@@ -500,6 +578,8 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
 
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
   const hasLive = status?.has_live ?? policyData?.has_live ?? false;
+  const appVersionRaw = status?.app_version?.trim() || "";
+  const appVersionLabel = displayVer(appVersionRaw);
   const conflictCount = policyData?.conflicts?.length ?? 0;
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
@@ -537,17 +617,17 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   }, []);
 
   useLayoutEffect(() => {
-    if (showWizard || onDashboard) {
+    if (loading || showWizard || onDashboard) {
       asideSizeRef.current = null;
       setNavIndicator((prev) => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
       setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
     measureNavIndicator(true);
-  }, [tab, showWizard, onDashboard, measureNavIndicator]);
+  }, [tab, loading, showWizard, onDashboard, measureNavIndicator]);
 
   useEffect(() => {
-    if (showWizard || onDashboard) return;
+    if (loading || showWizard || onDashboard) return;
     const aside = asideRef.current;
     const onWindowResize = () => measureNavIndicator(false);
     window.addEventListener("resize", onWindowResize);
@@ -569,7 +649,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
       window.removeEventListener("resize", onWindowResize);
       ro?.disconnect();
     };
-  }, [showWizard, onDashboard, measureNavIndicator]);
+  }, [loading, showWizard, onDashboard, measureNavIndicator]);
 
   const handleNavPointerEnter = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.pointerType !== "mouse") return;
@@ -595,11 +675,49 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
 
   const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
 
+  const panelView = resolveStartupViewState({
+    loading,
+    error: loadErr,
+    delayedLoadingVisible: showPanelLoading,
+  });
+
   if (!showWizard && onDashboard) {
+    const activeDashboardTheme = dashboardTheme ?? "dark";
     return (
-      <React.Suspense fallback={null}>
+      <React.Suspense
+        fallback={
+          <div
+            className="min-h-screen"
+            data-dashboard-theme={activeDashboardTheme}
+            style={{
+              background: DASHBOARD_BG_SURFACES[activeDashboardTheme],
+              backgroundColor:
+                activeDashboardTheme === "light"
+                  ? THEME_BG_COLORS.dashboardLight
+                  : THEME_BG_COLORS.dashboardDark,
+            }}
+          />
+        }
+      >
         <Dashboard onExit={() => navigateTab("overview")} />
       </React.Suspense>
+    );
+  }
+
+  if (panelView === "blank") {
+    return <div className="min-h-screen pg-app-shell" aria-busy="true" />;
+  }
+
+  if (panelView === "loading") {
+    return (
+      <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+        <div
+          className={resolvePanelLoadingCardClassName(initialLoadingVisible)}
+          style={{ color: "var(--text-secondary)" }}
+        >
+          正在加载网关控制与策略数据...
+        </div>
+      </main>
     );
   }
 
@@ -715,7 +833,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
             );
           })}
 
-          <div className="mt-auto pt-3 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="mt-auto pt-3 space-y-1.5" style={{ borderTop: "1px solid var(--border)" }}>
             <button
               type="button"
               ref={(el) => {
@@ -734,6 +852,18 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
               </span>
               <span className="flex-1">系统设置</span>
             </button>
+            {appVersionLabel && (
+              <button
+                type="button"
+                onClick={() => navigateTab("settings")}
+                title={`PolicyGate ${appVersionRaw}（点击前往系统设置）`}
+                data-testid="sidebar-app-version"
+                className="w-full px-3 py-1 rounded-md text-[11px] mono text-left truncate cursor-pointer bg-transparent border-0 transition-opacity opacity-70 hover:opacity-100"
+                style={{ color: "var(--text-muted)" }}
+              >
+                PolicyGate {appVersionLabel}
+              </button>
+            )}
           </div>
         </aside>
 
@@ -744,20 +874,27 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
           }`}
         >
           <div className="max-w-6xl mx-auto">
-            {loading ? (
-              <div className="pp-card p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-                正在加载网关控制与策略数据...
-              </div>
-            ) : loadErr ? (
+            {loadErr ? (
               <div
                 className="pp-card p-6 space-y-3"
                 style={{ borderColor: "var(--critical)", color: "var(--critical-ink)" }}
               >
                 <div className="font-semibold">连接后端 API 失败</div>
                 <div className="text-xs mono">{loadErr}</div>
-                <button className="pp-btn" onClick={() => void refreshAll()}>
-                  重试
-                </button>
+                <div className="flex gap-2 flex-wrap">
+                  <button className="pp-btn" onClick={() => void refreshAll()}>
+                    重试
+                  </button>
+                  <button
+                    className="pp-btn pp-btn-primary"
+                    onClick={() => {
+                      setGuideInitialTab("rescue");
+                      setGuideOpen(true);
+                    }}
+                  >
+                    组网与离线排障手册
+                  </button>
+                </div>
               </div>
             ) : (
               <>

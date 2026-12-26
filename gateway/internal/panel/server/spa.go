@@ -95,6 +95,9 @@ func spa(dir string) http.Handler {
 		switch name {
 		case "manifest.webmanifest":
 			w.Header().Set("Content-Type", "application/manifest+json")
+		case "theme-init.js":
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		case "sw.js":
 			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")

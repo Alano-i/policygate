@@ -169,16 +169,29 @@
   --toast-info-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 24px rgba(59, 130, 246, 0.24), inset 0 1px 0 var(--toast-rim);
 }
 
+:root[data-dashboard-theme="dark"] {
+  --bg: #030a16;
+  --ambient-glow: none;
+}
+
+:root[data-dashboard-theme="light"] {
+  --bg: #f4f7fb;
+  --ambient-glow: linear-gradient(165deg, #f8fbff 0%, #eef4fc 62%, #e9f1fb 100%);
+}
+
 * {
   box-sizing: border-box;
 }
 
 html {
   scrollbar-gutter: stable;
+  background-color: var(--bg);
+  color: var(--text-primary);
 }
 
 /* Full-viewport dashboard manages its own surface & theme without a reserved console gutter */
-html:has(.pg-dashboard) {
+html:has(.pg-dashboard),
+html[data-dashboard-theme] {
   scrollbar-gutter: auto;
 }
 

@@ -777,6 +777,7 @@ export interface GatewayNetworkInfo {
 }
 
 export interface PanelStatus {
+  app_version?: string;
   gateway_network?: GatewayNetworkInfo;
   settings_generation?: number;
   embedded_gateway?: boolean;

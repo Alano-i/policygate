@@ -10,11 +10,13 @@ export interface UpdateBadgeInfo {
   tone: "good" | "warning" | "neutral";
 }
 
-/** 格式化展示版本号（确保带 v 前缀，dev 原样展示）。 */
+/** 格式化展示版本号（确保带 v 前缀，dev 原样展示，避免重复 v 前缀）。 */
 export function displayVer(ver?: string): string {
   if (!ver) return "";
   const v = ver.trim();
-  if (!v || v === "dev" || v.startsWith("v")) return v;
+  if (!v || v === "dev") return v;
+  if (v.startsWith("v")) return v;
+  if (v.startsWith("V")) return `v${v.slice(1)}`;
   return `v${v}`;
 }
 

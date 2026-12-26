@@ -80,6 +80,7 @@ import {
   isLoopbackUrl,
   sourceBadgeMeta,
 } from "../utils/settingsMeta";
+import { displayVer } from "../utils/systemUpdate";
 
 interface SystemSettingsProps {
   admin: boolean;
@@ -1202,9 +1203,7 @@ export function SystemSettings({
                   <span>系统更新</span>
                   {sysUpdate?.current_version && (
                     <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      {sysUpdate.current_version.startsWith("v") || sysUpdate.current_version === "dev"
-                        ? sysUpdate.current_version
-                        : `v${sysUpdate.current_version}`}
+                      {displayVer(sysUpdate.current_version)}
                     </span>
                   )}
                 </>

@@ -40,6 +40,11 @@ import { DashboardDrawer, checkStatus } from "../components/DashboardDrawer";
 import { emptyTraffic, indexExits, rateLabel, sampleTraffic } from "../utils/dashboardTraffic";
 import { clusterNodes, flagSrc, type Pop } from "../utils/dashboardGeo";
 import {
+  persistDashboardTheme,
+  readDashboardTheme,
+  syncDashboardDocumentTheme,
+} from "../utils/startup";
+import {
   bytes,
   count,
   duration,
@@ -763,7 +768,10 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
     [failed, setFailed] = useState(false);
   const [selected, open] = useState(""),
     [highlight, onHover] = useState("");
-  const [dark, setDark] = useState(() => localStorage.getItem("pp-dashboard-theme") !== "light");
+  const [dark, setDark] = useState(() => readDashboardTheme() !== "light");
+  useLayoutEffect(() => {
+    syncDashboardDocumentTheme(dark ? "dark" : "light");
+  }, [dark]);
   const reveal = useRef<(id: string) => void>(null);
   const [pausedByUser, setPaused] = useState(false);
   const motionQuery = useMemo(() => matchMedia("(prefers-reduced-motion: reduce)"), []);
@@ -929,8 +937,9 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
               title={theme}
               aria-label={theme}
               onClick={() => {
-                localStorage.setItem("pp-dashboard-theme", dark ? "light" : "dark");
-                setDark(!dark);
+                const nextDark = !dark;
+                persistDashboardTheme(nextDark ? "dark" : "light");
+                setDark(nextDark);
               }}
             >
               {dark ? <Sun size={18} /> : <Moon size={18} />}

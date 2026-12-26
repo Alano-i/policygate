@@ -57,8 +57,12 @@ test("resolveUpdateBadge distinguishes update available, latest, failed, and unc
 test("displayVer and timestamp formatters handle edge values cleanly", () => {
   assert.equal(displayVer("2.1.0"), "v2.1.0");
   assert.equal(displayVer("v2.1.0"), "v2.1.0");
+  assert.equal(displayVer("V2.1.0"), "v2.1.0");
+  assert.equal(displayVer("  2.1.0-rc1  "), "v2.1.0-rc1");
   assert.equal(displayVer("dev"), "dev");
+  assert.equal(displayVer("   "), "");
   assert.equal(displayVer(""), "");
+  assert.equal(displayVer(undefined), "");
 
   const now = new Date(2026, 11, 26, 16, 0, 0);
   const today = new Date(2026, 11, 26, 15, 30, 0).toISOString();

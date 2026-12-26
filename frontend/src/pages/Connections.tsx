@@ -86,6 +86,7 @@ import {
   formatSpeed,
 } from "../utils/format";
 import { copyToClipboard } from "../utils/settingsMeta";
+import { getSafeLocalStorage } from "../utils/startup";
 import { sliceWithPinnedItem } from "../utils/uiHelpers";
 
 interface ConnectionsProps {
@@ -106,8 +107,7 @@ const EMPTY_INLINE_FREEZE_STATE: InlineFreezeState<EnrichedConn> = {
 };
 
 function readInitialDetailMode(): ConnectionDetailMode {
-  if (typeof window === "undefined") return "drawer";
-  return loadDetailModePreference(window.localStorage);
+  return loadDetailModePreference(getSafeLocalStorage());
 }
 
 function SortIndicator({
@@ -960,9 +960,7 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
   const handleSwitchDetailMode = useCallback((nextMode: ConnectionDetailMode) => {
     setDetailMode((prev) => {
       if (prev === nextMode) return prev;
-      if (typeof window !== "undefined") {
-        saveDetailModePreference(window.localStorage, nextMode);
-      }
+      saveDetailModePreference(getSafeLocalStorage(), nextMode);
       return nextMode;
     });
     setDrawerState(EMPTY_DRAWER_STATE);
