@@ -15,6 +15,9 @@ func (j job) clash() string {
 	groups, _, known := j.clientGroups()
 	known.add("PASS")
 	rules, providers := j.clientRules(known)
+	if renameMap := j.buildEmojiStripMap(groups, nil, nil, proxies); len(renameMap) > 0 {
+		applyClientGroupRenames(renameMap, groups, nil, known, rules, proxies, providers, false)
+	}
 	doc := newObj(
 		"mixed-port", 7890,
 		"allow-lan", true,

@@ -9,9 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 func Clash(ctx context.Context, v config.Runtime, path string, timeout time.Duration) (api.M, error) {
@@ -113,22 +117,85 @@ func LiveExit(proxies api.M, target string) (now, node string, delay any) {
 	return
 }
 
+func normalizeConfiguredGroupType(raw, defaultType string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fallback":
+		return "fallback"
+	case "urltest", "url-test":
+		return "urltest"
+	case "selector", "select":
+		return "selector"
+	default:
+		return defaultType
+	}
+}
+
+var strippedSystemPolicyNames = map[string]string{
+	"手动选择": "🐸 手动选择",
+	"自动选择": "♻️ 自动选择",
+	"延迟辅助": "🍃 延迟辅助",
+	"全球直连": "🎯 全球直连",
+}
+
 func Topology(proxies, policy api.M) ([]api.M, api.M) {
 	groups := []api.M{}
 	leaf := api.M{}
 	categories := map[string]string{}
+	type policyGroupMeta struct {
+		canonicalName string
+		kind          string
+		policyType    string
+		icon          any
+	}
+	metaByName := map[string]policyGroupMeta{}
+	runtimeGroupNames := map[string]bool{}
+	for name, raw := range proxies {
+		if len(api.Arr(api.Obj(raw)["all"])) > 0 {
+			runtimeGroupNames[name] = true
+		}
+	}
+
+	stripEnabled := api.Obj(policy["group_icons"])["strip_emoji"] == true
 	order := []string{}
 	add := func(name, kind string) {
-		if categories[name] == "" && len(api.Arr(api.Obj(proxies[name])["all"])) > 0 {
+		if categories[name] == "" && runtimeGroupNames[name] {
 			categories[name] = kind
 			order = append(order, name)
 		}
 	}
+	registerPolicyGroup := func(name, kind, pType string, icon any) {
+		if name == "" {
+			return
+		}
+		meta := policyGroupMeta{canonicalName: name, kind: kind, policyType: pType, icon: icon}
+		if runtimeGroupNames[name] {
+			if metaByName[name].canonicalName == "" {
+				metaByName[name] = meta
+			}
+			add(name, kind)
+			return
+		}
+		stripped := render.StripLeadingGroupEmoji(name)
+		if stripEnabled && stripped != "" && stripped != name &&
+			runtimeGroupNames[stripped] && metaByName[stripped].canonicalName == "" {
+			metaByName[stripped] = meta
+			add(stripped, kind)
+		}
+	}
+
 	for _, v := range api.Arr(policy["scenes"]) {
-		add(api.S(api.Obj(v), "name"), "scene")
+		sc := api.Obj(v)
+		name := api.S(sc, "name")
+		if name != "" {
+			registerPolicyGroup(name, "scene", normalizeConfiguredGroupType(api.S(sc, "type"), "selector"), sc["icon"])
+		}
 	}
 	for _, v := range api.Arr(api.Obj(policy["regions"])["list"]) {
-		add(api.S(api.Obj(v), "name"), "region")
+		reg := api.Obj(v)
+		name := api.S(reg, "name")
+		if name != "" {
+			registerPolicyGroup(name, "region", normalizeConfiguredGroupType(api.S(reg, "type"), "fallback"), reg["icon"])
+		}
 	}
 	names := slices.Sorted(maps.Keys(proxies))
 	for _, name := range names {
@@ -137,7 +204,8 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 			continue
 		}
 		if len(api.Arr(p["all"])) > 0 {
-			if name != "GLOBAL" && !strings.HasPrefix(name, "🍃") {
+			isHelper := strings.HasPrefix(name, "🍃") || (stripEnabled && name == "延迟辅助" && metaByName["延迟辅助"].canonicalName == "")
+			if name != "GLOBAL" && !isHelper {
 				add(name, "utility")
 			}
 			continue
@@ -154,17 +222,37 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 		end := api.Obj(proxies[node])
 		d, _ := latest(end)
 		own, _ := latest(p)
-		groups = append(groups, api.M{
+		rtType := api.S(p, "type")
+		meta := metaByName[name]
+		pType := meta.policyType
+		if pType == "" {
+			pType = normalizeConfiguredGroupType(rtType, "")
+		}
+		canonical := meta.canonicalName
+		if canonical == "" && stripEnabled {
+			canonical = strippedSystemPolicyNames[name]
+		}
+		entry := api.M{
 			"name":          name,
-			"type":          api.S(p, "type"),
+			"type":          rtType,
 			"category":      categories[name],
 			"now":           api.S(p, "now"),
 			"all":           p["all"],
 			"resolved_node": node,
 			"delay":         api.Default(own, d),
 			"alive":         alive(end, api.Default(d, own)),
-			"selectable":    strings.EqualFold(api.S(p, "type"), "selector"),
-		})
+			"selectable":    strings.EqualFold(rtType, "selector"),
+		}
+		if pType != "" {
+			entry["policy_type"] = pType
+		}
+		if canonical != "" && canonical != name {
+			entry["policy_name"] = canonical
+		}
+		if meta.icon != nil && meta.icon != "" {
+			entry["icon"] = meta.icon
+		}
+		groups = append(groups, entry)
 	}
 	return groups, leaf
 }
@@ -236,8 +324,24 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	if out["online"] == false {
 		out["error"] = "无法连接到网关 Clash API"
 	}
-	policy, _, _ := s.Policy()
+	var policy api.M
+	if s.DataDir != "" {
+		s.Live.RLock()
+		liveBytes, liveErr := store.ReadFile(s.DataDir, "live/policy.yaml")
+		s.Live.RUnlock()
+		if liveErr == nil && len(liveBytes) > 0 {
+			_ = yaml.Unmarshal(liveBytes, &policy)
+		}
+	}
+	if len(policy) == 0 && s.PolicyStore != nil {
+		s.Draft.RLock()
+		policy, _, _ = s.Policy()
+		s.Draft.RUnlock()
+	}
 	out["groups"], out["proxies"] = Topology(proxies, policy)
+	if gi := api.Obj(policy["group_icons"]); len(gi) > 0 {
+		out["group_icons"] = gi
+	}
 	c := data[2]
 	out["connections_count"] = len(api.Arr(c["connections"]))
 	out["upload_total"] = api.Int(c["uploadTotal"])

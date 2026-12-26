@@ -188,6 +188,157 @@ function isSkinToneModifier(code: number): boolean {
   return code >= 0x1f3fb && code <= 0x1f3ff;
 }
 
+// 与 Go 端 assignedStripEmojiRanges 1:1 严格同源的确定性已分配 Emoji 码点有序区间表
+// （不依赖宿主 JS 引擎 ICU 版本，排除 U+2300 ⌀ 等技术文本符号及 U+1F6D8 等未分配空洞码点）。
+const ASSIGNED_STRIP_EMOJI_RANGES: readonly [number, number][] = [
+  [0x203c, 0x203c], [0x2049, 0x2049], [0x2194, 0x2199], [0x21a9, 0x21aa], [0x231a, 0x231b],
+  [0x2328, 0x2328], [0x23cf, 0x23cf], [0x23e9, 0x23f3], [0x23f8, 0x23fa], [0x24c2, 0x24c2],
+  [0x25aa, 0x25ab], [0x25b6, 0x25b6], [0x25c0, 0x25c0], [0x25fb, 0x25fe], [0x2600, 0x2604],
+  [0x260e, 0x260e], [0x2611, 0x2611], [0x2614, 0x2615], [0x2618, 0x2618], [0x261d, 0x261d],
+  [0x2620, 0x2620], [0x2622, 0x2623], [0x2626, 0x2626], [0x262a, 0x262a], [0x262e, 0x262f],
+  [0x2638, 0x263a], [0x2640, 0x2640], [0x2642, 0x2642], [0x2648, 0x2653], [0x265f, 0x2660],
+  [0x2663, 0x2663], [0x2665, 0x2666], [0x2668, 0x2668], [0x267b, 0x267b], [0x267e, 0x267f],
+  [0x2692, 0x2697], [0x2699, 0x2699], [0x269b, 0x269c], [0x26a0, 0x26a1], [0x26a7, 0x26a7],
+  [0x26aa, 0x26ab], [0x26b0, 0x26b1], [0x26bd, 0x26be], [0x26c4, 0x26c5], [0x26c8, 0x26c8],
+  [0x26ce, 0x26cf], [0x26d1, 0x26d1], [0x26d3, 0x26d4], [0x26e9, 0x26ea], [0x26f0, 0x26f5],
+  [0x26f7, 0x26fa], [0x26fd, 0x26fd], [0x2702, 0x2702], [0x2705, 0x2705], [0x2708, 0x270d],
+  [0x270f, 0x270f], [0x2712, 0x2712], [0x2714, 0x2714], [0x2716, 0x2716], [0x271d, 0x271d],
+  [0x2721, 0x2721], [0x2728, 0x2728], [0x2733, 0x2734], [0x2744, 0x2744], [0x2747, 0x2747],
+  [0x274c, 0x274c], [0x274e, 0x274e], [0x2753, 0x2755], [0x2757, 0x2757], [0x2763, 0x2764],
+  [0x2795, 0x2797], [0x27a1, 0x27a1], [0x27b0, 0x27b0], [0x27bf, 0x27bf], [0x2934, 0x2935],
+  [0x2b05, 0x2b07], [0x2b1b, 0x2b1c], [0x2b50, 0x2b50], [0x2b55, 0x2b55], [0x3030, 0x3030],
+  [0x303d, 0x303d], [0x3297, 0x3297], [0x3299, 0x3299], [0x1f004, 0x1f004], [0x1f0cf, 0x1f0cf],
+  [0x1f170, 0x1f171], [0x1f17e, 0x1f17f], [0x1f18e, 0x1f18e], [0x1f191, 0x1f19a], [0x1f201, 0x1f202],
+  [0x1f21a, 0x1f21a], [0x1f22f, 0x1f22f], [0x1f232, 0x1f23a], [0x1f250, 0x1f251], [0x1f300, 0x1f321],
+  [0x1f324, 0x1f393], [0x1f396, 0x1f397], [0x1f399, 0x1f39b], [0x1f39e, 0x1f3f0], [0x1f3f3, 0x1f3f5],
+  [0x1f3f7, 0x1f3fa], [0x1f400, 0x1f4fd], [0x1f4ff, 0x1f53d], [0x1f549, 0x1f54e], [0x1f550, 0x1f567],
+  [0x1f56f, 0x1f570], [0x1f573, 0x1f57a], [0x1f587, 0x1f587], [0x1f58a, 0x1f58d], [0x1f590, 0x1f590],
+  [0x1f595, 0x1f596], [0x1f5a4, 0x1f5a5], [0x1f5a8, 0x1f5a8], [0x1f5b1, 0x1f5b2], [0x1f5bc, 0x1f5bc],
+  [0x1f5c2, 0x1f5c4], [0x1f5d1, 0x1f5d3], [0x1f5dc, 0x1f5de], [0x1f5e1, 0x1f5e1], [0x1f5e3, 0x1f5e3],
+  [0x1f5e8, 0x1f5e8], [0x1f5ef, 0x1f5ef], [0x1f5f3, 0x1f5f3], [0x1f5fa, 0x1f64f], [0x1f680, 0x1f6c5],
+  [0x1f6cb, 0x1f6d2], [0x1f6d5, 0x1f6d7], [0x1f6dc, 0x1f6e5], [0x1f6e9, 0x1f6e9], [0x1f6eb, 0x1f6ec],
+  [0x1f6f0, 0x1f6f0], [0x1f6f3, 0x1f6fc], [0x1f7e0, 0x1f7eb], [0x1f7f0, 0x1f7f0], [0x1f90c, 0x1f93a],
+  [0x1f93c, 0x1f945], [0x1f947, 0x1f9ff], [0x1fa70, 0x1fa7c], [0x1fa80, 0x1fa89], [0x1fa8f, 0x1fac6],
+  [0x1face, 0x1fadc], [0x1fadf, 0x1fae9], [0x1faf0, 0x1faf8],
+];
+
+function isActualStripEmojiCode(code: number): boolean {
+  let lo = 0;
+  let hi = ASSIGNED_STRIP_EMOJI_RANGES.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const [start, end] = ASSIGNED_STRIP_EMOJI_RANGES[mid];
+    if (code < start) {
+      hi = mid - 1;
+    } else if (code > end) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 与 Go 标准库 unicode.IsSpace 1:1 对齐的空白判定（不包含 U+FEFF BOM）。
+function isGoUnicodeSpace(code: number): boolean {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x20 ||
+    code === 0x85 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function consumeEmojiUnit(chars: string[], codes: number[], i: number, strictStrip = false): [number, boolean] {
+  if (i >= codes.length) return [i, false];
+  const code = codes[i];
+  if (code <= 0x7f && /^[0-9#*]$/.test(chars[i])) {
+    i++;
+    if (i < codes.length && codes[i] === 0xfe0f) i++;
+    if (i >= codes.length || codes[i] !== 0x20e3) return [i, false];
+    return [i + 1, true];
+  }
+  if (isRegionalIndicator(code)) {
+    if (i + 1 >= codes.length || !isRegionalIndicator(codes[i + 1])) return [i, false];
+    return [i + 2, true];
+  }
+  if (code === 0x1f3f4 && i + 1 < codes.length && codes[i + 1] >= 0xe0020 && codes[i + 1] <= 0xe007e) {
+    i++;
+    let tags = 0;
+    while (i < codes.length && codes[i] >= 0xe0020 && codes[i] <= 0xe007e) {
+      tags++;
+      i++;
+    }
+    if (tags === 0 || i >= codes.length || codes[i] !== 0xe007f) return [i, false];
+    return [i + 1, true];
+  }
+  if (strictStrip && (code === 0x00a9 || code === 0x00ae || code === 0x2122 || code === 0x2139)) {
+    if (i + 1 >= codes.length || codes[i + 1] !== 0xfe0f) return [i, false];
+    return [i + 2, true];
+  }
+  if ((!strictStrip && isEmojiBaseCode(code)) || (strictStrip && isActualStripEmojiCode(code))) {
+    if (strictStrip && i + 1 < codes.length && codes[i + 1] === 0xfe0e) return [i, false];
+    i++;
+    if (i < codes.length && (codes[i] === 0xfe0e || codes[i] === 0xfe0f)) i++;
+    if (i < codes.length && isSkinToneModifier(codes[i])) i++;
+    return [i, true];
+  }
+  return [i, false];
+}
+
+function isEmojiContinuationCode(code: number): boolean {
+  return (
+    code === 0x200d ||
+    code === 0xfe0e ||
+    code === 0xfe0f ||
+    code === 0x20e3 ||
+    isRegionalIndicator(code) ||
+    isSkinToneModifier(code) ||
+    (code >= 0xe0020 && code <= 0xe007f)
+  );
+}
+
+// 剥离策略组名称开头的装饰性 Emoji 簇及紧随空白（与 Go 端 StripLeadingGroupEmoji 1:1 对齐）。
+export function stripLeadingGroupEmoji(name: string): string {
+  if (!name) return name;
+  const chars = [...name];
+  const codes = chars.map((ch) => ch.codePointAt(0) ?? 0);
+  let i = 0;
+  let matched = false;
+  while (i < codes.length) {
+    const [next, ok] = consumeEmojiUnit(chars, codes, i, true);
+    if (!ok) break;
+    matched = true;
+    i = next;
+    while (i + 1 < codes.length && codes[i] === 0x200d) {
+      const [zwjNext, zwjOk] = consumeEmojiUnit(chars, codes, i + 1, true);
+      if (!zwjOk) return name;
+      i = zwjNext;
+    }
+  }
+  if (!matched) return name;
+  let hadSpace = false;
+  while (i < codes.length && isGoUnicodeSpace(codes[i])) {
+    hadSpace = true;
+    i++;
+  }
+  if (i >= chars.length) return name;
+  if (!hadSpace && isEmojiContinuationCode(codes[i])) return name;
+  return chars.slice(i).join("");
+}
+
+// 仅当开启 strip_emoji 且策略组已配备有效图标时隐藏头部装饰性 Emoji。
+export function formatGroupDisplayName(name: string, hasIcon: boolean, stripEmoji = false): string {
+  return stripEmoji && hasIcon ? stripLeadingGroupEmoji(name) : name;
+}
+
 function validSurgeEmoji(emoji: string): boolean {
   if (!emoji || utf8.encode(emoji).length > 64) return false;
   const chars = [...emoji];
@@ -202,30 +353,9 @@ function validSurgeEmoji(emoji: string): boolean {
       i++;
       continue;
     }
-    if (code <= 0x7f && /^[0-9#*]$/.test(chars[i])) {
-      i++;
-      if (i < codes.length && codes[i] === 0xfe0f) i++;
-      if (i >= codes.length || codes[i] !== 0x20e3) return false;
-      i++;
-    } else if (isRegionalIndicator(code)) {
-      if (i + 1 >= codes.length || !isRegionalIndicator(codes[i + 1])) return false;
-      i += 2;
-    } else if (code === 0x1f3f4 && i + 1 < codes.length && codes[i + 1] >= 0xe0020 && codes[i + 1] <= 0xe007e) {
-      i++;
-      let tags = 0;
-      while (i < codes.length && codes[i] >= 0xe0020 && codes[i] <= 0xe007e) {
-        tags++;
-        i++;
-      }
-      if (tags === 0 || i >= codes.length || codes[i] !== 0xe007f) return false;
-      i++;
-    } else if (isEmojiBaseCode(code)) {
-      i++;
-      if (i < codes.length && (codes[i] === 0xfe0e || codes[i] === 0xfe0f)) i++;
-      if (i < codes.length && isSkinToneModifier(codes[i])) i++;
-    } else {
-      return false;
-    }
+    const [next, ok] = consumeEmojiUnit(chars, codes, i);
+    if (!ok) return false;
+    i = next;
     units++;
   }
   return units > 0;
@@ -720,6 +850,7 @@ export function cleanGroupIcons(policy: PolicyDocument): PolicyDocument {
   const cfg: GroupIconsConfig = { ...policy.group_icons };
   if (!cfg.auto_match) delete cfg.auto_match;
   if (!cfg.clash_b1_icons) delete cfg.clash_b1_icons;
+  if (!cfg.strip_emoji) delete cfg.strip_emoji;
   if (!cfg.preset) delete cfg.preset;
   if (!cfg.base_url) delete cfg.base_url;
   if (!cfg.surge_mode) delete cfg.surge_mode;

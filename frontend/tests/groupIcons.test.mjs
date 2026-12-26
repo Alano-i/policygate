@@ -12,6 +12,7 @@ import {
   defaultTwemojiBaseUrl,
   effectiveSurgeMode,
   excludeSystemOverrideKey,
+  formatGroupDisplayName,
   hasExplicitGroupIcon,
   isGroupIconEmpty,
   mergeSystemOverridesForSave,
@@ -22,6 +23,7 @@ import {
   resolveGroupIconDetailed,
   resolveGroupIconForTarget,
   seedSplitFromScalar,
+  stripLeadingGroupEmoji,
   surgeB1Icons8Url,
   systemGroups,
   trimTrailingSlashes,
@@ -610,4 +612,55 @@ test("R1 fixes: split scalar seeding (P1-1), non-system override merge (P1-2), s
     normalizeBaseUrlOnPackSwitch("https://custom.mirror.example.test/icons/", "clash-verge"),
     "https://custom.mirror.example.test/icons/"
   );
+});
+
+test("stripLeadingGroupEmoji, formatGroupDisplayName and cleanGroupIcons strip_emoji parity with Go", () => {
+  const cases = [
+    ["🐸 手动选择", "手动选择"],
+    ["♻️ 自动选择", "自动选择"],
+    ["🍃 延迟辅助", "延迟辅助"],
+    ["🎯 全球直连", "全球直连"],
+    ["GLOBAL", "GLOBAL"],
+    ["🚀 默认代理", "默认代理"],
+    ["🇭🇰 香港", "香港"],
+    ["🇭🇰香港", "香港"],
+    ["🇭🇰🔥 热门香港", "热门香港"],
+    ["👨‍💻 开发者", "开发者"],
+    ["1️⃣ 专线", "专线"],
+    ["🏴󠁧󠁢󠁥󠁮󠁧󠁿 英格兰", "英格兰"],
+    ["©️ 版权专线", "版权专线"],
+    ["© 文本版权", "© 文本版权"],
+    ["⌀ Servers", "⌀ Servers"],
+    ["⌘ Mac", "⌘ Mac"],
+    ["★ VIP", "★ VIP"],
+    ["\u{1F6D8} Unassigned", "\u{1F6D8} Unassigned"],
+    ["🐸\uFEFF手动选择", "\uFEFF手动选择"],
+    ["5G 专线", "5G 专线"],
+    ["123 节点", "123 节点"],
+    ["🇭🇰", "🇭🇰"],
+    ["♻️   ", "♻️   "],
+    ["", ""],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(stripLeadingGroupEmoji(input), expected, `stripLeadingGroupEmoji(${JSON.stringify(input)})`);
+  }
+  for (const item of PRESET_ICON_CATALOG) {
+    assert.equal(stripLeadingGroupEmoji(`${item.emoji} 测试`), "测试", `preset emoji ${item.id}: ${item.emoji}`);
+  }
+  assert.equal(formatGroupDisplayName("🐸 手动选择", true, true), "手动选择");
+  assert.equal(formatGroupDisplayName("🐸 手动选择", true, false), "🐸 手动选择");
+  assert.equal(formatGroupDisplayName("🐸 手动选择", true), "🐸 手动选择");
+  assert.equal(formatGroupDisplayName("🐸 手动选择", false, true), "🐸 手动选择");
+
+  const basePolicy = {
+    version: 1,
+    regions: { list: [] },
+    scenes: [{ name: "默认代理", options: ["DIRECT"] }],
+    routes: [],
+    final: "默认代理",
+  };
+  const kept = cleanGroupIcons({ ...basePolicy, group_icons: { strip_emoji: true } });
+  assert.deepEqual(kept.group_icons, { strip_emoji: true });
+  const dropped = cleanGroupIcons({ ...basePolicy, group_icons: { strip_emoji: false } });
+  assert.equal(dropped.group_icons, undefined);
 });

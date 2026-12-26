@@ -306,7 +306,7 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 				remove = value.Kind == yaml.MappingNode && len(value.Content) == 0
 			case path == "group_icons" && value.Kind == yaml.ScalarNode:
 				remove = (key == "preset" || key == "base_url" || key == "surge_mode" || key == "emoji_base_url") && value.Value == "" ||
-					(key == "auto_match" || key == "clash_b1_icons") && value.Tag == "!!bool" && strings.EqualFold(value.Value, "false")
+					(key == "auto_match" || key == "clash_b1_icons" || key == "strip_emoji") && value.Tag == "!!bool" && strings.EqualFold(value.Value, "false")
 			}
 			if remove {
 				n.Content = slices.Delete(n.Content, i, i+2)

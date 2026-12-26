@@ -27,6 +27,7 @@ import {
 import { api, recheckSession } from "../api/client";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
+import { GroupIconPreview, iconStatus } from "../components/GroupIconPreview";
 import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
 import { SmoothCollapse } from "../components/SmoothCollapse";
@@ -44,6 +45,7 @@ import type {
   VPSMonitor,
 } from "../types";
 import { formatLatencyMs, resolveDnsViewMode } from "../utils/dnsMode";
+import { formatGroupDisplayName, stripLeadingGroupEmoji, systemGroups, type GroupKind } from "../utils/groupIcons";
 import {
   buildClashWsUrl,
   delayColor,
@@ -82,6 +84,24 @@ const LATENCY_COLORS = {
   bad: "var(--critical)",
   untested: "color-mix(in srgb, var(--text-muted) 42%, transparent)",
 };
+
+function formatRuntimeGroupTypeLabel(runtimeType: string, configuredType?: string): string {
+  const rt = (runtimeType || "").trim().toLowerCase();
+  const pt = (configuredType || "").trim().toLowerCase();
+  if (rt === "urltest" || rt === "url-test") return "自动测速";
+  if (rt === "fallback") return "故障转移";
+  if (rt === "selector" || rt === "select") {
+    if (pt === "fallback") return "故障转移";
+    if (pt === "urltest" || pt === "url-test") return "自动测速";
+    return "手动选择";
+  }
+  if (rt === "loadbalance" || rt === "load-balance") return "负载均衡";
+  if (rt === "relay") return "链式代理";
+  if (rt === "direct") return "直连";
+  if (rt === "reject" || rt === "rejectdrop" || rt === "reject-drop" || rt === "block") return "拦截";
+  if (rt === "pass") return "跳过";
+  return runtimeType;
+}
 
 function LatencyBar({ delays }: { delays: (number | null)[] }) {
   const counts = summarizeLatencyBuckets(delays);
@@ -412,7 +432,7 @@ export function Overview({
     setSwitchingGroup(group.name);
     try {
       await api.selectClashProxy(group.name, target);
-      flash("ok", `已临时切换「${group.name}」→ ${target}`);
+      flash("ok", `已临时切换「${formatOverviewTargetName(group.name)}」→ ${formatOverviewTargetName(target)}`);
       await fetchOverview(true);
     } catch (ex) {
       flash("error", `切换失败：${ex instanceof Error ? ex.message : String(ex)}`);
@@ -441,7 +461,7 @@ export function Overview({
     try {
       const res = await api.testProxyDelays(names);
       const okCount = Object.values(res.results).filter((r) => r.delay_ms !== null).length;
-      flash("ok", `「${group.name}」测速完成（${okCount}/${names.length} 可达）`);
+      flash("ok", `「${formatOverviewTargetName(group.name)}」测速完成（${okCount}/${names.length} 可达）`);
       await fetchOverview(true);
     } catch (ex) {
       flash("error", `测速失败：${ex instanceof Error ? ex.message : String(ex)}`);
@@ -513,6 +533,139 @@ export function Overview({
   const utilityGroups = useMemo(
     () => (overview?.groups || []).filter((g) => g.name !== "GLOBAL" && g.category === "utility"),
     [overview]
+  );
+
+  // 复用后端从已发布 live 策略透传的图标配置与原名映射，兼容 Clash 端已剥离前缀 Emoji 的运行时组名。
+  const liveIconsCfg = overview?.group_icons;
+  const stripEmojiEnabled = liveIconsCfg?.strip_emoji === true;
+
+  const strippedSystemGroupMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const leaves = overview?.proxies || {};
+    for (const sysName of systemGroups) {
+      const stripped = stripLeadingGroupEmoji(sysName);
+      if (stripped && stripped !== sysName && !Object.prototype.hasOwnProperty.call(leaves, stripped)) {
+        map.set(stripped, sysName);
+      }
+    }
+    return map;
+  }, [overview]);
+
+  const groupsByStrippedName = useMemo(() => {
+    const map = new Map<string, RuntimeGroup>();
+    const leaves = overview?.proxies || {};
+    for (const grp of overview?.groups || []) {
+      const stripped = stripLeadingGroupEmoji(grp.name);
+      if (
+        stripped &&
+        stripped !== grp.name &&
+        !groupsByName.has(stripped) &&
+        !Object.prototype.hasOwnProperty.call(leaves, stripped) &&
+        !map.has(stripped)
+      ) {
+        map.set(stripped, grp);
+      }
+      if (
+        grp.policy_name &&
+        !groupsByName.has(grp.policy_name) &&
+        !Object.prototype.hasOwnProperty.call(leaves, grp.policy_name) &&
+        !map.has(grp.policy_name)
+      ) {
+        map.set(grp.policy_name, grp);
+      }
+    }
+    return map;
+  }, [overview, groupsByName]);
+
+  // 与导出层一致的重名碰撞保护：若剥离前缀 Emoji 后的名称已被现有其他策略组、节点或前序组占用，则保留原名 Emoji。
+  const allowedStripGroupNames = useMemo(() => {
+    const allowed = new Set<string>();
+    if (!stripEmojiEnabled) return allowed;
+    const taken = new Set<string>([
+      "DIRECT",
+      "REJECT",
+      "REJECT-DROP",
+      "REJECT-TINYGIF",
+      "REJECT-NO-DROP",
+      "COMPATIBLE",
+      "PASS",
+      "GLOBAL",
+    ]);
+    for (const leafName of Object.keys(overview?.proxies || {})) {
+      taken.add(leafName);
+    }
+    for (const grp of overview?.groups || []) {
+      taken.add(grp.name);
+    }
+    const candidates = [
+      ...(overview?.groups || []).map((g) => g.name),
+      ...systemGroups,
+    ];
+    for (const orig of candidates) {
+      if (!orig || allowed.has(orig)) continue;
+      const stripped = stripLeadingGroupEmoji(orig);
+      if (!stripped || stripped === orig || taken.has(stripped)) continue;
+      taken.add(stripped);
+      allowed.add(orig);
+    }
+    return allowed;
+  }, [overview, stripEmojiEnabled]);
+
+  const resolveGroupIconByName = useCallback(
+    (name: string, fallbackCategory?: RuntimeGroup["category"]): string => {
+      if (!name) return "";
+      const grp = groupsByName.get(name) ?? groupsByStrippedName.get(name);
+      const canonicalName = grp?.policy_name || strippedSystemGroupMap.get(name) || name;
+      const category = grp?.category ?? fallbackCategory;
+      const kind: GroupKind = category === "region" ? "region" : "service";
+      return iconStatus({
+        name: canonicalName,
+        kind,
+        icon: grp?.icon,
+        config: liveIconsCfg,
+      }).clashIcon;
+    },
+    [groupsByName, groupsByStrippedName, strippedSystemGroupMap, liveIconsCfg]
+  );
+
+  const resolveRuntimeGroupIcon = useCallback(
+    (g: RuntimeGroup): string => {
+      const canonicalName = g.policy_name || strippedSystemGroupMap.get(g.name) || g.name;
+      const kind: GroupKind = g.category === "region" ? "region" : "service";
+      return iconStatus({
+        name: canonicalName,
+        kind,
+        icon: g.icon,
+        config: liveIconsCfg,
+      }).clashIcon;
+    },
+    [strippedSystemGroupMap, liveIconsCfg]
+  );
+
+  // 仅对已知策略组（含内置系统组及其剥离名）在开启 strip_emoji、无重名碰撞且 Clash 端配备有效图标时剥离前缀 Emoji，保留真实代理节点的国旗。
+  const formatOverviewTargetName = useCallback(
+    (name: string): string => {
+      if (!name) return name;
+      const isGroup =
+        groupsByName.has(name) ||
+        groupsByStrippedName.has(name) ||
+        systemGroups.includes(name) ||
+        strippedSystemGroupMap.has(name);
+      if (!isGroup) return name;
+      return formatGroupDisplayName(
+        name,
+        Boolean(resolveGroupIconByName(name)),
+        stripEmojiEnabled && allowedStripGroupNames.has(name)
+      );
+    },
+    [
+      groupsByName,
+      groupsByStrippedName,
+      strippedSystemGroupMap,
+      resolveGroupIconByName,
+      stripEmojiEnabled,
+      allowedStripGroupNames,
+    ]
   );
 
   // Sort VPS monitors by risk: suspended -> fetch error -> over warn threshold -> descending used_pct (disabled last)
@@ -644,7 +797,8 @@ export function Overview({
     const renderDot = (member: string) => {
       const delay = getMemberDelay(member);
       const active = member === g.now;
-      const title = member + (delay !== null ? ` · ${delay}ms` : "");
+      const memberLabel = formatOverviewTargetName(member);
+      const title = memberLabel + (delay !== null ? ` · ${delay}ms` : "");
       const style = { background: LATENCY_COLORS[classifyLatencyBucket(delay)] };
       const dot = "w-3 h-3 rounded-full inline-flex items-center justify-center";
       const center = active && <span className="w-[5px] h-[5px] rounded-full bg-white" />;
@@ -674,6 +828,8 @@ export function Overview({
       const active = g.now === member;
       const d = getMemberDelay(member);
       const testable = isTestableMember(member);
+      const memberLabel = formatOverviewTargetName(member);
+      const groupTypeText = formatRuntimeGroupTypeLabel(g.type, g.policy_type);
       return (
         <button
           key={member}
@@ -693,9 +849,9 @@ export function Overview({
             cursor: g.selectable ? "pointer" : "default",
             opacity: isSwitching && !active ? 0.65 : 1,
           }}
-          title={g.selectable ? `临时切换至 ${member}` : `${g.type} 自动选择`}
+          title={g.selectable ? `临时切换至 ${memberLabel}` : `${groupTypeText} 自动选择`}
         >
-          <span className="inline-block truncate max-w-[140px] leading-none">{member}</span>
+          <span className="inline-block truncate max-w-[140px] leading-none">{memberLabel}</span>
           {isTesting && testable ? (
             <span
               className="inline-flex items-center justify-center min-w-[28px]"
@@ -718,6 +874,16 @@ export function Overview({
       );
     };
 
+    const groupIconUrl = resolveRuntimeGroupIcon(g);
+    const displayName = formatGroupDisplayName(
+      g.name,
+      Boolean(groupIconUrl),
+      stripEmojiEnabled && allowedStripGroupNames.has(g.name)
+    );
+    const groupTypeLabel = formatRuntimeGroupTypeLabel(g.type, g.policy_type);
+    const displayNow = g.now ? formatOverviewTargetName(g.now) : "-";
+    const displayResolved = g.resolved_node ? formatOverviewTargetName(g.resolved_node) : "";
+
     return (
       <div
         key={g.name}
@@ -728,17 +894,22 @@ export function Overview({
         <div className="relative space-y-1.5 select-none">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
+              {groupIconUrl && (
+                <span className="size-[18px] shrink-0 grid place-items-center pointer-events-none">
+                  <GroupIconPreview url={groupIconUrl} size={18} />
+                </span>
+              )}
               <button
                 type="button"
                 aria-expanded={effectiveExpanded}
-                title={g.name}
+                title={displayName}
                 onClick={() => changeExpansion([g], !effectiveExpanded)}
                 className="font-semibold text-[13px] leading-none truncate cursor-pointer after:absolute after:inset-0"
               >
-                {g.name}
+                {displayName}
               </button>
               <span className="shrink-0 text-[10px] tabular-nums" style={{ color: "var(--text-muted)" }}>
-                {g.type} · {aliveCount}/{g.all.length}
+                {groupTypeLabel} · {aliveCount}/{g.all.length}
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -769,7 +940,7 @@ export function Overview({
                   e.stopPropagation();
                   void handleTestGroupDelays(g);
                 }}
-                title={isTesting ? `正在测速 ${g.name}...` : `测速 ${g.name}`}
+                title={isTesting ? `正在测速 ${displayName}...` : `测速 ${displayName}`}
               >
                 <Zap size={12} className={isTesting ? "animate-pulse" : ""} />
               </button>
@@ -784,21 +955,21 @@ export function Overview({
           <div className="flex items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
             <ArrowRight size={11} className="shrink-0" />
             <span className="font-medium truncate" style={{ color: "var(--text-primary)" }}>
-              {g.now || "-"}
+              {displayNow}
             </span>
             {g.resolved_node && g.resolved_node !== g.now && (
               <>
                 <ArrowRight size={10} style={{ color: "var(--text-muted)" }} />
                 <span className="mono truncate" style={{ color: "var(--accent)" }}>
-                  {g.resolved_node}
+                  {displayResolved}
                 </span>
               </>
             )}
           </div>
         </div>
 
-        <SmoothCollapse open={!effectiveExpanded} className="pg-group-preview">
-          <div className="pt-2">
+        <SmoothCollapse open={!effectiveExpanded} className="pg-group-preview -mx-1" innerClassName="px-1">
+          <div className="pt-2 pb-1">
             {g.all.length <= 16 ? (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">{g.all.map(renderDot)}</div>
             ) : (
