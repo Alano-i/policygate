@@ -15,13 +15,15 @@
 
 <br />
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dashboard-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-dashboard-light.png" />
-  <img src="docs/assets/preview-dashboard-dark.png" alt="PolicyGate 态势大屏" width="100%" />
-</picture>
+<img src="docs/assets/preview-dashboard-dark.png" alt="PolicyGate 态势大屏（暗夜）" width="100%" />
 
 <sub>态势大屏（<code>/dashboard</code>）：纯本地渲染的离线地球与节点连接视图，不依赖第三方地图或定位服务，汇总实时吞吐、内置 DNS、24 小时延迟趋势、VPS 配额与链路巡检。</sub>
+
+<details>
+<summary>查看浅色主题态势大屏</summary>
+<br />
+<img src="docs/assets/preview-dashboard-light.png" alt="PolicyGate 态势大屏（浅色）" width="100%" />
+</details>
 
 </div>
 
