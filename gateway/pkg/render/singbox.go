@@ -13,6 +13,12 @@ import (
 func (j *job) resolveSingbox() map[string]string {
 	var active []obj
 	for _, n := range j.nodes {
+		if _, ok := n.get("server").(string); !ok && n.has("server") {
+			continue
+		}
+		if _, ok := n.get("tag").(string); !ok && n.has("tag") {
+			continue
+		}
 		if n.truth("_tls_pin_sha256") && !n.sub("tls").yes("insecure") {
 			j.degrade("tls_pin_sha256", "omit_safely", n.s("tag"), "sing-box 不支持 Hysteria2 叶证书 pinSHA256，已跳过节点 "+n.s("tag"))
 			continue

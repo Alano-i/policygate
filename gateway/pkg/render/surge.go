@@ -4,6 +4,7 @@ import (
 	"maps"
 	"path"
 	"strings"
+	"unicode"
 )
 
 // SurgeSources returns an independent copy of the default category mappings
@@ -144,7 +145,7 @@ func appendSurgeExtraSection(lines []string, header string, extra obj, key strin
 		if s == "" {
 			continue
 		}
-		if strings.IndexFunc(item, func(r rune) bool { return (r < 32 && r != '\t') || r == 127 }) >= 0 ||
+		if strings.IndexFunc(item, func(r rune) bool { return unicode.IsControl(r) && r != '\t' }) >= 0 ||
 			(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
 			fail("Surge 附加段落包含非法格式或控制字符")
 		}

@@ -409,7 +409,7 @@ func Build(m, old api.M) api.M {
 			if (u != "" || pw != "") && (strings.TrimSpace(u) == "" || strings.TrimSpace(pw) == "") {
 				return nil
 			}
-			if m["socks_tcp_only"] == true {
+			if m["socks_tcp_only"] == true || (m["socks_tcp_only"] == nil && strings.EqualFold(api.S(old, "network"), "tcp")) {
 				o["network"] = "tcp"
 			}
 		}

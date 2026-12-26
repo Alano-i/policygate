@@ -35,6 +35,7 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 | `TUIC v5` | ✅ | ✅ | ⏭️ 自动跳过 | 支持 `congestion_control` / `udp_relay_mode` / `alpn` / `disable_sni` |
 | `AnyTLS` | ✅ | ✅ | ✅ | 适配 `sing-box`（1.12+）、`Mihomo` 与 Surge（需 Surge iOS 5.17.0+ / Mac 6.4.3+），`sing-box` 与 `Mihomo` 同时保留 `utls` 与空闲会话参数 |
 | `SOCKS5` | ✅ | ✅ | ✅ | 支持无认证与用户名/密码配对认证、UDP 转发及链式中转；旧版 `SOCKS4/4a` 与 `sing-box` 专有 `uot` 自动从 `Mihomo` 与 `Surge` 中剔除 |
+| `SOCKS5`（显式开启 TLS） | ⏭️ 自动跳过 | ✅ | ✅ | `sing-box` 原生 `socks` 出站不支持 TLS（自动跳过不降级为明文），`Mihomo` 与 `Surge`（`socks5-tls`）保留 TLS 与 SNI |
 
 > **安全边界**：Surge 渲染采用**能力白名单**机制，任何不兼容节点都会被直接剔除并同步更新策略组，避免节点被错误回落为 `= direct` 导致流量直连泄露。
 
@@ -88,7 +89,7 @@ group_icons:
 - **场景组直选已启用自建节点**：在「管理候选出口」弹窗与新建场景下拉框中，可将已启用的自建节点（不含外部订阅节点）直接选入单个场景的候选出口，无需额外创建仅含单节点的地区组；编译器与后端自动拦截重名遮蔽（含新建与重命名策略组）、跨层中转循环依赖，并同步提供三端兼容裁剪与防误删/防误停用保护。
 - **地区组卡片与匹配规则入口**：「地区组 (Regions)」与「场景组 (Scenes)」统一采用等高无描边大图标卡片；匹配正则与优先关键词收纳在地区组卡片右上角 `⋯` 菜单的「管理匹配规则」弹窗内（同时提供三段策略类型切换与重命名），点击 `+N` 或节点数徽章可在悬浮面板中查看全部命中节点。
 - **策略组级联重命名（`POST /api/policy/rename-group`）**：支持在卡片标题或 `⋯` 菜单中重命名场景组/地区组（可选一键去除前缀 Emoji 并迁移为 `EMOJI::` 图标），自动事务化同步 `policy.yaml`（场景候选、分流规则、设备分流、高级 DNS/路由/HTTP 客户端、图标覆写与 `final`）、`nodes.json` 中转、`device_boosts.json`、`singbox-overlay.json`（含 `route/dns` 规则与 `rule_set[].download_detour`）以及 `client-overlay.json` 关联引用；失败时自动回滚，完成后仍需预演并发布生效。
-- **客户端 Overlay Surge 扩展段落（`client-overlay.json`）**：除 `general_extra`、`extra_proxies`、`extra_groups`、`extra_rules_prepend`、`process_rules`、`host` 与 `mitm` 外，`surge` 对象还支持可选字符串数组 `url_rewrite`（渲染为 `[URL Rewrite]`）与 `ssid_setting`（渲染为 `[SSID Setting]`）；空数组默认不输出对应段落标题，包含控制字符或伪造 `[Section]` 头部的非法条目会被渲染器拒绝。
+- **客户端 Overlay Surge 扩展段落（`client-overlay.json`）**：除 `general_extra`、`extra_proxies`、`extra_groups`、`extra_rules_prepend`、`process_rules`、`host` 与 `mitm` 外，`surge` 对象还支持可选字符串数组 `url_rewrite`（渲染为 `[URL Rewrite]`）与 `ssid_setting`（渲染为 `[SSID Setting]`）；空数组默认不输出对应段落标题，包含控制字符（水平制表符 `\t` 除外）或伪造 `[Section]` 头部的非法条目会被渲染器拒绝。
 
 ---
 

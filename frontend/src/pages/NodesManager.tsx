@@ -940,7 +940,14 @@ export function NodesManager({
         uuid: form.uuid || undefined,
         method: form.method || undefined,
         flow: form.flow || undefined,
-        tls_enabled: form.type === "shadowsocks" || form.type === "socks" ? false : form.tls_enabled,
+        tls_enabled:
+          form.type === "shadowsocks"
+            ? false
+            : form.type === "socks"
+              ? editingId
+                ? form.tls_enabled
+                : false
+              : form.tls_enabled,
         sni: form.sni || undefined,
         insecure: form.insecure,
         alpn: form.alpn
@@ -2581,7 +2588,14 @@ export function NodesManager({
               <select
                 className="pp-input w-full"
                 value={form.type}
-                onChange={(e) => setForm({ ...form, type: e.target.value as NodeFormState["type"] })}
+                onChange={(e) => {
+                  const nextType = e.target.value as NodeFormState["type"];
+                  setForm({
+                    ...form,
+                    type: nextType,
+                    tls_enabled: nextType === "shadowsocks" || nextType === "socks" ? false : true,
+                  });
+                }}
               >
                 <option value="trojan">trojan</option>
                 <option value="vless">vless (TLS / Reality)</option>
@@ -2703,7 +2717,7 @@ export function NodesManager({
                 />
               </div>
             )}
-            {form.type !== "shadowsocks" && form.type !== "socks" && (
+            {form.type !== "shadowsocks" && (form.type !== "socks" || form.tls_enabled) && (
               <>
                 <div>
                   <label className="block mb-1 font-medium">SNI / Server Name</label>

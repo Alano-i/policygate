@@ -761,6 +761,7 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 		{"tag": "bad-halfauth1", "type": "socks", "server": "192.0.2.24", "server_port": 1080, "username": "onlyuser"},
 		{"tag": "bad-halfauth2", "type": "socks", "server": "192.0.2.25", "server_port": 1080, "password": "onlypass"},
 		{"tag": "bad-inject", "type": "socks", "server": "192.0.2.26", "server_port": 1080, "username": "u,tfo=true", "password": "p"},
+		{"tag": "bad-objserver", "type": "socks", "server": fields{"host": "192.0.2.27"}, "server_port": 1080},
 	}
 	cfg := fields{
 		"regions": []fields{{"id": "家宽专线", "filter": "^(resi-|bad-)", "type": "selector"}},
@@ -800,7 +801,7 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 			t.Errorf("surge output missing %q:\n%s", want, surgeOut)
 		}
 	}
-	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-inject", "[skipped:"} {
+	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-inject", "bad-objserver", "[skipped:"} {
 		if strings.Contains(surgeOut, forbidden) {
 			t.Errorf("surge output unexpectedly contained %q:\n%s", forbidden, surgeOut)
 		}
@@ -812,12 +813,14 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 		"- name: 'resi-auth'\n    server: '192.0.2.11'\n    port: 1081\n    type: 'socks5'\n    udp: true\n    username: 'alice'\n    password: 'b64=secret='\n    dialer-proxy: 'resi-open'\n",
 		"- name: 'resi-tcp'\n    server: '192.0.2.12'\n    port: 1082\n    type: 'socks5'\n    udp: false\n    username: 'bob'\n    password: 'pw'\n",
 		"- name: 'resi-tls'\n    server: '192.0.2.13'\n    port: 443\n    type: 'socks5'\n    udp: true\n    username: 'carol'\n    password: 'pw2'\n    tls: true\n    sni: 'socks.example.test'\n    skip-cert-verify: true\n",
+		"- name: '家宽专线'\n    type: 'select'\n    proxies:\n      - 'resi-open'\n      - 'resi-auth'\n      - 'resi-tcp'\n      - 'resi-tls'\n",
+		"- 'DOMAIN-SUFFIX,example.test,家宽专线'\n",
 	} {
 		if !strings.Contains(clashOut, want) {
 			t.Errorf("clash output missing %q:\n%s", want, clashOut)
 		}
 	}
-	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2"} {
+	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-objserver", "[object Object]"} {
 		if strings.Contains(clashOut, forbidden) {
 			t.Errorf("clash output unexpectedly contained %q:\n%s", forbidden, clashOut)
 		}
@@ -826,6 +829,19 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 	sbOut, sbMeta := renderTarget("singbox")
 	if strings.Contains(sbOut, `"resi-tls"`) {
 		t.Fatalf("sing-box must omit socks5-tls outbound:\n%s", sbOut)
+	}
+	for _, want := range []string{
+		`"tag": "家宽专线"`,
+		`"resi-open"`,
+		`"resi-auth"`,
+		`"resi-tcp"`,
+		`"domain_suffix": [`,
+		`"example.test"`,
+		`"outbound": "家宽专线"`,
+	} {
+		if !strings.Contains(sbOut, want) {
+			t.Errorf("sing-box output missing %q:\n%s", want, sbOut)
+		}
 	}
 	if len(sbMeta.objects("degradations")) == 0 || sbMeta.objects("degradations")[0].s("capability_id") != "socks_tls" {
 		t.Fatalf("expected socks_tls degradation in sing-box meta, got: %s", pretty(sbMeta))
@@ -894,6 +910,7 @@ func TestSurgeURLRewriteAndSSIDSettingSections(t *testing.T) {
 		{"url_rewrite": []string{"^http://a https://b 302\n[MITM]\nhostname = *"}},
 		{"ssid_setting": []string{"[MITM]"}},
 		{"ssid_setting": []string{"SSID:BAD\x00value"}},
+		{"url_rewrite": []string{"^http://a https://b 302\u0085[MITM]"}},
 	} {
 		if _, err := renderSurgeWithOverlay(bad); err == nil {
 			t.Fatalf("expected error for invalid surge extra section: %+v", bad)

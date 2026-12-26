@@ -138,25 +138,28 @@ func socks5VersionField(o obj) (string, bool) {
 func socks5SpecFromObj(n obj) SOCKS5Spec {
 	tls := n.sub("tls")
 	real := tls.sub("reality")
+	tag, okT := socks5StringField(n, "tag")
+	srv, okSrv := socks5StringField(n, "server")
 	user, okU := socks5StringField(n, "username")
 	pass, okP := socks5StringField(n, "password")
 	netVal, okN := socks5StringField(n, "network")
 	sni, okS := socks5StringField(tls, "server_name")
+	pin, okPin := socks5StringField(n, "_tls_pin_sha256")
 	ver, okV := socks5VersionField(n)
 	return SOCKS5Spec{
-		Tag:         n.s("tag"),
-		Server:      n.s("server"),
+		Tag:         tag,
+		Server:      srv,
 		Port:        n.get("server_port"),
 		Version:     ver,
 		Network:     netVal,
 		Username:    user,
 		Password:    pass,
-		InvalidType: !okU || !okP || !okN || !okS || !okV,
+		InvalidType: !okT || !okSrv || !okU || !okP || !okN || !okS || !okPin || !okV,
 		UOT:         n.yes("uot") || n.sub("uot").yes("enabled"),
 		TLS:         tls.truth("enabled"),
 		SNI:         sni,
 		Reality:     real.truth("enabled"),
-		TLSPin:      n.s("_tls_pin_sha256"),
+		TLSPin:      pin,
 	}
 }
 

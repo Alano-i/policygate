@@ -146,4 +146,10 @@ func TestSOCKS5ParseClashAndCompat(t *testing.T) {
 	if c := Compat(clashTLS); c["singbox"] != false || c["clash"] != true || c["surge"] != true {
 		t.Fatalf("unexpected socks5-tls compat: %+v", c)
 	}
+
+	// 编辑仅 TCP 的 SOCKS5 节点（未传 socks_tcp_only）时必须保留原 network == "tcp" 与凭据。
+	editedTCP := Build(api.M{"type": "socks", "tag": "ResiNumRenamed", "server": "b.example", "server_port": 1081, "tls_enabled": false}, clashAuth)
+	if editedTCP == nil || editedTCP["network"] != "tcp" || editedTCP["username"] != "123456" || editedTCP["password"] != "654321" {
+		t.Fatalf("editing tcp-only socks5 lost network or credentials: %+v", editedTCP)
+	}
 }
