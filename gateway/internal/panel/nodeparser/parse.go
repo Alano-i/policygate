@@ -270,10 +270,12 @@ func Clash(p api.M) api.M {
 	if p["password"] == nil {
 		m["password"] = p["auth"]
 	}
-	if v := m["password"]; v != nil {
-		switch v.(type) {
-		case int, float64:
-			m["password"] = fmt.Sprint(v)
+	for _, k := range []string{"password", "username"} {
+		if v := m[k]; v != nil {
+			switch v.(type) {
+			case int, float64:
+				m[k] = fmt.Sprint(v)
+			}
 		}
 	}
 	m["ports"] = api.Default(p["ports"], p["mport"])
@@ -303,6 +305,11 @@ func Clash(p api.M) api.M {
 	if plugin := pluginName(api.S(p, "plugin")); plugin != "" {
 		m["plugin"] = plugin
 		m["plugin_opts"] = pluginOptions(plugin, api.Default(p["plugin-opts"], p["plugin_opts"]))
+	}
+	if proto(api.S(p, "type")) == "socks" {
+		if v, exists := p["udp"]; exists && !yes(v) {
+			m["socks_tcp_only"] = true
+		}
 	}
 	o := Build(m, nil)
 	if o == nil {
@@ -393,8 +400,19 @@ func Build(m, old api.M) api.M {
 			return nil
 		}
 	case "http", "socks":
-		secret("username")
-		secret("password")
+		u := secret("username")
+		pw := secret("password")
+		if t == "socks" {
+			if (strings.TrimSpace(u) == "") != (strings.TrimSpace(pw) == "") {
+				return nil
+			}
+			if (u != "" || pw != "") && (strings.TrimSpace(u) == "" || strings.TrimSpace(pw) == "") {
+				return nil
+			}
+			if m["socks_tcp_only"] == true || (m["socks_tcp_only"] == nil && strings.EqualFold(api.S(old, "network"), "tcp")) {
+				o["network"] = "tcp"
+			}
+		}
 	default:
 		return nil
 	}
@@ -450,7 +468,7 @@ func Build(m, old api.M) api.M {
 			}
 		}
 	}
-	if t != "shadowsocks" && t != "socks" && ((m["tls_enabled"] != false && t != "http") || m["tls_enabled"] == true || m["reality_enabled"] == true || slices.Contains([]string{"hysteria2", "tuic", "trojan", "anytls"}, t)) {
+	if t != "shadowsocks" && ((m["tls_enabled"] != false && t != "http" && t != "socks") || m["tls_enabled"] == true || m["reality_enabled"] == true || slices.Contains([]string{"hysteria2", "tuic", "trojan", "anytls"}, t)) {
 		tls := api.M{"enabled": true}
 		put(tls, "server_name", api.S(m, "sni"))
 		for _, k := range []string{"insecure", "disable_sni"} {

@@ -216,6 +216,63 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 	return out, subscribed, cacheErr
 }
 
+func rawStringCheck(m api.M, k string) (string, bool) {
+	if m == nil {
+		return "", true
+	}
+	v, exists := m[k]
+	if !exists || v == nil {
+		return "", true
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func socks5SpecFromMap(o api.M) render.SOCKS5Spec {
+	tls := api.Obj(o["tls"])
+	real := api.Obj(tls["reality"])
+	uot := o["uot"] == true || api.Obj(o["uot"])["enabled"] == true
+	user, okU := rawStringCheck(o, "username")
+	pass, okP := rawStringCheck(o, "password")
+	netVal, okN := rawStringCheck(o, "network")
+	sni, okS := rawStringCheck(tls, "server_name")
+	tag, okT := rawStringCheck(o, "tag")
+	srv, okSrv := rawStringCheck(o, "server")
+	pin, okPin := rawStringCheck(o, "_tls_pin_sha256")
+	ver, okV := "", true
+	if v, exists := o["version"]; exists && v != nil {
+		switch x := v.(type) {
+		case string:
+			ver = x
+		case float64:
+			if x == float64(int(x)) {
+				ver = fmt.Sprint(int(x))
+			} else {
+				okV = false
+			}
+		case int:
+			ver = fmt.Sprint(x)
+		default:
+			okV = false
+		}
+	}
+	return render.SOCKS5Spec{
+		Tag:         tag,
+		Server:      srv,
+		Port:        o["server_port"],
+		Version:     ver,
+		Network:     netVal,
+		Username:    user,
+		Password:    pass,
+		InvalidType: !okU || !okP || !okN || !okS || !okT || !okSrv || !okPin || !okV,
+		UOT:         uot,
+		TLS:         tls["enabled"] == true,
+		SNI:         sni,
+		Reality:     real["enabled"] == true,
+		TLSPin:      pin,
+	}
+}
+
 func Compat(o api.M) api.M {
 	t := strings.ToLower(api.S(o, "type"))
 	trObj := api.Obj(o["transport"])
@@ -251,10 +308,18 @@ func Compat(o api.M) api.M {
 	case "shadowsocks":
 		method := strings.ToLower(api.S(o, "method"))
 		surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+	case "socks":
+		surge = render.SurgeSOCKS5Compatible(socks5SpecFromMap(o))
 	}
 	clash := slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks"}, t)
+	if t == "socks" {
+		clash = render.ClashSOCKS5Compatible(socks5SpecFromMap(o))
+	}
 	pin := api.S(o, "_tls_pin_sha256") != ""
-	return api.M{"singbox": (clash || t == "http" || t == "socks") && (!pin || api.Obj(o["tls"])["insecure"] == true), "clash": clash, "surge": surge && !pin}
+	singboxOK := (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||
+		(t == "socks" && api.Obj(o["tls"])["enabled"] != true)) &&
+		(!pin || api.Obj(o["tls"])["insecure"] == true)
+	return api.M{"singbox": singboxOK, "clash": clash, "surge": surge && !pin}
 }
 
 func Match(region api.M, obs []api.M, client string) []string {
@@ -308,7 +373,7 @@ func Mask(o api.M, regions []string) api.M {
 		mode = "tls"
 	}
 	mask := ""
-	if api.S(o, "password") != "" || api.S(o, "uuid") != "" {
+	if api.S(o, "password") != "" || api.S(o, "uuid") != "" || api.S(o, "username") != "" {
 		mask = "••••••••"
 	}
 	return api.M{

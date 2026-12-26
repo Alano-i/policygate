@@ -4,6 +4,7 @@ import (
 	"maps"
 	"path"
 	"strings"
+	"unicode"
 )
 
 // SurgeSources returns an independent copy of the default category mappings
@@ -126,6 +127,37 @@ func (g group) hasOption(name string) bool {
 	return false
 }
 
+func appendSurgeExtraSection(lines []string, header string, extra obj, key string) []string {
+	if extra == nil || !extra.has(key) || extra.get(key) == nil {
+		return lines
+	}
+	rawItems, ok := extra.get(key).([]any)
+	if !ok {
+		fail("Surge 附加段落必须是字符串列表")
+	}
+	var valid []string
+	for _, raw := range rawItems {
+		item, ok := raw.(string)
+		if !ok {
+			fail("Surge 附加段落必须是字符串列表")
+		}
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if strings.IndexFunc(item, func(r rune) bool { return unicode.IsControl(r) && r != '\t' }) >= 0 ||
+			(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+			fail("Surge 附加段落包含非法格式或控制字符")
+		}
+		valid = append(valid, s)
+	}
+	if len(valid) == 0 {
+		return lines
+	}
+	lines = append(lines, "", "["+header+"]")
+	return append(lines, valid...)
+}
+
 func (j job) surge() string {
 	j.resolve()
 	extra := j.overlay.sub("surge")
@@ -202,6 +234,8 @@ func (j job) surge() string {
 		lines = append(lines, "", "[Host]")
 		section(host)
 	}
+	lines = appendSurgeExtraSection(lines, "URL Rewrite", extra, "url_rewrite")
+	lines = appendSurgeExtraSection(lines, "SSID Setting", extra, "ssid_setting")
 	if mitm := extra.sub("mitm"); mitm != nil {
 		lines = append(lines, "", "[MITM]")
 		section(mitm)

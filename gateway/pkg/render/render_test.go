@@ -745,3 +745,177 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 		}
 	})
 }
+
+func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
+	type fields = map[string]any
+	proxies := []fields{
+		{"tag": "resi-open", "type": "socks", "server": "192.0.2.10", "server_port": 1080},
+		{"tag": "resi-auth", "type": "socks", "server": "192.0.2.11", "server_port": 1081, "version": "5", "username": "alice", "password": "b64=secret=", "detour": "resi-open"},
+		{"tag": "resi-tcp", "type": "socks", "server": "192.0.2.12", "server_port": 1082, "network": "tcp", "username": "bob", "password": "pw"},
+		{"tag": "resi-tls", "type": "socks", "server": "192.0.2.13", "server_port": 443, "username": "carol", "password": "pw2", "tls": fields{"enabled": true, "server_name": "socks.example.test", "insecure": true, "alpn": []string{"h2"}, "utls": fields{"fingerprint": "chrome"}}},
+		// 以下不安全或不兼容变体必须从 Clash / Surge 中自动剔除：
+		{"tag": "bad-v4", "type": "socks", "server": "192.0.2.20", "server_port": 1080, "version": "4"},
+		{"tag": "bad-v4a", "type": "socks", "server": "192.0.2.21", "server_port": 1080, "version": "4a"},
+		{"tag": "bad-uot", "type": "socks", "server": "192.0.2.22", "server_port": 1080, "uot": true},
+		{"tag": "bad-udponly", "type": "socks", "server": "192.0.2.23", "server_port": 1080, "network": "udp"},
+		{"tag": "bad-halfauth1", "type": "socks", "server": "192.0.2.24", "server_port": 1080, "username": "onlyuser"},
+		{"tag": "bad-halfauth2", "type": "socks", "server": "192.0.2.25", "server_port": 1080, "password": "onlypass"},
+		{"tag": "bad-inject", "type": "socks", "server": "192.0.2.26", "server_port": 1080, "username": "u,tfo=true", "password": "p"},
+		{"tag": "bad-objserver", "type": "socks", "server": fields{"host": "192.0.2.27"}, "server_port": 1080},
+	}
+	cfg := fields{
+		"regions": []fields{{"id": "家宽专线", "filter": "^(resi-|bad-)", "type": "selector"}},
+		"groups":  []fields{{"id": "主出口", "children": []string{"家宽专线"}}},
+		"rules":   []fields{{"type": "inline", "tag": "r1", "domain_suffix": []string{"example.test"}, "outbound": "家宽专线"}},
+		"final":   "主出口",
+	}
+
+	renderTarget := func(target string) (string, obj) {
+		t.Helper()
+		req, err := json.Marshal(fields{"target": target, "config": cfg, "proxies": proxies})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Render(req)
+		if err != nil {
+			t.Fatalf("%s render failed: %v", target, err)
+		}
+		val, err := decode(json.NewDecoder(bytes.NewReader(raw)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := asObj(val)
+		return root.s("content"), root.sub("meta")
+	}
+
+	surgeOut, _ := renderTarget("surge")
+	for _, want := range []string{
+		"resi-open = socks5, 192.0.2.10, 1080, udp-relay=true\n",
+		"resi-auth = socks5, 192.0.2.11, 1081, username=alice, password=b64=secret=, udp-relay=true, underlying-proxy=resi-open\n",
+		"resi-tcp = socks5, 192.0.2.12, 1082, username=bob, password=pw\n",
+		"resi-tls = socks5-tls, 192.0.2.13, 443, username=carol, password=pw2, udp-relay=true, sni=socks.example.test, skip-cert-verify=true\n",
+		"家宽专线 = select, resi-open, resi-auth, resi-tcp, resi-tls\n",
+		"DOMAIN-SUFFIX,example.test,家宽专线\n",
+	} {
+		if !strings.Contains(surgeOut, want) {
+			t.Errorf("surge output missing %q:\n%s", want, surgeOut)
+		}
+	}
+	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-inject", "bad-objserver", "[skipped:"} {
+		if strings.Contains(surgeOut, forbidden) {
+			t.Errorf("surge output unexpectedly contained %q:\n%s", forbidden, surgeOut)
+		}
+	}
+
+	clashOut, _ := renderTarget("clash")
+	for _, want := range []string{
+		"- name: 'resi-open'\n    server: '192.0.2.10'\n    port: 1080\n    type: 'socks5'\n    udp: true\n",
+		"- name: 'resi-auth'\n    server: '192.0.2.11'\n    port: 1081\n    type: 'socks5'\n    udp: true\n    username: 'alice'\n    password: 'b64=secret='\n    dialer-proxy: 'resi-open'\n",
+		"- name: 'resi-tcp'\n    server: '192.0.2.12'\n    port: 1082\n    type: 'socks5'\n    udp: false\n    username: 'bob'\n    password: 'pw'\n",
+		"- name: 'resi-tls'\n    server: '192.0.2.13'\n    port: 443\n    type: 'socks5'\n    udp: true\n    username: 'carol'\n    password: 'pw2'\n    tls: true\n    skip-cert-verify: true\n",
+		"- name: '家宽专线'\n    type: 'select'\n    proxies:\n      - 'resi-open'\n      - 'resi-auth'\n      - 'resi-tcp'\n      - 'resi-tls'\n",
+		"- 'DOMAIN-SUFFIX,example.test,家宽专线'\n",
+	} {
+		if !strings.Contains(clashOut, want) {
+			t.Errorf("clash output missing %q:\n%s", want, clashOut)
+		}
+	}
+	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-objserver", "[object Object]", "socks.example.test", "client-fingerprint", "alpn"} {
+		if strings.Contains(clashOut, forbidden) {
+			t.Errorf("clash output unexpectedly contained %q:\n%s", forbidden, clashOut)
+		}
+	}
+
+	sbOut, sbMeta := renderTarget("singbox")
+	if strings.Contains(sbOut, `"resi-tls"`) {
+		t.Fatalf("sing-box must omit socks5-tls outbound:\n%s", sbOut)
+	}
+	for _, want := range []string{
+		`"tag": "家宽专线"`,
+		`"resi-open"`,
+		`"resi-auth"`,
+		`"resi-tcp"`,
+		`"domain_suffix": [`,
+		`"example.test"`,
+		`"outbound": "家宽专线"`,
+	} {
+		if !strings.Contains(sbOut, want) {
+			t.Errorf("sing-box output missing %q:\n%s", want, sbOut)
+		}
+	}
+	if len(sbMeta.objects("degradations")) == 0 || sbMeta.objects("degradations")[0].s("capability_id") != "socks_tls" {
+		t.Fatalf("expected socks_tls degradation in sing-box meta, got: %s", pretty(sbMeta))
+	}
+}
+
+func TestSurgeURLRewriteAndSSIDSettingSections(t *testing.T) {
+	type fields = map[string]any
+	renderSurgeWithOverlay := func(surgeExtra fields) (string, error) {
+		req, err := json.Marshal(fields{
+			"target":  "surge",
+			"proxies": []fields{{"tag": "n1", "type": "socks", "server": "192.0.2.1", "server_port": 1080}},
+			"config":  fields{"regions": []fields{}, "groups": []fields{}, "rules": []fields{}},
+			"overlay": fields{"surge": surgeExtra},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Render(req)
+		if err != nil {
+			return "", err
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Content, nil
+	}
+
+	// 1. 空数组不输出空段落头。
+	emptyOut, err := renderSurgeWithOverlay(fields{"url_rewrite": []string{}, "ssid_setting": []string{"   "}})
+	if err != nil {
+		t.Fatalf("unexpected error on empty sections: %v", err)
+	}
+	if strings.Contains(emptyOut, "[URL Rewrite]") || strings.Contains(emptyOut, "[SSID Setting]") {
+		t.Fatalf("empty arrays must not emit section headers:\n%s", emptyOut)
+	}
+
+	// 2. 正常输出且位于 [Host] 之后、[MITM] 之前，不被 cleanSurge 误注释。
+	validOut, err := renderSurgeWithOverlay(fields{
+		"host": fields{"router.example.test": "192.0.2.254"},
+		"url_rewrite": []string{
+			`^https?://(www\.)?g\.cn https://www.google.com 302`,
+			`^https?://(www\.)?google\.cn https://www.google.com 302`,
+		},
+		"ssid_setting": []string{
+			`SSID:CAR-HOT cellular-fallback=wifi-assist`,
+		},
+		"mitm": fields{"hostname": "%APPEND% www.google.cn, www.g.cn"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on valid sections: %v", err)
+	}
+	idxHost := strings.Index(validOut, "[Host]")
+	idxRewrite := strings.Index(validOut, "[URL Rewrite]\n^https?://(www\\.)?g\\.cn https://www.google.com 302\n^https?://(www\\.)?google\\.cn https://www.google.com 302\n")
+	idxSSID := strings.Index(validOut, "[SSID Setting]\nSSID:CAR-HOT cellular-fallback=wifi-assist\n")
+	idxMITM := strings.Index(validOut, "[MITM]")
+	if idxHost < 0 || idxRewrite <= idxHost || idxSSID <= idxRewrite || idxMITM <= idxSSID || strings.Contains(validOut, "[skipped:") {
+		t.Fatalf("unexpected section ordering or skipped lines:\n%s", validOut)
+	}
+
+	// 3. 防换行注入、伪造段落头与非字符串类型拦截，且错误信息不回显私密原文。
+	for _, bad := range []fields{
+		{"url_rewrite": "not-an-array"},
+		{"url_rewrite": []any{123}},
+		{"url_rewrite": []string{"^http://a https://b 302\n[MITM]\nhostname = *"}},
+		{"ssid_setting": []string{"[MITM]"}},
+		{"ssid_setting": []string{"SSID:BAD\x00value"}},
+		{"url_rewrite": []string{"^http://a https://b 302\u0085[MITM]"}},
+	} {
+		if _, err := renderSurgeWithOverlay(bad); err == nil {
+			t.Fatalf("expected error for invalid surge extra section: %+v", bad)
+		} else if strings.Contains(err.Error(), "MITM") || strings.Contains(err.Error(), "BAD") {
+			t.Fatalf("error leaked raw input: %v", err)
+		}
+	}
+}
