@@ -56,3 +56,42 @@ func TestFrameRedaction(t *testing.T) {
 		t.Fatal("short credential disclosed")
 	}
 }
+
+func TestTopologyPolicyTypes(t *testing.T) {
+	proxies := api.M{
+		"节点选择":             api.M{"type": "Selector", "now": "香港", "all": []any{"香港", "DIRECT"}},
+		"Talkatone&PalPal": api.M{"type": "Selector", "now": "新加坡", "all": []any{"新加坡", "DIRECT"}},
+		"香港":               api.M{"type": "Selector", "now": "hk-1", "all": []any{"hk-1"}},
+		"英国":               api.M{"type": "URLTest", "now": "uk-1", "all": []any{"uk-1"}},
+		"hk-1":             api.M{"type": "AnyTLS"},
+		"uk-1":             api.M{"type": "AnyTLS"},
+	}
+	policy := api.M{
+		"scenes": []any{
+			api.M{"name": "节点选择", "options": []any{"香港", "DIRECT"}},
+			api.M{"name": "Talkatone&PalPal", "type": "fallback", "options": []any{"新加坡", "DIRECT"}},
+		},
+		"regions": api.M{
+			"list": []any{
+				api.M{"name": "香港", "filter": "hk"},
+				api.M{"name": "英国", "filter": "uk", "type": "urltest"},
+			},
+		},
+	}
+	groups, _ := Topology(proxies, policy)
+	want := map[string]string{
+		"节点选择":             "selector",
+		"Talkatone&PalPal": "fallback",
+		"香港":               "fallback",
+		"英国":               "urltest",
+	}
+	if len(groups) != len(want) {
+		t.Fatalf("expected %d groups, got %d: %+v", len(want), len(groups), groups)
+	}
+	for _, g := range groups {
+		name := api.S(g, "name")
+		if got := api.S(g, "policy_type"); got != want[name] {
+			t.Errorf("group %s policy_type = %q, want %q", name, got, want[name])
+		}
+	}
+}

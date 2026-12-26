@@ -138,7 +138,7 @@ func TestPutPolicyGroupIcons(t *testing.T) {
 
 	p["regions"] = api.M{"list": []any{api.M{"name": "🇭🇰 香港", "filter": "HK", "icon": "EMOJI::🇭🇰"}}}
 	p["scenes"] = []any{api.M{"name": "🍏 Apple", "options": []any{"DIRECT"}, "icon": "B1::Logos::Apple Logo"}}
-	p["group_icons"] = api.M{"clash_b1_icons": true, "system_overrides": api.M{manual: "B1::User Interface::In Progress"}}
+	p["group_icons"] = api.M{"clash_b1_icons": true, "strip_emoji": true, "system_overrides": api.M{manual: "B1::User Interface::In Progress"}}
 	p["final"] = "🍏 Apple"
 	put(api.M{"policy": p}, 200)
 	compiled := Compile(p)
@@ -147,12 +147,15 @@ func TestPutPolicyGroupIcons(t *testing.T) {
 	compiledGroups, _ := compiled.Rules["groups"].([]api.M)
 	if !compiled.OK ||
 		compiledGroupIcons["clash_b1_icons"] != true ||
+		compiledGroupIcons["strip_emoji"] != true ||
 		api.Obj(compiledGroupIcons["system_overrides"])[manual] != "B1::User Interface::In Progress" ||
 		len(compiledRegions) == 0 || compiledRegions[0]["icon"] != "EMOJI::🇭🇰" ||
 		len(compiledGroups) == 0 || compiledGroups[0]["icon"] != "B1::Logos::Apple Logo" {
-		t.Fatalf("expected Surge built-in icons and clash_b1_icons to survive compilation, got: %+v", compiled)
+		t.Fatalf("expected Surge built-in icons, clash_b1_icons and strip_emoji to survive compilation, got: %+v", compiled)
 	}
 	put(api.M{"policy": api.M{"group_icons": api.M{"clash_b1_icons": "yes"}}}, 422)
+	put(api.M{"policy": api.M{"group_icons": api.M{"strip_emoji": "yes"}}}, 422)
+	put(api.M{"raw_yaml": "version: 1\ngroup_icons:\n  strip_emoji: \"false\"\nregions: {list: []}\nscenes:\n  - name: S\n    options: [DIRECT]\nroutes: []\nfinal: S\n"}, 422)
 
 	// Unified schema: clash-verge, surge_mode, emoji_base_url, preset:<id>, and split { surge, clash } objects.
 	badUnified := []api.M{

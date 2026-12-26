@@ -709,3 +709,186 @@ func TestUnifiedGroupIconTruthTable(t *testing.T) {
 		}
 	}
 }
+
+func TestStripLeadingGroupEmoji(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"🐸 手动选择", "手动选择"},
+		{"♻️ 自动选择", "自动选择"},
+		{"🍃 延迟辅助", "延迟辅助"},
+		{"🎯 全球直连", "全球直连"},
+		{"GLOBAL", "GLOBAL"},
+		{"🚀 默认代理", "默认代理"},
+		{"🇭🇰 香港", "香港"},
+		{"🇭🇰香港", "香港"},
+		{"🇭🇰🔥 热门香港", "热门香港"},
+		{"👨‍💻 开发者", "开发者"},
+		{"1️⃣ 专线", "专线"},
+		{"🏴󠁧󠁢󠁥󠁮󠁧󠁿 英格兰", "英格兰"},
+		{"5G 专线", "5G 专线"},
+		{"123 节点", "123 节点"},
+		{"🇭🇰", "🇭🇰"},
+		{"♻️   ", "♻️   "},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := StripLeadingGroupEmoji(tc.in); got != tc.want {
+			t.Errorf("StripLeadingGroupEmoji(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRenderStripEmojiPerTargetAndCollisionSafety(t *testing.T) {
+	type fields map[string]any
+	nodes := []fields{{"tag": "hk-1", "type": "anytls", "server": "192.0.2.1", "server_port": 443, "password": "p"}}
+	renderWith := func(target string, cfg, overlay fields) string {
+		t.Helper()
+		req, err := json.Marshal(fields{"target": target, "config": cfg, "overlay": overlay, "proxies": nodes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Render(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res struct{ Content string }
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.Content
+	}
+
+	// 1. 分端独立判定：仅配了 Surge B1:: 且未开启 auto_match / clash_b1_icons 时：
+	//    - sing-box 完全不变；
+	//    - Surge 有图标 -> 剥离前缀 Emoji 并级联重写 groups、rules、AND、FINAL、extra_groups(subnet/include-other-group)；
+	//    - Clash 无图标 -> 保留原名 Emoji，不产生无图标裸文字。
+	splitTargetCfg := fields{
+		"regions": []fields{{"id": "🇭🇰 香港", "filter": ".*", "type": "fallback", "icon": "B1::Maps::Asia"}},
+		"groups": []fields{
+			{"id": "🚀 默认代理", "children": []string{"🇭🇰 香港", manual, direct}, "icon": "B1::Arrows::Chevron"},
+		},
+		"rules": []fields{
+			{"type": "inline", "tag": "r1", "domain_suffix": []string{"example.com"}, "outbound": "🇭🇰 香港"},
+			{"type": "advanced", "network": "tcp", "port": []any{5223}, "outbound": "🚀 默认代理"},
+		},
+		"final": "🚀 默认代理",
+		"group_icons": fields{
+			"strip_emoji": true,
+			"system_overrides": fields{
+				manual: "B1::User Interface::In Progress",
+				direct: "B1::Business::Accuracy",
+			},
+		},
+	}
+	noStripCfg := fields{
+		"regions": splitTargetCfg["regions"],
+		"groups":  splitTargetCfg["groups"],
+		"rules":   splitTargetCfg["rules"],
+		"final":   splitTargetCfg["final"],
+	}
+	if renderWith("singbox", splitTargetCfg, fields{}) != renderWith("singbox", noStripCfg, fields{}) {
+		t.Fatal("sing-box output changed when strip_emoji was enabled")
+	}
+
+	overlay := fields{
+		"surge": fields{
+			"extra_groups": []string{
+				`🏠 在家直连 = subnet, default = "🚀 默认代理", "ROUTER:192.0.2.1" = "🎯 全球直连", icon-url = "B1::Security::Smart Home Checked"`,
+				`精选汇总 = select, include-other-group="🇭🇰 香港, 🐸 手动选择", icon-url=B1::User Interface::Star`,
+			},
+			"extra_rules_prepend": []string{
+				`IP-CIDR,198.51.100.0/24,"🏠 在家直连",no-resolve // 回家子网`,
+				`USER-AGENT,*What'sApp*,🚀 默认代理`,
+			},
+		},
+	}
+	surgeOut := renderWith("surge", splitTargetCfg, overlay)
+	for _, want := range []string{
+		"默认代理 = select, 香港, 手动选择, 全球直连, icon-url=B1::Arrows::Chevron\n",
+		"香港 = fallback, hk-1, url = http://cp.cloudflare.com/generate_204, interval = 60, timeout = 5, icon-url=B1::Maps::Asia\n",
+		"手动选择 = select, hk-1, icon-url=B1::User Interface::In Progress\n",
+		"♻️ 自动选择 = url-test, hk-1,", // 未配图标的系统组自动保留前缀 Emoji！
+		"🍃 延迟辅助 = url-test, 默认代理, DIRECT,",
+		"全球直连 = select, DIRECT, icon-url=B1::Business::Accuracy\n",
+		`在家直连 = subnet, default = 默认代理, "ROUTER:192.0.2.1" = 全球直连, icon-url = "B1::Security::Smart Home Checked"`,
+		`精选汇总 = select, include-other-group="香港, 手动选择", icon-url=B1::User Interface::Star`,
+		"IP-CIDR,198.51.100.0/24,在家直连,no-resolve // 回家子网\n",
+		"USER-AGENT,*What'sApp*,默认代理\n",
+		"DOMAIN-SUFFIX,example.com,香港\n",
+		"AND,((PROTOCOL,TCP),(DEST-PORT,5223)),默认代理\n",
+		"FINAL,默认代理\n",
+	} {
+		if !strings.Contains(surgeOut, want) {
+			t.Errorf("surge strip_emoji output missing %q:\n%s", want, surgeOut)
+		}
+	}
+	if strings.Contains(surgeOut, "[skipped:") {
+		t.Fatalf("surge strip_emoji produced skipped lines:\n%s", surgeOut)
+	}
+
+	// Clash 侧未开 clash_b1_icons 与 auto_match，所有 B1:: 均不产出 Clash icon，必须 100% 保留原名 Emoji！
+	clashNoIconOut := renderWith("clash", splitTargetCfg, fields{})
+	for _, want := range []string{
+		"- name: '🚀 默认代理'",
+		"- name: '🇭🇰 香港'",
+		"- name: '🐸 手动选择'",
+		"- 'DOMAIN-SUFFIX,example.com,🇭🇰 香港'",
+		"- 'MATCH,🚀 默认代理'",
+	} {
+		if !strings.Contains(clashNoIconOut, want) {
+			t.Errorf("clash without icon must retain original Emoji name %q:\n%s", want, clashNoIconOut)
+		}
+	}
+
+	// 2. 开启 auto_match + strip_emoji 时，Clash 产出图片图标，且 rule-providers.*.proxy (ruleset_download_detour) 同步重写。
+	clashAutoCfg := fields{
+		"settings": fields{"ruleset_download_detour": auto},
+		"regions":  []fields{{"id": "🇭🇰 香港", "filter": ".*", "type": "fallback"}},
+		"groups":   []fields{{"id": "🚀 默认代理", "children": []string{"🇭🇰 香港", auto}}},
+		"rules":    []fields{{"type": "geosite", "category": "github", "outbound": "🚀 默认代理"}},
+		"final":    "🚀 默认代理",
+		"group_icons": fields{
+			"auto_match":  true,
+			"strip_emoji": true,
+		},
+	}
+	clashAutoOut := renderWith("clash", clashAutoCfg, fields{})
+	for _, want := range []string{
+		"- name: '默认代理'",
+		"- name: '香港'",
+		"- name: '手动选择'",
+		"- name: '自动选择'",
+		"proxy: '自动选择'",
+		"- 'RULE-SET,geosite-github,默认代理'",
+		"- 'MATCH,默认代理'",
+	} {
+		if !strings.Contains(clashAutoOut, want) {
+			t.Errorf("clash auto_match + strip_emoji missing %q:\n%s", want, clashAutoOut)
+		}
+	}
+
+	// 3. 重名碰撞与非法 Surge 标识符保护：
+	//    - 已存在纯文字组「香港」时，「🇭🇰 香港」保留原名不碰撞；
+	//    - 剥离后以 # / ; 开头或含逗号/等号（如「🐸 #1 专线」「🐸 A, B」）时保留原名，不生成注释行或破损 CSV。
+	collisionCfg := fields{
+		"regions": []fields{
+			{"id": "🇭🇰 香港", "filter": ".*", "type": "fallback", "icon": "EMOJI::🇭🇰"},
+			{"id": "香港", "filter": ".*", "type": "fallback", "icon": "EMOJI::🇭🇰"},
+		},
+		"groups": []fields{
+			{"id": "🐸 #1 专线", "children": []string{"香港"}, "icon": "preset:vip"},
+			{"id": "主出口", "children": []string{"🇭🇰 香港", "香港", "🐸 #1 专线"}, "icon": "preset:proxy"},
+		},
+		"final": "主出口",
+		"group_icons": fields{
+			"strip_emoji": true,
+		},
+	}
+	collisionOut := renderWith("surge", collisionCfg, fields{})
+	if !strings.Contains(collisionOut, "🇭🇰 香港 = fallback,") ||
+		!strings.Contains(collisionOut, "\n香港 = fallback,") ||
+		!strings.Contains(collisionOut, "🐸 #1 专线 = select,") {
+		t.Fatalf("collision / unsafe-identifier guard failed:\n%s", collisionOut)
+	}
+}

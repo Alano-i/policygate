@@ -12,6 +12,7 @@ export type GroupIconSurgeMode = "" | "image" | "native";
 export interface GroupIconsConfig {
   auto_match?: boolean;
   clash_b1_icons?: boolean;
+  strip_emoji?: boolean;
   preset?: GroupIconPreset;
   base_url?: string;
   surge_mode?: GroupIconSurgeMode;
@@ -906,6 +907,7 @@ export interface SubscriptionNodesPreviewResponse {
 export interface RuntimeGroup {
   name: string;
   type: string;
+  policy_type?: string;
   category: "scene" | "region" | "utility" | "system";
   now: string;
   all: string[];

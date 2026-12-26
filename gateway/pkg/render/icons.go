@@ -127,6 +127,99 @@ func isSkinToneModifier(r rune) bool {
 	return r >= 0x1F3FB && r <= 0x1F3FF
 }
 
+func consumeEmojiUnit(runes []rune, i int) (int, bool) {
+	if i >= len(runes) {
+		return i, false
+	}
+	r := runes[i]
+	switch {
+	case r <= 0x7f && (r >= '0' && r <= '9' || r == '#' || r == '*'):
+		// 键帽 Emoji 序列：[0-9#*] + 可选 U+FE0F + U+20E3
+		i++
+		if i < len(runes) && runes[i] == '\ufe0f' {
+			i++
+		}
+		if i >= len(runes) || runes[i] != '\u20e3' {
+			return i, false
+		}
+		return i + 1, true
+	case isRegionalIndicator(r):
+		// 国旗区域指示符必须成对出现
+		if i+1 >= len(runes) || !isRegionalIndicator(runes[i+1]) {
+			return i, false
+		}
+		return i + 2, true
+	case r == 0x1F3F4 && i+1 < len(runes) && runes[i+1] >= 0xE0020 && runes[i+1] <= 0xE007E:
+		// 黑旗 Subdivision Tag 序列：U+1F3F4 + 若干 Tag (U+E0020..U+E007E) + 结束符 U+E007F
+		i++
+		tags := 0
+		for i < len(runes) && runes[i] >= 0xE0020 && runes[i] <= 0xE007E {
+			tags++
+			i++
+		}
+		if tags == 0 || i >= len(runes) || runes[i] != 0xE007F {
+			return i, false
+		}
+		return i + 1, true
+	case isEmojiBaseRune(r):
+		i++
+		if i < len(runes) && (runes[i] == '\ufe0e' || runes[i] == '\ufe0f') {
+			i++
+		}
+		if i < len(runes) && isSkinToneModifier(runes[i]) {
+			i++
+		}
+		return i, true
+	default:
+		return i, false
+	}
+}
+
+func isEmojiContinuationRune(r rune) bool {
+	return r == '\u200d' || r == '\ufe0e' || r == '\ufe0f' || r == '\u20e3' ||
+		isRegionalIndicator(r) || isSkinToneModifier(r) || (r >= 0xE0020 && r <= 0xE007F)
+}
+
+// StripLeadingGroupEmoji 剥离策略组名称开头的装饰性 Emoji 簇及紧随空白；
+// 若名称不以合法 Emoji 开头，或剥离后剩余文本为空，则原样返回原名称。
+func StripLeadingGroupEmoji(name string) string {
+	if name == "" || !utf8.ValidString(name) {
+		return name
+	}
+	runes := []rune(name)
+	i, matched := 0, false
+	for i < len(runes) {
+		next, ok := consumeEmojiUnit(runes, i)
+		if !ok {
+			break
+		}
+		matched = true
+		i = next
+		for i+1 < len(runes) && runes[i] == '\u200d' {
+			zwjNext, zwjOK := consumeEmojiUnit(runes, i+1)
+			if !zwjOK {
+				return name
+			}
+			i = zwjNext
+		}
+	}
+	if !matched {
+		return name
+	}
+	hadSpace := false
+	for i < len(runes) && unicode.IsSpace(runes[i]) {
+		hadSpace = true
+		i++
+	}
+	if i >= len(runes) {
+		return name
+	}
+	if !hadSpace && isEmojiContinuationRune(runes[i]) {
+		return name
+	}
+	return string(runes[i:])
+}
+
 func validSurgeEmoji(emoji string) bool {
 	if len(emoji) == 0 || len(emoji) > 64 || !utf8.ValidString(emoji) {
 		return false
@@ -146,46 +239,11 @@ func validSurgeEmoji(emoji string) bool {
 			i++
 			continue
 		}
-		switch {
-		case r <= 0x7f && (r >= '0' && r <= '9' || r == '#' || r == '*'):
-			// 键帽 Emoji 序列：[0-9#*] + 可选 U+FE0F + U+20E3
-			i++
-			if i < len(runes) && runes[i] == '\ufe0f' {
-				i++
-			}
-			if i >= len(runes) || runes[i] != '\u20e3' {
-				return false
-			}
-			i++
-		case isRegionalIndicator(r):
-			// 国旗区域指示符必须成对出现
-			if i+1 >= len(runes) || !isRegionalIndicator(runes[i+1]) {
-				return false
-			}
-			i += 2
-		case r == 0x1F3F4 && i+1 < len(runes) && runes[i+1] >= 0xE0020 && runes[i+1] <= 0xE007E:
-			// 黑旗 Subdivision Tag 序列：U+1F3F4 + 若干 Tag (U+E0020..U+E007E) + 结束符 U+E007F
-			i++
-			tags := 0
-			for i < len(runes) && runes[i] >= 0xE0020 && runes[i] <= 0xE007E {
-				tags++
-				i++
-			}
-			if tags == 0 || i >= len(runes) || runes[i] != 0xE007F {
-				return false
-			}
-			i++
-		case isEmojiBaseRune(r):
-			i++
-			if i < len(runes) && (runes[i] == '\ufe0e' || runes[i] == '\ufe0f') {
-				i++
-			}
-			if i < len(runes) && isSkinToneModifier(runes[i]) {
-				i++
-			}
-		default:
+		next, ok := consumeEmojiUnit(runes, i)
+		if !ok {
 			return false
 		}
+		i = next
 		units++
 	}
 	return units > 0

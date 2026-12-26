@@ -188,6 +188,84 @@ function isSkinToneModifier(code: number): boolean {
   return code >= 0x1f3fb && code <= 0x1f3ff;
 }
 
+function consumeEmojiUnit(chars: string[], codes: number[], i: number): [number, boolean] {
+  if (i >= codes.length) return [i, false];
+  const code = codes[i];
+  if (code <= 0x7f && /^[0-9#*]$/.test(chars[i])) {
+    i++;
+    if (i < codes.length && codes[i] === 0xfe0f) i++;
+    if (i >= codes.length || codes[i] !== 0x20e3) return [i, false];
+    return [i + 1, true];
+  }
+  if (isRegionalIndicator(code)) {
+    if (i + 1 >= codes.length || !isRegionalIndicator(codes[i + 1])) return [i, false];
+    return [i + 2, true];
+  }
+  if (code === 0x1f3f4 && i + 1 < codes.length && codes[i + 1] >= 0xe0020 && codes[i + 1] <= 0xe007e) {
+    i++;
+    let tags = 0;
+    while (i < codes.length && codes[i] >= 0xe0020 && codes[i] <= 0xe007e) {
+      tags++;
+      i++;
+    }
+    if (tags === 0 || i >= codes.length || codes[i] !== 0xe007f) return [i, false];
+    return [i + 1, true];
+  }
+  if (isEmojiBaseCode(code)) {
+    i++;
+    if (i < codes.length && (codes[i] === 0xfe0e || codes[i] === 0xfe0f)) i++;
+    if (i < codes.length && isSkinToneModifier(codes[i])) i++;
+    return [i, true];
+  }
+  return [i, false];
+}
+
+function isEmojiContinuationCode(code: number): boolean {
+  return (
+    code === 0x200d ||
+    code === 0xfe0e ||
+    code === 0xfe0f ||
+    code === 0x20e3 ||
+    isRegionalIndicator(code) ||
+    isSkinToneModifier(code) ||
+    (code >= 0xe0020 && code <= 0xe007f)
+  );
+}
+
+// 剥离策略组名称开头的装饰性 Emoji 簇及紧随空白（与 Go 端 StripLeadingGroupEmoji 1:1 对齐）。
+export function stripLeadingGroupEmoji(name: string): string {
+  if (!name) return name;
+  const chars = [...name];
+  const codes = chars.map((ch) => ch.codePointAt(0) ?? 0);
+  let i = 0;
+  let matched = false;
+  while (i < codes.length) {
+    const [next, ok] = consumeEmojiUnit(chars, codes, i);
+    if (!ok) break;
+    matched = true;
+    i = next;
+    while (i + 1 < codes.length && codes[i] === 0x200d) {
+      const [zwjNext, zwjOk] = consumeEmojiUnit(chars, codes, i + 1);
+      if (!zwjOk) return name;
+      i = zwjNext;
+    }
+  }
+  if (!matched) return name;
+  let hadSpace = false;
+  while (i < chars.length && /\s/u.test(chars[i])) {
+    hadSpace = true;
+    i++;
+  }
+  if (i >= chars.length) return name;
+  if (!hadSpace && isEmojiContinuationCode(codes[i])) return name;
+  return chars.slice(i).join("");
+}
+
+// 当策略组左侧已渲染有效图标时自动隐藏头部装饰性 Emoji，避免「图标 + Emoji」重复。
+export function formatGroupDisplayName(name: string, hasIcon: boolean): string {
+  return hasIcon ? stripLeadingGroupEmoji(name) : name;
+}
+
 function validSurgeEmoji(emoji: string): boolean {
   if (!emoji || utf8.encode(emoji).length > 64) return false;
   const chars = [...emoji];
@@ -202,30 +280,9 @@ function validSurgeEmoji(emoji: string): boolean {
       i++;
       continue;
     }
-    if (code <= 0x7f && /^[0-9#*]$/.test(chars[i])) {
-      i++;
-      if (i < codes.length && codes[i] === 0xfe0f) i++;
-      if (i >= codes.length || codes[i] !== 0x20e3) return false;
-      i++;
-    } else if (isRegionalIndicator(code)) {
-      if (i + 1 >= codes.length || !isRegionalIndicator(codes[i + 1])) return false;
-      i += 2;
-    } else if (code === 0x1f3f4 && i + 1 < codes.length && codes[i + 1] >= 0xe0020 && codes[i + 1] <= 0xe007e) {
-      i++;
-      let tags = 0;
-      while (i < codes.length && codes[i] >= 0xe0020 && codes[i] <= 0xe007e) {
-        tags++;
-        i++;
-      }
-      if (tags === 0 || i >= codes.length || codes[i] !== 0xe007f) return false;
-      i++;
-    } else if (isEmojiBaseCode(code)) {
-      i++;
-      if (i < codes.length && (codes[i] === 0xfe0e || codes[i] === 0xfe0f)) i++;
-      if (i < codes.length && isSkinToneModifier(codes[i])) i++;
-    } else {
-      return false;
-    }
+    const [next, ok] = consumeEmojiUnit(chars, codes, i);
+    if (!ok) return false;
+    i = next;
     units++;
   }
   return units > 0;
@@ -720,6 +777,7 @@ export function cleanGroupIcons(policy: PolicyDocument): PolicyDocument {
   const cfg: GroupIconsConfig = { ...policy.group_icons };
   if (!cfg.auto_match) delete cfg.auto_match;
   if (!cfg.clash_b1_icons) delete cfg.clash_b1_icons;
+  if (!cfg.strip_emoji) delete cfg.strip_emoji;
   if (!cfg.preset) delete cfg.preset;
   if (!cfg.base_url) delete cfg.base_url;
   if (!cfg.surge_mode) delete cfg.surge_mode;

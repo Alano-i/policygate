@@ -3,8 +3,8 @@ import { ArrowLeft, ArrowRight, Check, MoreHorizontal, Plus, Search, Star, X } f
 import { api } from "../api/client";
 import { GroupIconsCard } from "../components/GroupIconsCard";
 import { GroupIconField, GroupIconModal } from "../components/GroupIconModal";
-import { GroupIconButton } from "../components/GroupIconPreview";
-import { cleanGroupIcons, hasExplicitGroupIcon, validateGroupIconValue } from "../utils/groupIcons";
+import { GroupIconButton, iconStatus } from "../components/GroupIconPreview";
+import { cleanGroupIcons, formatGroupDisplayName, hasExplicitGroupIcon, validateGroupIconValue } from "../utils/groupIcons";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   BUILTIN_EXITS,
@@ -772,6 +772,11 @@ export function ScenesRegions({
               !shownOptions.includes(sceneDrag.draggedOpt) &&
               scene.options.indexOf(sceneDrag.draggedOpt) < CARD_VISIBLE_OPTIONS;
 
+            const hasSceneIcon = Boolean(
+              iconStatus({ name: scene.name, kind: "service", icon: scene.icon, config: policy.group_icons }).url
+            );
+            const sceneDisplayName = formatGroupDisplayName(scene.name, hasSceneIcon);
+
             return (
               <div
                 key={scene.name}
@@ -801,7 +806,7 @@ export function ScenesRegions({
                           className="font-semibold text-[15px] leading-[20px] truncate bg-transparent border-0 p-0 text-left cursor-pointer hover:opacity-85"
                           style={{ color: "var(--text-primary)" }}
                         >
-                          {scene.name}
+                          {sceneDisplayName}
                         </button>
                         {sceneType !== "selector" && (
                           <span
@@ -1182,7 +1187,17 @@ export function ScenesRegions({
                           className="font-semibold text-[15px] leading-[20px] truncate bg-transparent border-0 p-0 text-left cursor-pointer hover:opacity-85"
                           style={{ color: "var(--text-primary)" }}
                         >
-                          {reg.name}
+                          {formatGroupDisplayName(
+                            reg.name,
+                            Boolean(
+                              iconStatus({
+                                name: reg.name,
+                                kind: "region",
+                                icon: reg.icon,
+                                config: policy.group_icons,
+                              }).url
+                            )
+                          )}
                         </button>
                         {regionType !== "fallback" && (
                           <span

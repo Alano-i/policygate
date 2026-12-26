@@ -9,9 +9,12 @@ import (
 	"sync"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
 )
 
 func Clash(ctx context.Context, v config.Runtime, path string, timeout time.Duration) (api.M, error) {
@@ -113,10 +116,24 @@ func LiveExit(proxies api.M, target string) (now, node string, delay any) {
 	return
 }
 
+func normalizeConfiguredGroupType(raw, defaultType string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fallback":
+		return "fallback"
+	case "urltest", "url-test":
+		return "urltest"
+	case "selector", "select":
+		return "selector"
+	default:
+		return defaultType
+	}
+}
+
 func Topology(proxies, policy api.M) ([]api.M, api.M) {
 	groups := []api.M{}
 	leaf := api.M{}
 	categories := map[string]string{}
+	policyTypes := map[string]string{}
 	order := []string{}
 	add := func(name, kind string) {
 		if categories[name] == "" && len(api.Arr(api.Obj(proxies[name])["all"])) > 0 {
@@ -125,10 +142,20 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 		}
 	}
 	for _, v := range api.Arr(policy["scenes"]) {
-		add(api.S(api.Obj(v), "name"), "scene")
+		sc := api.Obj(v)
+		name := api.S(sc, "name")
+		if name != "" {
+			policyTypes[name] = normalizeConfiguredGroupType(api.S(sc, "type"), "selector")
+		}
+		add(name, "scene")
 	}
 	for _, v := range api.Arr(api.Obj(policy["regions"])["list"]) {
-		add(api.S(api.Obj(v), "name"), "region")
+		reg := api.Obj(v)
+		name := api.S(reg, "name")
+		if name != "" && policyTypes[name] == "" {
+			policyTypes[name] = normalizeConfiguredGroupType(api.S(reg, "type"), "fallback")
+		}
+		add(name, "region")
 	}
 	names := slices.Sorted(maps.Keys(proxies))
 	for _, name := range names {
@@ -154,17 +181,26 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 		end := api.Obj(proxies[node])
 		d, _ := latest(end)
 		own, _ := latest(p)
-		groups = append(groups, api.M{
+		rtType := api.S(p, "type")
+		pType := policyTypes[name]
+		if pType == "" {
+			pType = normalizeConfiguredGroupType(rtType, "")
+		}
+		entry := api.M{
 			"name":          name,
-			"type":          api.S(p, "type"),
+			"type":          rtType,
 			"category":      categories[name],
 			"now":           api.S(p, "now"),
 			"all":           p["all"],
 			"resolved_node": node,
 			"delay":         api.Default(own, d),
 			"alive":         alive(end, api.Default(d, own)),
-			"selectable":    strings.EqualFold(api.S(p, "type"), "selector"),
-		})
+			"selectable":    strings.EqualFold(rtType, "selector"),
+		}
+		if pType != "" {
+			entry["policy_type"] = pType
+		}
+		groups = append(groups, entry)
 	}
 	return groups, leaf
 }
@@ -236,7 +272,20 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	if out["online"] == false {
 		out["error"] = "无法连接到网关 Clash API"
 	}
-	policy, _, _ := s.Policy()
+	var policy api.M
+	if s.DataDir != "" {
+		s.Live.RLock()
+		liveBytes, liveErr := store.ReadFile(s.DataDir, "live/policy.yaml")
+		s.Live.RUnlock()
+		if liveErr == nil && len(liveBytes) > 0 {
+			_ = yaml.Unmarshal(liveBytes, &policy)
+		}
+	}
+	if len(policy) == 0 && s.PolicyStore != nil {
+		s.Draft.RLock()
+		policy, _, _ = s.Policy()
+		s.Draft.RUnlock()
+	}
 	out["groups"], out["proxies"] = Topology(proxies, policy)
 	c := data[2]
 	out["connections_count"] = len(api.Arr(c["connections"]))

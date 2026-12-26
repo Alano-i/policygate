@@ -9,6 +9,7 @@ import {
   defaultTwemojiBaseUrl,
   effectiveSurgeMode,
   excludeSystemOverrideKey,
+  formatGroupDisplayName,
   groupOverride,
   hasExplicitGroupIcon,
   iconDisabled,
@@ -68,6 +69,7 @@ function IconSummary({ policy }: { policy: PolicyDocument }) {
       >
         {packLabel} · {surgeLabel}
         {manual > 0 && ` · ${manual} 项覆写`}
+        {cfg.strip_emoji && " · 去前缀 Emoji"}
       </span>
     );
   }
@@ -78,11 +80,18 @@ function IconSummary({ policy }: { policy: PolicyDocument }) {
         style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
       >
         Clash 复用 B1 已开{manual > 0 && ` · ${manual} 项覆写`}
+        {cfg.strip_emoji && " · 去前缀 Emoji"}
       </span>
     );
   }
   return manual ? (
-    <span className="pp-chip pp-chip-scene">仅手动图标 · {manual} 项</span>
+    <span className="pp-chip pp-chip-scene">
+      仅手动图标 · {manual} 项{cfg?.strip_emoji && " · 去前缀 Emoji"}
+    </span>
+  ) : cfg?.strip_emoji ? (
+    <span className="pp-chip" style={{ color: "var(--text-secondary)" }}>
+      未启用 · 0 外链 · 去前缀 Emoji
+    </span>
   ) : (
     <span className="pp-chip" style={{ color: "var(--text-secondary)" }}>
       未启用 · 0 外链
@@ -349,6 +358,26 @@ export function GroupIconsCard({
             </div>
           )}
 
+          {/* 块 4：有图标策略组前缀 Emoji 自动隐藏开关 */}
+          <label
+            className="flex items-start justify-between gap-3 rounded-lg px-3 py-2.5 cursor-pointer"
+            style={{ background: "var(--surface-2)" }}
+          >
+            <span className="min-w-0 space-y-0.5">
+              <span className="block font-medium">自动隐藏有图标组的前缀 Emoji</span>
+              <span className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
+                开启后，面板展示与 Surge / Clash 导出中实际带有图标的策略组将自动剥离组名开头的重复 Emoji（网关底层 ID 与无图标组原样保留）
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              className="mt-0.5 shrink-0"
+              checked={cfg.strip_emoji === true}
+              style={{ accentColor: "var(--accent)" }}
+              onChange={(e) => updateDraft({ strip_emoji: e.target.checked })}
+            />
+          </label>
+
           {/* 折叠区 1：内置系统策略组图标覆写（5 组） */}
           <div className="rounded-lg px-3 py-2.5" style={{ background: "var(--surface-2)" }}>
             <button
@@ -378,7 +407,7 @@ export function GroupIconsCard({
                         <label
                           htmlFor={"icon-" + index}
                           className="w-36 flex items-center gap-2 font-medium shrink-0"
-                          title={rowStatus.label}
+                          title={`${name} · ${rowStatus.label}`}
                         >
                           <span className="relative size-5 shrink-0 grid place-items-center">
                             {rowStatus.url ? (
@@ -394,7 +423,7 @@ export function GroupIconsCard({
                               />
                             )}
                           </span>
-                          <span className="truncate">{name}</span>
+                          <span className="truncate">{formatGroupDisplayName(name, Boolean(rowStatus.url))}</span>
                         </label>
                         {split ? (
                           <div

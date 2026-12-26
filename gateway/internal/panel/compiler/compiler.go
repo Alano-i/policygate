@@ -124,6 +124,11 @@ func ValidateGroupIcons(p api.M) error {
 			return fmt.Errorf("group_icons.clash_b1_icons 必须是布尔值")
 		}
 	}
+	if v, exists := cfg["strip_emoji"]; exists {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("group_icons.strip_emoji 必须是布尔值")
+		}
+	}
 	if v, exists := cfg["preset"]; exists {
 		if s, ok := v.(string); !ok || !render.ValidateGroupIconPreset(s) {
 			return fmt.Errorf("group_icons.preset 仅支持 qure、clash-verge 或空字符串")
@@ -213,6 +218,9 @@ func compiledIcons(cfg api.M) api.M {
 	}
 	if cfg["clash_b1_icons"] == true {
 		out["clash_b1_icons"] = true
+	}
+	if cfg["strip_emoji"] == true {
+		out["strip_emoji"] = true
 	}
 	for _, key := range []string{"preset", "base_url", "surge_mode", "emoji_base_url"} {
 		if value := api.S(cfg, key); value != "" {

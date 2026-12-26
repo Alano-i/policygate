@@ -141,18 +141,33 @@ func (j job) surge() string {
 		lines = append(lines, "loglevel = notify", "skip-proxy = 127.0.0.1, localhost", "ipv6 = false")
 	}
 	lines = append(lines, "", "[Proxy]")
+	var proxyLines []string
 	for _, n := range j.nodes {
-		lines = append(lines, surgeProxy(n))
+		proxyLines = append(proxyLines, surgeProxy(n))
 	}
-	lines = append(lines, "COMPATIBLE = direct")
-	lines = append(lines, extra.list("extra_proxies")...)
+	proxyLines = append(proxyLines, "COMPATIBLE = direct")
+	proxyLines = append(proxyLines, extra.list("extra_proxies")...)
 	for _, n := range j.overlay.sub("nodes").objects("surge") {
 		if n.truth("line") {
-			lines = append(lines, n.s("line"))
+			proxyLines = append(proxyLines, n.s("line"))
 		}
 	}
-	lines = append(lines, "", "[Proxy Group]")
 	groups, raw, known := j.clientGroups()
+	rules, _ := j.clientRules(known)
+	iconCfg := j.cfg.sub("group_icons")
+	rawHasIcon := make([]bool, len(raw))
+	rawAutoIcons := make([]string, len(raw))
+	for i, g := range raw {
+		rawHasIcon[i], rawAutoIcons[i] = rawGroupEffectiveIcon(g, iconCfg)
+	}
+	if renameMap := j.buildEmojiStripMap(groups, raw, rawHasIcon, nil); len(renameMap) > 0 {
+		applyClientGroupRenames(renameMap, groups, raw, known, rules, nil, nil, true)
+		for i, pl := range proxyLines {
+			proxyLines[i] = rewriteSurgeProxyUnderlying(pl, renameMap)
+		}
+	}
+	lines = append(lines, proxyLines...)
+	lines = append(lines, "", "[Proxy Group]")
 	for _, g := range groups {
 		line := g.s("name") + " = " + g.s("type") + ", " + strings.Join(g.get("proxies").([]string), ", ")
 		if g.truth("url") {
@@ -168,7 +183,7 @@ func (j job) surge() string {
 		}
 		lines = append(lines, line)
 	}
-	for _, g := range raw {
+	for i, g := range raw {
 		line := g.line
 		if !g.subnet {
 			if (strings.EqualFold(g.typ, "url-test") || strings.EqualFold(g.typ, "fallback")) && !g.hasOption("url") {
@@ -176,15 +191,12 @@ func (j job) surge() string {
 			}
 			line = g.id + " = " + g.typ + ", " + strings.Join(append(g.children, g.options...), ", ")
 		}
-		if !g.hasOption("icon-url") {
-			if icon := resolveGroupIconFor("surge", g.id, g.kind, "", j.cfg.sub("group_icons")); icon != "" {
-				line += ", icon-url=" + icon
-			}
+		if !g.hasOption("icon-url") && rawAutoIcons[i] != "" {
+			line += ", icon-url=" + rawAutoIcons[i]
 		}
 		lines = append(lines, line)
 	}
 	lines = append(lines, "", "[Rule]")
-	rules, _ := j.clientRules(known)
 	lines = append(lines, rules...)
 	if host := extra.sub("host"); host != nil {
 		lines = append(lines, "", "[Host]")
