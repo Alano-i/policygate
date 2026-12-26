@@ -6,6 +6,7 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 data_dir=${DATA_DIR:-/var/lib/policygate/data}
+secrets_dir=${SECRETS_DIR:-/var/lib/policygate/secrets}
 updater_dir="$data_dir/updater"
 req_file="$updater_dir/request.env"
 status_file="$updater_dir/status.json"
@@ -65,14 +66,35 @@ write_status() {
     mv -f "$tmp" "$status_file"
 }
 
-# 从官方固定地址独立拉取 SHA256SUMS，绝不盲信面板侧写入的校验文件
+# 读取有效代理地址：优先环境变量 SUB_FETCH_PROXY，其次读取 root 属主的 runtime_settings.json
+resolve_fetch_proxy() {
+    if [[ ${SUB_FETCH_PROXY:-} =~ ^(https?|socks5h?)://[^[:space:]]+$ ]]; then
+        printf '%s' "$SUB_FETCH_PROXY"
+        return 0
+    fi
+    local rt="$secrets_dir/runtime_settings.json"
+    if [[ ! -d $secrets_dir || -L $secrets_dir || $(stat -c %u "$secrets_dir") != 0 ]]; then
+        return 0
+    fi
+    if [[ ! -f $rt || -L $rt || $(stat -c %u "$rt") != 0 ]]; then
+        return 0
+    fi
+    local val
+    val=$(sed -nE 's/.*"sub_fetch_proxy"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$rt" | head -n 1 || true)
+    if [[ $val =~ ^(https?|socks5h?)://[^[:space:]\"\\]+$ ]]; then
+        printf '%s' "$val"
+    fi
+}
+
+# 从官方固定地址独立拉取 SHA256SUMS，绝不盲信面板侧写入的校验文件；
+# 若使用代理则通过 curl -K - 从 stdin 传递代理地址，避免命令行参数泄露凭据，且强制校验 HTTPS TLS 证书。
 fetch_official_sums() {
     local ver=$1 dst=$2
     local url="$official_repo/download/$ver/SHA256SUMS"
-    local proxy=${SUB_FETCH_PROXY:-}
-    # 若环境配置了受控代理，先尝试代理再回退直连；否则直接拉取官方 HTTPS 摘要
-    if [[ $proxy =~ ^(https?|socks5h?)://[^[:space:]]+$ ]]; then
-        if curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 --proxy "$proxy" "$url" -o "$dst"; then
+    local proxy
+    proxy=$(resolve_fetch_proxy)
+    if [[ -n $proxy ]]; then
+        if printf 'proxy = "%s"\n' "$proxy" | curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 -K - "$url" -o "$dst"; then
             return 0
         fi
     fi

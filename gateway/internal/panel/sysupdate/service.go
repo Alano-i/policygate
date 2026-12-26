@@ -403,7 +403,7 @@ func (s *Service) reconcileDiskStatus(disk *TaskStatus) {
 
 	shouldEmitRollback := false
 	shouldEmitAutoSuccess := false
-	_ = s.updateConfig(func(cfg *Config) bool {
+	if err := s.updateConfig(func(cfg *Config) bool {
 		if cfg.HandledStatusKey == statusKey {
 			return false
 		}
@@ -420,7 +420,11 @@ func (s *Service) reconcileDiskStatus(disk *TaskStatus) {
 			}
 		}
 		return true
-	})
+	}); err != nil {
+		// 写盘失败时不得误发可能重复的告警通知，交由下次状态同步或磁盘恢复后处理
+		log.Printf("sysupdate: 持久化任务消费状态失败: %v", err)
+		return
+	}
 
 	if shouldEmitRollback && s.Alerts != nil {
 		s.Alerts.Emit("sysupdate-rollback", notify.Event{
@@ -1409,10 +1413,16 @@ func (s *Service) RunTick(ctx context.Context) {
 	if !IsSameMajor(curVer, targetVer) || CompareSemver(targetVer, curVer) <= 0 {
 		return
 	}
-	// 护栏 2：如果该版本此前升级异常回滚过，直接跳过
+	// 护栏 2：如果该版本此前升级异常回滚过（配置已记录或磁盘 status.json 仍有未消费回滚记录），直接跳过
 	if cfg.SkippedVersion != "" && EnsureVTag(cfg.SkippedVersion) == targetTag {
 		log.Printf("sysupdate: 跳过曾升级回退的故障版本 %s", targetTag)
 		return
+	}
+	if disk := s.readDiskStatus(); disk != nil && disk.Action == "upgrade" && disk.State == "failed" && disk.RolledBack && EnsureVTag(disk.Target) == targetTag {
+		if cfg.HandledStatusKey != disk.ID+"|"+disk.State+"|"+disk.UpdatedAt {
+			log.Printf("sysupdate: 磁盘状态显示 %s 曾触发回退且状态尚未落盘，跳过自动重试", targetTag)
+			return
+		}
 	}
 
 	log.Printf("sysupdate: 凌晨 04:00 自动更新窗口触发，准备从 v%s 升级至 %s", curVer, targetTag)
