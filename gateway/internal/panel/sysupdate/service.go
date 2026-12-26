@@ -58,10 +58,10 @@ var (
 
 // Config 持久化保存在 <SecretsDir>/sysupdate_config.json。
 type Config struct {
-	AutoUpdate      bool   `json:"auto_update"`
-	SkippedVersion  string `json:"skipped_version,omitempty"`
-	LastAutoDate    string `json:"last_auto_date,omitempty"`
-	LastNotifiedTag string `json:"last_notified_tag,omitempty"`
+	AutoUpdate       bool   `json:"auto_update"`
+	SkippedVersion   string `json:"skipped_version,omitempty"`
+	LastAutoDate     string `json:"last_auto_date,omitempty"`
+	HandledStatusKey string `json:"handled_status_key,omitempty"`
 }
 
 // ReleaseCache 持久化保存在 <DataDir>/updater/release_cache.json。
@@ -76,6 +76,12 @@ type ReleaseCache struct {
 type manifestVerdict struct {
 	fingerprint string
 	valid       bool
+}
+
+// checkCall 封装单次并发合并检查的完成通道与独立结果错误，避免被后续检查覆写。
+type checkCall struct {
+	done chan struct{}
+	err  error
 }
 
 // TaskStatus 与 policygate-updater.sh 写入的 status.json 保持字段 1:1 对齐。
@@ -130,12 +136,9 @@ type Service struct {
 
 	mu            sync.Mutex
 	cfgMu         sync.Mutex
-	checkDone     chan struct{}
-	lastCheckErr  error
+	inFlightCheck *checkCall
 	inFlight      *TaskStatus
 	manifestCache map[string]manifestVerdict
-	// 记录已处理的 status.json updated_at，避免重复写 skipped_version 或重复发通知
-	handledStatusAt string
 }
 
 func (s *Service) now() time.Time {
@@ -390,53 +393,52 @@ func (s *Service) readDiskStatus() *TaskStatus {
 	return &st
 }
 
-// reconcileDiskStatus 将已完成的后台升级状态同步到故障跳过版本记录与告警通知。
+// reconcileDiskStatus 将已完成的后台升级状态持久化记录为已消费，
+// 避免面板重启后重复推送历史通知或把用户已清空的 skipped_version 再次写回。
 func (s *Service) reconcileDiskStatus(disk *TaskStatus) {
 	if disk == nil || disk.State == "running" || disk.UpdatedAt == "" {
 		return
 	}
-	s.mu.Lock()
-	if s.handledStatusAt == disk.UpdatedAt {
-		s.mu.Unlock()
-		return
-	}
-	s.handledStatusAt = disk.UpdatedAt
-	s.mu.Unlock()
+	statusKey := disk.ID + "|" + disk.State + "|" + disk.UpdatedAt
 
-	if disk.Action == "upgrade" && disk.State == "failed" && disk.RolledBack && disk.Target != "" {
-		_ = s.updateConfig(func(cfg *Config) bool {
-			if cfg.SkippedVersion == disk.Target {
-				return false
-			}
+	shouldEmitRollback := false
+	shouldEmitAutoSuccess := false
+	_ = s.updateConfig(func(cfg *Config) bool {
+		if cfg.HandledStatusKey == statusKey {
+			return false
+		}
+		cfg.HandledStatusKey = statusKey
+		if disk.Action == "upgrade" && disk.State == "failed" && disk.RolledBack && disk.Target != "" {
 			cfg.SkippedVersion = disk.Target
-			return true
-		})
-		if s.Alerts != nil {
-			s.Alerts.Emit("sysupdate-rollback", notify.Event{
-				Event:    "sysupdate_rolled_back",
-				Severity: "warning",
-				Title:    "系统更新异常已自动回退",
-				Message:  fmt.Sprintf("目标版本 %s 健康校验未通过，已自动无损回退至上一版本并跳过自动重试。", disk.Target),
-				Details:  api.M{"target": disk.Target, "error": disk.Error},
-			}, false)
-		}
-	} else if disk.Action == "upgrade" && disk.State == "succeeded" {
-		_ = s.updateConfig(func(cfg *Config) bool {
-			if cfg.SkippedVersion != disk.Target {
-				return false
+			shouldEmitRollback = true
+		} else if disk.Action == "upgrade" && disk.State == "succeeded" {
+			if cfg.SkippedVersion == disk.Target {
+				cfg.SkippedVersion = ""
 			}
-			cfg.SkippedVersion = ""
-			return true
-		})
-		if disk.Source == "auto" && s.Alerts != nil {
-			s.Alerts.Emit("sysupdate-done", notify.Event{
-				Event:    "sysupdate_succeeded",
-				Severity: "info",
-				Title:    "系统已自动更新完成",
-				Message:  fmt.Sprintf("PolicyGate 已于凌晨自动更新至 %s，双服务健康检查通过。", disk.Target),
-				Details:  api.M{"target": disk.Target},
-			}, false)
+			if disk.Source == "auto" {
+				shouldEmitAutoSuccess = true
+			}
 		}
+		return true
+	})
+
+	if shouldEmitRollback && s.Alerts != nil {
+		s.Alerts.Emit("sysupdate-rollback", notify.Event{
+			Event:    "sysupdate_rolled_back",
+			Severity: "warning",
+			Title:    "系统更新异常已自动回退",
+			Message:  fmt.Sprintf("目标版本 %s 健康校验未通过，已自动无损回退至上一版本并跳过自动重试。", disk.Target),
+			Details:  api.M{"target": disk.Target, "error": disk.Error},
+		}, false)
+	}
+	if shouldEmitAutoSuccess && s.Alerts != nil {
+		s.Alerts.Emit("sysupdate-done", notify.Event{
+			Event:    "sysupdate_succeeded",
+			Severity: "info",
+			Title:    "系统已自动更新完成",
+			Message:  fmt.Sprintf("PolicyGate 已于凌晨自动更新至 %s，双服务健康检查通过。", disk.Target),
+			Details:  api.M{"target": disk.Target},
+		}, false)
 	}
 }
 
@@ -791,33 +793,29 @@ func (s *Service) fetchReleasesWithFallback(ctx context.Context) ([]ReleaseInfo,
 }
 
 // CheckNow 立即联网拉取上游 Releases、更新本地缓存并返回最新视图。
-// 若已有检查正在进行，后到调用者会等待本次检查完成并共享结果与错误，防止自动更新提前消耗窗口。
+// 若已有检查正在进行，后到调用者会等待同一次 checkCall 完成并读取其独立错误，避免跨请求状态覆写。
 func (s *Service) CheckNow(ctx context.Context) (api.M, error) {
 	s.mu.Lock()
-	if s.checkDone != nil {
-		waitCh := s.checkDone
+	if call := s.inFlightCheck; call != nil {
 		s.mu.Unlock()
 		select {
-		case <-waitCh:
-			s.mu.Lock()
-			err := s.lastCheckErr
-			s.mu.Unlock()
-			return s.View(), err
+		case <-call.done:
+			return s.View(), call.err
 		case <-ctx.Done():
 			return s.View(), ctx.Err()
 		}
 	}
-	done := make(chan struct{})
-	s.checkDone = done
+	call := &checkCall{done: make(chan struct{})}
+	s.inFlightCheck = call
 	s.mu.Unlock()
 
-	var checkErr error
 	defer func() {
 		s.mu.Lock()
-		s.lastCheckErr = checkErr
-		s.checkDone = nil
-		close(done)
+		if s.inFlightCheck == call {
+			s.inFlightCheck = nil
+		}
 		s.mu.Unlock()
+		close(call.done)
 	}()
 
 	releases, err := s.fetchReleasesWithFallback(ctx)
@@ -825,7 +823,7 @@ func (s *Service) CheckNow(ctx context.Context) (api.M, error) {
 	nowStr := s.now().UTC().Format(time.RFC3339)
 
 	if err != nil {
-		checkErr = err
+		call.err = err
 		cache.LastAttemptAt = nowStr
 		cache.LastError = err.Error()
 		_ = s.saveCache(cache)

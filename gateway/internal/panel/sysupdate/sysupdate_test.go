@@ -435,15 +435,34 @@ func TestAutoUpdateAt0400GuardrailsAndAdminAuth(t *testing.T) {
 		t.Fatal("曾失败回滚的版本 v2.1.0 必须被自动跳过")
 	}
 
-	// 用户手动重新保存开启自动更新后清除跳过标记，第三日凌晨 04:05 正常自动升级
+	// 用户手动重新保存开启自动更新后清除跳过标记；模拟面板重启新建 Service 实例后，
+	// 磁盘上已消费过的旧 status.json 不得把已清空的 skipped_version 再次写回！
 	if _, err := svc.UpdateSettings(true); err != nil {
 		t.Fatal(err)
 	}
+	restarted := &Service{
+		State:                svc.State,
+		CurrentVersion:       svc.CurrentVersion,
+		Arch:                 svc.Arch,
+		SystemBackupsDir:     svc.SystemBackupsDir,
+		LiveLinkPath:         svc.LiveLinkPath,
+		ModeFilePath:         svc.ModeFilePath,
+		UpdaterPathUnit:      svc.UpdaterPathUnit,
+		ManageBinPath:        svc.ManageBinPath,
+		DockerEnvPath:        svc.DockerEnvPath,
+		ReleasesAPIURL:       svc.ReleasesAPIURL,
+		DownloadBaseURL:      svc.DownloadBaseURL,
+		ProxyURL:             svc.ProxyURL,
+		UpdaterWatcherActive: svc.UpdaterWatcherActive,
+	}
 	day3 := day2.Add(24 * time.Hour)
-	svc.Now = func() time.Time { return day3 }
-	svc.RunTick(context.Background())
+	restarted.Now = func() time.Time { return day3 }
+	restarted.RunTick(context.Background())
+	if gotSkip := restarted.loadConfig().SkippedVersion; gotSkip != "" {
+		t.Fatalf("面板重启后不得重新消费旧 status.json 写回 skipped_version，实际: %q", gotSkip)
+	}
 	waitCondition(t, 3*time.Second, func() bool {
-		_, err := os.Stat(svc.requestPath())
+		_, err := os.Stat(restarted.requestPath())
 		return err == nil
 	})
 

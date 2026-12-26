@@ -11,6 +11,7 @@ req_file="$updater_dir/request.env"
 status_file="$updater_dir/status.json"
 lock_file="/run/policygate-updater.lock"
 manage_bin=${POLICYGATE_MANAGE_BIN:-/usr/local/bin/policygate-manage}
+official_repo="https://github.com/jsl9208/policygate/releases"
 
 # 防止目录或符号链接被篡改，且严格要求属主为 root
 if [[ ! -d $updater_dir || -L $updater_dir || $(stat -c %u "$updater_dir") != 0 ]]; then
@@ -64,6 +65,20 @@ write_status() {
     mv -f "$tmp" "$status_file"
 }
 
+# 从官方固定地址独立拉取 SHA256SUMS，绝不盲信面板侧写入的校验文件
+fetch_official_sums() {
+    local ver=$1 dst=$2
+    local url="$official_repo/download/$ver/SHA256SUMS"
+    local proxy=${SUB_FETCH_PROXY:-}
+    # 若环境配置了受控代理，先尝试代理再回退直连；否则直接拉取官方 HTTPS 摘要
+    if [[ $proxy =~ ^(https?|socks5h?)://[^[:space:]]+$ ]]; then
+        if curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 --proxy "$proxy" "$url" -o "$dst"; then
+            return 0
+        fi
+    fi
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 "$url" -o "$dst"
+}
+
 req_id=""
 req_action=""
 req_version=""
@@ -72,6 +87,7 @@ req_pkg_dir=""
 req_pkg_file=""
 req_source="manual"
 pkg_cleanup_dir=""
+verify_dir=""
 run_log=""
 
 # 仅逐行解析受控白名单字段，绝不 source 外部文件
@@ -88,9 +104,13 @@ while IFS='=' read -r k v || [[ -n $k ]]; do
 done < "$work_req"
 rm -f "$work_req"
 
+# shellcheck disable=SC2329
 cleanup() {
     if [[ -n $run_log ]]; then
         rm -f "$run_log"
+    fi
+    if [[ -n $verify_dir && -d $verify_dir && ! -L $verify_dir ]]; then
+        rm -rf "$verify_dir"
     fi
     if [[ -n $pkg_cleanup_dir && -d $pkg_cleanup_dir && ! -L $pkg_cleanup_dir ]]; then
         rm -rf "$pkg_cleanup_dir"
@@ -128,16 +148,35 @@ if [[ $req_action == upgrade ]]; then
         dl_root="$updater_dir/downloads"
         dl_dir="$dl_root/$req_pkg_dir"
         dl_pkg="$dl_dir/$req_pkg_file"
-        dl_sums="$dl_dir/SHA256SUMS"
         pkg_cleanup_dir="$dl_dir"
-        if [[ ! -d $dl_root || -L $dl_root || $(stat -c %u "$dl_root") != 0 || ! -d $dl_dir || -L $dl_dir || $(stat -c %u "$dl_dir") != 0 || ! -f $dl_pkg || -L $dl_pkg || $(stat -c %u "$dl_pkg") != 0 || ! -f $dl_sums || -L $dl_sums || $(stat -c %u "$dl_sums") != 0 ]]; then
-            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "预下载更新包不完整" "$req_source" false "未找到有效的预下载更新包或校验文件"
+        if [[ ! -d $dl_root || -L $dl_root || $(stat -c %u "$dl_root") != 0 || ! -d $dl_dir || -L $dl_dir || $(stat -c %u "$dl_dir") != 0 || ! -f $dl_pkg || -L $dl_pkg || $(stat -c %u "$dl_pkg") != 0 ]]; then
+            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "预下载更新包不完整" "$req_source" false "未找到有效的预下载更新包"
             exit 1
         fi
-        cmd=("$manage_bin" upgrade --full --version "$req_version" --package "$dl_pkg" --yes)
-        write_status "$req_id" "upgrade" "running" "$req_version" 65 "正在预检现网配置、备份并原子切换版本..." "$req_source" false ""
+
+        # root 侧独立向官方 GitHub Releases 拉取 SHA256SUMS 并核验压缩包，防止面板侧伪造包与校验文件
+        write_status "$req_id" "upgrade" "running" "$req_version" 50 "正在从官方源独立核验更新包 SHA256..." "$req_source" false ""
+        verify_dir=$(mktemp -d /run/policygate-verify.XXXXXXXX)
+        chmod 700 "$verify_dir"
+        if ! fetch_official_sums "$req_version" "$verify_dir/SHA256SUMS"; then
+            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "无法从官方源独立获取 SHA256SUMS 校验文件" "$req_source" false "独立拉取官方 SHA256SUMS 失败"
+            exit 1
+        fi
+        expected_sha=$(awk -v name="$req_pkg_file" '{f=$2; sub(/^\*/, "", f); if (f==name) print $1}' "$verify_dir/SHA256SUMS" | head -n 1)
+        if [[ ! $expected_sha =~ ^[[:xdigit:]]{64}$ ]]; then
+            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "官方 SHA256SUMS 中未找到目标更新包摘要" "$req_source" false "官方校验清单缺少目标文件摘要"
+            exit 1
+        fi
+        cp -- "$dl_pkg" "$verify_dir/$req_pkg_file"
+        if ! printf '%s  %s\n' "$expected_sha" "$verify_dir/$req_pkg_file" | sha256sum -c - >/dev/null 2>&1; then
+            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "更新包未通过官方 SHA256 独立校验，已拒绝安装" "$req_source" false "独立 SHA256 校验不一致"
+            exit 1
+        fi
+
+        cmd=("$manage_bin" upgrade --full --version "$req_version" --package "$verify_dir/$req_pkg_file" --yes)
+        write_status "$req_id" "upgrade" "running" "$req_version" 65 "正在预检现网配置、备份并原子切换版本（面板与网关将短暂重启数秒）..." "$req_source" false ""
     else
-        write_status "$req_id" "upgrade" "running" "$req_version" 30 "正在下载校验更新包并原子切换版本..." "$req_source" false ""
+        write_status "$req_id" "upgrade" "running" "$req_version" 30 "正在下载校验更新包并原子切换版本（面板与网关将短暂重启数秒）..." "$req_source" false ""
     fi
 
     if "${cmd[@]}" >"$run_log" 2>&1; then
@@ -164,7 +203,7 @@ else
         write_status "$req_id" "rollback" "failed" "$req_snapshot" 0 "回退快照标识非法" "$req_source" false "快照名称格式非法"
         exit 1
     fi
-    write_status "$req_id" "rollback" "running" "$req_snapshot" 55 "正在校验历史快照并原子切回上一版本..." "$req_source" false ""
+    write_status "$req_id" "rollback" "running" "$req_snapshot" 55 "正在校验历史快照并原子切回上一版本（面板与网关将短暂重启数秒）..." "$req_source" false ""
     if "$manage_bin" rollback --to "$req_snapshot" >"$run_log" 2>&1; then
         write_status "$req_id" "rollback" "succeeded" "$req_snapshot" 100 "已无损回退至历史快照" "$req_source" true ""
         exit 0

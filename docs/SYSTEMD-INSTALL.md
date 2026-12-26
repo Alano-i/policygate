@@ -79,5 +79,6 @@ sudo policygate-manage rollback --to "$backup"
 - `--panel-only` 仅限分离模式。只替换面板程序和前端、重启面板，保留原网关程序与依赖，下次开机也沿用原版本。面板和网关的版本可以不同。
 - 默认 `--full`，重启整个栈，安排维护窗口。默认保留已安装的 sing-box 与 nexttrace。显式升级内核只接受校验表已有版本。离线升级可同时指定本地包和依赖。新包校验和 `sing-box check` 在切换前完成，失败时原服务继续运行。
 - 切换前将程序、前端、依赖、unit 和版本信息保存到 `/var/lib/policygate/backups/<UTC时间戳>`。若重启或健康检查失败，脚本切回原版本，按本次范围重启并再次探活。手动回滚校验快照后恢复全栈，默认选最近一次快照。程序回滚保留当前策略、令牌和运行配置，操作前另行备份业务数据并确认磁盘空间。
-- 卸载前撤回路由器上的 PBR、默认网关和 DHCP DNS 引流。执行 `sudo policygate-manage uninstall --keep-data`（默认）停用服务、清理数据面规则、移除程序及管理命令，保留配置、状态和快照。重新安装会复用原模式和环境。若提示规则残留，恢复原网络参数和权限后重试，切勿清空整张路由表或防火墙。
+- **Web 面板在线更新与自动更新**：安装或执行 `policygate-manage upgrade --full` 后，会自动启用按需触发的 `policygate-updater.path` 与独立 `policygate-updater.service` 守护单元（零常驻内存，与 `policygate-panel` / `policygate-gateway` 进程组隔离）。管理员可在 Web 面板「系统设置」页右上角打开「系统更新」抽屉，查看上游稳定版更新日志、手动一键原子升级（`upgrade --full`，面板与网关会平滑重启数秒）、一键回退至上一完好快照，或开启「每天凌晨 04:00 同主版本稳定版自动更新」（升级前自动归档轻量策略配置备份，root 侧独立向官方 Releases 拉取 `SHA256SUMS` 校验更新包，异常自动回退并跳过故障版本）。对应受管理员鉴权与同源/CSRF 保护的接口为 `GET /api/system/update`、`POST /api/system/update/check`、`PUT /api/system/update/settings`、`POST /api/system/update/apply` 与 `POST /api/system/update/rollback`。
+- 卸载前撤回路由器上的 PBR、默认网关和 DHCP DNS 引流。执行 `sudo policygate-manage uninstall --keep-data`（默认）停用服务（含 `policygate-updater.path` / `.service`）、清理数据面规则、移除程序及管理命令，保留配置、状态和快照。重新安装会复用原模式和环境。若提示规则残留，恢复原网络参数和权限后重试，切勿清空整张路由表或防火墙。
 - 确定永久删除时改用 `sudo policygate-manage uninstall --purge`，在终端输入 `PURGE`。无人值守删除须显式传 `--purge --yes`。此操作会删除 `/var/lib/policygate`、`/var/lib/policygate-gateway` 和 `/etc/policygate`，包含密钥与备份。

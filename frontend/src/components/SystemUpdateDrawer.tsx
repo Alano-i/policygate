@@ -5,6 +5,13 @@ import { api } from "../api/client";
 import { useToast } from "./ToastProvider";
 import type { SystemUpdateStatusResponse } from "../types";
 import { copyToClipboard } from "../utils/settingsMeta";
+import {
+  displayVer,
+  formatBackupTime,
+  formatShortTime,
+  parseMarkdownBlocks,
+  resolveUpdateBadge,
+} from "../utils/systemUpdate";
 
 interface SystemUpdateDrawerProps {
   open: boolean;
@@ -14,53 +21,6 @@ interface SystemUpdateDrawerProps {
   onRetry?: () => void;
   onClose: () => void;
   onUpdated: (next: SystemUpdateStatusResponse) => void;
-}
-
-/** 将 RFC3339 时间戳格式化为简短易读的检查时间（如 15:37 或 12-25 14:31）。 */
-function formatShortTime(iso?: string): string {
-  if (!iso) return "未检查";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "未检查";
-  const now = new Date();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}`;
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  const isYesterday =
-    d.getFullYear() === y.getFullYear() &&
-    d.getMonth() === y.getMonth() &&
-    d.getDate() === y.getDate();
-  if (isYesterday) return `昨天 ${hh}:${mm}`;
-  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${hh}:${mm}`;
-}
-
-/** 将 RFC3339 时间戳格式化为备份日期描述（如 今天 14:31 / 昨天 23:42）。 */
-function formatBackupTime(iso?: string): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const now = new Date();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `今天 ${hh}:${mm}`;
-  return formatShortTime(iso);
-}
-
-/** 格式化展示版本号（确保带 v 前缀，dev 原样展示）。 */
-function displayVer(ver?: string): string {
-  if (!ver) return "";
-  const v = ver.trim();
-  if (!v || v === "dev" || v.startsWith("v")) return v;
-  return `v${v}`;
 }
 
 /** 渲染单行行内 Markdown（仅支持行内代码与加粗，原样保留 @作者 与 #编号，绝不改写文案也不渲染外链）。 */
@@ -93,55 +53,6 @@ function renderInlineMarkdown(text: string) {
   });
 }
 
-type MarkdownBlock =
-  | { kind: "heading"; text: string }
-  | { kind: "list"; items: string[] }
-  | { kind: "paragraph"; text: string };
-
-/** 将清洗后的 Release Markdown 原文拆分为标题、列表与段落块，原样展示不裁剪作者与文字。 */
-function parseMarkdownBlocks(body: string): MarkdownBlock[] {
-  const blocks: MarkdownBlock[] = [];
-  let listBuf: string[] = [];
-  let inFence = false;
-  const flushList = () => {
-    if (listBuf.length > 0) {
-      blocks.push({ kind: "list", items: listBuf });
-      listBuf = [];
-    }
-  };
-  for (const raw of body.replace(/\r\n/g, "\n").split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("```")) {
-      flushList();
-      inFence = !inFence;
-      continue;
-    }
-    if (!line) {
-      flushList();
-      continue;
-    }
-    if (inFence) {
-      blocks.push({ kind: "paragraph", text: `\`${line}\`` });
-      continue;
-    }
-    const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
-    if (headingMatch) {
-      flushList();
-      blocks.push({ kind: "heading", text: headingMatch[1].trim() });
-      continue;
-    }
-    const listMatch = line.match(/^[-*]\s+(.+)$/);
-    if (listMatch) {
-      listBuf.push(listMatch[1].trim());
-      continue;
-    }
-    flushList();
-    blocks.push({ kind: "paragraph", text: line });
-  }
-  flushList();
-  return blocks;
-}
-
 export function SystemUpdateDrawer({
   open,
   data,
@@ -161,6 +72,8 @@ export function SystemUpdateDrawer({
   const [reconnecting, setReconnecting] = useState(false);
   const notesBodyRef = useRef<HTMLDivElement | null>(null);
   const lastTerminalKeyRef = useRef<string>("");
+  const onUpdatedRef = useRef(onUpdated);
+  onUpdatedRef.current = onUpdated;
 
   const isRunning = data?.task?.state === "running";
   const hasUpdate = Boolean(data?.has_update);
@@ -170,7 +83,7 @@ export function SystemUpdateDrawer({
   const markdownBlocks = effectiveNotesBody ? parseMarkdownBlocks(effectiveNotesBody) : [];
   const releaseDate = releaseNotes?.published_at ? releaseNotes.published_at.slice(0, 10) : "";
 
-  // 切换目标版本或打开抽屉时重置折叠与确认状态，并主动刷新一次最新状态（捕获后台凌晨自动更新进度）
+  // 仅在抽屉打开瞬间刷新一次最新状态（通过 ref 调用 onUpdated，避免父组件重渲染触发死循环）
   useEffect(() => {
     if (!open) {
       setConfirmRollback(false);
@@ -181,7 +94,7 @@ export function SystemUpdateDrawer({
     void api
       .getSystemUpdate()
       .then((fresh) => {
-        if (alive) onUpdated(fresh);
+        if (alive) onUpdatedRef.current(fresh);
       })
       .catch(() => {
         // 打开时的静默刷新失败不覆盖已有内容
@@ -189,7 +102,7 @@ export function SystemUpdateDrawer({
     return () => {
       alive = false;
     };
-  }, [open, onUpdated]);
+  }, [open]);
 
   useEffect(() => {
     setNotesExpanded(false);
@@ -235,7 +148,7 @@ export function SystemUpdateDrawer({
         const latest = await api.getSystemUpdate();
         if (!alive) return;
         setReconnecting(false);
-        onUpdated(latest);
+        onUpdatedRef.current(latest);
         const st = latest.task;
         if (st && st.state !== "running") {
           const terminalKey = `${st.id}:${st.state}:${st.updated_at || ""}`;
@@ -262,13 +175,13 @@ export function SystemUpdateDrawer({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [isRunning, reconnecting, onUpdated, flash]);
+  }, [isRunning, reconnecting, flash]);
 
   const handleCheck = useCallback(async () => {
     setChecking(true);
     try {
       const res = await api.checkSystemUpdate();
-      onUpdated(res);
+      onUpdatedRef.current(res);
       if (res.has_update && res.latest_tag) {
         flash("ok", `发现新稳定版本 ${res.latest_tag}`);
       } else if (res.latest_tag) {
@@ -281,7 +194,7 @@ export function SystemUpdateDrawer({
     } finally {
       setChecking(false);
     }
-  }, [flash, onUpdated]);
+  }, [flash]);
 
   const handleToggleAutoUpdate = async () => {
     if (!data || isDocker || savingAuto) return;
@@ -289,7 +202,7 @@ export function SystemUpdateDrawer({
     setSavingAuto(true);
     try {
       const res = await api.updateSystemUpdateSettings(next);
-      onUpdated(res);
+      onUpdatedRef.current(res);
       const hh = String(res.auto_update_hour ?? 4).padStart(2, "0");
       flash("ok", next ? `已开启每天 ${hh}:00 自动更新` : "已关闭自动更新");
     } catch (ex) {
@@ -304,8 +217,8 @@ export function SystemUpdateDrawer({
     setSubmitting(true);
     try {
       const res = await api.applySystemUpdate(data.latest_tag);
-      onUpdated(res);
-      flash("ok", `已启动原子更新至 ${data.latest_tag}，期间面板将短暂重连`);
+      onUpdatedRef.current(res);
+      flash("ok", `已启动更新至 ${data.latest_tag}，将平滑重启面板与网关服务，期间网络可能短暂中断数秒`);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -319,8 +232,11 @@ export function SystemUpdateDrawer({
     try {
       const res = await api.rollbackSystemUpdate(data.previous_backup.id);
       setConfirmRollback(false);
-      onUpdated(res);
-      flash("ok", `已启动版本回退至 ${displayVer(data.previous_backup.version)}`);
+      onUpdatedRef.current(res);
+      flash(
+        "ok",
+        `已启动回退至 ${displayVer(data.previous_backup.version)}，将平滑重启面板与网关服务，期间网络可能短暂中断数秒`
+      );
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -343,8 +259,9 @@ export function SystemUpdateDrawer({
   const autoHourStr = `${String(data?.auto_update_hour ?? 4).padStart(2, "0")}:00`;
   const progress = Math.max(0, Math.min(100, data?.task?.progress ?? 0));
   const progressText = reconnecting
-    ? "服务正在平滑重启，等待面板自动重连..."
+    ? "面板与网关正在平滑重启（网络可能短暂中断数秒），等待自动重连..."
     : data?.task?.message || "正在执行更新...";
+  const badge = data ? resolveUpdateBadge(data) : null;
 
   const showTaskError =
     data?.task?.state === "failed" && (data.task.message || data.task.error);
@@ -380,40 +297,25 @@ export function SystemUpdateDrawer({
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[15px] font-semibold">系统更新</span>
-              {data ? (
-                hasUpdate && data.latest_tag ? (
-                  <span
-                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
-                    style={{
-                      background: "var(--good-soft)",
-                      color: "var(--good-ink)",
-                      border: "1px solid color-mix(in srgb, var(--good) 35%, transparent)",
-                    }}
-                  >
-                    新版本 {data.latest_tag}
-                  </span>
-                ) : data.latest_tag ? (
-                  <span
-                    className="text-[11px] font-medium px-2 py-0.5 rounded-full"
-                    style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
-                  >
-                    已是最新
-                  </span>
-                ) : data.check_error ? (
-                  <span
-                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
-                    style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-                  >
-                    检查失败
-                  </span>
-                ) : (
-                  <span
-                    className="text-[11px] font-medium px-2 py-0.5 rounded-full"
-                    style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
-                  >
-                    未检查
-                  </span>
-                )
+              {badge ? (
+                <span
+                  className={`text-[11px] px-2 py-0.5 rounded-full ${
+                    badge.tone === "neutral" ? "font-medium" : "font-semibold"
+                  }`}
+                  style={
+                    badge.tone === "good"
+                      ? {
+                          background: "var(--good-soft)",
+                          color: "var(--good-ink)",
+                          border: "1px solid color-mix(in srgb, var(--good) 35%, transparent)",
+                        }
+                      : badge.tone === "warning"
+                        ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                        : { background: "var(--chip)", color: "var(--text-secondary)" }
+                  }
+                >
+                  {badge.label}
+                </span>
               ) : null}
             </div>
             <div className="text-[11px] mt-0.5 truncate" style={{ color: "var(--text-muted)" }}>
@@ -644,15 +546,20 @@ export function SystemUpdateDrawer({
                 {!isDocker ? (
                   hasUpdate && !isRunning && data.latest_tag ? (
                     data.can_self_update ? (
-                      <button
-                        type="button"
-                        className="pp-btn pp-btn-primary w-full !py-2 text-xs"
-                        disabled={submitting}
-                        onClick={() => void handleApplyUpgrade()}
-                      >
-                        {submitting ? <Loader2 size={13} className="animate-spin" /> : null}
-                        立即更新至 {data.latest_tag}
-                      </button>
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          className="pp-btn pp-btn-primary w-full !py-2 text-xs"
+                          disabled={submitting}
+                          onClick={() => void handleApplyUpgrade()}
+                        >
+                          {submitting ? <Loader2 size={13} className="animate-spin" /> : null}
+                          立即更新至 {data.latest_tag}
+                        </button>
+                        <div className="text-[11px] text-center" style={{ color: "var(--text-muted)" }}>
+                          更新将平滑重启面板与网关服务，期间网络可能短暂中断数秒
+                        </div>
+                      </div>
                     ) : (
                       <div
                         className="text-[11.5px] leading-relaxed pt-1"

@@ -388,6 +388,15 @@ export function SystemSettings({
     }
   }, [admin]);
 
+  const handleSystemUpdateUpdated = useCallback((next: SystemUpdateStatusResponse) => {
+    setSysUpdate(next);
+    setSysUpdateError("");
+  }, []);
+
+  const handleCloseSystemUpdate = useCallback(() => {
+    setSysUpdateOpen(false);
+  }, []);
+
   useEffect(() => {
     void loadSystemUpdate();
   }, [loadSystemUpdate]);
@@ -2588,12 +2597,9 @@ export function SystemSettings({
           data={sysUpdate}
           loading={sysUpdateLoading}
           error={sysUpdateError}
-          onRetry={() => void loadSystemUpdate()}
-          onClose={() => setSysUpdateOpen(false)}
-          onUpdated={(next) => {
-            setSysUpdate(next);
-            setSysUpdateError("");
-          }}
+          onRetry={loadSystemUpdate}
+          onClose={handleCloseSystemUpdate}
+          onUpdated={handleSystemUpdateUpdated}
         />
       )}
     </div>
