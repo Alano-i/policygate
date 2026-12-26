@@ -2590,9 +2590,12 @@ export function NodesManager({
                 value={form.type}
                 onChange={(e) => {
                   const nextType = e.target.value as NodeFormState["type"];
+                  const switchingSocks = (form.type === "socks") !== (nextType === "socks");
                   setForm({
                     ...form,
                     type: nextType,
+                    username: switchingSocks ? "" : form.username,
+                    password: switchingSocks ? "" : form.password,
                     tls_enabled: nextType === "shadowsocks" || nextType === "socks" ? false : true,
                   });
                 }}

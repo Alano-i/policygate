@@ -752,7 +752,7 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 		{"tag": "resi-open", "type": "socks", "server": "192.0.2.10", "server_port": 1080},
 		{"tag": "resi-auth", "type": "socks", "server": "192.0.2.11", "server_port": 1081, "version": "5", "username": "alice", "password": "b64=secret=", "detour": "resi-open"},
 		{"tag": "resi-tcp", "type": "socks", "server": "192.0.2.12", "server_port": 1082, "network": "tcp", "username": "bob", "password": "pw"},
-		{"tag": "resi-tls", "type": "socks", "server": "192.0.2.13", "server_port": 443, "username": "carol", "password": "pw2", "tls": fields{"enabled": true, "server_name": "socks.example.test", "insecure": true}},
+		{"tag": "resi-tls", "type": "socks", "server": "192.0.2.13", "server_port": 443, "username": "carol", "password": "pw2", "tls": fields{"enabled": true, "server_name": "socks.example.test", "insecure": true, "alpn": []string{"h2"}, "utls": fields{"fingerprint": "chrome"}}},
 		// 以下不安全或不兼容变体必须从 Clash / Surge 中自动剔除：
 		{"tag": "bad-v4", "type": "socks", "server": "192.0.2.20", "server_port": 1080, "version": "4"},
 		{"tag": "bad-v4a", "type": "socks", "server": "192.0.2.21", "server_port": 1080, "version": "4a"},
@@ -812,7 +812,7 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 		"- name: 'resi-open'\n    server: '192.0.2.10'\n    port: 1080\n    type: 'socks5'\n    udp: true\n",
 		"- name: 'resi-auth'\n    server: '192.0.2.11'\n    port: 1081\n    type: 'socks5'\n    udp: true\n    username: 'alice'\n    password: 'b64=secret='\n    dialer-proxy: 'resi-open'\n",
 		"- name: 'resi-tcp'\n    server: '192.0.2.12'\n    port: 1082\n    type: 'socks5'\n    udp: false\n    username: 'bob'\n    password: 'pw'\n",
-		"- name: 'resi-tls'\n    server: '192.0.2.13'\n    port: 443\n    type: 'socks5'\n    udp: true\n    username: 'carol'\n    password: 'pw2'\n    tls: true\n    sni: 'socks.example.test'\n    skip-cert-verify: true\n",
+		"- name: 'resi-tls'\n    server: '192.0.2.13'\n    port: 443\n    type: 'socks5'\n    udp: true\n    username: 'carol'\n    password: 'pw2'\n    tls: true\n    skip-cert-verify: true\n",
 		"- name: '家宽专线'\n    type: 'select'\n    proxies:\n      - 'resi-open'\n      - 'resi-auth'\n      - 'resi-tcp'\n      - 'resi-tls'\n",
 		"- 'DOMAIN-SUFFIX,example.test,家宽专线'\n",
 	} {
@@ -820,7 +820,7 @@ func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 			t.Errorf("clash output missing %q:\n%s", want, clashOut)
 		}
 	}
-	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-objserver", "[object Object]"} {
+	for _, forbidden := range []string{"bad-v4", "bad-v4a", "bad-uot", "bad-udponly", "bad-halfauth1", "bad-halfauth2", "bad-objserver", "[object Object]", "socks.example.test", "client-fingerprint", "alpn"} {
 		if strings.Contains(clashOut, forbidden) {
 			t.Errorf("clash output unexpectedly contained %q:\n%s", forbidden, clashOut)
 		}

@@ -208,9 +208,7 @@ func clashProxy(n obj) obj {
 	if t != "shadowsocks" && tls != nil && (!explicit || tls.truth("enabled")) {
 		if explicit {
 			p.set("tls", true)
-			if t == "socks" {
-				p.optional("sni", tls, "server_name")
-			} else {
+			if t != "socks" {
 				p.optional("servername", tls, "server_name")
 			}
 		} else {
@@ -222,7 +220,7 @@ func clashProxy(n obj) obj {
 		if t == "tuic" && tls.truth("disable_sni") {
 			p.set("disable-sni", true)
 		}
-		if len(tls.arr("alpn")) > 0 {
+		if t != "socks" && len(tls.arr("alpn")) > 0 {
 			p.set("alpn", tls.arr("alpn"))
 		}
 		if reality := tls.sub("reality"); t == "vless" && reality.truth("enabled") {
@@ -233,7 +231,7 @@ func clashProxy(n obj) obj {
 				p.set("reality-opts", opts)
 			}
 		}
-		if t != "tuic" && t != "hysteria2" {
+		if t != "tuic" && t != "hysteria2" && t != "socks" {
 			p.optional("client-fingerprint", tls.sub("utls"), "fingerprint")
 		}
 	}
