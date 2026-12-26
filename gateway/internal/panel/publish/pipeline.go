@@ -50,6 +50,7 @@ type Service struct {
 	busy           *atomic.Bool
 	generation     uint64
 	target, driver string
+	keepalive      time.Duration
 }
 type batch struct {
 	tailscale                        remoteaccess.Tailscale

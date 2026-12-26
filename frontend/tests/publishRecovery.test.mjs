@@ -363,3 +363,49 @@ test("settlePublishStream preserves delivered result when trailing stream read f
   // Confirm raw streamPublishSSE still surfaces the trailing error when unwrapped.
   await assert.rejects(streamPublishSSE("/api/publish/apply", {}, {}), TypeError);
 });
+
+test("streamPublishSSE ignores keepalive comments including chunks split across boundaries", async (t) => {
+  const encoder = new TextEncoder();
+  const stepPayload = { step: 1, title: "编译策略", status: "running", detail: "正在编译 policy.yaml" };
+  const logPayload = { step: 1, level: "ok", message: "2 个场景 · 4 条路由" };
+  const resultPayload = { passed: true, applied: false, short_sha: "abc1234" };
+
+  const chunks = [
+    encoder.encode(": keep"),
+    encoder.encode(`alive\n\nevent: step\ndata: ${JSON.stringify(stepPayload)}\n\n`),
+    encoder.encode(": keepalive\n\n: keep"),
+    encoder.encode("alive\n\n"),
+    encoder.encode(`: keepalive\nevent: log\ndata: ${JSON.stringify(logPayload)}\n\n`),
+    encoder.encode(`: keepalive\n\nevent: result\ndata: ${JSON.stringify(resultPayload)}\n\n`),
+  ];
+
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } }
+    )
+  );
+
+  const steps = [];
+  const logs = [];
+  const results = [];
+  const ret = await streamPublishSSE(
+    "/api/publish/preview",
+    { check_remote: false },
+    {
+      onStep: (s) => steps.push(s),
+      onLog: (l) => logs.push(l),
+      onResult: (r) => results.push(r),
+    }
+  );
+
+  assert.deepEqual(steps, [stepPayload]);
+  assert.deepEqual(logs, [logPayload]);
+  assert.deepEqual(results, [resultPayload]);
+  assert.deepEqual(ret, resultPayload);
+});

@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/remoteaccess"
@@ -322,5 +324,107 @@ func TestStatusPublishBusyAtomicWithManifest(t *testing.T) {
 	}
 	if body["publish_busy"] != true {
 		t.Fatalf("expected publish_busy=true paired with new commit_sha, got %v", body["publish_busy"])
+	}
+}
+
+type keepaliveSpy struct {
+	*httptest.ResponseRecorder
+	mu    sync.Mutex
+	seen  int
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (k *keepaliveSpy) Write(p []byte) (int, error) {
+	k.mu.Lock()
+	n, err := k.ResponseRecorder.Write(p)
+	if bytes.Contains(p, []byte(": keepalive\n\n")) {
+		k.seen++
+		if k.seen >= 2 {
+			k.once.Do(func() { close(k.ready) })
+		}
+	}
+	k.mu.Unlock()
+	return n, err
+}
+
+func (k *keepaliveSpy) Flush() {
+	k.mu.Lock()
+	k.ResponseRecorder.Flush()
+	k.mu.Unlock()
+}
+
+func TestStreamEmitsKeepaliveComments(t *testing.T) {
+	s := fixture(t)
+	s.keepalive = 15 * time.Millisecond
+
+	w := &keepaliveSpy{
+		ResponseRecorder: httptest.NewRecorder(),
+		ready:            make(chan struct{}),
+	}
+	var timedOut atomic.Bool
+	s.Remote = &stubRemoteHook{
+		prepareFn: func(context.Context, bool, api.M) (*remoteaccess.Plan, error) {
+			select {
+			case <-w.ready:
+			case <-time.After(2 * time.Second):
+				timedOut.Store(true)
+			}
+			return nil, nil
+		},
+	}
+
+	mux := http.NewServeMux()
+	s.Register(mux)
+	req := httptest.NewRequest("POST", "/api/publish/preview", bytes.NewBufferString(`{"check_remote":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(w, req)
+
+	if timedOut.Load() {
+		t.Fatal("timed out waiting for keepalive comments during preview")
+	}
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("expected X-Accel-Buffering: no, got %q", got)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, ": keepalive\n\n") {
+		t.Fatalf("expected SSE keepalive comment frame in body, got %q", body)
+	}
+	if count := strings.Count(body, ": keepalive\n\n"); count < 2 {
+		t.Fatalf("expected at least 2 keepalive frames, got %d", count)
+	}
+
+	var blocks []string
+	for _, b := range strings.Split(body, "\n\n") {
+		if strings.TrimSpace(b) != "" {
+			blocks = append(blocks, b)
+		}
+	}
+	if len(blocks) == 0 {
+		t.Fatal("expected non-empty SSE blocks")
+	}
+	last := blocks[len(blocks)-1]
+	if !strings.HasPrefix(last, "event: result\n") {
+		t.Fatalf("expected last SSE block to be event: result, got %q", last)
+	}
+	var dataLine string
+	for _, line := range strings.Split(last, "\n") {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			dataLine = after
+			break
+		}
+	}
+	if dataLine == "" {
+		t.Fatalf("missing data line in final result block: %q", last)
+	}
+	var res api.M
+	if err := json.Unmarshal([]byte(dataLine), &res); err != nil {
+		t.Fatalf("failed to parse result JSON %q: %v", dataLine, err)
+	}
+	if res["passed"] != true {
+		t.Fatalf("expected result passed=true, got %v", res)
 	}
 }

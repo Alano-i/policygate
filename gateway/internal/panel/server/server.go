@@ -230,15 +230,24 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 			checked = r.URL.EscapedPath()
 		}
 		if strings.Contains(checked, "//") || (checked != "/" && path.Clean(checked) != strings.TrimSuffix(checked, "/")) {
+			setSecurityHeaders(w)
 			notFound(w)
 			return
 		}
 		if live.Upgrade(w, r, &a) {
 			return
 		}
+		setSecurityHeaders(w)
 		handler.ServeHTTP(w, r)
 	})
 	return p, nil
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "same-origin")
 }
 
 func cors(next http.Handler) http.Handler {

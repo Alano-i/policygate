@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -64,18 +66,64 @@ func (s *Service) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
-	send := func(kind string, v api.M) {
-		if r.Context().Err() != nil {
-			return
+	rc := http.NewResponseController(w)
+	var mu sync.Mutex
+	closed := false
+	write := func(frame string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed || r.Context().Err() != nil {
+			return false
 		}
-		data, _ := json.Marshal(v)
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
-			return
+		if _, err := fmt.Fprint(w, frame); err != nil {
+			closed = true
+			return false
 		}
-		_ = http.NewResponseController(w).Flush()
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			closed = true
+			return false
+		}
+		return true
 	}
+	send := func(kind string, v api.M) {
+		data, _ := json.Marshal(v)
+		write(fmt.Sprintf("event: %s\ndata: %s\n\n", kind, data))
+	}
+	interval := s.keepalive
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if !write(": keepalive\n\n") {
+					return
+				}
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	stopHeartbeat := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+	defer stopHeartbeat()
+
 	s = s.bound()
 	res := s.run(r.Context(), b, strings.HasSuffix(r.Pattern, "/apply"), false, send)
+	stopHeartbeat()
 	send("result", res)
 }
 
