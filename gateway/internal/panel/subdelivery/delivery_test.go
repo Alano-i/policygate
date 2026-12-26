@@ -560,7 +560,7 @@ func TestSubscriptionContentDispositionHeaders(t *testing.T) {
 		{name: "通用 sing-box", url: "/sub?target=singbox&token=" + f.token, want: `attachment; filename="PolicyGate.json"`},
 		{name: "设备专属 Surge", url: "/sub?target=surge&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate-iphone.conf"`},
 		{name: "设备专属 Clash", url: "/sub?target=clash&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate-iphone.yaml"`},
-		{name: "设备专属 sing-box", url: "/sub?target=singbox&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate-iphone.json"`},
+		{name: "设备参数下的通用 sing-box", url: "/sub?target=singbox&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate.json"`},
 		{name: "Legacy 路径 Surge", url: "/legacy/prefix/share/file/proxy-config?target=surge", want: `attachment; filename="PolicyGate.conf"`},
 	}
 
