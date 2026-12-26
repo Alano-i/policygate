@@ -188,7 +188,157 @@ function isSkinToneModifier(code: number): boolean {
   return code >= 0x1f3fb && code <= 0x1f3ff;
 }
 
-function consumeEmojiUnit(chars: string[], codes: number[], i: number): [number, boolean] {
+// 与 Go 端 isActualStripEmojiRune 1:1 严格对齐的 Unicode 标准 Emoji 基础码点判定（排除 ⌀ U+2300 等非 Emoji 技术符号）。
+function isActualStripEmojiCode(code: number): boolean {
+  if (code >= 0x1f300 && code <= 0x1faff) {
+    if (code >= 0x1f3fb && code <= 0x1f3ff) return false;
+    if (code >= 0x1f700 && code <= 0x1f90b) {
+      return (code >= 0x1f7e0 && code <= 0x1f7eb) || code === 0x1f7f0;
+    }
+    return true;
+  }
+  return (
+    code === 0x1f004 ||
+    code === 0x1f0cf ||
+    code === 0x1f170 ||
+    code === 0x1f171 ||
+    code === 0x1f17e ||
+    code === 0x1f17f ||
+    code === 0x1f18e ||
+    (code >= 0x1f191 && code <= 0x1f19a) ||
+    code === 0x1f201 ||
+    code === 0x1f202 ||
+    code === 0x1f21a ||
+    code === 0x1f22f ||
+    (code >= 0x1f232 && code <= 0x1f23a) ||
+    code === 0x1f250 ||
+    code === 0x1f251 ||
+    code === 0x203c ||
+    code === 0x2049 ||
+    (code >= 0x2194 && code <= 0x2199) ||
+    code === 0x21a9 ||
+    code === 0x21aa ||
+    code === 0x231a ||
+    code === 0x231b ||
+    code === 0x2328 ||
+    code === 0x23cf ||
+    (code >= 0x23e9 && code <= 0x23f3) ||
+    (code >= 0x23f8 && code <= 0x23fa) ||
+    code === 0x24c2 ||
+    code === 0x25aa ||
+    code === 0x25ab ||
+    code === 0x25b6 ||
+    code === 0x25c0 ||
+    (code >= 0x25fb && code <= 0x25fe) ||
+    (code >= 0x2600 && code <= 0x2604) ||
+    code === 0x260e ||
+    code === 0x2611 ||
+    code === 0x2614 ||
+    code === 0x2615 ||
+    code === 0x2618 ||
+    code === 0x261d ||
+    code === 0x2620 ||
+    code === 0x2622 ||
+    code === 0x2623 ||
+    code === 0x2626 ||
+    code === 0x262a ||
+    code === 0x262e ||
+    code === 0x262f ||
+    (code >= 0x2638 && code <= 0x263a) ||
+    code === 0x2640 ||
+    code === 0x2642 ||
+    (code >= 0x2648 && code <= 0x2653) ||
+    code === 0x265f ||
+    code === 0x2660 ||
+    code === 0x2663 ||
+    code === 0x2665 ||
+    code === 0x2666 ||
+    code === 0x2668 ||
+    code === 0x267b ||
+    code === 0x267e ||
+    code === 0x267f ||
+    (code >= 0x2692 && code <= 0x2697) ||
+    code === 0x2699 ||
+    code === 0x269b ||
+    code === 0x269c ||
+    code === 0x26a0 ||
+    code === 0x26a1 ||
+    code === 0x26a7 ||
+    code === 0x26aa ||
+    code === 0x26ab ||
+    code === 0x26b0 ||
+    code === 0x26b1 ||
+    code === 0x26bd ||
+    code === 0x26be ||
+    code === 0x26c4 ||
+    code === 0x26c5 ||
+    code === 0x26c8 ||
+    code === 0x26ce ||
+    code === 0x26cf ||
+    code === 0x26d1 ||
+    code === 0x26d3 ||
+    code === 0x26d4 ||
+    code === 0x26e9 ||
+    code === 0x26ea ||
+    (code >= 0x26f0 && code <= 0x26f5) ||
+    (code >= 0x26f7 && code <= 0x26fa) ||
+    code === 0x26fd ||
+    code === 0x2702 ||
+    code === 0x2705 ||
+    (code >= 0x2708 && code <= 0x270d) ||
+    code === 0x270f ||
+    code === 0x2712 ||
+    code === 0x2714 ||
+    code === 0x2716 ||
+    code === 0x271d ||
+    code === 0x2721 ||
+    code === 0x2728 ||
+    code === 0x2733 ||
+    code === 0x2734 ||
+    code === 0x2744 ||
+    code === 0x2747 ||
+    code === 0x274c ||
+    code === 0x274e ||
+    (code >= 0x2753 && code <= 0x2755) ||
+    code === 0x2757 ||
+    code === 0x2763 ||
+    code === 0x2764 ||
+    (code >= 0x2795 && code <= 0x2797) ||
+    code === 0x27a1 ||
+    code === 0x27b0 ||
+    code === 0x27bf ||
+    code === 0x2934 ||
+    code === 0x2935 ||
+    (code >= 0x2b05 && code <= 0x2b07) ||
+    code === 0x2b1b ||
+    code === 0x2b1c ||
+    code === 0x2b50 ||
+    code === 0x2b55 ||
+    code === 0x3030 ||
+    code === 0x303d ||
+    code === 0x3297 ||
+    code === 0x3299
+  );
+}
+
+// 与 Go 标准库 unicode.IsSpace 1:1 对齐的空白判定（不包含 U+FEFF BOM）。
+function isGoUnicodeSpace(code: number): boolean {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x20 ||
+    code === 0x85 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function consumeEmojiUnit(chars: string[], codes: number[], i: number, strictStrip = false): [number, boolean] {
   if (i >= codes.length) return [i, false];
   const code = codes[i];
   if (code <= 0x7f && /^[0-9#*]$/.test(chars[i])) {
@@ -211,7 +361,12 @@ function consumeEmojiUnit(chars: string[], codes: number[], i: number): [number,
     if (tags === 0 || i >= codes.length || codes[i] !== 0xe007f) return [i, false];
     return [i + 1, true];
   }
-  if (isEmojiBaseCode(code)) {
+  if (strictStrip && (code === 0x00a9 || code === 0x00ae || code === 0x2122 || code === 0x2139)) {
+    if (i + 1 >= codes.length || codes[i + 1] !== 0xfe0f) return [i, false];
+    return [i + 2, true];
+  }
+  if ((!strictStrip && isEmojiBaseCode(code)) || (strictStrip && isActualStripEmojiCode(code))) {
+    if (strictStrip && i + 1 < codes.length && codes[i + 1] === 0xfe0e) return [i, false];
     i++;
     if (i < codes.length && (codes[i] === 0xfe0e || codes[i] === 0xfe0f)) i++;
     if (i < codes.length && isSkinToneModifier(codes[i])) i++;
@@ -240,19 +395,19 @@ export function stripLeadingGroupEmoji(name: string): string {
   let i = 0;
   let matched = false;
   while (i < codes.length) {
-    const [next, ok] = consumeEmojiUnit(chars, codes, i);
+    const [next, ok] = consumeEmojiUnit(chars, codes, i, true);
     if (!ok) break;
     matched = true;
     i = next;
     while (i + 1 < codes.length && codes[i] === 0x200d) {
-      const [zwjNext, zwjOk] = consumeEmojiUnit(chars, codes, i + 1);
+      const [zwjNext, zwjOk] = consumeEmojiUnit(chars, codes, i + 1, true);
       if (!zwjOk) return name;
       i = zwjNext;
     }
   }
   if (!matched) return name;
   let hadSpace = false;
-  while (i < chars.length && /\s/u.test(chars[i])) {
+  while (i < codes.length && isGoUnicodeSpace(codes[i])) {
     hadSpace = true;
     i++;
   }
@@ -261,9 +416,9 @@ export function stripLeadingGroupEmoji(name: string): string {
   return chars.slice(i).join("");
 }
 
-// 当策略组左侧已渲染有效图标时自动隐藏头部装饰性 Emoji，避免「图标 + Emoji」重复。
-export function formatGroupDisplayName(name: string, hasIcon: boolean): string {
-  return hasIcon ? stripLeadingGroupEmoji(name) : name;
+// 仅当开启 strip_emoji 且策略组已配备有效图标时隐藏头部装饰性 Emoji。
+export function formatGroupDisplayName(name: string, hasIcon: boolean, stripEmoji = false): string {
+  return stripEmoji && hasIcon ? stripLeadingGroupEmoji(name) : name;
 }
 
 function validSurgeEmoji(emoji: string): boolean {

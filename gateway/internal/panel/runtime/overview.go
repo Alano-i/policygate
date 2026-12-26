@@ -15,6 +15,7 @@ import (
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 func Clash(ctx context.Context, v config.Runtime, path string, timeout time.Duration) (api.M, error) {
@@ -129,11 +130,37 @@ func normalizeConfiguredGroupType(raw, defaultType string) string {
 	}
 }
 
+var strippedSystemPolicyNames = map[string]string{
+	"手动选择": "🐸 手动选择",
+	"自动选择": "♻️ 自动选择",
+	"延迟辅助": "🍃 延迟辅助",
+	"全球直连": "🎯 全球直连",
+}
+
 func Topology(proxies, policy api.M) ([]api.M, api.M) {
 	groups := []api.M{}
 	leaf := api.M{}
 	categories := map[string]string{}
-	policyTypes := map[string]string{}
+	type policyGroupMeta struct {
+		canonicalName string
+		kind          string
+		policyType    string
+		icon          any
+	}
+	metaByName := map[string]policyGroupMeta{}
+	exactPolicyNames := map[string]bool{}
+	for _, v := range api.Arr(policy["scenes"]) {
+		if n := api.S(api.Obj(v), "name"); n != "" {
+			exactPolicyNames[n] = true
+		}
+	}
+	for _, v := range api.Arr(api.Obj(policy["regions"])["list"]) {
+		if n := api.S(api.Obj(v), "name"); n != "" {
+			exactPolicyNames[n] = true
+		}
+	}
+
+	stripEnabled := api.Obj(policy["group_icons"])["strip_emoji"] == true
 	order := []string{}
 	add := func(name, kind string) {
 		if categories[name] == "" && len(api.Arr(api.Obj(proxies[name])["all"])) > 0 {
@@ -141,21 +168,38 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 			order = append(order, name)
 		}
 	}
+	registerPolicyGroup := func(name, kind, pType string, icon any) {
+		if name == "" {
+			return
+		}
+		meta := policyGroupMeta{canonicalName: name, kind: kind, policyType: pType, icon: icon}
+		metaByName[name] = meta
+		stripped := render.StripLeadingGroupEmoji(name)
+		hasAlias := false
+		if stripEnabled && stripped != "" && stripped != name && !exactPolicyNames[stripped] && metaByName[stripped].canonicalName == "" {
+			metaByName[stripped] = meta
+			hasAlias = true
+		}
+		if len(api.Arr(api.Obj(proxies[name])["all"])) > 0 {
+			add(name, kind)
+		} else if hasAlias && len(api.Arr(api.Obj(proxies[stripped])["all"])) > 0 {
+			add(stripped, kind)
+		}
+	}
+
 	for _, v := range api.Arr(policy["scenes"]) {
 		sc := api.Obj(v)
 		name := api.S(sc, "name")
 		if name != "" {
-			policyTypes[name] = normalizeConfiguredGroupType(api.S(sc, "type"), "selector")
+			registerPolicyGroup(name, "scene", normalizeConfiguredGroupType(api.S(sc, "type"), "selector"), sc["icon"])
 		}
-		add(name, "scene")
 	}
 	for _, v := range api.Arr(api.Obj(policy["regions"])["list"]) {
 		reg := api.Obj(v)
 		name := api.S(reg, "name")
-		if name != "" && policyTypes[name] == "" {
-			policyTypes[name] = normalizeConfiguredGroupType(api.S(reg, "type"), "fallback")
+		if name != "" && metaByName[name].canonicalName == "" {
+			registerPolicyGroup(name, "region", normalizeConfiguredGroupType(api.S(reg, "type"), "fallback"), reg["icon"])
 		}
-		add(name, "region")
 	}
 	names := slices.Sorted(maps.Keys(proxies))
 	for _, name := range names {
@@ -164,7 +208,8 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 			continue
 		}
 		if len(api.Arr(p["all"])) > 0 {
-			if name != "GLOBAL" && !strings.HasPrefix(name, "🍃") {
+			isHelper := strings.HasPrefix(name, "🍃") || (stripEnabled && name == "延迟辅助" && !exactPolicyNames["延迟辅助"])
+			if name != "GLOBAL" && !isHelper {
 				add(name, "utility")
 			}
 			continue
@@ -182,9 +227,14 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 		d, _ := latest(end)
 		own, _ := latest(p)
 		rtType := api.S(p, "type")
-		pType := policyTypes[name]
+		meta := metaByName[name]
+		pType := meta.policyType
 		if pType == "" {
 			pType = normalizeConfiguredGroupType(rtType, "")
+		}
+		canonical := meta.canonicalName
+		if canonical == "" && stripEnabled && !exactPolicyNames[name] {
+			canonical = strippedSystemPolicyNames[name]
 		}
 		entry := api.M{
 			"name":          name,
@@ -199,6 +249,12 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 		}
 		if pType != "" {
 			entry["policy_type"] = pType
+		}
+		if canonical != "" && canonical != name {
+			entry["policy_name"] = canonical
+		}
+		if meta.icon != nil && meta.icon != "" {
+			entry["icon"] = meta.icon
 		}
 		groups = append(groups, entry)
 	}
@@ -287,6 +343,9 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 		s.Draft.RUnlock()
 	}
 	out["groups"], out["proxies"] = Topology(proxies, policy)
+	if gi := api.Obj(policy["group_icons"]); len(gi) > 0 {
+		out["group_icons"] = gi
+	}
 	c := data[2]
 	out["connections_count"] = len(api.Arr(c["connections"]))
 	out["upload_total"] = api.Int(c["uploadTotal"])

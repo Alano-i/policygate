@@ -628,6 +628,12 @@ test("stripLeadingGroupEmoji, formatGroupDisplayName and cleanGroupIcons strip_e
     ["👨‍💻 开发者", "开发者"],
     ["1️⃣ 专线", "专线"],
     ["🏴󠁧󠁢󠁥󠁮󠁧󠁿 英格兰", "英格兰"],
+    ["©️ 版权专线", "版权专线"],
+    ["© 文本版权", "© 文本版权"],
+    ["⌀ Servers", "⌀ Servers"],
+    ["⌘ Mac", "⌘ Mac"],
+    ["★ VIP", "★ VIP"],
+    ["🐸\uFEFF手动选择", "\uFEFF手动选择"],
     ["5G 专线", "5G 专线"],
     ["123 节点", "123 节点"],
     ["🇭🇰", "🇭🇰"],
@@ -637,8 +643,13 @@ test("stripLeadingGroupEmoji, formatGroupDisplayName and cleanGroupIcons strip_e
   for (const [input, expected] of cases) {
     assert.equal(stripLeadingGroupEmoji(input), expected, `stripLeadingGroupEmoji(${JSON.stringify(input)})`);
   }
-  assert.equal(formatGroupDisplayName("🐸 手动选择", true), "手动选择");
-  assert.equal(formatGroupDisplayName("🐸 手动选择", false), "🐸 手动选择");
+  for (const item of PRESET_ICON_CATALOG) {
+    assert.equal(stripLeadingGroupEmoji(`${item.emoji} 测试`), "测试", `preset emoji ${item.id}: ${item.emoji}`);
+  }
+  assert.equal(formatGroupDisplayName("🐸 手动选择", true, true), "手动选择");
+  assert.equal(formatGroupDisplayName("🐸 手动选择", true, false), "🐸 手动选择");
+  assert.equal(formatGroupDisplayName("🐸 手动选择", true), "🐸 手动选择");
+  assert.equal(formatGroupDisplayName("🐸 手动选择", false, true), "🐸 手动选择");
 
   const basePolicy = {
     version: 1,

@@ -127,7 +127,58 @@ func isSkinToneModifier(r rune) bool {
 	return r >= 0x1F3FB && r <= 0x1F3FF
 }
 
-func consumeEmojiUnit(runes []rune, i int) (int, bool) {
+// isActualStripEmojiRune 严格限定可用于组名前缀剥离的 Unicode 标准 Emoji 基础码点，
+// 排除 U+2300 (⌀)、U+2318 (⌘)、U+2605 (★) 等非 Emoji 纯文本技术/几何符号。
+func isActualStripEmojiRune(r rune) bool {
+	if r >= 0x1F300 && r <= 0x1FAFF {
+		// 排除孤立肤色修饰符 (1F3FB..1F3FF) 以及非 Emoji 的炼金术/几何扩展/补充箭头纯文本块 (1F700..1F7DF, 1F7EC..1F7EF, 1F7F1..1F90B)。
+		if r >= 0x1F3FB && r <= 0x1F3FF {
+			return false
+		}
+		if r >= 0x1F700 && r <= 0x1F90B {
+			return (r >= 0x1F7E0 && r <= 0x1F7EB) || r == 0x1F7F0
+		}
+		return true
+	}
+	switch {
+	case r == 0x1F004 || r == 0x1F0CF:
+		return true
+	case r == 0x1F170 || r == 0x1F171 || r == 0x1F17E || r == 0x1F17F || r == 0x1F18E || (r >= 0x1F191 && r <= 0x1F19A):
+		return true
+	case r == 0x1F201 || r == 0x1F202 || r == 0x1F21A || r == 0x1F22F || (r >= 0x1F232 && r <= 0x1F23A) || r == 0x1F250 || r == 0x1F251:
+		return true
+	case r == 0x203C || r == 0x2049 || (r >= 0x2194 && r <= 0x2199) || r == 0x21A9 || r == 0x21AA:
+		return true
+	case r == 0x231A || r == 0x231B || r == 0x2328 || r == 0x23CF || (r >= 0x23E9 && r <= 0x23F3) || (r >= 0x23F8 && r <= 0x23FA):
+		return true
+	case r == 0x24C2 || r == 0x25AA || r == 0x25AB || r == 0x25B6 || r == 0x25C0 || (r >= 0x25FB && r <= 0x25FE):
+		return true
+	case (r >= 0x2600 && r <= 0x2604) || r == 0x260E || r == 0x2611 || r == 0x2614 || r == 0x2615 ||
+		r == 0x2618 || r == 0x261D || r == 0x2620 || r == 0x2622 || r == 0x2623 || r == 0x2626 ||
+		r == 0x262A || r == 0x262E || r == 0x262F || (r >= 0x2638 && r <= 0x263A) || r == 0x2640 ||
+		r == 0x2642 || (r >= 0x2648 && r <= 0x2653) || r == 0x265F || r == 0x2660 || r == 0x2663 ||
+		r == 0x2665 || r == 0x2666 || r == 0x2668 || r == 0x267B || r == 0x267E || r == 0x267F ||
+		(r >= 0x2692 && r <= 0x2697) || r == 0x2699 || r == 0x269B || r == 0x269C || r == 0x26A0 ||
+		r == 0x26A1 || r == 0x26A7 || r == 0x26AA || r == 0x26AB || r == 0x26B0 || r == 0x26B1 ||
+		r == 0x26BD || r == 0x26BE || r == 0x26C4 || r == 0x26C5 || r == 0x26C8 || r == 0x26CE ||
+		r == 0x26CF || r == 0x26D1 || r == 0x26D3 || r == 0x26D4 || r == 0x26E9 || r == 0x26EA ||
+		(r >= 0x26F0 && r <= 0x26F5) || (r >= 0x26F7 && r <= 0x26FA) || r == 0x26FD:
+		return true
+	case r == 0x2702 || r == 0x2705 || (r >= 0x2708 && r <= 0x270D) || r == 0x270F || r == 0x2712 ||
+		r == 0x2714 || r == 0x2716 || r == 0x271D || r == 0x2721 || r == 0x2728 || r == 0x2733 ||
+		r == 0x2734 || r == 0x2744 || r == 0x2747 || r == 0x274C || r == 0x274E ||
+		(r >= 0x2753 && r <= 0x2755) || r == 0x2757 || r == 0x2763 || r == 0x2764 ||
+		(r >= 0x2795 && r <= 0x2797) || r == 0x27A1 || r == 0x27B0 || r == 0x27BF:
+		return true
+	case r == 0x2934 || r == 0x2935 || (r >= 0x2B05 && r <= 0x2B07) || r == 0x2B1B || r == 0x2B1C ||
+		r == 0x2B50 || r == 0x2B55 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299:
+		return true
+	default:
+		return false
+	}
+}
+
+func consumeEmojiUnitWith(runes []rune, i int, strictStrip bool) (int, bool) {
 	if i >= len(runes) {
 		return i, false
 	}
@@ -161,7 +212,17 @@ func consumeEmojiUnit(runes []rune, i int) (int, bool) {
 			return i, false
 		}
 		return i + 1, true
-	case isEmojiBaseRune(r):
+	case strictStrip && (r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x2139):
+		// 默认文本呈现的版权/商标/信息符仅在显式携带 U+FE0F Emoji 变体选择符时才按 Emoji 剥离。
+		if i+1 >= len(runes) || runes[i+1] != '\ufe0f' {
+			return i, false
+		}
+		return i + 2, true
+	case !strictStrip && isEmojiBaseRune(r), strictStrip && isActualStripEmojiRune(r):
+		if strictStrip && i+1 < len(runes) && runes[i+1] == '\ufe0e' {
+			// 显式携带 U+FE0E 文本变体选择符时保留为纯文本符号，不按 Emoji 剥离。
+			return i, false
+		}
 		i++
 		if i < len(runes) && (runes[i] == '\ufe0e' || runes[i] == '\ufe0f') {
 			i++
@@ -173,6 +234,10 @@ func consumeEmojiUnit(runes []rune, i int) (int, bool) {
 	default:
 		return i, false
 	}
+}
+
+func consumeEmojiUnit(runes []rune, i int) (int, bool) {
+	return consumeEmojiUnitWith(runes, i, false)
 }
 
 func isEmojiContinuationRune(r rune) bool {
@@ -189,14 +254,14 @@ func StripLeadingGroupEmoji(name string) string {
 	runes := []rune(name)
 	i, matched := 0, false
 	for i < len(runes) {
-		next, ok := consumeEmojiUnit(runes, i)
+		next, ok := consumeEmojiUnitWith(runes, i, true)
 		if !ok {
 			break
 		}
 		matched = true
 		i = next
 		for i+1 < len(runes) && runes[i] == '\u200d' {
-			zwjNext, zwjOK := consumeEmojiUnit(runes, i+1)
+			zwjNext, zwjOK := consumeEmojiUnitWith(runes, i+1, true)
 			if !zwjOK {
 				return name
 			}

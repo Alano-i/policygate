@@ -726,6 +726,12 @@ func TestStripLeadingGroupEmoji(t *testing.T) {
 		{"👨‍💻 开发者", "开发者"},
 		{"1️⃣ 专线", "专线"},
 		{"🏴󠁧󠁢󠁥󠁮󠁧󠁿 英格兰", "英格兰"},
+		{"©️ 版权专线", "版权专线"},
+		{"© 文本版权", "© 文本版权"},
+		{"⌀ Servers", "⌀ Servers"},
+		{"⌘ Mac", "⌘ Mac"},
+		{"★ VIP", "★ VIP"},
+		{"🐸\uFEFF手动选择", "\uFEFF手动选择"},
 		{"5G 专线", "5G 专线"},
 		{"123 节点", "123 节点"},
 		{"🇭🇰", "🇭🇰"},
@@ -823,6 +829,17 @@ func TestRenderStripEmojiPerTargetAndCollisionSafety(t *testing.T) {
 			t.Errorf("surge strip_emoji output missing %q:\n%s", want, surgeOut)
 		}
 	}
+	for _, forbidden := range []string{
+		"🚀 默认代理",
+		"🇭🇰 香港",
+		"🐸 手动选择",
+		"🎯 全球直连",
+		"🏠 在家直连",
+	} {
+		if strings.Contains(surgeOut, forbidden) {
+			t.Errorf("surge strip_emoji output unexpectedly retained stale emoji identifier %q:\n%s", forbidden, surgeOut)
+		}
+	}
 	if strings.Contains(surgeOut, "[skipped:") {
 		t.Fatalf("surge strip_emoji produced skipped lines:\n%s", surgeOut)
 	}
@@ -867,10 +884,13 @@ func TestRenderStripEmojiPerTargetAndCollisionSafety(t *testing.T) {
 			t.Errorf("clash auto_match + strip_emoji missing %q:\n%s", want, clashAutoOut)
 		}
 	}
+	for _, forbidden := range []string{"🚀 默认代理", "🇭🇰 香港", "🐸 手动选择", "♻️ 自动选择"} {
+		if strings.Contains(clashAutoOut, forbidden) {
+			t.Errorf("clash auto_match + strip_emoji unexpectedly retained %q:\n%s", forbidden, clashAutoOut)
+		}
+	}
 
-	// 3. 重名碰撞与非法 Surge 标识符保护：
-	//    - 已存在纯文字组「香港」时，「🇭🇰 香港」保留原名不碰撞；
-	//    - 剥离后以 # / ; 开头或含逗号/等号（如「🐸 #1 专线」「🐸 A, B」）时保留原名，不生成注释行或破损 CSV。
+	// 3. 重名碰撞、大小写不敏感保留字、非 Emoji 技术符号、无效 raw icon-url 与非法 Surge CSV 标识符保护：
 	collisionCfg := fields{
 		"regions": []fields{
 			{"id": "🇭🇰 香港", "filter": ".*", "type": "fallback", "icon": "EMOJI::🇭🇰"},
@@ -878,17 +898,46 @@ func TestRenderStripEmojiPerTargetAndCollisionSafety(t *testing.T) {
 		},
 		"groups": []fields{
 			{"id": "🐸 #1 专线", "children": []string{"香港"}, "icon": "preset:vip"},
-			{"id": "主出口", "children": []string{"🇭🇰 香港", "香港", "🐸 #1 专线"}, "icon": "preset:proxy"},
+			{"id": "🐸 ;1 专线", "children": []string{"香港"}, "icon": "preset:vip"},
+			{"id": "🐸 A, B", "children": []string{"香港"}, "icon": "preset:vip"},
+			{"id": "🐸 A=B", "children": []string{"香港"}, "icon": "preset:vip"},
+			{"id": "🐸 direct", "children": []string{"香港"}, "icon": "preset:direct"},
+			{"id": "⌀ Servers", "children": []string{"香港"}, "icon": "preset:server"},
+			{"id": "主出口", "children": []string{"🇭🇰 香港", "香港", "🐸 #1 专线", "🐸 ;1 专线", "🐸 A, B", "🐸 A=B", "🐸 direct", "⌀ Servers"}, "icon": "preset:proxy"},
 		},
 		"final": "主出口",
 		"group_icons": fields{
 			"strip_emoji": true,
 		},
 	}
-	collisionOut := renderWith("surge", collisionCfg, fields{})
-	if !strings.Contains(collisionOut, "🇭🇰 香港 = fallback,") ||
-		!strings.Contains(collisionOut, "\n香港 = fallback,") ||
-		!strings.Contains(collisionOut, "🐸 #1 专线 = select,") {
-		t.Fatalf("collision / unsafe-identifier guard failed:\n%s", collisionOut)
+	collisionOverlay := fields{
+		"surge": fields{
+			"extra_groups": []string{
+				`🐸 坏图标组 = select, 香港, icon-url=bad|url`,
+			},
+			"extra_proxies": []string{
+				`ViaDirectGroup = ss, 192.0.2.2, 8388, encrypt-method=aes-256-gcm, password=p, underlying-proxy=🐸 direct`,
+			},
+		},
+	}
+	collisionOut := renderWith("surge", collisionCfg, collisionOverlay)
+	for _, want := range []string{
+		"🇭🇰 香港 = fallback,",
+		"\n香港 = fallback,",
+		"🐸 #1 专线 = select,",
+		"🐸 ;1 专线 = select,",
+		"🐸 A, B = select,",
+		"🐸 A=B = select,",
+		"🐸 direct = select,",
+		"⌀ Servers = select,",
+		"🐸 坏图标组 = select,",
+		"ViaDirectGroup = ss, 192.0.2.2, 8388, encrypt-method=aes-256-gcm, password=p, underlying-proxy=🐸 direct\n",
+	} {
+		if !strings.Contains(collisionOut, want) {
+			t.Fatalf("collision / unsafe-identifier guard missing %q in:\n%s", want, collisionOut)
+		}
+	}
+	if strings.Contains(collisionOut, "[skipped:") {
+		t.Fatalf("collision / reserved-name guard produced skipped lines:\n%s", collisionOut)
 	}
 }

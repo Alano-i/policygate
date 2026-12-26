@@ -40,15 +40,12 @@ import type {
   DnsConfigResponse,
   DnsStatusResponse,
   FeatureFlags,
-  GroupIconValue,
-  PolicyDocument,
-  RegionGroupType,
   RuntimeGroup,
   RuntimeOverview,
   VPSMonitor,
 } from "../types";
 import { formatLatencyMs, resolveDnsViewMode } from "../utils/dnsMode";
-import { formatGroupDisplayName, systemGroups, type GroupKind } from "../utils/groupIcons";
+import { formatGroupDisplayName, stripLeadingGroupEmoji, systemGroups, type GroupKind } from "../utils/groupIcons";
 import {
   buildClashWsUrl,
   delayColor,
@@ -69,7 +66,6 @@ interface OverviewProps {
   modeControl: ModeControl;
   features?: FeatureFlags;
   onFeaturesRefreshed?: (features: FeatureFlags) => void;
-  policy?: PolicyDocument;
   onGoConnections: () => void;
   onGoScenes: () => void;
   onGoDns: () => void;
@@ -194,7 +190,6 @@ export function Overview({
   modeControl,
   features,
   onFeaturesRefreshed,
-  policy,
   onGoConnections,
   onGoScenes,
   onGoDns,
@@ -540,54 +535,79 @@ export function Overview({
     [overview]
   );
 
-  // 复用「场景与地区 / 内置系统组」配置，按组名 1:1 解析实时总览策略组图标与语义策略类型。
-  const policyGroupMeta = useMemo(() => {
-    const map = new Map<string, { kind: GroupKind; icon?: GroupIconValue; type: RegionGroupType }>();
-    if (!policy) return map;
-    for (const sc of policy.scenes || []) {
-      const t: RegionGroupType =
-        sc.type === "fallback" ? "fallback" : sc.type === "urltest" ? "urltest" : "selector";
-      map.set(sc.name, { kind: "service", icon: sc.icon, type: t });
-    }
-    for (const reg of policy.regions?.list || []) {
-      if (!map.has(reg.name)) {
-        const t: RegionGroupType =
-          reg.type === "urltest" ? "urltest" : reg.type === "selector" ? "selector" : "fallback";
-        map.set(reg.name, { kind: "region", icon: reg.icon, type: t });
+  // 复用后端从已发布 live 策略透传的图标配置与原名映射，兼容 Clash 端已剥离前缀 Emoji 的运行时组名。
+  const liveIconsCfg = overview?.group_icons;
+  const stripEmojiEnabled = liveIconsCfg?.strip_emoji === true;
+
+  const strippedSystemGroupMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sysName of systemGroups) {
+      const stripped = stripLeadingGroupEmoji(sysName);
+      if (stripped && stripped !== sysName) {
+        map.set(stripped, sysName);
       }
     }
     return map;
-  }, [policy]);
+  }, []);
+
+  const groupsByStrippedName = useMemo(() => {
+    const map = new Map<string, RuntimeGroup>();
+    for (const grp of overview?.groups || []) {
+      const stripped = stripLeadingGroupEmoji(grp.name);
+      if (stripped && stripped !== grp.name && !groupsByName.has(stripped) && !map.has(stripped)) {
+        map.set(stripped, grp);
+      }
+      if (grp.policy_name && !groupsByName.has(grp.policy_name) && !map.has(grp.policy_name)) {
+        map.set(grp.policy_name, grp);
+      }
+    }
+    return map;
+  }, [overview, groupsByName]);
 
   const resolveGroupIconByName = useCallback(
     (name: string, fallbackCategory?: RuntimeGroup["category"]): string => {
-      if (!policy || !name) return "";
-      const meta = policyGroupMeta.get(name);
-      const kind: GroupKind = meta?.kind ?? (fallbackCategory === "region" ? "region" : "service");
+      if (!name) return "";
+      const grp = groupsByName.get(name) ?? groupsByStrippedName.get(name);
+      const canonicalName = grp?.policy_name || strippedSystemGroupMap.get(name) || name;
+      const category = grp?.category ?? fallbackCategory;
+      const kind: GroupKind = category === "region" ? "region" : "service";
       return iconStatus({
-        name,
+        name: canonicalName,
         kind,
-        icon: meta?.icon,
-        config: policy.group_icons,
-      }).url;
+        icon: grp?.icon,
+        config: liveIconsCfg,
+      }).clashIcon;
     },
-    [policy, policyGroupMeta]
+    [groupsByName, groupsByStrippedName, strippedSystemGroupMap, liveIconsCfg]
   );
 
   const resolveRuntimeGroupIcon = useCallback(
-    (g: RuntimeGroup): string => resolveGroupIconByName(g.name, g.category),
-    [resolveGroupIconByName]
+    (g: RuntimeGroup): string => {
+      const canonicalName = g.policy_name || strippedSystemGroupMap.get(g.name) || g.name;
+      const kind: GroupKind = g.category === "region" ? "region" : "service";
+      return iconStatus({
+        name: canonicalName,
+        kind,
+        icon: g.icon,
+        config: liveIconsCfg,
+      }).clashIcon;
+    },
+    [strippedSystemGroupMap, liveIconsCfg]
   );
 
-  // 仅对已知策略组（含内置系统组如「🐸 手动选择」「🎯 全球直连」）在配备有效图标时剥离前缀 Emoji，保留真实代理节点的国旗。
+  // 仅对已知策略组（含内置系统组及其剥离名）在开启 strip_emoji 且 Clash 端配备有效图标时剥离前缀 Emoji，保留真实代理节点的国旗。
   const formatOverviewTargetName = useCallback(
     (name: string): string => {
       if (!name) return name;
-      const isGroup = groupsByName.has(name) || policyGroupMeta.has(name) || systemGroups.includes(name);
+      const isGroup =
+        groupsByName.has(name) ||
+        groupsByStrippedName.has(name) ||
+        systemGroups.includes(name) ||
+        strippedSystemGroupMap.has(name);
       if (!isGroup) return name;
-      return formatGroupDisplayName(name, Boolean(resolveGroupIconByName(name)));
+      return formatGroupDisplayName(name, Boolean(resolveGroupIconByName(name)), stripEmojiEnabled);
     },
-    [groupsByName, policyGroupMeta, resolveGroupIconByName]
+    [groupsByName, groupsByStrippedName, strippedSystemGroupMap, resolveGroupIconByName, stripEmojiEnabled]
   );
 
   // Sort VPS monitors by risk: suspended -> fetch error -> over warn threshold -> descending used_pct (disabled last)
@@ -751,7 +771,7 @@ export function Overview({
       const d = getMemberDelay(member);
       const testable = isTestableMember(member);
       const memberLabel = formatOverviewTargetName(member);
-      const groupTypeText = formatRuntimeGroupTypeLabel(g.type, g.policy_type ?? policyGroupMeta.get(g.name)?.type);
+      const groupTypeText = formatRuntimeGroupTypeLabel(g.type, g.policy_type);
       return (
         <button
           key={member}
@@ -797,8 +817,8 @@ export function Overview({
     };
 
     const groupIconUrl = resolveRuntimeGroupIcon(g);
-    const displayName = formatGroupDisplayName(g.name, Boolean(groupIconUrl));
-    const groupTypeLabel = formatRuntimeGroupTypeLabel(g.type, g.policy_type ?? policyGroupMeta.get(g.name)?.type);
+    const displayName = formatGroupDisplayName(g.name, Boolean(groupIconUrl), stripEmojiEnabled);
+    const groupTypeLabel = formatRuntimeGroupTypeLabel(g.type, g.policy_type);
     const displayNow = g.now ? formatOverviewTargetName(g.now) : "-";
     const displayResolved = g.resolved_node ? formatOverviewTargetName(g.resolved_node) : "";
 

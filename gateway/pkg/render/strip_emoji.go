@@ -6,7 +6,7 @@ import (
 )
 
 func validStrippedGroupName(name string) bool {
-	if name == "" || strings.TrimSpace(name) != name ||
+	if !NodeDetourTarget(name) ||
 		strings.HasPrefix(name, "#") || strings.HasPrefix(name, ";") ||
 		strings.ContainsAny(name, ",=\"'") {
 		return false
@@ -32,7 +32,8 @@ func unquotePolicyToken(raw string) string {
 func rawGroupEffectiveIcon(g group, iconCfg obj) (hasIcon bool, autoIcon string) {
 	for _, opt := range g.options {
 		if k, v := assignment(opt); strings.EqualFold(k, "icon-url") {
-			return strings.TrimSpace(unquotePolicyToken(v)) != "", ""
+			icon := strings.TrimSpace(unquotePolicyToken(v))
+			return icon != "" && (ValidateGroupIconURL(icon) || ValidateSurgeGroupIcon(icon)), ""
 		}
 	}
 	resolved := resolveGroupIconFor("surge", g.id, g.kind, "", iconCfg)

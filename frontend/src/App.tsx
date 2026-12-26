@@ -790,7 +790,6 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
                     modeControl={modeControl}
                     features={status?.features}
                     onFeaturesRefreshed={handleFeaturesRefreshed}
-                    policy={policyData?.policy}
                     onGoConnections={() => navigateTab("connections")}
                     onGoScenes={() => navigateTab("scenes")}
                     onGoDns={() => navigateTab("dns")}

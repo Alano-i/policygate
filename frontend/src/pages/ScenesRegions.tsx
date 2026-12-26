@@ -775,7 +775,11 @@ export function ScenesRegions({
             const hasSceneIcon = Boolean(
               iconStatus({ name: scene.name, kind: "service", icon: scene.icon, config: policy.group_icons }).url
             );
-            const sceneDisplayName = formatGroupDisplayName(scene.name, hasSceneIcon);
+            const sceneDisplayName = formatGroupDisplayName(
+              scene.name,
+              hasSceneIcon,
+              policy.group_icons?.strip_emoji === true
+            );
 
             return (
               <div
@@ -1196,7 +1200,8 @@ export function ScenesRegions({
                                 icon: reg.icon,
                                 config: policy.group_icons,
                               }).url
-                            )
+                            ),
+                            policy.group_icons?.strip_emoji === true
                           )}
                         </button>
                         {regionType !== "fallback" && (

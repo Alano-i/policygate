@@ -423,7 +423,9 @@ export function GroupIconsCard({
                               />
                             )}
                           </span>
-                          <span className="truncate">{formatGroupDisplayName(name, Boolean(rowStatus.url))}</span>
+                          <span className="truncate">
+                            {formatGroupDisplayName(name, Boolean(rowStatus.url), cfg.strip_emoji === true)}
+                          </span>
                         </label>
                         {split ? (
                           <div
