@@ -17,6 +17,10 @@ func (j *job) resolveSingbox() map[string]string {
 			j.degrade("tls_pin_sha256", "omit_safely", n.s("tag"), "sing-box 不支持 Hysteria2 叶证书 pinSHA256，已跳过节点 "+n.s("tag"))
 			continue
 		}
+		if n.low("type") == "socks" && n.sub("tls").yes("enabled") {
+			j.degrade("socks_tls", "omit_safely", n.s("tag"), "sing-box 原生 socks 出站不支持 TLS，已跳过节点 "+n.s("tag"))
+			continue
+		}
 		n.del("_tls_pin_sha256")
 		active = append(active, n)
 	}

@@ -115,3 +115,35 @@ func TestClashAliases(t *testing.T) {
 		t.Fatal("hy2 aliases or pin")
 	}
 }
+
+func TestSOCKS5ParseClashAndCompat(t *testing.T) {
+	openNode := Parse("socks5://a.example:1080#OpenResi")
+	if openNode == nil || openNode["type"] != "socks" || openNode["tag"] != "OpenResi" || openNode["tls"] != nil {
+		t.Fatalf("unexpected open socks5 node: %+v", openNode)
+	}
+	if c := Compat(openNode); c["singbox"] != true || c["clash"] != true || c["surge"] != true {
+		t.Fatalf("expected open socks5 to be compatible with all 3 clients, got: %+v", c)
+	}
+
+	if half := Parse("socks5://onlyuser@a.example:1080#Half"); half != nil {
+		t.Fatalf("expected half-credential socks5 URI to be rejected, got: %+v", half)
+	}
+
+	clashAuth := Clash(api.M{"type": "socks5", "name": "ResiNum", "server": "a.example", "port": 1080, "username": 123456, "password": 654321, "udp": false})
+	if clashAuth == nil || clashAuth["username"] != "123456" || clashAuth["password"] != "654321" || clashAuth["network"] != "tcp" || clashAuth["tls"] != nil {
+		t.Fatalf("unexpected numeric-cred / tcp-only clash socks5 node: %+v", clashAuth)
+	}
+	maskedBytes, _ := json.Marshal(Mask(clashAuth, []string{"家宽专线"}))
+	if strings.Contains(string(maskedBytes), "123456") || strings.Contains(string(maskedBytes), "654321") || !strings.Contains(string(maskedBytes), `"has_secret":true`) {
+		t.Fatalf("socks5 credentials leaked or has_secret missing in Mask: %s", string(maskedBytes))
+	}
+
+	// 显式开启 TLS 的 socks5 节点必须保留 tls（禁止静默降级为明文），且仅标记 Clash / Surge 兼容。
+	clashTLS := Clash(api.M{"type": "socks5", "name": "ResiTLS", "server": "a.example", "port": 443, "tls": true, "sni": "s.example"})
+	if clashTLS == nil || api.Obj(clashTLS["tls"])["enabled"] != true {
+		t.Fatalf("expected socks5 tls to be preserved without downgrade, got: %+v", clashTLS)
+	}
+	if c := Compat(clashTLS); c["singbox"] != false || c["clash"] != true || c["surge"] != true {
+		t.Fatalf("unexpected socks5-tls compat: %+v", c)
+	}
+}

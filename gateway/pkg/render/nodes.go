@@ -44,10 +44,128 @@ func plugin(n obj) (string, obj) {
 	return name, kv
 }
 
-var clashTypes = names("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "tuic", "anytls")
+var clashTypes = names("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "tuic", "anytls", "socks")
+
+// SOCKS5Spec 描述校验 SOCKS 节点向 Clash / Surge 导出兼容性所需的归一化字段。
+type SOCKS5Spec struct {
+	Tag         string
+	Server      string
+	Port        any
+	Version     string
+	Network     string
+	Username    string
+	Password    string
+	InvalidType bool
+	UOT         bool
+	TLS         bool
+	SNI         string
+	Reality     bool
+	TLSPin      string
+}
+
+func validSOCKS5Version(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "" || s == "5"
+}
+
+func validSOCKS5Network(net string) bool {
+	s := strings.ToLower(strings.TrimSpace(net))
+	return s == "" || s == "tcp"
+}
+
+func validSOCKS5Auth(username, password string) bool {
+	if username == "" && password == "" {
+		return true
+	}
+	return strings.TrimSpace(username) != "" && strings.TrimSpace(password) != ""
+}
+
+// ClashSOCKS5Compatible 校验 SOCKS 节点是否可安全导出为 Mihomo / Clash socks5 代理。
+func ClashSOCKS5Compatible(s SOCKS5Spec) bool {
+	if s.InvalidType || strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 {
+		return false
+	}
+	if !validSOCKS5Version(s.Version) || !validSOCKS5Network(s.Network) || s.UOT || s.Reality || strings.TrimSpace(s.TLSPin) != "" {
+		return false
+	}
+	return validSOCKS5Auth(s.Username, s.Password)
+}
+
+// SurgeSOCKS5Compatible 按 Surge 官方手册校验 socks5 / socks5-tls 兼容性与行字段防注入边界。
+func SurgeSOCKS5Compatible(s SOCKS5Spec) bool {
+	if !ClashSOCKS5Compatible(s) {
+		return false
+	}
+	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
+		return false
+	}
+	if !surgeCleanField(s.Tag, s.Server, s.Username, s.Password) {
+		return false
+	}
+	if s.TLS && !surgeCleanField(s.SNI) {
+		return false
+	}
+	return true
+}
+
+func socks5StringField(o obj, key string) (string, bool) {
+	if o == nil || !o.has(key) || o.get(key) == nil {
+		return "", true
+	}
+	s, ok := o.get(key).(string)
+	return s, ok
+}
+
+func socks5VersionField(o obj) (string, bool) {
+	if o == nil || !o.has("version") || o.get("version") == nil {
+		return "", true
+	}
+	switch v := o.get("version").(type) {
+	case string:
+		return v, true
+	case float64:
+		if v == float64(int(v)) {
+			return strconv.Itoa(int(v)), true
+		}
+		return "", false
+	case int:
+		return strconv.Itoa(v), true
+	default:
+		return "", false
+	}
+}
+
+func socks5SpecFromObj(n obj) SOCKS5Spec {
+	tls := n.sub("tls")
+	real := tls.sub("reality")
+	user, okU := socks5StringField(n, "username")
+	pass, okP := socks5StringField(n, "password")
+	netVal, okN := socks5StringField(n, "network")
+	sni, okS := socks5StringField(tls, "server_name")
+	ver, okV := socks5VersionField(n)
+	return SOCKS5Spec{
+		Tag:         n.s("tag"),
+		Server:      n.s("server"),
+		Port:        n.get("server_port"),
+		Version:     ver,
+		Network:     netVal,
+		Username:    user,
+		Password:    pass,
+		InvalidType: !okU || !okP || !okN || !okS || !okV,
+		UOT:         n.yes("uot") || n.sub("uot").yes("enabled"),
+		TLS:         tls.truth("enabled"),
+		SNI:         sni,
+		Reality:     real.truth("enabled"),
+		TLSPin:      n.s("_tls_pin_sha256"),
+	}
+}
 
 func clashCompatible(n obj) bool {
-	return clashTypes[strings.ToLower(n.s("type"))] && n.truth("server") && n.truth("server_port")
+	t := strings.ToLower(n.s("type"))
+	if t == "socks" {
+		return ClashSOCKS5Compatible(socks5SpecFromObj(n))
+	}
+	return clashTypes[t] && n.truth("server") && n.truth("server_port")
 }
 
 func clashProxy(n obj) obj {
@@ -71,6 +189,11 @@ func clashProxy(n obj) obj {
 		p.set("uuid", n.s("uuid"))
 		p.optional("password", n, "password")
 		p.set("udp", true)
+	case "socks":
+		p.set("type", "socks5", "udp", n.low("network") != "tcp")
+		if n.s("username") != "" && n.s("password") != "" {
+			p.set("username", n.s("username"), "password", n.s("password"))
+		}
 	default:
 		if t == "hysteria2" {
 			p.optional("fingerprint", n, "_tls_pin_sha256")
@@ -78,11 +201,15 @@ func clashProxy(n obj) obj {
 		p.set("password", n.s("password"), "udp", true)
 	}
 	tls := n.sub("tls")
-	explicit := t == "vmess" || t == "vless"
+	explicit := t == "vmess" || t == "vless" || t == "socks"
 	if t != "shadowsocks" && tls != nil && (!explicit || tls.truth("enabled")) {
 		if explicit {
 			p.set("tls", true)
-			p.optional("servername", tls, "server_name")
+			if t == "socks" {
+				p.optional("sni", tls, "server_name")
+			} else {
+				p.optional("servername", tls, "server_name")
+			}
 		} else {
 			p.optional("sni", tls, "server_name")
 		}
@@ -272,6 +399,8 @@ func surgeCompatible(n obj) bool {
 		return !n.truth("_tls_pin_sha256") && n.sub("obfs").trim("type") == ""
 	case "anytls":
 		return true
+	case "socks":
+		return SurgeSOCKS5Compatible(socks5SpecFromObj(n))
 	}
 	return false
 }
@@ -311,13 +440,25 @@ func surgeProxy(n obj) string {
 		if tls.truth("enabled") && !real {
 			add("tls=true")
 		}
+	case "socks":
+		parts[0] = "socks5"
+		if tls.truth("enabled") {
+			parts[0] = "socks5-tls"
+		}
+		if n.s("username") != "" && n.s("password") != "" {
+			add("username=" + n.s("username"))
+			add("password=" + n.s("password"))
+		}
+		if n.low("network") != "tcp" {
+			add("udp-relay=true")
+		}
 	default:
 		add("password=" + n.s("password"))
 		if t == "trojan" {
 			add("skip-cert-verify=" + strconv.FormatBool(tls.truth("insecure")))
 		}
 	}
-	if t != "shadowsocks" && (t != "vmess" && t != "vless" || tls.truth("enabled")) {
+	if t != "shadowsocks" && (t != "vmess" && t != "vless" && t != "socks" || tls.truth("enabled")) {
 		if sni := strings.TrimSpace(tls.s("server_name")); sni != "" {
 			add("sni=" + sni)
 		}

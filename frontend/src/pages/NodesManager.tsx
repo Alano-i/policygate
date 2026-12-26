@@ -160,13 +160,14 @@ const cdtPayload = (f: VpsFormState) =>
 interface NodeFormState {
   tag: string;
   detour: string;
-  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls";
+  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls" | "socks";
   server: string;
   server_port: number;
   enabled: boolean;
   note: string;
   tier: "standard" | "premium" | "bulk";
   tags: string;
+  username: string;
   password: string;
   uuid: string;
   method: string;
@@ -195,6 +196,7 @@ const EMPTY_FORM: NodeFormState = {
   note: "",
   tier: "standard",
   tags: "",
+  username: "",
   password: "",
   uuid: "",
   method: "aes-256-gcm",
@@ -894,6 +896,7 @@ export function NodesManager({
       note: n.note || "",
       tier: n.tier || "standard",
       tags: (n.tags || []).join(", "),
+      username: "",
       password: "",
       uuid: "",
       method: n.method || "aes-256-gcm",
@@ -932,11 +935,12 @@ export function NodesManager({
           .split(/[,，]/)
           .map((x) => x.trim())
           .filter(Boolean),
+        username: form.username || undefined,
         password: form.password || undefined,
         uuid: form.uuid || undefined,
         method: form.method || undefined,
         flow: form.flow || undefined,
-        tls_enabled: form.tls_enabled,
+        tls_enabled: form.type === "shadowsocks" || form.type === "socks" ? false : form.tls_enabled,
         sni: form.sni || undefined,
         insecure: form.insecure,
         alpn: form.alpn
@@ -2532,7 +2536,7 @@ export function NodesManager({
           <p className="m-0" style={{ color: "var(--text-secondary)" }}>
             支持每行一条 <span className="mono">trojan://</span>、<span className="mono">vless://</span>（含 Reality）、
             <span className="mono">ss://</span>、<span className="mono">vmess://</span>、<span className="mono">hysteria2://</span>、
-            <span className="mono">tuic://</span>、<span className="mono">anytls://</span>，或直接粘贴 Base64 订阅内容。
+            <span className="mono">tuic://</span>、<span className="mono">anytls://</span>、<span className="mono">socks5://</span>，或直接粘贴 Base64 订阅内容。
           </p>
           <textarea
             className="pp-input w-full mono"
@@ -2586,6 +2590,7 @@ export function NodesManager({
                 <option value="hysteria2">hysteria2</option>
                 <option value="tuic">tuic</option>
                 <option value="anytls">anytls</option>
+                <option value="socks">socks5</option>
               </select>
             </div>
             <div>
@@ -2638,17 +2643,29 @@ export function NodesManager({
                 </div>
               )}
             </div>
-            {(form.type === "trojan" || form.type === "shadowsocks" || form.type === "hysteria2" || form.type === "anytls" || form.type === "tuic") && (
+            {form.type === "socks" && (
               <div>
                 <label className="block mb-1 font-medium">
-                  密码 {editingId ? "（留空保持不变）" : form.type === "tuic" ? "（可选）" : ""}
+                  用户名 {editingId ? "（可选，留空保持不变）" : "（可选，需与密码成对填写）"}
+                </label>
+                <input
+                  className="pp-input w-full mono"
+                  value={form.username}
+                  onChange={(e) => setForm({ ...form, username: e.target.value })}
+                />
+              </div>
+            )}
+            {(form.type === "trojan" || form.type === "shadowsocks" || form.type === "hysteria2" || form.type === "anytls" || form.type === "tuic" || form.type === "socks") && (
+              <div>
+                <label className="block mb-1 font-medium">
+                  密码 {editingId ? "（留空保持不变）" : form.type === "tuic" || form.type === "socks" ? "（可选）" : ""}
                 </label>
                 <input
                   type="password"
                   className="pp-input w-full mono"
                   value={form.password}
                   onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  required={!editingId && form.type !== "tuic"}
+                  required={!editingId && form.type !== "tuic" && form.type !== "socks"}
                 />
               </div>
             )}
@@ -2686,7 +2703,7 @@ export function NodesManager({
                 />
               </div>
             )}
-            {form.type !== "shadowsocks" && (
+            {form.type !== "shadowsocks" && form.type !== "socks" && (
               <>
                 <div>
                   <label className="block mb-1 font-medium">SNI / Server Name</label>
