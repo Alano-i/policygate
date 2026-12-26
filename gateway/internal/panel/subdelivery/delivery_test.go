@@ -500,6 +500,9 @@ func TestSurgeManagedConfigIsolatedRemoteAccessPath(t *testing.T) {
 	if surgeRec.Header().Get("Cache-Control") != "no-store, private" {
 		t.Fatalf("expected isolated Cache-Control header, got %q", surgeRec.Header().Get("Cache-Control"))
 	}
+	if got := surgeRec.Header().Get("Content-Disposition"); got != `attachment; filename="PolicyGate.conf"` {
+		t.Fatalf("isolated surge Content-Disposition = %q, want %q", got, `attachment; filename="PolicyGate.conf"`)
+	}
 	wantSurge := "#!MANAGED-CONFIG https://sub.example.com/sub?target=surge&token=" + f.token + " interval=86400 strict=false\n" + sampleSurgeBody
 	if surgeRec.Body.String() != wantSurge {
 		t.Fatalf("isolated surge body mismatch:\ngot:\n%s\nwant:\n%s", surgeRec.Body.String(), wantSurge)
@@ -510,5 +513,79 @@ func TestSurgeManagedConfigIsolatedRemoteAccessPath(t *testing.T) {
 	f.mux.ServeHTTP(clashRec, clashReq)
 	if clashRec.Code != http.StatusOK || clashRec.Body.String() != sampleClashBody {
 		t.Fatalf("isolated clash mismatch: code=%d body=%q", clashRec.Code, clashRec.Body.String())
+	}
+	if got := clashRec.Header().Get("Content-Disposition"); got != `attachment; filename="PolicyGate.yaml"` {
+		t.Fatalf("isolated clash Content-Disposition = %q, want %q", got, `attachment; filename="PolicyGate.yaml"`)
+	}
+}
+
+func TestSubscriptionContentDispositionHeaders(t *testing.T) {
+	f := newFixture(t, sampleSurgeBody, nil)
+
+	// 补充设备专属制品与 manifest device_sizes，覆盖 ?device=iphone 场景
+	devicesDir := filepath.Join(f.state.DataDir, "live", "rendered", "devices")
+	if err := os.MkdirAll(devicesDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	devSurge := []byte("[General]\nloglevel = notify\n")
+	devClash := []byte("mixed-port: 7890\n")
+	if err := os.WriteFile(filepath.Join(devicesDir, "iphone.conf"), devSurge, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(devicesDir, "iphone.yaml"), devClash, 0600); err != nil {
+		t.Fatal(err)
+	}
+	devSurgeDigest := fmt.Sprintf("%x", sha256.Sum256(devSurge))
+	devClashDigest := fmt.Sprintf("%x", sha256.Sum256(devClash))
+	f.digests["device:iphone:surge"] = devSurgeDigest
+	f.digests["device:iphone:clash"] = devClashDigest
+	if err := store.WriteJSON(filepath.Join(f.state.DataDir, "live", "manifest.json"), api.M{
+		"short_sha": "abc1234",
+		"digests":   f.digests,
+		"device_sizes": api.M{
+			"iphone:surge": len(devSurge),
+			"iphone:clash": len(devClash),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		url  string
+		want string
+	}{
+		{name: "通用 Surge", url: "/sub?target=surge&token=" + f.token, want: `attachment; filename="PolicyGate.conf"`},
+		{name: "通用 Clash", url: "/sub?target=clash&token=" + f.token, want: `attachment; filename="PolicyGate.yaml"`},
+		{name: "通用 sing-box", url: "/sub?target=singbox&token=" + f.token, want: `attachment; filename="PolicyGate.json"`},
+		{name: "设备专属 Surge", url: "/sub?target=surge&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate-iphone.conf"`},
+		{name: "设备专属 Clash", url: "/sub?target=clash&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate-iphone.yaml"`},
+		{name: "设备专属 sing-box", url: "/sub?target=singbox&device=iphone&token=" + f.token, want: `attachment; filename="PolicyGate-iphone.json"`},
+		{name: "Legacy 路径 Surge", url: "/legacy/prefix/share/file/proxy-config?target=surge", want: `attachment; filename="PolicyGate.conf"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "http://198.51.100.10:8080"+tc.url, nil)
+			rec := httptest.NewRecorder()
+			f.mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Content-Disposition"); got != tc.want {
+				t.Fatalf("Content-Disposition = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// 防御性校验：非法设备标识或未知目标绝不拼接进响应头
+	if got := downloadFilename("surge", `bad"name`); got != "PolicyGate.conf" {
+		t.Fatalf("非法设备名应回落为 PolicyGate.conf，实际: %q", got)
+	}
+	if got := downloadFilename("surge", "../evil"); got != "PolicyGate.conf" {
+		t.Fatalf("路径穿越设备名应回落为 PolicyGate.conf，实际: %q", got)
+	}
+	if got := downloadFilename("unknown", ""); got != "" {
+		t.Fatalf("未知 target 应返回空文件名，实际: %q", got)
 	}
 }
