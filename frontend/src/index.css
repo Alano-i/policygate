@@ -349,6 +349,44 @@ body {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
+.pg-topbar-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.pg-topbar-action-row[data-primary="true"] {
+  background: color-mix(in srgb, var(--accent-soft) 62%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pg-topbar-action-row:hover:not(:disabled) {
+    background: var(--surface-2);
+    border-color: color-mix(in srgb, var(--border) 80%, transparent);
+  }
+
+  .pg-topbar-action-row[data-primary="true"]:hover:not(:disabled) {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  }
+}
+
+.pg-topbar-action-row:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 select.pp-input {
   appearance: none;
   -webkit-appearance: none;
@@ -1341,6 +1379,7 @@ samp {
   .pp-card,
   .pp-btn,
   .pp-input,
+  .pg-topbar-action-row,
   .pg-touch-step-btn,
   .pg-conn-row,
   .pg-conn-row td:first-child::before,

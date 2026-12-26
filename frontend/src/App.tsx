@@ -30,7 +30,7 @@ import { RulesWorkbench } from "./pages/RulesWorkbench";
 import { ScenesRegions } from "./pages/ScenesRegions";
 import { SystemSettings } from "./pages/SystemSettings";
 import { TrafficDashboard } from "./pages/TrafficDashboard";
-import type { NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
+import type { FeatureFlags, NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
 import {
   createPolicyMutationCoordinator,
   executeCoordinatedPolicyMutation,
@@ -494,11 +494,18 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
     [navigate]
   );
 
+  const handleFeaturesRefreshed = useCallback((latest: FeatureFlags) => {
+    setStatus((prev) => (prev ? { ...prev, features: { ...prev.features, ...latest } } : prev));
+  }, []);
+
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
   const hasLive = status?.has_live ?? policyData?.has_live ?? false;
   const conflictCount = policyData?.conflicts?.length ?? 0;
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
+  const routeTraceEnabled =
+    status?.features?.deployment_mode !== "client_only" &&
+    status?.features?.nexttrace_available === true;
   const modeControl = useRuntimeMode(
     !showWizard && !loading && !loadErr &&
       status?.features?.deployment_mode !== "client_only" &&
@@ -616,7 +623,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
         hasLive={hasLive}
         liveShortSha={status?.live?.short_sha}
         dark={dark}
-        hideQuickSearch={tab === "rules"}
+        routeTraceEnabled={routeTraceEnabled}
         onToggleTheme={() => setDark((d) => !d)}
         onJumpQuickAdd={jumpToRuleWithDomain}
         onGoDashboard={() => navigateTab("dashboard")}
@@ -782,6 +789,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
                   <Overview
                     modeControl={modeControl}
                     features={status?.features}
+                    onFeaturesRefreshed={handleFeaturesRefreshed}
                     onGoConnections={() => navigateTab("connections")}
                     onGoScenes={() => navigateTab("scenes")}
                     onGoDns={() => navigateTab("dns")}

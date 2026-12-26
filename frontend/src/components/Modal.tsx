@@ -4,7 +4,7 @@ import { X } from "lucide-react";
 
 interface ModalProps {
   open: boolean;
-  title: string;
+  title: React.ReactNode;
   onClose: () => void;
   children: React.ReactNode;
   maxWidth?: string;
@@ -18,6 +18,8 @@ export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }:
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className={`pp-card pg-modal-panel w-full ${maxWidth} max-h-[90vh] flex flex-col`}
         onClick={(e) => e.stopPropagation()}
       >

@@ -25,7 +25,6 @@ import {
   Zap,
 } from "lucide-react";
 import { api, recheckSession } from "../api/client";
-import { RouteTraceCard } from "../components/RouteTraceCard";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
@@ -64,6 +63,7 @@ import {
 interface OverviewProps {
   modeControl: ModeControl;
   features?: FeatureFlags;
+  onFeaturesRefreshed?: (features: FeatureFlags) => void;
   onGoConnections: () => void;
   onGoScenes: () => void;
   onGoDns: () => void;
@@ -169,6 +169,7 @@ function TrafficSparkline({ samples }: { samples: ClashTrafficFrame[] }) {
 export function Overview({
   modeControl,
   features,
+  onFeaturesRefreshed,
   onGoConnections,
   onGoScenes,
   onGoDns,
@@ -219,7 +220,6 @@ export function Overview({
     };
   }, []);
 
-  const [traceAvailable, setTraceAvailable] = useState(features?.nexttrace_available === true);
   const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
   const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
@@ -242,7 +242,7 @@ export function Overview({
         void api.getFeatures().then((latest) => {
           if (mountedRef.current && generation === overviewGeneration.current) {
             setGatewayKernel(latest.gateway_kernel ?? null);
-            setTraceAvailable(latest.nexttrace_available === true);
+            onFeaturesRefreshed?.(latest);
           }
         }).catch(() => {
           if (mountedRef.current && generation === overviewGeneration.current) {
@@ -253,7 +253,7 @@ export function Overview({
         setLoading(false);
       }
     }
-  }, [loadOverview, flash]);
+  }, [loadOverview, flash, onFeaturesRefreshed]);
 
   const fetchVps = useCallback(async () => {
     try {
@@ -1221,8 +1221,6 @@ export function Overview({
           onClose={() => setShowDiagnostics(false)}
         />
       )}
-
-      {traceAvailable && !isClientOnly && <RouteTraceCard />}
 
       {/* AdGuard Home DNS Summary Card */}
       <div
