@@ -247,6 +247,12 @@ check_units() {
         cmp -s "$live/systemd/$unit" "$unitdir/$unit" ||
             fail "Local change to $unitdir/$unit. Move overrides to systemctl edit $unit and restore the original from $live/systemd"
     done
+    for unit in policygate-updater.service policygate-updater.path; do
+        if [[ -f $unitdir/$unit ]]; then
+            [[ -f $live/systemd/$unit ]] && cmp -s "$live/systemd/$unit" "$unitdir/$unit" ||
+                fail "Local change to $unitdir/$unit. Move overrides to systemctl edit $unit and restore the original from $live/systemd"
+        fi
+    done
 }
 
 validate_stage() {
@@ -409,13 +415,16 @@ activate() {
         for unit in "${units[@]}"; do
             install -m 644 "$live/systemd/$unit" "$unitdir/$unit"
         done
-        if [[ -f $live/systemd/policygate-updater.service && -f $live/systemd/policygate-updater.path ]]; then
+        if [[ -f $live/systemd/policygate-updater.service && -f $live/systemd/policygate-updater.path && -x $live/scripts/policygate-updater.sh ]]; then
             install -m 644 "$live/systemd/policygate-updater.service" "$unitdir/policygate-updater.service"
             install -m 644 "$live/systemd/policygate-updater.path" "$unitdir/policygate-updater.path"
+        else
+            systemctl disable --now policygate-updater.path 2>/dev/null || :
+            rm -f "$unitdir/policygate-updater.path" "$unitdir/policygate-updater.service"
         fi
         systemctl daemon-reload
         if [[ -f $unitdir/policygate-updater.path ]]; then
-            systemctl enable --now policygate-updater.path || :
+            systemctl enable --now policygate-updater.path
         fi
         if [[ $action == install ]]; then
             systemctl enable --now "${units[@]}"

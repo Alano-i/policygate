@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,9 +17,12 @@ import (
 )
 
 const (
-	defaultReleasesAPIURL  = "https://api.github.com/repos/jsl9208/policygate/releases?per_page=10"
+	defaultReleasesAPIURL  = "https://api.github.com/repos/jsl9208/policygate/releases"
 	defaultDownloadBaseURL = "https://github.com/jsl9208/policygate/releases/download"
-	maxReleaseAPIBytes     = 1 << 20 // 1 MiB 上限，防止异常响应耗尽内存
+	maxReleaseAPIBytes     = 1 << 20 // 单页响应 1 MiB 上限
+	releasesPerPage        = 30      // 每页拉取 30 条，减少分页开销
+	maxReleasePages        = 5       // 最多翻 5 页（150 条），避免大量预发布遮蔽稳定版
+	minStableReleasesGoal  = 5       // 收集到足够稳定版后提前停止翻页
 )
 
 // ReleaseInfo 表示精简缓存的单次 GitHub Release 信息。
@@ -29,7 +33,7 @@ type ReleaseInfo struct {
 	Body        string `json:"body"`
 }
 
-// Semver 表示标准语义化版本，用于准确比较带预发布后缀的版本（如 2.1.0-socks5.2 < 2.1.0）。
+// Semver 表示严格符合 SemVer 2.0 语法的语义化版本（如 2.1.0-socks5.2 < 2.1.0）。
 type Semver struct {
 	Major int
 	Minor int
@@ -39,8 +43,8 @@ type Semver struct {
 }
 
 var (
-	semverRe        = regexp.MustCompile(`^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?$`)
-	stableTagRe     = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+	// 严格遵循 SemVer 2.0：主/次/补丁号禁止前导零（0 或 [1-9][0-9]*），预发布段禁止空标识与纯数字前导零
+	semverRe        = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$`)
 	changedHeaderRe = regexp.MustCompile(`(?i)^##\s+(what's changed|changelog|更新内容|更新日志)\s*$`)
 	skipSectionRe   = regexp.MustCompile(`(?i)^##\s+(container images|linux binaries\b.*|new contributors)\s*$`)
 	ghPullURLRe     = regexp.MustCompile(`https?://github\.com/[^/\s]+/[^/\s]+/(?:pull|issues)/(\d+)`)
@@ -60,7 +64,7 @@ func EnsureVTag(raw string) string {
 	return "v" + v
 }
 
-// ParseSemver 解析语义化版本号。
+// ParseSemver 按 SemVer 2.0 严格语法解析版本号，拒绝前导零与空标识符。
 func ParseSemver(raw string) Semver {
 	m := semverRe.FindStringSubmatch(strings.TrimSpace(raw))
 	if len(m) != 5 {
@@ -75,9 +79,10 @@ func ParseSemver(raw string) Semver {
 	return Semver{Major: maj, Minor: min, Patch: pat, Pre: m[4], Valid: true}
 }
 
-// IsStableTag 判断是否为不含预发布后缀的正式稳定版（如 v2.1.0）。
+// IsStableTag 复用严格 SemVer 2.0 解析器，判断是否为不含预发布后缀的正式稳定版（如 v2.1.0）。
 func IsStableTag(raw string) bool {
-	return stableTagRe.MatchString(strings.TrimSpace(raw))
+	sv := ParseSemver(raw)
+	return sv.Valid && sv.Pre == ""
 }
 
 // CompareSemver 按 SemVer 2.0 规则比较 a 与 b：a > b 返回 1，a < b 返回 -1，相等返回 0。
@@ -217,7 +222,6 @@ func ExtractReleaseMarkdown(rawBody string) string {
 	var blocks []string
 	for _, sec := range kept {
 		var blockLines []string
-		// 若整篇正文只有单个 What's Changed / 更新日志 标题，外层已展示版本号更新日志标题，避免重复一行
 		if sec.heading != "" && !(len(kept) == 1 && changedHeaderRe.MatchString(sec.heading)) {
 			blockLines = append(blockLines, sec.heading)
 		}
@@ -241,65 +245,122 @@ type ghRelease struct {
 	Prerelease  bool   `json:"prerelease"`
 }
 
-// FetchStableReleases 从 GitHub Releases API 拉取正式稳定版列表，过滤草稿与预发布版。
+func buildReleasePageURL(baseURL string, page, perPage int) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	if q.Get("per_page") == "" {
+		q.Set("per_page", strconv.Itoa(perPage))
+	}
+	if page > 1 {
+		q.Set("page", strconv.Itoa(page))
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// FetchStableReleases 分页拉取 GitHub Releases 正式稳定版列表，避免大量预发布遮蔽稳定版。
 func FetchStableReleases(ctx context.Context, client *http.Client, apiURL, userAgent string) ([]ReleaseInfo, error) {
 	if strings.TrimSpace(apiURL) == "" {
 		apiURL = defaultReleasesAPIURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, err
+	if userAgent == "" {
+		userAgent = "PolicyGate"
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if userAgent != "" {
+
+	out := make([]ReleaseInfo, 0, minStableReleasesGoal)
+	seen := map[string]bool{}
+
+	for page := 1; page <= maxReleasePages; page++ {
+		pageURL, err := buildReleasePageURL(apiURL, page, releasesPerPage)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("User-Agent", userAgent)
-	} else {
-		req.Header.Set("User-Agent", "PolicyGate")
-	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, errors.New("GitHub API 请求频率受限，请稍后再试")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("检查更新失败（上游返回 HTTP %d）", resp.StatusCode)
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAPIBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxReleaseAPIBytes {
-		return nil, errors.New("上游更新清单响应超出限制")
-	}
-
-	var list []ghRelease
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, fmt.Errorf("解析上游更新清单失败: %w", err)
-	}
-
-	out := make([]ReleaseInfo, 0, len(list))
-	for _, r := range list {
-		if r.Draft || r.Prerelease || !IsStableTag(r.TagName) {
-			continue
+		resp, err := client.Do(req)
+		if err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
 		}
-		tag := EnsureVTag(r.TagName)
-		ver := NormalizeVersion(r.TagName)
-		pub := strings.TrimSpace(r.PublishedAt)
-		if t, e := time.Parse(time.RFC3339, pub); e == nil {
-			pub = t.UTC().Format(time.RFC3339)
+
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			resp.Body.Close()
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, errors.New("GitHub API 请求频率受限，请稍后再试")
 		}
-		out = append(out, ReleaseInfo{
-			Tag:         tag,
-			Version:     ver,
-			PublishedAt: pub,
-			Body:        ExtractReleaseMarkdown(r.Body),
-		})
+		if resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
+			resp.Body.Close()
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, fmt.Errorf("检查更新失败（上游返回 HTTP %d）", code)
+		}
+
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAPIBytes+1))
+		resp.Body.Close()
+		if err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+		if len(raw) > maxReleaseAPIBytes {
+			return nil, errors.New("上游更新清单响应超出限制")
+		}
+
+		var list []ghRelease
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, fmt.Errorf("解析上游更新清单失败: %w", err)
+		}
+		if len(list) == 0 {
+			break
+		}
+
+		for _, r := range list {
+			if r.Draft || r.Prerelease || !IsStableTag(r.TagName) {
+				continue
+			}
+			tag := EnsureVTag(r.TagName)
+			if seen[tag] {
+				continue
+			}
+			seen[tag] = true
+			ver := NormalizeVersion(r.TagName)
+			pub := strings.TrimSpace(r.PublishedAt)
+			if t, e := time.Parse(time.RFC3339, pub); e == nil {
+				pub = t.UTC().Format(time.RFC3339)
+			}
+			out = append(out, ReleaseInfo{
+				Tag:         tag,
+				Version:     ver,
+				PublishedAt: pub,
+				Body:        ExtractReleaseMarkdown(r.Body),
+			})
+		}
+
+		// 若本页不足 per_page 或已拿到足够稳定版本则提前结束翻页
+		perPage := releasesPerPage
+		if u, e := url.Parse(pageURL); e == nil {
+			if n, e2 := strconv.Atoi(u.Query().Get("per_page")); e2 == nil && n > 0 {
+				perPage = n
+			}
+		}
+		if len(list) < perPage || len(out) >= minStableReleasesGoal {
+			break
+		}
 	}
 	return out, nil
 }

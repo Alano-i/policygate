@@ -45,7 +45,14 @@ func (s *Service) handleSettings(_ *http.Request, body api.M) (api.M, *api.Failu
 }
 
 func (s *Service) handleApply(_ *http.Request, body api.M) (api.M, *api.Failure) {
-	version := api.S(body, "version")
+	version := ""
+	if raw, ok := body["version"]; ok {
+		var valid bool
+		version, valid = raw.(string)
+		if !valid {
+			return api.Bad("version 必须为字符串")
+		}
+	}
 	task, err := s.StartUpgrade(version, "manual")
 	if err != nil {
 		if errors.Is(err, ErrInvalidRequest) {
@@ -59,7 +66,14 @@ func (s *Service) handleApply(_ *http.Request, body api.M) (api.M, *api.Failure)
 }
 
 func (s *Service) handleRollback(_ *http.Request, body api.M) (api.M, *api.Failure) {
-	snapshotID := api.S(body, "snapshot_id")
+	snapshotID := ""
+	if raw, ok := body["snapshot_id"]; ok {
+		var valid bool
+		snapshotID, valid = raw.(string)
+		if !valid {
+			return api.Bad("snapshot_id 必须为字符串")
+		}
+	}
 	task, err := s.StartRollback(snapshotID)
 	if err != nil {
 		if errors.Is(err, ErrInvalidRequest) {

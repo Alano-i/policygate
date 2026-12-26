@@ -310,8 +310,12 @@ export function SystemUpdateDrawer({
 
   const handleCopyDockerCmd = async () => {
     const cmd = data?.docker_upgrade_cmd || "docker compose pull && docker compose up -d";
-    await copyToClipboard(cmd);
-    flash("ok", "已复制升级命令");
+    try {
+      const copied = await copyToClipboard(cmd);
+      flash(copied ? "ok" : "error", copied ? "已复制升级命令" : "复制失败，请手动复制");
+    } catch {
+      flash("error", "复制失败，请手动复制");
+    }
   };
 
   if (!open) return null;

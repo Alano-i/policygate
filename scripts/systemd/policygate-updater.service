@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/policygate/policygate.env
 ExecStart=/opt/policygate/current/scripts/policygate-updater.sh
 UMask=0077
 TimeoutStartSec=300

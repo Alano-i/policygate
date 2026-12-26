@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -64,10 +65,17 @@ type Config struct {
 
 // ReleaseCache 持久化保存在 <DataDir>/updater/release_cache.json。
 type ReleaseCache struct {
-	CheckedAt string        `json:"checked_at"`
-	Latest    *ReleaseInfo  `json:"latest,omitempty"`
-	Releases  []ReleaseInfo `json:"releases,omitempty"`
-	LastError string        `json:"last_error,omitempty"`
+	CheckedAt     string        `json:"checked_at"`
+	LastAttemptAt string        `json:"last_attempt_at,omitempty"`
+	Latest        *ReleaseInfo  `json:"latest,omitempty"`
+	Releases      []ReleaseInfo `json:"releases,omitempty"`
+	LastError     string        `json:"last_error,omitempty"`
+}
+
+type manifestVerdict struct {
+	mtime int64
+	size  int64
+	valid bool
 }
 
 // TaskStatus 与 policygate-updater.sh 写入的 status.json 保持字段 1:1 对齐。
@@ -108,21 +116,23 @@ type Service struct {
 	ExportBackup   func(withSecrets bool) ([]byte, error)
 
 	// 以下字段支持在单元测试中覆盖，生产环境自动使用默认值。
-	SystemBackupsDir string
-	LiveLinkPath     string
-	ModeFilePath     string
-	UpdaterPathUnit  string
-	ManageBinPath    string
-	DockerEnvPath    string
-	ReleasesAPIURL   string
-	DownloadBaseURL  string
-	ProxyURL         func() string
-	Now              func() time.Time
+	SystemBackupsDir     string
+	LiveLinkPath         string
+	ModeFilePath         string
+	UpdaterPathUnit      string
+	ManageBinPath        string
+	DockerEnvPath        string
+	ReleasesAPIURL       string
+	DownloadBaseURL      string
+	ProxyURL             func() string
+	UpdaterWatcherActive func() bool
+	Now                  func() time.Time
 
-	mu       sync.Mutex
-	cfgMu    sync.Mutex
-	checking bool
-	inFlight *TaskStatus
+	mu            sync.Mutex
+	cfgMu         sync.Mutex
+	checking      bool
+	inFlight      *TaskStatus
+	manifestCache map[string]manifestVerdict
 	// 记录已处理的 status.json updated_at，避免重复写 skipped_version 或重复发通知
 	handledStatusAt string
 }
@@ -235,7 +245,33 @@ func (s *Service) proxyURL() string {
 	return ""
 }
 
-// DetectEnv 自动识别二进制 systemd 托管部署还是 Docker 容器部署。
+func (s *Service) isUpdaterWatcherActive() bool {
+	if s.UpdaterWatcherActive != nil {
+		return s.UpdaterWatcherActive()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "policygate-updater.path").Run() == nil
+}
+
+func parseWatchedPathFromUnit(unitFile string) (string, error) {
+	raw, err := os.ReadFile(unitFile)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "PathExists=") {
+			p := strings.TrimSpace(strings.TrimPrefix(trimmed, "PathExists="))
+			if p != "" {
+				return p, nil
+			}
+		}
+	}
+	return "", errors.New("缺少 PathExists 配置")
+}
+
+// DetectEnv 自动识别二进制 systemd 托管部署还是 Docker 容器部署，并核验守护单元路径与运行状态。
 func (s *Service) DetectEnv() EnvInfo {
 	liveInfo, liveErr := os.Lstat(s.liveLinkPath())
 	modeInfo, modeErr := os.Lstat(s.modeFilePath())
@@ -243,18 +279,32 @@ func (s *Service) DetectEnv() EnvInfo {
 		modeErr == nil && modeInfo.Mode().IsRegular()
 
 	if isSystemdManaged {
-		_, pathErr := os.Stat(s.updaterPathUnit())
 		_, binErr := os.Stat(s.manageBinPath())
-		if pathErr == nil && binErr == nil {
+		watchedPath, pathErr := parseWatchedPathFromUnit(s.updaterPathUnit())
+		if pathErr != nil || binErr != nil {
 			return EnvInfo{
-				DeploymentKind: "systemd",
-				CanSelfUpdate:  true,
+				DeploymentKind:   "systemd",
+				CanSelfUpdate:    false,
+				SelfUpdateReason: "未检测到 policygate-updater.path 守护单元，请先执行一次 policygate-manage upgrade --full 启用在线更新",
+			}
+		}
+		if filepath.Clean(watchedPath) != filepath.Clean(s.requestPath()) {
+			return EnvInfo{
+				DeploymentKind:   "systemd",
+				CanSelfUpdate:    false,
+				SelfUpdateReason: "当前数据目录（DATA_DIR）与 policygate-updater.path 监听路径不一致，请统一配置后重试",
+			}
+		}
+		if !s.isUpdaterWatcherActive() {
+			return EnvInfo{
+				DeploymentKind:   "systemd",
+				CanSelfUpdate:    false,
+				SelfUpdateReason: "policygate-updater.path 守护单元未启动，请先执行 systemctl enable --now policygate-updater.path",
 			}
 		}
 		return EnvInfo{
-			DeploymentKind:   "systemd",
-			CanSelfUpdate:    false,
-			SelfUpdateReason: "未检测到 policygate-updater.path 守护单元，请先执行一次 policygate-manage upgrade --full 启用在线更新",
+			DeploymentKind: "systemd",
+			CanSelfUpdate:  true,
 		}
 	}
 
@@ -430,8 +480,60 @@ func (s *Service) currentMode() string {
 	return curMode
 }
 
-// validateBackupSlot 严格校验单个快照目录非符号链接、模式一致且包含 manifest.sha256 与可解析版本。
-func (s *Service) validateBackupSlot(name, curMode string) *BackupSlot {
+// verifyBackupManifest 逐文件核验快照目录内 manifest.sha256 摘要，剔除损坏或被篡改的备份。
+func verifyBackupManifest(dir string) bool {
+	manifestPath := filepath.Join(dir, "manifest.sha256")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil || len(raw) == 0 || len(raw) > maxSumsDownloadBytes*4 {
+		return false
+	}
+	cleanRoot := filepath.Clean(dir)
+	checked := 0
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		// sha256sum 标准格式为 "<64位十六进制>  <相对路径>" 或 "<64位十六进制> *<相对路径>"
+		if len(line) < 67 || !sha256HexRe.MatchString(line[:64]) || line[64] != ' ' {
+			return false
+		}
+		expected := strings.ToLower(line[:64])
+		rel := strings.TrimPrefix(line[65:], " ")
+		rel = strings.TrimPrefix(rel, "*")
+		rel = strings.TrimPrefix(rel, "./")
+		if rel == "" || filepath.IsAbs(rel) {
+			return false
+		}
+		target := filepath.Clean(filepath.Join(cleanRoot, rel))
+		if target != cleanRoot && !strings.HasPrefix(target, cleanRoot+string(filepath.Separator)) {
+			return false
+		}
+		fi, err := os.Lstat(target)
+		if err != nil || !fi.Mode().IsRegular() {
+			return false
+		}
+		f, err := os.Open(target)
+		if err != nil {
+			return false
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil || closeErr != nil {
+			return false
+		}
+		if hex.EncodeToString(h.Sum(nil)) != expected {
+			return false
+		}
+		checked++
+	}
+	return sc.Err() == nil && checked > 0
+}
+
+// validateBackupSlot 严格校验单个快照目录非符号链接、模式一致且 manifest.sha256 校验通过。
+func (s *Service) validateBackupSlot(name, curMode string, forceVerify bool) *BackupSlot {
 	if !backupDirNameRe.MatchString(name) || curMode == "" {
 		return nil
 	}
@@ -453,6 +555,32 @@ func (s *Service) validateBackupSlot(name, curMode string) *BackupSlot {
 	if ver == "" {
 		return nil
 	}
+
+	mtime := mf.ModTime().UnixNano()
+	size := mf.Size()
+	if !forceVerify {
+		s.mu.Lock()
+		cached, ok := s.manifestCache[name]
+		s.mu.Unlock()
+		if ok && cached.mtime == mtime && cached.size == size {
+			if !cached.valid {
+				return nil
+			}
+			return &BackupSlot{ID: name, Version: ver, CreatedAt: parseBackupTimestamp(name)}
+		}
+	}
+
+	valid := verifyBackupManifest(dir)
+	s.mu.Lock()
+	if s.manifestCache == nil {
+		s.manifestCache = map[string]manifestVerdict{}
+	}
+	s.manifestCache[name] = manifestVerdict{mtime: mtime, size: size, valid: valid}
+	s.mu.Unlock()
+	if !valid {
+		return nil
+	}
+
 	return &BackupSlot{
 		ID:        name,
 		Version:   ver,
@@ -460,7 +588,7 @@ func (s *Service) validateBackupSlot(name, curMode string) *BackupSlot {
 	}
 }
 
-// LatestBackup 扫描 /var/lib/policygate/backups 返回最近一个与当前模式匹配的有效原子快照。
+// LatestBackup 扫描 /var/lib/policygate/backups 返回最近一个与当前模式匹配且校验完好的原子快照。
 func (s *Service) LatestBackup() *BackupSlot {
 	curMode := s.currentMode()
 	if curMode == "" {
@@ -487,7 +615,7 @@ func (s *Service) LatestBackup() *BackupSlot {
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 
 	for _, name := range names {
-		if slot := s.validateBackupSlot(name, curMode); slot != nil {
+		if slot := s.validateBackupSlot(name, curMode, false); slot != nil {
 			return slot
 		}
 	}
@@ -609,6 +737,7 @@ func (s *Service) CheckNow(ctx context.Context) (api.M, error) {
 	nowStr := s.now().UTC().Format(time.RFC3339)
 
 	if err != nil {
+		cache.LastAttemptAt = nowStr
 		cache.LastError = err.Error()
 		_ = s.saveCache(cache)
 		return s.View(), err
@@ -623,6 +752,7 @@ func (s *Service) CheckNow(ctx context.Context) (api.M, error) {
 	}
 
 	cache.CheckedAt = nowStr
+	cache.LastAttemptAt = nowStr
 	cache.Latest = latest
 	cache.Releases = releases
 	cache.LastError = ""
@@ -894,14 +1024,14 @@ func (s *Service) StartRollback(snapshotID string) (TaskStatus, error) {
 			return TaskStatus{}, errors.New("未找到可用的历史版本快照")
 		}
 		targetSnap = slot.ID
-	} else {
-		if !backupDirNameRe.MatchString(targetSnap) {
-			return TaskStatus{}, fmt.Errorf("%w: 快照标识格式不合法", ErrInvalidRequest)
-		}
-		slot = s.validateBackupSlot(targetSnap, curMode)
-		if slot == nil {
-			return TaskStatus{}, fmt.Errorf("%w: 目标历史快照不存在、模式不匹配或已损坏", ErrInvalidRequest)
-		}
+	}
+	if !backupDirNameRe.MatchString(targetSnap) {
+		return TaskStatus{}, fmt.Errorf("%w: 快照标识格式不合法", ErrInvalidRequest)
+	}
+	// 执行回退前绕过缓存强制实时全量校验 manifest.sha256
+	slot = s.validateBackupSlot(targetSnap, curMode, true)
+	if slot == nil {
+		return TaskStatus{}, fmt.Errorf("%w: 目标历史快照不存在、模式不匹配或文件完整性校验失败", ErrInvalidRequest)
 	}
 
 	reqID := randomReqID()
@@ -1146,9 +1276,13 @@ func (s *Service) RunTick(ctx context.Context) {
 
 	now := s.now()
 	cache := s.loadCache()
-	needCheck := cache.CheckedAt == ""
+	lastAttempt := cache.LastAttemptAt
+	if lastAttempt == "" {
+		lastAttempt = cache.CheckedAt
+	}
+	needCheck := lastAttempt == ""
 	if !needCheck {
-		if t, err := time.Parse(time.RFC3339, cache.CheckedAt); err != nil || now.Sub(t) >= autoCheckInterval {
+		if t, err := time.Parse(time.RFC3339, lastAttempt); err != nil || now.Sub(t) >= autoCheckInterval {
 			needCheck = true
 		}
 	}
