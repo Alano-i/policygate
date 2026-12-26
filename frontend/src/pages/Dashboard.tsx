@@ -42,7 +42,6 @@ import { clusterNodes, flagSrc, type Pop } from "../utils/dashboardGeo";
 import {
   bytes,
   count,
-  curve,
   duration,
   gatewayMode,
   ms,
@@ -51,6 +50,13 @@ import {
   trafficLabel,
 } from "../utils/dashboardFormat";
 import { formatDiagnosticSummary, formatDiagnosticTitle } from "../utils/diagnosticsView";
+import {
+  buildLatencySeriesGeometry,
+  buildWavePaths,
+  computeLatencyAxisTop,
+  isValidLatencyPoint,
+  monotoneCurvePath,
+} from "../utils/dashboardLatency";
 import "./Dashboard.css";
 
 function useStreams(enabled: boolean, mode: string | undefined, pops: Pop[]) {
@@ -180,16 +186,12 @@ function Value({ text }: { text: string }) {
 }
 function Wave({ rates }: { rates: ClashTrafficFrame[] }) {
   if (rates.length < 2) return <div className="waveform empty">等待实时流量采样</div>;
-  const peak = Math.max(1, ...rates.map((v) => Math.max(v.down, v.up))) * 1.12;
+  const wave = buildWavePaths(rates);
   return (
     <svg className="waveform" viewBox="0 0 240 60" preserveAspectRatio="none" aria-hidden>
       {(["down", "up"] as const).map((key) => {
         const ink = key === "down" ? "var(--pgd-accent)" : "var(--pgd-violet)";
-        const path = curve(
-          rates.map((v) => v[key]),
-          (i) => (i * 240) / (rates.length - 1),
-          (v) => 59 - (v * 58) / peak,
-        );
+        const { line, area } = wave[key];
         return (
           <g key={key}>
             <defs>
@@ -198,8 +200,8 @@ function Wave({ rates }: { rates: ClashTrafficFrame[] }) {
                 <stop offset="1" stopColor={ink} stopOpacity=".01" />
               </linearGradient>
             </defs>
-            <path d={path + "V60H0Z"} fill={`url(#pgd-${key})`} />
-            <path d={path} fill="none" stroke={ink} strokeWidth="1.65" vectorEffect="non-scaling-stroke" />
+            <path d={area} fill={`url(#pgd-${key})`} />
+            <path d={line} fill="none" stroke={ink} strokeWidth="1.65" vectorEffect="non-scaling-stroke" />
           </g>
         );
       })}
@@ -210,10 +212,6 @@ function Wave({ rates }: { rates: ClashTrafficFrame[] }) {
 const seriesColors = ["accent", "mint", "violet", "blue", "amber"];
 function localTime(ts: number) {
   return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
-}
-type Point = History["series"][number]["points"][number];
-function validPoint(p: Point): p is Point & { delay_ms: number } {
-  return p.ok && Number.isFinite(p.ts) && p.delay_ms != null && Number.isFinite(p.delay_ms) && p.delay_ms > 0;
 }
 function Plot({ series, hours, end }: { series: History["series"]; hours: number; end: number }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -227,13 +225,21 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
   }, []);
   const [w, h] = size,
     start = end - hours * 3600;
-  const stamps = Array.from(new Set(series.flatMap((s) => s.points.map((p) => p.ts)))).sort((a, b) => a - b);
-  const max = Math.max(1, ...series.flatMap((s) => s.points.filter(validPoint).map((p) => p.delay_ms)));
-  const top = Math.ceil(max / 40) * 40;
-  const x = (ts: number) => 36 + Math.max(0, Math.min(1, (ts - start) / (end - start))) * (w - 56),
+  const visibleSeries = series.filter((s) => !hidden.includes(s.node_name));
+  const activeSeries = visibleSeries.length > 0 ? visibleSeries : series;
+  const stamps = Array.from(new Set(activeSeries.flatMap((s) => s.points.map((p) => p.ts)))).sort((a, b) => a - b);
+  const { top, capped } = computeLatencyAxisTop(
+    activeSeries.flatMap((s) => s.points.filter(isValidLatencyPoint).map((p) => p.delay_ms)),
+  );
+  const padLeft = top >= 1000 && capped ? 40 : 36;
+  const x = (ts: number) =>
+      padLeft + Math.max(0, Math.min(1, (ts - start) / (end - start))) * Math.max(1, w - padLeft - 20),
     y = (v: number) => h - 23 - (v * (h - 33)) / top;
+  const minY = y(top),
+    maxY = y(0);
   const ticks = w < 400 ? 3 : 6;
   function sample(index: number) {
+    if (stamps.length === 0) return;
     setCursor(stamps[Math.max(0, Math.min(stamps.length - 1, index))]);
   }
   const selected = cursor != null && stamps.includes(cursor) ? cursor : undefined;
@@ -280,6 +286,7 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
           if (e.key === "Escape") setCursor(undefined);
         }}
         onPointerMove={(e) => {
+          if (stamps.length === 0) return;
           const dx = e.clientX - e.currentTarget.getBoundingClientRect().left;
           setCursor(stamps.reduce((a, b) => (Math.abs(x(a) - dx) < Math.abs(x(b) - dx) ? a : b)));
         }}
@@ -287,16 +294,22 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
         onBlur={() => setCursor(undefined)}
       >
         <svg viewBox={`0 0 ${w} ${h}`} aria-hidden>
-          {[0, 1, 2, 3, 4].map((i) => (
-            <g key={i}>
-              <text y={y((i * top) / 4) + 3}>{(i * top) / 4}</text>
-              <path
-                d={`M36 ${y((i * top) / 4)}H${w - 20}`}
-                stroke="var(--pgd-lineColor)"
-                strokeDasharray="3 4"
-              />
-            </g>
-          ))}
+          {[0, 1, 2, 3, 4].map((i) => {
+            const value = (i * top) / 4;
+            const isTopCapped = i === 4 && capped;
+            return (
+              <g key={i}>
+                <text className={isTopCapped ? "axisCapped" : undefined} y={y(value) + 3}>
+                  {isTopCapped ? `${top}+` : value}
+                </text>
+                <path
+                  d={`M${padLeft} ${y(value)}H${w - 20}`}
+                  stroke="var(--pgd-lineColor)"
+                  strokeDasharray="3 4"
+                />
+              </g>
+            );
+          })}
           {Array.from({ length: ticks + 1 }, (_, i) => {
             const time = start + (i * (end - start)) / ticks;
             return (
@@ -307,40 +320,71 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
           })}
           {series.map(({ node_name, points }, i) => {
             if (hidden.includes(node_name)) return null;
-            // A timeout or a missing interval breaks the line.
-            const segments: (Point & { delay_ms: number })[][] = [[]];
-            for (const point of points) {
-              const segment = segments[segments.length - 1];
-              if (!validPoint(point)) {
-                if (segment.length) segments.push([]);
-                continue;
-              }
-              if (segment.length && point.ts - segment[segment.length - 1].ts > 1800) segments.push([point]);
-              else segment.push(point);
-            }
+            const geo = buildLatencySeriesGeometry(points, top, x, y);
             return (
               <g key={node_name} color={`var(--pgd-${seriesColors[i]})`}>
-                {segments.map((seg, j) => {
-                  const last = seg[seg.length - 1];
+                {geo.bridges.map((b, j) => (
+                  <line
+                    key={`b-${j}`}
+                    x1={b.x1}
+                    y1={b.y1}
+                    x2={b.x2}
+                    y2={b.y2}
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeDasharray="4 4"
+                    strokeOpacity="0.52"
+                    strokeLinecap="round"
+                    fill="none"
+                  />
+                ))}
+                {geo.segments.map((seg, j) => {
+                  const d = monotoneCurvePath(seg, minY, maxY);
                   return (
-                    last && (
-                      <g key={j}>
-                        <path
-                          d={curve(
-                            seg.map((p) => p.delay_ms),
-                            (k) => x(seg[k].ts),
-                            y,
-                          )}
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.3"
-                          strokeLinecap="round"
-                        />
-                        <circle cx={x(last.ts)} cy={y(last.delay_ms)} r={3} fill="currentColor" />
-                      </g>
+                    d && (
+                      <path
+                        key={`s-${j}`}
+                        d={d}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
                     )
                   );
                 })}
+                {geo.isolatedPoints.map((pt, j) => (
+                  <circle key={`i-${j}`} cx={pt.x} cy={pt.y} r={2.2} fill="currentColor" fillOpacity="0.85" />
+                ))}
+                {geo.spikes.map((sp) => {
+                  const active = selected === sp.ts;
+                  return (
+                    <g key={`k-${sp.ts}`} className="spikeMarker" data-active={active ? "true" : undefined}>
+                      <circle
+                        className="spikeHalo"
+                        cx={sp.x}
+                        cy={sp.y}
+                        r={active ? 6.8 : 5}
+                        fill="currentColor"
+                        fillOpacity={active ? 0.28 : 0.16}
+                      />
+                      <circle
+                        className="spikeDot"
+                        cx={sp.x}
+                        cy={sp.y}
+                        r={active ? 3.3 : 2.6}
+                        fill="currentColor"
+                        fillOpacity={active ? 1 : 0.85}
+                        stroke={active ? "var(--pgd-plot-fill)" : "none"}
+                        strokeWidth={active ? 1.2 : 0}
+                      />
+                    </g>
+                  );
+                })}
+                {geo.endpoint && (
+                  <circle cx={geo.endpoint.x} cy={geo.endpoint.y} r={3} fill="currentColor" />
+                )}
               </g>
             );
           })}
@@ -356,13 +400,17 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
               <strong>{localTime(selected)} · 节点延迟</strong>
               {series.map((s, i) => {
                 const p = s.points.find((p) => p.ts === selected);
+                const valid = p ? isValidLatencyPoint(p) : false;
+                const isSpike = valid && p!.delay_ms! > top;
                 return (
                   !hidden.includes(s.node_name) &&
                   p && (
                     <div key={s.node_name}>
                       <i style={{ background: `var(--pgd-${seriesColors[i]})` }} />
                       <span>{stripLeadingFlagEmoji(s.node_name)}</span>
-                      <b>{p.ok ? ms(p.delay_ms) : "超时"}</b>
+                      <b className={isSpike ? "spikeVal" : undefined}>
+                        {valid ? ms(p.delay_ms) : "超时"}
+                      </b>
                     </div>
                   )
                 );
@@ -415,7 +463,7 @@ function Latency({ data }: { data?: Summary }) {
     if (history?.hours !== hours) return [];
     const rank = new Map(priority.map((name, i) => [name, i]));
     return history.series
-      .map((s) => ({ ...s, valid: s.points.filter(validPoint) }))
+      .map((s) => ({ ...s, valid: s.points.filter(isValidLatencyPoint) }))
       .filter((s) => s.valid.length > 0)
       .sort(
         (a, b) =>

@@ -121,9 +121,10 @@
 .pg-dashboard .legend button:hover{color:var(--pgd-ink)}
 .pg-dashboard .legend i{width:8px;height:8px;background:var(--pgd-ink);border-radius:50%}
 .pg-dashboard .legend [aria-pressed=false]{opacity:.4;text-decoration:line-through}
-.pg-dashboard .plot{height:calc(100% - 75px);position:relative;cursor:crosshair;touch-action:pan-y}
+.pg-dashboard .plot{height:calc(100% - 75px);position:relative;cursor:crosshair;touch-action:pan-y;--pgd-plot-fill:#0b182b}
 .pg-dashboard .plot svg{display:block;width:100%;height:100%;overflow:visible}
 .pg-dashboard .plot text{font-size:11px;fill:var(--pgd-muted)}
+.pg-dashboard .plot text.axisCapped{fill:var(--pgd-soft);font-weight:500}
 .pg-dashboard .crosshair{position:absolute;top:0;bottom:18px;border-left:1px dashed var(--pgd-soft);pointer-events:none}
 .pg-dashboard .rings{display:flex;justify-content:space-between;margin-top:22px}
 .pg-dashboard .quotaStat{width:31%;flex-direction:column;gap:6px}
@@ -328,6 +329,7 @@
 .pg-dashboard[data-dashboard-theme="light"] .cityVal{font-weight:600}
 .pg-dashboard[data-dashboard-theme="light"] .geoTag.focused text{fill:var(--pgd-ink,var(--pgd-fg))}
 .pg-dashboard[data-dashboard-theme="light"] .dial b,.pg-dashboard[data-dashboard-theme="light"] .legend button{font-weight:600}
+.pg-dashboard[data-dashboard-theme="light"] .plot{--pgd-plot-fill:#fff}
 .pg-dashboard[data-dashboard-theme="light"] .test strong{font-weight:500}
 
 .pg-dashboard{display:flex;flex-direction:column;min-height:100svh;width:100%;overflow-x:clip;line-height:normal;--pgd-blue:#638fff;--pgd-max-w:2160px;--pgd-pad:clamp(20px,2.5vw,44px);--pgd-edge-x:max(var(--pgd-pad),calc((100% - var(--pgd-max-w)) / 2 + var(--pgd-pad)))}
@@ -369,6 +371,7 @@
 .pg-dashboard .pgd-hint{position:absolute;top:-12px;max-width:70%}
 .pg-dashboard .pgd-hint div{display:flex;align-items:center}
 .pg-dashboard .pgd-hint b{margin-left:auto;padding-left:9px;white-space:nowrap}
+.pg-dashboard .pgd-hint b.spikeVal{color:var(--pgd-amber)}
 .pg-dashboard .health .tests{margin-top:4px;height:calc(100% - 54px)}
 .pg-dashboard .checkTime{margin-top:8px;font-size:11px;color:var(--pgd-muted)}
 .pg-dashboard .test{min-width:0}
