@@ -552,20 +552,6 @@ func sanitizeIkuaiV4JSON(raw []byte) []byte {
 	return out
 }
 
-type ikuaiV4HTTPError struct {
-	status int
-	code   int
-	msg    string
-	kind   string // auth | perm | not_found | redirect | network | protocol
-}
-
-func (e *ikuaiV4HTTPError) Error() string {
-	if e.msg != "" {
-		return e.msg
-	}
-	return fmt.Sprintf("爱快 v4.0 接口请求失败（HTTP %d）", e.status)
-}
-
 func (u Ikuai) getV4JSON(ctx context.Context, c *http.Client, base *string, apiPath string, query url.Values, maxBytes int64) (M, error) {
 	qs := ""
 	if len(query) > 0 {
@@ -575,18 +561,18 @@ func (u Ikuai) getV4JSON(ctx context.Context, c *http.Client, base *string, apiP
 		endpoint := strings.TrimRight(*base, "/") + apiPath + qs
 		req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 		if err != nil {
-			return nil, &ikuaiV4HTTPError{kind: "network", msg: "无法连接爱快路由器"}
+			return nil, errors.New("无法连接爱快路由器")
 		}
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(u.Token))
 		req.Header.Set("Accept", "application/json")
 		resp, err := c.Do(req)
 		if err != nil {
-			return nil, &ikuaiV4HTTPError{kind: "network", msg: "无法连接爱快路由器"}
+			return nil, errors.New("无法连接爱快路由器")
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 		resp.Body.Close()
 		if readErr != nil {
-			return nil, &ikuaiV4HTTPError{status: resp.StatusCode, kind: "network", msg: "读取爱快响应失败"}
+			return nil, errors.New("读取爱快响应失败")
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			if attempt == 0 {
@@ -595,11 +581,16 @@ func (u Ikuai) getV4JSON(ctx context.Context, c *http.Client, base *string, apiP
 					continue
 				}
 			}
-			return nil, &ikuaiV4HTTPError{status: resp.StatusCode, kind: "redirect", msg: "爱快接口发生非预期重定向"}
+			return nil, errors.New("爱快接口发生非预期重定向")
 		}
 		var parsed M
-		if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 {
-			_ = json.Unmarshal(sanitizeIkuaiV4JSON(trimmed), &parsed)
+		var unmarshalErr error
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) > 0 {
+			unmarshalErr = json.Unmarshal(sanitizeIkuaiV4JSON(trimmed), &parsed)
+			if unmarshalErr != nil {
+				parsed = nil
+			}
 		}
 		bizCode := 0
 		hasCode := false
@@ -610,42 +601,26 @@ func (u Ikuai) getV4JSON(ctx context.Context, c *http.Client, base *string, apiP
 			}
 		}
 		if resp.StatusCode == 401 || bizCode == 3007 || bizCode == 1008 {
-			return nil, &ikuaiV4HTTPError{
-				status: resp.StatusCode,
-				code:   bizCode,
-				kind:   "auth",
-				msg:    "爱快 API 令牌无效或已过期，请在爱快后台「登录管理 → 个人API令牌」重新生成",
-			}
+			return nil, errors.New("爱快 API 令牌无效或已过期，请在爱快后台「登录管理 → 个人API令牌」重新生成")
 		}
 		if resp.StatusCode == 403 {
-			return nil, &ikuaiV4HTTPError{
-				status: resp.StatusCode,
-				code:   bizCode,
-				kind:   "perm",
-				msg:    "爱快 API 令牌权限不足，请确认已开启终端监控或 DHCP 查询权限",
-			}
+			return nil, errors.New("爱快 API 令牌权限不足，请确认已开启终端名称、终端监控与 DHCP 查询权限")
 		}
 		if resp.StatusCode == 404 {
-			return nil, &ikuaiV4HTTPError{
-				status: resp.StatusCode,
-				code:   bizCode,
-				kind:   "not_found",
-				msg:    "当前爱快系统不支持 v4.0 OpenAPI（需 4.0+ 固件），请改用账号密码模式",
-			}
+			return nil, errors.New("当前爱快系统不支持 v4.0 OpenAPI（需 4.0+ 固件），请改用账号密码模式")
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 || parsed == nil {
-			return nil, &ikuaiV4HTTPError{
-				status: resp.StatusCode,
-				kind:   "protocol",
-				msg:    fmt.Sprintf("爱快 v4.0 接口返回异常状态码 %d", resp.StatusCode),
-			}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("爱快 v4.0 接口返回异常状态码 %d", resp.StatusCode)
+		}
+		if unmarshalErr != nil || parsed == nil {
+			return nil, errors.New("爱快 v4.0 接口响应 JSON 解析失败")
 		}
 		if hasCode && bizCode != 0 {
 			msg := u.text(api.Or(api.S(parsed, "message"), api.S(parsed, "errors")))
 			if msg == "" {
 				msg = fmt.Sprintf("爱快 v4.0 接口返回失败（code=%d）", bizCode)
 			}
-			return nil, &ikuaiV4HTTPError{status: resp.StatusCode, code: bizCode, kind: "protocol", msg: msg}
+			return nil, errors.New(msg)
 		}
 		if res := api.Obj(parsed["results"]); res != nil {
 			return res, nil
@@ -655,7 +630,7 @@ func (u Ikuai) getV4JSON(ctx context.Context, c *http.Client, base *string, apiP
 		}
 		return parsed, nil
 	}
-	return nil, &ikuaiV4HTTPError{kind: "network", msg: "无法连接爱快路由器"}
+	return nil, errors.New("无法连接爱快路由器")
 }
 
 func (u Ikuai) mergeClientRows(clients map[string]M, macComments map[string]string, rows []any, source string, markOnline bool) {
@@ -722,65 +697,17 @@ func (u Ikuai) clientsV4Token(ctx context.Context) (map[string]M, error) {
 
 	const maxPaginationRows = 20000
 	const pageSize = 200
-	var truncatedErr, partialErr error
-	var firstAuthErr, firstPermErr, firstNotFoundErr, firstRedirectErr, firstNetErr, firstOtherErr error
 
-	recordErr := func(err error) {
-		if err == nil {
-			return
-		}
-		var v4err *ikuaiV4HTTPError
-		if errors.As(err, &v4err) {
-			switch v4err.kind {
-			case "auth":
-				if firstAuthErr == nil {
-					firstAuthErr = v4err
-				}
-			case "perm":
-				if firstPermErr == nil {
-					firstPermErr = v4err
-				}
-			case "not_found":
-				if firstNotFoundErr == nil {
-					firstNotFoundErr = v4err
-				}
-			case "redirect":
-				if firstRedirectErr == nil {
-					firstRedirectErr = v4err
-				}
-			case "network":
-				if firstNetErr == nil {
-					firstNetErr = v4err
-				}
-			default:
-				if firstOtherErr == nil {
-					firstOtherErr = v4err
-				}
-			}
-			return
-		}
-		if firstOtherErr == nil {
-			firstOtherErr = err
-		}
-	}
-
-	fetchRows := func(apiPath, dataKey, totalKey string) ([]any, bool) {
+	fetchRows := func(apiPath, dataKey, totalKey string) ([]any, error) {
 		var all []any
-		ok := false
 		for page := 1; ; page++ {
 			q := url.Values{}
 			q.Set("page", strconv.Itoa(page))
 			q.Set("limit", strconv.Itoa(pageSize))
 			res, err := u.getV4JSON(ctx, c, &base, apiPath, q, 8<<20)
 			if err != nil {
-				recordErr(err)
-				// 第 2 页及之后拉取失败会导致设备列表被静默截断，显式向上报错避免覆盖完整缓存。
-				if page > 1 && partialErr == nil {
-					partialErr = err
-				}
-				break
+				return nil, err
 			}
-			ok = true
 			rows := api.Arr(res[dataKey])
 			if rows == nil && dataKey != "data" {
 				rows = api.Arr(res["data"])
@@ -797,44 +724,28 @@ func (u Ikuai) clientsV4Token(ctx context.Context) (map[string]M, error) {
 				break
 			}
 			if len(all) >= maxPaginationRows {
-				truncatedErr = fmt.Errorf("爱快 %s 返回条目数超过上限 %d", apiPath, maxPaginationRows)
-				break
+				return nil, fmt.Errorf("爱快 %s 返回条目数超过上限 %d", apiPath, maxPaginationRows)
 			}
 		}
-		return all, ok
-	}
-
-	fatalErr := func() error {
-		if firstAuthErr != nil {
-			return firstAuthErr
-		}
-		if firstRedirectErr != nil {
-			return firstRedirectErr
-		}
-		if partialErr != nil {
-			return partialErr
-		}
-		return nil
+		return all, nil
 	}
 
 	// 1) 终端名称管理（按 MAC 映射的自定义备注名，优先级最高）
-	macComments := map[string]string{}
-	if rows, ok := fetchRows("/api/v4.0/security/terminals", "data", "total"); ok {
-		for _, raw := range rows {
-			v := api.Obj(raw)
-			mac := ikuaiMAC(u.text(api.S(v, "mac")))
-			name := u.text(api.Or(api.S(v, "comment"), api.S(v, "tagname"), api.S(v, "name"), api.S(v, "termname")))
-			if mac != "" && name != "" {
-				macComments[mac] = name
-			}
-		}
-	}
-	if err := fatalErr(); err != nil {
+	termRows, err := fetchRows("/api/v4.0/security/terminals", "data", "total")
+	if err != nil {
 		return nil, err
+	}
+	macComments := map[string]string{}
+	for _, raw := range termRows {
+		v := api.Obj(raw)
+		mac := ikuaiMAC(u.text(api.S(v, "mac")))
+		name := u.text(api.Or(api.S(v, "comment"), api.S(v, "tagname"), api.S(v, "name"), api.S(v, "termname")))
+		if mac != "" && name != "" {
+			macComments[mac] = name
+		}
 	}
 
 	clients := map[string]M{}
-	anyOK := false
 	sources := []struct {
 		apiPath, dataKey, totalKey, source string
 		markOnline                         bool
@@ -846,27 +757,11 @@ func (u Ikuai) clientsV4Token(ctx context.Context) (map[string]M, error) {
 		{"/api/v4.0/monitoring/clients-offline", "offline_data", "offline_total", "ikuai-offline", false},
 	}
 	for _, src := range sources {
-		rows, ok := fetchRows(src.apiPath, src.dataKey, src.totalKey)
-		if err := fatalErr(); err != nil {
+		rows, err := fetchRows(src.apiPath, src.dataKey, src.totalKey)
+		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			continue
-		}
-		anyOK = true
 		u.mergeClientRows(clients, macComments, rows, src.source, src.markOnline)
-	}
-
-	if truncatedErr != nil {
-		return nil, truncatedErr
-	}
-	if !anyOK {
-		for _, err := range []error{firstAuthErr, firstRedirectErr, firstPermErr, firstNotFoundErr, firstNetErr, firstOtherErr} {
-			if err != nil {
-				return nil, err
-			}
-		}
-		return nil, errors.New("爱快终端列表拉取失败")
 	}
 	return clients, nil
 }

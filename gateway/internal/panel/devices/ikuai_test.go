@@ -293,6 +293,7 @@ func TestIkuaiV3AndSameHostRedirect(t *testing.T) {
 func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 	const token = "ikToken_Secret40_2026"
 	var apiCalls atomic.Int32
+	var dhcpClientsPage2Hit atomic.Bool
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		apiCalls.Add(1)
@@ -316,25 +317,30 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 			]}}`)
 		case "/api/v4.0/monitoring/clients-online":
 			fmt.Fprintf(w, `{"code":0,"results":{"total":2,"data":[
-				{"ip_addr":"10.10.10.103","mac":"aa:bb:cc:dd:ee:01","termname":"Mac","client_vendor":"Apple","ssid":"HomeWiFi","vlan_id":10},
-				{"ip_addr":"10.10.10.104","mac":"aa:bb:cc:dd:ee:03","comment":"%s","termname":"iPhone","client_vendor":"Apple","interface":"lan1"}
+				{"ip_addr":"198.51.100.103","mac":"aa:bb:cc:dd:ee:01","termname":"Mac","client_vendor":"Apple","ssid":"HomeWiFi","vlan_id":10},
+				{"ip_addr":"198.51.100.104","mac":"aa:bb:cc:dd:ee:03","comment":"%s","termname":"iPhone","client_vendor":"Apple","interface":"lan1"}
 			]}}`, token)
 		case "/api/v4.0/network/dhcp/static":
 			fmt.Fprint(w, `{"code":0,"results":{"static_total":2,"static_data":[
-				{"ip_addr":"10.10.10.107","mac":"aa:bb:cc:dd:ee:02","hostname":"Aqara-Hub","enabled":"yes"},
-				{"ip_addr":"10.10.10.199","mac":"aa:bb:cc:dd:ee:99","comment":"禁用绑定","enabled":"no"}
+				{"ip_addr":"198.51.100.107","mac":"aa:bb:cc:dd:ee:02","hostname":"Aqara-Hub","enabled":"yes"},
+				{"ip_addr":"198.51.100.199","mac":"aa:bb:cc:dd:ee:99","comment":"禁用绑定","enabled":"no"}
 			]}}`)
 		case "/api/v4.0/network/dhcp/clients":
-			// 模拟 "data":timeout 固件异常响应后正常解析为空列表
+			// 第 1 页满 200 条且 total=201，确保真实触发第 2 页并验证 "data":timeout 清洗
 			if page == "1" {
-				fmt.Fprint(w, `{"code":0,"results":{"total":1,"data":[{"ip_addr":"10.10.10.108","mac":"aa:bb:cc:dd:ee:04","hostname":"Switch-OLED"}]}}`)
+				items := make([]string, 200)
+				for i := range items {
+					items[i] = `{"ip_addr":"198.51.100.108","mac":"aa:bb:cc:dd:ee:04","hostname":"Switch-OLED"}`
+				}
+				fmt.Fprintf(w, `{"code":0,"results":{"total":201,"data":[%s]}}`, strings.Join(items, ","))
 				return
 			}
-			fmt.Fprint(w, `{"code":0,"results":{"total":0,"data":timeout}}`)
+			dhcpClientsPage2Hit.Store(true)
+			fmt.Fprint(w, `{"code":0,"results":{"total":201,"data":timeout}}`)
 		case "/api/v4.0/monitoring/clients-offline":
 			// 实机离线接口分页总数为 offline_total
 			fmt.Fprint(w, `{"code":0,"results":{"offline_total":1,"offline_data":[
-				{"ip_addr":"10.10.10.109","mac":"aa:bb:cc:dd:ee:05","termname":"Kindle-Oasis","client_vendor":"Amazon"}
+				{"ip_addr":"198.51.100.109","mac":"aa:bb:cc:dd:ee:05","termname":"Kindle-Oasis","client_vendor":"Amazon"}
 			]}}`)
 		default:
 			w.WriteHeader(404)
@@ -367,30 +373,33 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 	if res["ok"] != true || res["synced_count"] != 5 {
 		t.Fatalf("v4 token sync failed: %+v", res)
 	}
+	if !dhcpClientsPage2Hit.Load() {
+		t.Fatal("expected dhcp/clients page 2 (data:timeout) branch to be exercised")
+	}
 
 	snap := d.Snapshot()
-	if name, src := snap.Resolve("10.10.10.103"); name != "Mac mini WiFi" || src != "ikuai" {
+	if name, src := snap.Resolve("198.51.100.103"); name != "Mac mini WiFi" || src != "ikuai" {
 		t.Fatalf("v4 mac_comment decode mismatch: name=%q src=%q", name, src)
 	}
-	if name, src := snap.Resolve("10.10.10.104"); name != "***" || src != "ikuai" {
+	if name, src := snap.Resolve("198.51.100.104"); name != "***" || src != "ikuai" {
 		t.Fatalf("v4 token redaction mismatch: name=%q src=%q", name, src)
 	}
-	if name, src := snap.Resolve("10.10.10.107"); name != "Aqara M1S网关" || src != "ikuai" {
+	if name, src := snap.Resolve("198.51.100.107"); name != "Aqara M1S网关" || src != "ikuai" {
 		t.Fatalf("v4 tagname + dhcp static mismatch: name=%q src=%q", name, src)
 	}
-	if name, src := snap.Resolve("10.10.10.108"); name != "Switch-OLED" || src != "ikuai" {
+	if name, src := snap.Resolve("198.51.100.108"); name != "Switch-OLED" || src != "ikuai" {
 		t.Fatalf("v4 dhcp lease mismatch: name=%q src=%q", name, src)
 	}
-	if name, src := snap.Resolve("10.10.10.109"); name != "Kindle-Oasis" || src != "ikuai" {
+	if name, src := snap.Resolve("198.51.100.109"); name != "Kindle-Oasis" || src != "ikuai" {
 		t.Fatalf("v4 offline client mismatch: name=%q src=%q", name, src)
 	}
-	if _, ok := snap.ikuaiClients["10.10.10.199"]; ok {
+	if _, ok := snap.ikuaiClients["198.51.100.199"]; ok {
 		t.Fatal("disabled v4 dhcp static must be skipped")
 	}
-	if vendor := api.S(snap.ikuaiClients["10.10.10.103"], "vendor"); vendor != "Apple" {
+	if vendor := api.S(snap.ikuaiClients["198.51.100.103"], "vendor"); vendor != "Apple" {
 		t.Fatalf("expected client_vendor=Apple, got %q", vendor)
 	}
-	if vlan := api.Int(snap.ikuaiClients["10.10.10.103"]["vlan"]); vlan != 10 {
+	if vlan := api.Int(snap.ikuaiClients["198.51.100.103"]["vlan"]); vlan != 10 {
 		t.Fatalf("expected vlan=10, got %d", vlan)
 	}
 
@@ -426,6 +435,38 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 		t.Fatalf("sanitizeIkuaiV4JSON unexpected result: %s", cleaned)
 	}
 
+	// 截断或损坏的 HTTP 200 JSON 必须报错，绝不把半截解析结果写入缓存
+	truncatedJSONSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4.0/security/terminals" {
+			fmt.Fprint(w, `{"code":0,"results":{"total":0,"data":[]}}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"results":{"total":2,"data":[{"ip_addr":"203.0.113.10","mac":"aa:bb:cc:dd:ee:10"}`)
+	}))
+	defer truncatedJSONSrv.Close()
+	if _, err := (Ikuai{Host: truncatedJSONSrv.URL, AuthMode: IkuaiAuthModeToken, Token: token}).Clients(context.Background()); err == nil || !strings.Contains(err.Error(), "JSON 解析失败") {
+		t.Fatalf("expected JSON parse error on truncated 200 response, got: %v", err)
+	}
+
+	// 任意单个 v4 数据源首屏失败（例如 403/500）必须整体报错，避免残缺设备列表覆盖完整缓存
+	partialSourceFailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4.0/security/terminals":
+			fmt.Fprint(w, `{"code":0,"results":{"total":0,"data":[]}}`)
+		case "/api/v4.0/monitoring/clients-online":
+			fmt.Fprint(w, `{"code":0,"results":{"total":1,"data":[{"ip_addr":"203.0.113.11","mac":"aa:bb:cc:dd:ee:11"}]}}`)
+		case "/api/v4.0/network/dhcp/static":
+			w.WriteHeader(403)
+			fmt.Fprint(w, `{"code":403,"message":"forbidden"}`)
+		default:
+			fmt.Fprint(w, `{"code":0,"results":{"total":0,"data":[]}}`)
+		}
+	}))
+	defer partialSourceFailSrv.Close()
+	if _, err := (Ikuai{Host: partialSourceFailSrv.URL, AuthMode: IkuaiAuthModeToken, Token: token}).Clients(context.Background()); err == nil || !strings.Contains(err.Error(), "权限不足") {
+		t.Fatalf("expected error when a v4 data source returns 403 on page 1, got: %v", err)
+	}
+
 	// 第 2 页分页拉取中断时必须报错，绝不静默截断设备列表
 	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -435,7 +476,7 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 			if r.URL.Query().Get("page") == "1" {
 				items := make([]string, 0, 200)
 				for i := 0; i < 200; i++ {
-					items = append(items, fmt.Sprintf(`{"ip_addr":"10.20.%d.%d","mac":"aa:bb:cc:00:%02x:%02x"}`, i/250, (i%250)+1, i/256, i%256))
+					items = append(items, fmt.Sprintf(`{"ip_addr":"203.0.113.%d","mac":"aa:bb:cc:00:%02x:%02x"}`, (i%250)+1, i/256, i%256))
 				}
 				fmt.Fprintf(w, `{"code":0,"results":{"total":250,"data":[%s]}}`, strings.Join(items, ","))
 				return
