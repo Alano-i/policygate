@@ -170,7 +170,7 @@ func (g *Guard) evaluate(ctx context.Context, id string, dry, manual bool) (M, *
 			return skip("规则已停用", true)
 		}
 		monitor = find(g.monitors.List(), rule.VPSID)
-		if monitor != nil && monitor["enabled"] == true && monitor["stale"] == true && !dry {
+		if monitor != nil && monitor["enabled"] == true && !dry {
 			if g.monitors.Refresh(ctx, rule.VPSID, false) != nil {
 				return skip("VPS 用量刷新失败", false)
 			}

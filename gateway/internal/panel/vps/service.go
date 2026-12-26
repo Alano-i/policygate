@@ -93,7 +93,18 @@ func mask(key string) string {
 	return "****" + string(r[len(r)-4:])
 }
 
-func stale(c M) bool { return float64(time.Now().UnixMicro())/1e6-number(c["fetched_at_ts"]) > 900 }
+const (
+	refreshCooldownSec = 15 * 60
+	staleAfterSec      = 70 * 60 // Allow two 30-minute polling intervals plus scheduling slack.
+)
+
+func cacheOlderThan(c M, seconds float64) bool {
+	fetched := number(c["fetched_at_ts"])
+	return fetched <= 0 || float64(time.Now().UnixMicro())/1e6-fetched > seconds
+}
+
+func needsRefresh(c M) bool { return cacheOlderThan(c, refreshCooldownSec) }
+func stale(c M) bool        { return cacheOlderThan(c, staleAfterSec) }
 
 func view(m, c M) M {
 	out := M{
@@ -187,7 +198,10 @@ func (s *Service) Refresh(ctx context.Context, id string, force bool) error {
 	var wg sync.WaitGroup
 	for i, m := range rows {
 		mid := api.S(m, "id")
-		if id != "" && mid != id || id == "" && (m["enabled"] == false || !force && !stale(api.Obj(cache[mid]))) {
+		if id != "" && mid != id || id == "" && m["enabled"] == false {
+			continue
+		}
+		if !force && !needsRefresh(api.Obj(cache[mid])) {
 			continue
 		}
 		wg.Add(1)
