@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -73,9 +74,8 @@ type ReleaseCache struct {
 }
 
 type manifestVerdict struct {
-	mtime int64
-	size  int64
-	valid bool
+	fingerprint string
+	valid       bool
 }
 
 // TaskStatus 与 policygate-updater.sh 写入的 status.json 保持字段 1:1 对齐。
@@ -130,7 +130,8 @@ type Service struct {
 
 	mu            sync.Mutex
 	cfgMu         sync.Mutex
-	checking      bool
+	checkDone     chan struct{}
+	lastCheckErr  error
 	inFlight      *TaskStatus
 	manifestCache map[string]manifestVerdict
 	// 记录已处理的 status.json updated_at，避免重复写 skipped_version 或重复发通知
@@ -480,7 +481,46 @@ func (s *Service) currentMode() string {
 	return curMode
 }
 
-// verifyBackupManifest 逐文件核验快照目录内 manifest.sha256 摘要，剔除损坏或被篡改的备份。
+// snapshotMetadataFingerprint 扫描快照目录全部常规文件元信息（相对路径、大小、修改时间），
+// 用于高效检测任意文件被新增、删除或修改；若存在符号链接或非常规文件则直接判定非法。
+func snapshotMetadataFingerprint(dir string) (string, bool) {
+	cleanRoot := filepath.Clean(dir)
+	var records []string
+	err := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == cleanRoot {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return errors.New("symlink not allowed in backup")
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New("non-regular file in backup")
+		}
+		rel, err := filepath.Rel(cleanRoot, p)
+		if err != nil {
+			return err
+		}
+		records = append(records, fmt.Sprintf("%s|%d|%d", filepath.ToSlash(rel), info.Size(), info.ModTime().UnixNano()))
+		return nil
+	})
+	if err != nil || len(records) == 0 {
+		return "", false
+	}
+	sort.Strings(records)
+	h := sha256.Sum256([]byte(strings.Join(records, "\n")))
+	return hex.EncodeToString(h[:]), true
+}
+
+// verifyBackupManifest 逐文件核验快照目录完整清单：
+// 1. manifest.sha256 中每条摘要必须匹配对应常规文件；
+// 2. 快照目录内不得存在未登记在 manifest.sha256 中的额外文件或符号链接。
 func verifyBackupManifest(dir string) bool {
 	manifestPath := filepath.Join(dir, "manifest.sha256")
 	raw, err := os.ReadFile(manifestPath)
@@ -488,51 +528,82 @@ func verifyBackupManifest(dir string) bool {
 		return false
 	}
 	cleanRoot := filepath.Clean(dir)
-	checked := 0
+	expectedMap := map[string]string{}
 	sc := bufio.NewScanner(strings.NewReader(string(raw)))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
-		// sha256sum 标准格式为 "<64位十六进制>  <相对路径>" 或 "<64位十六进制> *<相对路径>"
 		if len(line) < 67 || !sha256HexRe.MatchString(line[:64]) || line[64] != ' ' {
 			return false
 		}
 		expected := strings.ToLower(line[:64])
 		rel := strings.TrimPrefix(line[65:], " ")
 		rel = strings.TrimPrefix(rel, "*")
-		rel = strings.TrimPrefix(rel, "./")
-		if rel == "" || filepath.IsAbs(rel) {
+		rel = filepath.ToSlash(filepath.Clean(rel))
+		if rel == "" || rel == "." || rel == "manifest.sha256" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "../") {
 			return false
 		}
-		target := filepath.Clean(filepath.Join(cleanRoot, rel))
-		if target != cleanRoot && !strings.HasPrefix(target, cleanRoot+string(filepath.Separator)) {
+		if _, dup := expectedMap[rel]; dup {
 			return false
 		}
-		fi, err := os.Lstat(target)
-		if err != nil || !fi.Mode().IsRegular() {
-			return false
-		}
-		f, err := os.Open(target)
+		expectedMap[rel] = expected
+	}
+	if sc.Err() != nil || len(expectedMap) == 0 {
+		return false
+	}
+
+	seen := 0
+	walkErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return false
+			return err
+		}
+		if p == cleanRoot {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return errors.New("symlink not allowed")
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New("non-regular file")
+		}
+		rel, err := filepath.Rel(cleanRoot, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "manifest.sha256" {
+			return nil
+		}
+		expected, listed := expectedMap[rel]
+		if !listed {
+			return errors.New("unlisted file in backup")
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
 		}
 		h := sha256.New()
 		_, copyErr := io.Copy(h, f)
 		closeErr := f.Close()
 		if copyErr != nil || closeErr != nil {
-			return false
+			return errors.New("hash read error")
 		}
 		if hex.EncodeToString(h.Sum(nil)) != expected {
-			return false
+			return errors.New("checksum mismatch")
 		}
-		checked++
-	}
-	return sc.Err() == nil && checked > 0
+		seen++
+		return nil
+	})
+	return walkErr == nil && seen == len(expectedMap)
 }
 
-// validateBackupSlot 严格校验单个快照目录非符号链接、模式一致且 manifest.sha256 校验通过。
+// validateBackupSlot 严格校验单个快照目录非符号链接、模式一致且完整 manifest.sha256 校验通过。
 func (s *Service) validateBackupSlot(name, curMode string, forceVerify bool) *BackupSlot {
 	if !backupDirNameRe.MatchString(name) || curMode == "" {
 		return nil
@@ -556,13 +627,15 @@ func (s *Service) validateBackupSlot(name, curMode string, forceVerify bool) *Ba
 		return nil
 	}
 
-	mtime := mf.ModTime().UnixNano()
-	size := mf.Size()
+	fp, ok := snapshotMetadataFingerprint(dir)
+	if !ok {
+		return nil
+	}
 	if !forceVerify {
 		s.mu.Lock()
-		cached, ok := s.manifestCache[name]
+		cached, hit := s.manifestCache[name]
 		s.mu.Unlock()
-		if ok && cached.mtime == mtime && cached.size == size {
+		if hit && cached.fingerprint == fp {
 			if !cached.valid {
 				return nil
 			}
@@ -575,7 +648,7 @@ func (s *Service) validateBackupSlot(name, curMode string, forceVerify bool) *Ba
 	if s.manifestCache == nil {
 		s.manifestCache = map[string]manifestVerdict{}
 	}
-	s.manifestCache[name] = manifestVerdict{mtime: mtime, size: size, valid: valid}
+	s.manifestCache[name] = manifestVerdict{fingerprint: fp, valid: valid}
 	s.mu.Unlock()
 	if !valid {
 		return nil
@@ -718,17 +791,32 @@ func (s *Service) fetchReleasesWithFallback(ctx context.Context) ([]ReleaseInfo,
 }
 
 // CheckNow 立即联网拉取上游 Releases、更新本地缓存并返回最新视图。
+// 若已有检查正在进行，后到调用者会等待本次检查完成并共享结果与错误，防止自动更新提前消耗窗口。
 func (s *Service) CheckNow(ctx context.Context) (api.M, error) {
 	s.mu.Lock()
-	if s.checking {
+	if s.checkDone != nil {
+		waitCh := s.checkDone
 		s.mu.Unlock()
-		return s.View(), nil
+		select {
+		case <-waitCh:
+			s.mu.Lock()
+			err := s.lastCheckErr
+			s.mu.Unlock()
+			return s.View(), err
+		case <-ctx.Done():
+			return s.View(), ctx.Err()
+		}
 	}
-	s.checking = true
+	done := make(chan struct{})
+	s.checkDone = done
 	s.mu.Unlock()
+
+	var checkErr error
 	defer func() {
 		s.mu.Lock()
-		s.checking = false
+		s.lastCheckErr = checkErr
+		s.checkDone = nil
+		close(done)
 		s.mu.Unlock()
 	}()
 
@@ -737,6 +825,7 @@ func (s *Service) CheckNow(ctx context.Context) (api.M, error) {
 	nowStr := s.now().UTC().Format(time.RFC3339)
 
 	if err != nil {
+		checkErr = err
 		cache.LastAttemptAt = nowStr
 		cache.LastError = err.Error()
 		_ = s.saveCache(cache)

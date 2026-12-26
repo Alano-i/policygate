@@ -287,34 +287,22 @@ func FetchStableReleases(ctx context.Context, client *http.Client, apiURL, userA
 
 		resp, err := client.Do(req)
 		if err != nil {
-			if len(out) > 0 {
-				return out, nil
-			}
 			return nil, err
 		}
 
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 			resp.Body.Close()
-			if len(out) > 0 {
-				return out, nil
-			}
 			return nil, errors.New("GitHub API 请求频率受限，请稍后再试")
 		}
 		if resp.StatusCode != http.StatusOK {
 			code := resp.StatusCode
 			resp.Body.Close()
-			if len(out) > 0 {
-				return out, nil
-			}
 			return nil, fmt.Errorf("检查更新失败（上游返回 HTTP %d）", code)
 		}
 
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAPIBytes+1))
 		resp.Body.Close()
 		if err != nil {
-			if len(out) > 0 {
-				return out, nil
-			}
 			return nil, err
 		}
 		if len(raw) > maxReleaseAPIBytes {

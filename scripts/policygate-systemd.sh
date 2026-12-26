@@ -249,8 +249,9 @@ check_units() {
     done
     for unit in policygate-updater.service policygate-updater.path; do
         if [[ -f $unitdir/$unit ]]; then
-            [[ -f $live/systemd/$unit ]] && cmp -s "$live/systemd/$unit" "$unitdir/$unit" ||
+            if [[ ! -f $live/systemd/$unit ]] || ! cmp -s "$live/systemd/$unit" "$unitdir/$unit"; then
                 fail "Local change to $unitdir/$unit. Move overrides to systemctl edit $unit and restore the original from $live/systemd"
+            fi
         fi
     done
 }
@@ -505,6 +506,7 @@ uninstall() {
     check_units
     systemctl disable --now "${units[@]}"
     systemctl disable --now policygate-updater.path 2>/dev/null || :
+    systemctl stop policygate-updater.service 2>/dev/null || :
     cleanup_network
     for unit in "${units[@]}"; do rm "$unitdir/$unit"; done
     rm -f "$unitdir/policygate-updater.path" "$unitdir/policygate-updater.service"

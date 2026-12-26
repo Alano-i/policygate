@@ -10,6 +10,8 @@ interface SystemUpdateDrawerProps {
   open: boolean;
   data: SystemUpdateStatusResponse | null;
   loading?: boolean;
+  error?: string;
+  onRetry?: () => void;
   onClose: () => void;
   onUpdated: (next: SystemUpdateStatusResponse) => void;
 }
@@ -144,6 +146,8 @@ export function SystemUpdateDrawer({
   open,
   data,
   loading,
+  error,
+  onRetry,
   onClose,
   onUpdated,
 }: SystemUpdateDrawerProps) {
@@ -166,14 +170,30 @@ export function SystemUpdateDrawer({
   const markdownBlocks = effectiveNotesBody ? parseMarkdownBlocks(effectiveNotesBody) : [];
   const releaseDate = releaseNotes?.published_at ? releaseNotes.published_at.slice(0, 10) : "";
 
-  // 切换目标版本或打开抽屉时重置折叠与确认状态
+  // 切换目标版本或打开抽屉时重置折叠与确认状态，并主动刷新一次最新状态（捕获后台凌晨自动更新进度）
   useEffect(() => {
     if (!open) {
       setConfirmRollback(false);
       return;
     }
     setNotesExpanded(false);
-  }, [open, releaseNotes?.tag]);
+    let alive = true;
+    void api
+      .getSystemUpdate()
+      .then((fresh) => {
+        if (alive) onUpdated(fresh);
+      })
+      .catch(() => {
+        // 打开时的静默刷新失败不覆盖已有内容
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, onUpdated]);
+
+  useEffect(() => {
+    setNotesExpanded(false);
+  }, [releaseNotes?.tag]);
 
   // ESC 关闭抽屉
   useEffect(() => {
@@ -372,12 +392,26 @@ export function SystemUpdateDrawer({
                   >
                     新版本 {data.latest_tag}
                   </span>
-                ) : (
+                ) : data.latest_tag ? (
                   <span
                     className="text-[11px] font-medium px-2 py-0.5 rounded-full"
                     style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
                   >
                     已是最新
+                  </span>
+                ) : data.check_error ? (
+                  <span
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
+                    style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                  >
+                    检查失败
+                  </span>
+                ) : (
+                  <span
+                    className="text-[11px] font-medium px-2 py-0.5 rounded-full"
+                    style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                  >
+                    未检查
                   </span>
                 )
               ) : null}
@@ -412,6 +446,25 @@ export function SystemUpdateDrawer({
               }}
             >
               <Loader2 size={14} className="animate-spin" /> 正在加载系统更新状态...
+            </div>
+          ) : !data ? (
+            <div
+              className="rounded-xl p-5 space-y-3 text-xs"
+              style={{
+                background: "var(--surface-2)",
+                border: "1px solid var(--border)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <div className="font-semibold" style={{ color: "var(--critical-ink)" }}>
+                无法获取系统更新状态
+              </div>
+              <div className="break-all">{error || "连接后端服务失败，请稍后重试。"}</div>
+              {onRetry && (
+                <button type="button" className="pp-btn text-xs" onClick={onRetry}>
+                  重新加载
+                </button>
+              )}
             </div>
           ) : data ? (
             <>

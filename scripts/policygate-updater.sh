@@ -72,6 +72,7 @@ req_pkg_dir=""
 req_pkg_file=""
 req_source="manual"
 pkg_cleanup_dir=""
+run_log=""
 
 # 仅逐行解析受控白名单字段，绝不 source 外部文件
 while IFS='=' read -r k v || [[ -n $k ]]; do
@@ -88,6 +89,9 @@ done < "$work_req"
 rm -f "$work_req"
 
 cleanup() {
+    if [[ -n $run_log ]]; then
+        rm -f "$run_log"
+    fi
     if [[ -n $pkg_cleanup_dir && -d $pkg_cleanup_dir && ! -L $pkg_cleanup_dir ]]; then
         rm -rf "$pkg_cleanup_dir"
     fi
@@ -108,7 +112,6 @@ if [[ ! -x $manage_bin ]]; then
 fi
 
 run_log=$(mktemp "$updater_dir/.run.XXXXXXXX")
-trap 'rm -f "$run_log"; cleanup' EXIT
 
 if [[ $req_action == upgrade ]]; then
     if [[ ! $req_version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then

@@ -116,6 +116,7 @@ export function SystemSettings({
   const [raRefreshSignal, setRaRefreshSignal] = useState(0);
   const [sysUpdate, setSysUpdate] = useState<SystemUpdateStatusResponse | null>(null);
   const [sysUpdateLoading, setSysUpdateLoading] = useState(false);
+  const [sysUpdateError, setSysUpdateError] = useState("");
   const [sysUpdateOpen, setSysUpdateOpen] = useState(false);
 
   // Section 1: Basic & Mode
@@ -379,8 +380,9 @@ export function SystemSettings({
     try {
       const res = await api.getSystemUpdate();
       setSysUpdate(res);
-    } catch {
-      // 系统更新状态非首屏阻断项，静默降级
+      setSysUpdateError("");
+    } catch (ex) {
+      setSysUpdateError(ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSysUpdateLoading(false);
     }
@@ -2585,8 +2587,13 @@ export function SystemSettings({
           open={sysUpdateOpen}
           data={sysUpdate}
           loading={sysUpdateLoading}
+          error={sysUpdateError}
+          onRetry={() => void loadSystemUpdate()}
           onClose={() => setSysUpdateOpen(false)}
-          onUpdated={setSysUpdate}
+          onUpdated={(next) => {
+            setSysUpdate(next);
+            setSysUpdateError("");
+          }}
         />
       )}
     </div>

@@ -196,6 +196,21 @@ func TestEnvDetectionAndLatestBackupScan(t *testing.T) {
 	if slot.CreatedAt != "2026-12-25T15:00:00Z" {
 		t.Fatalf("快照时间解析异常: %s", slot.CreatedAt)
 	}
+
+	// 验证快照缓存按全文件元信息指纹失效：往已缓存有效快照塞入未登记文件或改写文件内容后，LatestBackup 必须立即剔除它
+	targetDir := filepath.Join(svc.SystemBackupsDir, "20261225T150000111222333Z")
+	_ = os.WriteFile(filepath.Join(targetDir, "rogue.bin"), []byte("unlisted"), 0o600)
+	slotAfterRogue := svc.LatestBackup()
+	if slotAfterRogue == nil || slotAfterRogue.ID != "20261224T100000111222333Z" {
+		t.Fatalf("加入未登记文件后应立即剔除该快照并回退到 20261224，实际: %+v", slotAfterRogue)
+	}
+	_ = os.Remove(filepath.Join(targetDir, "rogue.bin"))
+	// 改写已登记文件内容但保持 manifest.sha256 不变，元数据指纹仍应使其失效
+	_ = os.WriteFile(filepath.Join(targetDir, "version"), []byte("policygate 9.9.9 (linux/amd64) role=panel\n"), 0o600)
+	slotAfterTamper := svc.LatestBackup()
+	if slotAfterTamper == nil || slotAfterTamper.ID != "20261224T100000111222333Z" {
+		t.Fatalf("改写快照内文件后应立即使缓存失效并剔除，实际: %+v", slotAfterTamper)
+	}
 }
 
 func TestUpgradeDownloadVerifyTamperRejectAndRollback(t *testing.T) {
@@ -526,6 +541,25 @@ func TestPaginationAcrossPrereleasesAndFailureBackoff(t *testing.T) {
 	svc.RunTick(context.Background())
 	if hits.Load() != 1 {
 		t.Fatalf("失败退避期间 10 分钟后不应重试，实际累计请求 %d 次", hits.Load())
+	}
+
+	// 3. 分页第 2 页失败必须整体返回错误，不得把不完整列表当成功写入缓存
+	tsPage2Fail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			http.Error(w, "page 2 failed", http.StatusBadGateway)
+			return
+		}
+		page1 := make([]ghRelease, 0, releasesPerPage)
+		page1 = append(page1, ghRelease{TagName: "v2.2.0", PublishedAt: "2026-12-25T00:00:00Z", Body: "## What's Changed\n* partial"})
+		for i := 1; i < releasesPerPage; i++ {
+			page1 = append(page1, ghRelease{TagName: fmt.Sprintf("v2.2.1-rc.%d", i), Prerelease: true})
+		}
+		_ = json.NewEncoder(w).Encode(page1)
+	}))
+	defer tsPage2Fail.Close()
+	svc.ReleasesAPIURL = tsPage2Fail.URL + "/releases"
+	if _, err := svc.CheckNow(context.Background()); err == nil {
+		t.Fatal("分页第 2 页出错时 CheckNow 必须返回错误，不得静默成功")
 	}
 }
 
