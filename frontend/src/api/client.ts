@@ -99,7 +99,6 @@ import type {
   UniFiSettingsResponse,
   UniFiSyncResponse,
   UniFiTestResponse,
-  IkuaiAuthMode,
   IkuaiSettingsResponse,
   IkuaiSyncResponse,
   IkuaiTestResponse,
@@ -918,11 +917,8 @@ export const api = {
     }),
   getIkuaiSettings: () => req<IkuaiSettingsResponse>("/api/settings/ikuai"),
   saveIkuaiSettings: (payload: {
-    auth_mode?: IkuaiAuthMode;
     url: string;
-    api_token?: string;
-    clear_token?: boolean;
-    username?: string;
+    username: string;
     password?: string;
     clear_password?: boolean;
     verify_ssl?: boolean;
@@ -936,10 +932,7 @@ export const api = {
       method: "DELETE",
     }),
   testIkuaiSettings: (payload: {
-    auth_mode?: IkuaiAuthMode;
     url?: string;
-    api_token?: string;
-    use_saved_token?: boolean;
     username?: string;
     password?: string;
     use_saved_password?: boolean;
