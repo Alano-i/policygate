@@ -241,7 +241,12 @@ func (j job) surge() string {
 		section(mitm)
 	}
 	for _, s := range extra.list("wireguard_sections") {
-		lines = append(lines, "", s)
+		s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+		if s == "" {
+			continue
+		}
+		lines = append(lines, "")
+		lines = append(lines, strings.Split(s, "\n")...)
 	}
 	cleanSurge(lines)
 	return strings.Join(lines, "\n") + "\n"

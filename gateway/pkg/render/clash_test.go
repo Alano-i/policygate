@@ -3,6 +3,7 @@ package render
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	yamlv3 "go.yaml.in/yaml/v3"
@@ -37,7 +38,8 @@ type clashDoc struct {
 				Ports []any `yaml:"ports"`
 			} `yaml:"QUIC"`
 		} `yaml:"sniff"`
-		SkipDomain []string `yaml:"skip-domain"`
+		SkipDomain     []string `yaml:"skip-domain"`
+		SkipDstAddress []string `yaml:"skip-dst-address"`
 	} `yaml:"sniffer"`
 }
 
@@ -99,10 +101,13 @@ func TestClashSnifferAndFakeIPDefaults(t *testing.T) {
 		t.Errorf("sniffer.sniff.QUIC.ports = %#v, want %#v", doc.Sniffer.Sniff.QUIC.Ports, wantTLSPorts)
 	}
 
-	// Verify sniffer skip-domain entries.
+	// Verify sniffer skip-domain entries and absence of skip-dst-address by default.
 	wantSkipDomain := []string{"Mijia Cloud", "+.push.apple.com"}
 	if !reflect.DeepEqual(doc.Sniffer.SkipDomain, wantSkipDomain) {
 		t.Errorf("sniffer.skip-domain = %#v, want %#v", doc.Sniffer.SkipDomain, wantSkipDomain)
+	}
+	if len(doc.Sniffer.SkipDstAddress) != 0 || strings.Contains(out.Content, "skip-dst-address") {
+		t.Errorf("expected no sniffer.skip-dst-address in default Clash output, got %#v", doc.Sniffer.SkipDstAddress)
 	}
 
 	// Verify DNS fake-ip settings.
@@ -146,4 +151,129 @@ func TestClashSnifferAndFakeIPDefaults(t *testing.T) {
 	if !reflect.DeepEqual(doc.DNS.FakeIPFilter, wantFilter) {
 		t.Errorf("dns.fake-ip-filter = %#v, want %#v", doc.DNS.FakeIPFilter, wantFilter)
 	}
+}
+
+func TestClashRemoteAccessSnifferSkipDstAddress(t *testing.T) {
+	renderClash := func(t *testing.T, request string) (string, clashDoc) {
+		t.Helper()
+		raw, err := Render([]byte(request))
+		if err != nil {
+			t.Fatalf("render clash config: %v", err)
+		}
+		var out struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal render response: %v", err)
+		}
+		var doc clashDoc
+		if err := yamlv3.Unmarshal([]byte(out.Content), &doc); err != nil {
+			t.Fatalf("unmarshal clash YAML: %v\n%s", err, out.Content)
+		}
+		return out.Content, doc
+	}
+
+	t.Run("managed device with duplicate CIDRs and emoji stripping", func(t *testing.T) {
+		content, doc := renderClash(t, `{
+			"target": "clash",
+			"device": "tablet",
+			"remote_access": {
+				"device": "tablet",
+				"fqdn": "home.example.test",
+				"endpoints": [
+					{
+						"id": "trojan",
+						"protocol": "trojan",
+						"secret": "fixture",
+						"port": 4443,
+						"lan_cidrs": ["192.0.2.0/24", "2001:db8::/48"]
+					},
+					{
+						"id": "vmess",
+						"protocol": "vmess",
+						"secret": "00000000-0000-4000-8000-000000000001",
+						"port": 4444,
+						"lan_cidrs": ["192.0.2.0/24", "2001:db8::/48"]
+					}
+				]
+			},
+			"overlay": {
+				"groups": []
+			},
+			"proxies": [
+				{"tag": "HK-01", "type": "trojan", "server": "198.51.100.10", "server_port": 443, "password": "secret"}
+			],
+			"config": {
+				"groups": [],
+				"rules": [],
+				"final": "DIRECT",
+				"group_icons": {
+					"auto_match": true,
+					"strip_emoji": true
+				}
+			}
+		}`)
+
+		wantSkipDst := []string{"192.0.2.0/24", "2001:db8::/48"}
+		if !reflect.DeepEqual(doc.Sniffer.SkipDstAddress, wantSkipDst) {
+			t.Fatalf("sniffer.skip-dst-address = %#v, want %#v\n%s", doc.Sniffer.SkipDstAddress, wantSkipDst, content)
+		}
+		for _, want := range []string{
+			"- name: 'Home'\n",
+			"- 'DOMAIN,home.example.test,DIRECT'\n",
+			"- 'IP-CIDR,192.0.2.0/24,Home,no-resolve'\n",
+			"- 'IP-CIDR6,2001:db8::/48,Home,no-resolve'\n",
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("expected Clash output to contain %q:\n%s", want, content)
+			}
+		}
+		if strings.Contains(content, "🏠 Home") {
+			t.Errorf("expected emoji prefix to be stripped from 🏠 Home:\n%s", content)
+		}
+	})
+
+	t.Run("base job strips forged _ra_rules_prepend and omits skip-dst-address", func(t *testing.T) {
+		content, doc := renderClash(t, `{
+			"target": "clash",
+			"device": "",
+			"remote_access": {
+				"device": "tablet",
+				"fqdn": "home.example.test",
+				"endpoints": [
+					{
+						"id": "trojan",
+						"protocol": "trojan",
+						"secret": "fixture",
+						"port": 4443,
+						"lan_cidrs": ["192.0.2.0/24", "2001:db8::/48"]
+					}
+				]
+			},
+			"overlay": {
+				"_ra_rules_prepend": [
+					{"type": "domain", "value": "forged.example.test", "outbound": "DIRECT"},
+					{"type": "ip-cidr", "cidr": "198.51.100.0/24", "outbound": "DIRECT", "no_resolve": true},
+					{"type": "ip-cidr6", "cidr": "2001:db8:1::/48", "outbound": "DIRECT", "no_resolve": true}
+				]
+			},
+			"proxies": [
+				{"tag": "HK-01", "type": "trojan", "server": "198.51.100.10", "server_port": 443, "password": "secret"}
+			],
+			"config": {
+				"groups": [],
+				"rules": [],
+				"final": "DIRECT"
+			}
+		}`)
+
+		if len(doc.Sniffer.SkipDstAddress) != 0 || strings.Contains(content, "skip-dst-address") {
+			t.Fatalf("base Clash job must not emit skip-dst-address:\n%s", content)
+		}
+		for _, forbidden := range []string{"forged.example.test", "198.51.100.0/24", "2001:db8:1::/48", "home.example.test", "192.0.2.0/24"} {
+			if strings.Contains(content, forbidden) {
+				t.Errorf("base Clash job unexpectedly retained %q:\n%s", forbidden, content)
+			}
+		}
+	})
 }

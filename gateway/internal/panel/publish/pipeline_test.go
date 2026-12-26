@@ -2,6 +2,7 @@ package publish
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
+	"policygate/gateway/pkg/render"
 )
 
 func TestUnified(t *testing.T) {
@@ -352,5 +354,68 @@ rules:
 `
 	if !clash(raw, "") || clash(strings.Replace(raw, "include-all: true", "include-all: false", 1), "") || clash(strings.Replace(raw, ", local, src", ", missing, src", 1), "") {
 		t.Fatal("dynamic groups or flags")
+	}
+}
+
+func TestSurgeRenderedHomeWGPassesPublishValidation(t *testing.T) {
+	req, err := json.Marshal(map[string]any{
+		"target": "surge",
+		"device": "tablet",
+		"home_wg": map[string]any{
+			"endpoint":   "wg.example.test",
+			"port":       51820,
+			"public_key": "fixture-public",
+			"devices": map[string]any{
+				"tablet": map[string]any{
+					"ip":          "192.0.2.42",
+					"private_key": "fixture-private",
+					"dns":         "192.0.2.53",
+					"test_url":    "https://example.test/",
+				},
+			},
+		},
+		"remote_access": map[string]any{
+			"device": "tablet",
+			"fqdn":   "home.example.test",
+			"endpoints": []map[string]any{
+				{
+					"id":        "trojan",
+					"protocol":  "trojan",
+					"secret":    "fixture",
+					"port":      4443,
+					"lan_cidrs": []string{"192.0.2.0/24", "2001:db8::/48"},
+				},
+			},
+		},
+		"proxies": []map[string]any{
+			{"tag": "HK-01", "type": "trojan", "server": "198.51.100.10", "server_port": 443, "password": "secret"},
+		},
+		"config": map[string]any{
+			"groups": []any{},
+			"rules":  []any{},
+			"final":  "DIRECT",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := render.Render(req)
+	if err != nil {
+		t.Fatalf("render surge home_wg failed: %v", err)
+	}
+	var out struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.Content, "\n[WireGuard HomeWG]\n") || strings.Contains(out.Content, "[skipped:") {
+		t.Fatalf("expected clean [WireGuard HomeWG] section in rendered Surge output:\n%s", out.Content)
+	}
+	if !surge(out.Content, "192.0.2.42") {
+		t.Fatalf("rendered Surge home_wg config failed publish validation:\n%s", out.Content)
+	}
+	if surge(out.Content, "192.0.2.99") {
+		t.Fatal("publish validation unexpectedly accepted mismatched self-ip")
 	}
 }

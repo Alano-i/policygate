@@ -14,6 +14,13 @@ func (j job) clash() string {
 	proxies = append(proxies, j.overlay.sub("nodes").objects("clash")...)
 	groups, _, known := j.clientGroups()
 	known.add("PASS")
+	var skipDst []string
+	for _, r := range j.overlay.objects("_ra_rules_prepend") {
+		if (r.s("type") == "ip-cidr" || r.s("type") == "ip-cidr6") && known[r.s("outbound")] {
+			skipDst = append(skipDst, r.trim("cidr"))
+		}
+	}
+	skipDst = unique(skipDst...)
 	rules, providers := j.clientRules(known)
 	if renameMap := j.buildEmojiStripMap(groups, nil, nil, proxies); len(renameMap) > 0 {
 		applyClientGroupRenames(renameMap, groups, nil, known, rules, proxies, providers, false)
@@ -30,13 +37,13 @@ func (j job) clash() string {
 		"rule-providers", providers,
 		"rules", rules,
 		"dns", clashDNS(j.cfg.sub("dns").sub("servers")),
-		"sniffer", clashSniffer(),
+		"sniffer", clashSniffer(skipDst),
 	)
 	return yaml(doc, "")
 }
 
-func clashSniffer() obj {
-	return newObj(
+func clashSniffer(skipDst []string) obj {
+	s := newObj(
 		"enable", true,
 		"force-dns-mapping", true,
 		"parse-pure-ip", true,
@@ -58,6 +65,10 @@ func clashSniffer() obj {
 			"+.push.apple.com",
 		},
 	)
+	if len(skipDst) > 0 {
+		s.set("skip-dst-address", skipDst)
+	}
+	return s
 }
 
 func clashServer(v any) string {

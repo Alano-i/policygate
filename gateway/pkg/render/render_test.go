@@ -919,3 +919,80 @@ func TestSurgeURLRewriteAndSSIDSettingSections(t *testing.T) {
 		}
 	}
 }
+
+func TestSurgeWireGuardMultilineSections(t *testing.T) {
+	renderSurge := func(t *testing.T, request map[string]any) string {
+		t.Helper()
+		req, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Render(req)
+		if err != nil {
+			t.Fatalf("render surge failed: %v", err)
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Content
+	}
+
+	t.Run("home_wg device section", func(t *testing.T) {
+		out := renderSurge(t, map[string]any{
+			"target": "surge",
+			"device": "tablet",
+			"home_wg": map[string]any{
+				"endpoint":   "wg.example.test",
+				"port":       51820,
+				"public_key": "fixture-public",
+				"devices": map[string]any{
+					"tablet": map[string]any{
+						"ip":          "192.0.2.42",
+						"private_key": "fixture-private",
+						"dns":         "192.0.2.53",
+						"test_url":    "https://example.test/",
+					},
+				},
+			},
+			"proxies": []map[string]any{
+				{"tag": "n1", "type": "trojan", "server": "198.51.100.10", "server_port": 443, "password": "fixture"},
+			},
+			"config": map[string]any{"groups": []any{}, "rules": []any{}, "final": "DIRECT"},
+		})
+
+		want := "\n[Rule]\nGEOIP,CN,DIRECT\nFINAL,DIRECT\n\n[WireGuard HomeWG]\nprivate-key = fixture-private\nself-ip = 192.0.2.42\ndns-server = 192.0.2.53\nmtu = 1280\npeer = (public-key = fixture-public, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = wg.example.test:51820, keepalive = 25)\n"
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing clean WireGuard section:\nwant:\n%s\ngot:\n%s", want, out)
+		}
+		if strings.Contains(out, "[skipped:") {
+			t.Fatalf("unexpected skipped line in Surge output:\n%s", out)
+		}
+	})
+
+	t.Run("overlay multiline wireguard_sections with CRLF and blanks", func(t *testing.T) {
+		out := renderSurge(t, map[string]any{
+			"target": "surge",
+			"overlay": map[string]any{
+				"surge": map[string]any{
+					"wireguard_sections": []string{
+						"   \r\n  ",
+						"\r\n[WireGuard CustomWG]\r\nprivate-key = fixture-custom\r\nself-ip = 198.51.100.42\r\npeer = (public-key = fixture-pub, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = custom.example.test:51820)\r\n",
+					},
+				},
+			},
+			"proxies": []map[string]any{
+				{"tag": "n1", "type": "trojan", "server": "198.51.100.10", "server_port": 443, "password": "fixture"},
+			},
+			"config": map[string]any{"groups": []any{}, "rules": []any{}, "final": "DIRECT"},
+		})
+
+		want := "\n[Rule]\nGEOIP,CN,DIRECT\nFINAL,DIRECT\n\n[WireGuard CustomWG]\nprivate-key = fixture-custom\nself-ip = 198.51.100.42\npeer = (public-key = fixture-pub, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = custom.example.test:51820)\n"
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing normalized WireGuard section:\nwant:\n%s\ngot:\n%s", want, out)
+		}
+		if strings.Contains(out, "[skipped:") || strings.Contains(out, "\r") {
+			t.Fatalf("unexpected skipped line or CR in Surge output:\n%q", out)
+		}
+	})
+}

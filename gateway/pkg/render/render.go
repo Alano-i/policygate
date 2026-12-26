@@ -107,6 +107,7 @@ func renderOne(input, options, meta obj) string {
 	}
 	j := job{strings.ToLower(input.or("target", "singbox")), input.ensure("config"), input.ensure("overlay"), meta, input.objects("proxies")}
 	j.cfg.optional("delayTestUrl", options, "delayTestUrl")
+	j.overlay.del("_ra_rules_prepend")
 	device := strings.ToLower(input.s("device"))
 	ra := input.sub("remote_access")
 	if device != "" && (j.target == "clash" || j.target == "surge") {
