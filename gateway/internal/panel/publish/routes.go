@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,9 +65,14 @@ func (s *Service) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	send := func(kind string, v api.M) {
+		if r.Context().Err() != nil {
+			return
+		}
 		data, _ := json.Marshal(v)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data)
-		http.NewResponseController(w).Flush()
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
+			return
+		}
+		_ = http.NewResponseController(w).Flush()
 	}
 	s = s.bound()
 	res := s.run(r.Context(), b, strings.HasSuffix(r.Pattern, "/apply"), false, send)
@@ -154,7 +160,15 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
 		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
-		return api.Obj(s.reload(r.Context(), m, ts)["gateway_sync"]), nil
+		if r.Context().Err() != nil {
+			return api.Fail(409, "线上制品或网关校验失败")
+		}
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
+		defer cancel()
+		return api.Obj(s.reload(commitCtx, m, ts)["gateway_sync"]), nil
+	}
+	if s.Remote != nil && (s.busy == nil || !s.busy.Load()) {
+		s.Remote.Reconcile(r.Context())
 	}
 
 	var j *batch
@@ -172,6 +186,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 	}
 	s.Live.RLock()
+	publishBusy := s.busy != nil && s.busy.Load()
 	m := s.Manifest()
 	live, _ := store.ReadFile(s.DataDir, "live/policy.yaml")
 	remoteChanged := s.Remote != nil && s.Remote.DraftChanged()
@@ -185,7 +200,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	s.Live.RUnlock()
 	synced := s.synced(m)
-	res := api.M{"gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced}
+	res := api.M{"gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced, "publish_busy": publishBusy}
 	draft, _ := s.ReadPolicy()
 	dirty := remoteChanged || string(draft) != string(live) || nodeparser.Dirty(s.State, m)
 	if j != nil {

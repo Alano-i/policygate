@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
-import { api, streamPublishSSE } from "../api/client";
+import { ApiError, api, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
 import { SmoothCollapse } from "../components/SmoothCollapse";
@@ -11,6 +11,13 @@ import {
   formatArtifactDeltaBytes,
   formatRenderTargetName,
 } from "../utils/uiHelpers";
+import {
+  PUBLISH_RECONNECT_DETAIL,
+  hasEnteredPublishStep5,
+  settlePublishStream,
+  shouldRecoverPublishDisconnect,
+  waitForPublishRecovery,
+} from "../utils/publishRecovery";
 import type {
   HistoryCommit,
   PipelineDegradation,
@@ -122,9 +129,20 @@ export function PublishHistory({
   const requestGeneration = useRef(0);
   const historyGeneration = useRef(0);
   const previewEpochRef = useRef(0);
+  const publishEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      publishEpochRef.current += 1;
+    };
+  }, []);
 
   const invalidatePreview = (clearDiff = false) => {
     previewEpochRef.current += 1;
+    publishEpochRef.current += 1;
     setPreviewPassed(false);
     if (clearDiff) {
       requestGeneration.current += 1;
@@ -191,6 +209,7 @@ export function PublishHistory({
   const reapplyLive = async () => {
     if (!status.live) return;
     ++requestGeneration.current;
+    publishEpochRef.current += 1;
     setRunning(true);
     try {
       const sync = await api.reapplyLive(status.live.commit_sha);
@@ -214,44 +233,51 @@ export function PublishHistory({
       return;
     }
     ++requestGeneration.current;
+    publishEpochRef.current += 1;
     const myPreviewEpoch = ++previewEpochRef.current;
     setRunning(true);
     setPreviewPassed(false);
     setLogs([]);
     setDegradations([]);
     setSteps(INITIAL_STEPS);
+    let deliveredResult: PipelineResult | null = null;
     try {
-      const res: PipelineResult | null = await streamPublishSSE(
-        "/api/publish/preview",
-        { check_remote: checkRemote, check_router: effectiveCheckRouter },
-        {
-          onStep: (st) => {
-            if (myPreviewEpoch !== previewEpochRef.current) return;
-            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p)));
-          },
-          onLog: (lg) => {
-            if (myPreviewEpoch !== previewEpochRef.current) return;
-            setLogs((prev) => [...prev, lg]);
-          },
-          onResult: (r) => {
-            if (myPreviewEpoch !== previewEpochRef.current) return;
-            ++requestGeneration.current;
-            if (r.diff) setDiff(r.diff);
-            if (r.target_kernel) setLastTargetKernel(r.target_kernel);
-            setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
-            setPreviewPassed(r.passed);
-          },
-        }
+      const res = await settlePublishStream(
+        () =>
+          streamPublishSSE(
+            "/api/publish/preview",
+            { check_remote: checkRemote, check_router: effectiveCheckRouter },
+            {
+              onStep: (st) => {
+                if (myPreviewEpoch !== previewEpochRef.current) return;
+                setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p)));
+              },
+              onLog: (lg) => {
+                if (myPreviewEpoch !== previewEpochRef.current) return;
+                setLogs((prev) => [...prev, lg]);
+              },
+              onResult: (r) => {
+                if (myPreviewEpoch !== previewEpochRef.current) return;
+                deliveredResult = r;
+                ++requestGeneration.current;
+                if (r.diff) setDiff(r.diff);
+                if (r.target_kernel) setLastTargetKernel(r.target_kernel);
+                setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
+                setPreviewPassed(r.passed);
+              },
+            }
+          ),
+        () => deliveredResult
       );
       if (myPreviewEpoch !== previewEpochRef.current) return;
-      if (res?.passed && res.diff?.gateway_out_of_sync && !res.diff.has_changes) {
+      if (res.passed && res.diff?.gateway_out_of_sync && !res.diff.has_changes) {
         flash("warn", "网关尚未同步，可重新下发线上版本。");
-      } else if (res?.passed && res?.diff && !res.diff.has_changes) {
+      } else if (res.passed && res.diff && !res.diff.has_changes) {
         flash("ok", "预演校验全部通过，策略与全部产物均与当前线上版本一致，无需发布。");
-      } else if (res?.passed) {
+      } else if (res.passed) {
         flash("ok", "预演校验全部通过！现在可以点击「2. 发布到线上」。");
       } else {
-        flash("error", `预演未通过：${res?.errors?.[0] || "请查看下方日志"}`);
+        flash("error", `预演未通过：${res.errors?.[0] || "请查看下方日志"}`);
       }
     } catch (ex) {
       if (myPreviewEpoch !== previewEpochRef.current) return;
@@ -275,32 +301,52 @@ export function PublishHistory({
       return;
     }
     ++requestGeneration.current;
+    const myPublishEpoch = ++publishEpochRef.current;
+    const isCancelled = () => !mountedRef.current || myPublishEpoch !== publishEpochRef.current;
+    const previousCommitSha = status.live?.commit_sha ?? null;
+    const expectReload = !isClientOnly && reloadMomo && Boolean(gatewayControlAvailable);
+    const hadChanges = hasChanges;
+    let enteredStep5 = false;
+    let deliveredResult: PipelineResult | null = null;
     setRunning(true);
     setLogs([]);
     setDegradations([]);
     setSteps(INITIAL_STEPS);
     try {
-      const res = await streamPublishSSE(
-        "/api/publish/apply",
-        {
-          message: commitMessage.trim(),
-          check_remote: checkRemote,
-          check_router: effectiveCheckRouter,
-          reload_momo: isClientOnly ? false : reloadMomo,
-        },
-        {
-          onStep: (st) =>
-            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
-          onLog: (lg) => setLogs((prev) => [...prev, lg]),
-          onResult: (r) => {
-            ++requestGeneration.current;
-            if (r.diff) setDiff(r.diff);
-            if (r.target_kernel) setLastTargetKernel(r.target_kernel);
-            setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
-          },
-        }
+      const res = await settlePublishStream(
+        () =>
+          streamPublishSSE(
+            "/api/publish/apply",
+            {
+              message: commitMessage.trim(),
+              check_remote: checkRemote,
+              check_router: effectiveCheckRouter,
+              reload_momo: isClientOnly ? false : reloadMomo,
+            },
+            {
+              onStep: (st) => {
+                if (isCancelled()) return;
+                if (hasEnteredPublishStep5(st, hadChanges)) enteredStep5 = true;
+                setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p)));
+              },
+              onLog: (lg) => {
+                if (isCancelled()) return;
+                setLogs((prev) => [...prev, lg]);
+              },
+              onResult: (r) => {
+                if (isCancelled()) return;
+                deliveredResult = r;
+                ++requestGeneration.current;
+                if (r.diff) setDiff(r.diff);
+                if (r.target_kernel) setLastTargetKernel(r.target_kernel);
+                setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
+              },
+            }
+          ),
+        () => deliveredResult
       );
-      if (res?.applied) {
+      if (isCancelled()) return;
+      if (res.applied) {
         setPreviewPassed(false);
         setCommitMessage("");
         flash(
@@ -309,16 +355,82 @@ export function PublishHistory({
         );
         await onRefreshAll();
         await loadDiffAndHistory();
-      } else if (res?.no_changes) {
+      } else if (res.no_changes) {
         setPreviewPassed(false);
         flash("ok", "策略与全部产物均与当前线上版本一致，已跳过发布与代理网关重载。");
       } else {
-        flash("error", `发布中止：${res?.errors?.[0] || "校验未通过"}`);
+        flash("error", `发布中止：${res.errors?.[0] || "校验未通过"}`);
       }
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (isCancelled()) return;
+      if (
+        shouldRecoverPublishDisconnect({
+          endpoint: "/api/publish/apply",
+          error: ex,
+          isApiError: ex instanceof ApiError,
+          receivedResult: deliveredResult !== null,
+          enteredStep5,
+        })
+      ) {
+        setSteps((prev) =>
+          prev.map((p) =>
+            p.step === 5
+              ? { ...p, status: "running", detail: PUBLISH_RECONNECT_DETAIL }
+              : p
+          )
+        );
+        const outcome = await waitForPublishRecovery({
+          previousCommitSha,
+          expectReload,
+          pollStatus: () => api.getStatus(),
+          pollDiff: () => api.getPublishDiff(),
+          isCancelled,
+        });
+        if (outcome.status === "cancelled" || isCancelled()) return;
+        if (outcome.status === "committed") {
+          const shortSha =
+            outcome.nextStatus.live?.short_sha ||
+            outcome.nextStatus.live?.commit_sha?.slice(0, 7) ||
+            "";
+          const needsSyncHint = expectReload && !outcome.reloaded;
+          setSteps((prev) =>
+            prev.map((p) =>
+              p.step === 5
+                ? {
+                    ...p,
+                    status: needsSyncHint ? "warn" : "ok",
+                    detail: needsSyncHint ? `已发布 ${shortSha}（网关待同步）` : `已发布 ${shortSha}`,
+                  }
+                : p
+            )
+          );
+          setDiff(outcome.nextDiff.diff);
+          setPreviewPassed(false);
+          setCommitMessage("");
+          flash(
+            needsSyncHint ? "warn" : "ok",
+            needsSyncHint
+              ? `已发布版本 ${shortSha}，但代理网关尚未确认同步，请检查或重新下发。`
+              : `已发布版本 ${shortSha}，线上订阅已切换至最新版本${outcome.reloaded ? "，代理网关已重载" : ""}。`
+          );
+          await onRefreshAll();
+          await loadDiffAndHistory();
+        } else {
+          setSteps((prev) =>
+            prev.map((p) =>
+              p.step === 5 ? { ...p, status: "error", detail: outcome.detail } : p
+            )
+          );
+          if (outcome.nextDiff) setDiff(outcome.nextDiff.diff);
+          flash("error", outcome.detail);
+          await onRefreshAll();
+          await loadDiffAndHistory();
+        }
+      } else {
+        flash("error", ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      setRunning(false);
+      if (!isCancelled()) setRunning(false);
     }
   };
 

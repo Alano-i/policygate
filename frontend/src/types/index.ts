@@ -780,7 +780,9 @@ export interface PanelStatus {
   gateway_network?: GatewayNetworkInfo;
   settings_generation?: number;
   embedded_gateway?: boolean;
+  gateway_synced?: boolean;
   gateway_out_of_sync?: boolean;
+  publish_busy?: boolean;
   gateway_sync?: GatewaySync | null;
   dirty: boolean;
   has_live: boolean;

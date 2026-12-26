@@ -18,7 +18,11 @@ import (
 	"policygate/gateway/internal/panel/gwdriver"
 )
 
-const prefix = "/v1/remote-access/"
+const (
+	prefix           = "/v1/remote-access/"
+	commitTimeout    = 90 * time.Second
+	reconcileTimeout = 15 * time.Second
+)
 
 var uncertain = errors.New("RA_PUBLISH_UNCERTAIN_LOCKED")
 var denied = errors.New("RA_REVOKED_CREDENTIAL_IN_ARTIFACT")
@@ -117,6 +121,7 @@ func (a *Service) protected(c, o M) []string {
 }
 
 func (a *Service) Prepare(ctx context.Context, active bool, policy M) (*Plan, error) {
+	a.Reconcile(ctx)
 	a.Live.RLock()
 	a.Remote.RLock()
 	base, rev, c := a.load("active"), a.load("revocations"), a.load("draft")
@@ -360,16 +365,18 @@ func (a *Service) Publish(ctx context.Context, p *Plan, i M, rendered map[string
 	if e = a.begin(p, i, rendered); e != nil {
 		return nil, e
 	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
 	req := p.payload(string(raw))
 	maps.Copy(req, M{"generation": gen, "commit_sha": "ra:" + gen, "verify_timeout_sec": 10, "expected_active_sha256": i["gateway_previous_sha256"]})
-	out, applyErr := p.driver.Call(ctx, "POST", "/v1/apply", req)
-	post, _ := p.driver.Call(ctx, "GET", prefix+"status", nil)
+	out, applyErr := p.driver.Call(commitCtx, "POST", "/v1/apply", req)
+	post, _ := p.driver.Call(commitCtx, "GET", prefix+"status", nil)
 	// A simultaneous revocation or emergency shutdown supersedes the
 	// candidate. Only a previously confirmed policy may be used for eviction.
 	compensate := false
 	defer func() {
 		if compensate {
-			a.evict(ctx, p, post, sha)
+			a.evict(commitCtx, p, post, sha)
 		}
 	}()
 	a.lock()
@@ -470,19 +477,30 @@ func (a *Service) finish(i, meta M) (M, error) {
 }
 
 func (a *Service) Reconcile(ctx context.Context) {
+	needsReconcile := func() (M, bool) {
+		a.Remote.RLock()
+		i := a.load("intent")
+		a.Remote.RUnlock()
+		return i, i != nil && pending(i) && i["reapply_eviction_failed"] != true && !a.AdminLocked()
+	}
+	if _, ok := needsReconcile(); !ok {
+		return
+	}
 	if !a.publishing.CompareAndSwap(false, true) {
 		return
 	}
 	defer a.publishing.Store(false)
-	i := a.load("intent")
-	if i == nil || !pending(i) || i["reapply_eviction_failed"] == true || a.AdminLocked() {
+	i, ok := needsReconcile()
+	if !ok {
 		return
 	}
 	d := a.Drivers.Current()
 	if !local(d) {
 		return
 	}
-	g, _ := d.Call(ctx, "GET", prefix+"status", nil)
+	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout)
+	defer cancel()
+	g, _ := d.Call(reconcileCtx, "GET", prefix+"status", nil)
 	a.lock()
 	defer a.unlock()
 	if canonical(i) != canonical(a.load("intent")) || a.load("active")["emergency_disabled"] == true {
@@ -513,6 +531,7 @@ func (a *Service) Reconcile(ctx context.Context) {
 
 func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	fail := func() (M, *api.Failure) { return failure(409, "RA_PUBLISH_UNCERTAIN_LOCKED") }
+	a.Reconcile(ctx)
 	if !a.publishing.CompareAndSwap(false, true) {
 		return fail()
 	}
@@ -562,18 +581,20 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	}
 	ts, _ := LoadTailscale(a.SecretsDir)
 	raw, e = GatewayConfig(raw, ts, obj(m["singbox_compat"]))
-	if e != nil {
+	if e != nil || ctx.Err() != nil {
 		return fail()
 	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
 	b := p.payload(string(raw))
 	maps.Copy(b, M{"commit_sha": m["commit_sha"], "generation": gen, "expected_active_sha256": pre["active_sha256"], "verify_timeout_sec": 10})
-	out, e := p.driver.Call(ctx, "POST", "/v1/apply", b)
-	post, _ := p.driver.Call(ctx, "GET", prefix+"status", nil)
+	out, e := p.driver.Call(commitCtx, "POST", "/v1/apply", b)
+	post, _ := p.driver.Call(commitCtx, "GET", prefix+"status", nil)
 	a.lock()
 	if !a.guard(p) {
 		compensate := a.load("active")["emergency_disabled"] != p.base["emergency_disabled"] || num(a.load("revocations")["revocation_version"]) != num(p.rev["revocation_version"])
 		a.unlock()
-		if compensate && !a.evict(ctx, p, post, digest(raw)) {
+		if compensate && !a.evict(commitCtx, p, post, digest(raw)) {
 			a.lock()
 			// This journal cannot be committed by reconciliation. Only a fresh,
 			// validated publication can lift the lock after failed eviction.

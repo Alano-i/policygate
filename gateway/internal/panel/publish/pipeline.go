@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/compiler"
@@ -29,10 +30,13 @@ type GatewayValidator = gwdriver.GatewayValidator
 type GatewayController interface {
 	Apply(context.Context, string, []byte) error
 }
+const commitTimeout = 90 * time.Second
+
 type RemoteAccessHook interface {
 	Prepare(context.Context, bool, api.M) (*remoteaccess.Plan, error)
 	Publish(context.Context, *remoteaccess.Plan, api.M, map[string]string) (api.M, error)
 	DraftChanged() bool
+	Reconcile(context.Context)
 	Reapply(context.Context, api.M, api.M) (api.M, *api.Failure)
 }
 type Service struct {
@@ -388,6 +392,8 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	if ctx.Err() != nil || s.Drivers != nil && s.Settings.Generation() != s.generation {
 		return fail(5, "请求已取消")
 	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
 	message := api.Or(api.S(b, "message"), "Update routing policy")
 	if j.plan != nil || j.tailscale.AuthKey != "" {
 		message = s.Config.CollectSecrets()(message)
@@ -396,7 +402,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	var e error
 	if j.plan != nil {
 		i := api.M{"policy_yaml": j.raw, "rules_json": j.result.Rules, "commit_message": message, "nodes_fingerprint": j.fp, "singbox_compat": j.compat, "target_kernel": j.kernel, "degradations": j.meta["degradations"]}
-		m, e = s.Remote.Publish(ctx, j.plan, i, j.rendered)
+		m, e = s.Remote.Publish(commitCtx, j.plan, i, j.rendered)
 		if e != nil {
 			if strings.HasPrefix(e.Error(), "RA_") {
 				return fail(5, e.Error())
@@ -418,7 +424,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	res["applied"] = true
 	maps.Copy(res, api.Copy(m, "commit_sha", "short_sha", "published_at"))
 	if j.plan == nil && s.Controller != nil && api.Default(b["reload_gateway"], b["reload_momo"]) != false {
-		sync := s.reload(ctx, m, j.tailscale)
+		sync := s.reload(commitCtx, m, j.tailscale)
 		maps.Copy(res, sync)
 		res["momo_reloaded"] = sync["gateway_synced"]
 		res["gateway_reloaded"] = sync["gateway_synced"]

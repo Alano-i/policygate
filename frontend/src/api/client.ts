@@ -1065,14 +1065,17 @@ export async function streamPublishSSE(
   endpoint: "/api/publish/preview" | "/api/publish/apply",
   payload: Record<string, unknown>,
   handlers: SSEHandlers
-): Promise<PipelineResult | null> {
+): Promise<PipelineResult> {
   const res = await adminFetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok || !res.body) {
-    throw new Error(`SSE 请求失败：HTTP ${res.status}`);
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  if (!res.body) {
+    throw new ApiError(`SSE 响应体为空：HTTP ${res.status}`, { status: res.status });
   }
 
   const reader = res.body.getReader();
@@ -1112,8 +1115,12 @@ export async function streamPublishSSE(
       idx = buffer.indexOf("\n\n");
     }
   }
+  buffer += decoder.decode();
   if (buffer.trim()) {
     dispatchBlock(buffer);
+  }
+  if (finalResult === null) {
+    throw new Error("SSE 连接已断开，未收到服务端结果");
   }
   return finalResult;
 }
