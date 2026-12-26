@@ -59,17 +59,17 @@ func TestFrameRedaction(t *testing.T) {
 
 func TestTopologyPolicyTypes(t *testing.T) {
 	proxies := api.M{
-		"节点选择":             api.M{"type": "Selector", "now": "香港", "all": []any{"香港", "DIRECT"}},
-		"Talkatone&PalPal": api.M{"type": "Selector", "now": "新加坡", "all": []any{"新加坡", "DIRECT"}},
-		"香港":               api.M{"type": "Selector", "now": "hk-1", "all": []any{"hk-1"}},
-		"英国":               api.M{"type": "URLTest", "now": "uk-1", "all": []any{"uk-1"}},
-		"hk-1":             api.M{"type": "AnyTLS"},
-		"uk-1":             api.M{"type": "AnyTLS"},
+		"节点选择": api.M{"type": "Selector", "now": "香港", "all": []any{"香港", "DIRECT"}},
+		"金融服务": api.M{"type": "Selector", "now": "新加坡", "all": []any{"新加坡", "DIRECT"}},
+		"香港":   api.M{"type": "Selector", "now": "hk-1", "all": []any{"hk-1"}},
+		"英国":   api.M{"type": "URLTest", "now": "uk-1", "all": []any{"uk-1"}},
+		"hk-1": api.M{"type": "AnyTLS"},
+		"uk-1": api.M{"type": "AnyTLS"},
 	}
 	policy := api.M{
 		"scenes": []any{
 			api.M{"name": "节点选择", "options": []any{"香港", "DIRECT"}},
-			api.M{"name": "Talkatone&PalPal", "type": "fallback", "options": []any{"新加坡", "DIRECT"}},
+			api.M{"name": "金融服务", "type": "fallback", "options": []any{"新加坡", "DIRECT"}},
 		},
 		"regions": api.M{
 			"list": []any{
@@ -80,10 +80,10 @@ func TestTopologyPolicyTypes(t *testing.T) {
 	}
 	groups, _ := Topology(proxies, policy)
 	want := map[string]string{
-		"节点选择":             "selector",
-		"Talkatone&PalPal": "fallback",
-		"香港":               "fallback",
-		"英国":               "urltest",
+		"节点选择": "selector",
+		"金融服务": "fallback",
+		"香港":   "fallback",
+		"英国":   "urltest",
 	}
 	if len(groups) != len(want) {
 		t.Fatalf("expected %d groups, got %d: %+v", len(want), len(groups), groups)

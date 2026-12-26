@@ -79,9 +79,9 @@ const NON_TESTABLE_MEMBER_NAMES = new Set(["REJECT"]);
 const NON_TESTABLE_PROXY_TYPES = new Set(["reject", "rejectdrop", "block"]);
 
 const LATENCY_COLORS = {
-  good: "#3BAE63",
-  warn: "#DA9F50",
-  bad: "#E4434C",
+  good: "var(--good)",
+  warn: "var(--warning)",
+  bad: "var(--critical)",
   untested: "color-mix(in srgb, var(--text-muted) 42%, transparent)",
 };
 
@@ -541,28 +541,75 @@ export function Overview({
 
   const strippedSystemGroupMap = useMemo(() => {
     const map = new Map<string, string>();
+    const leaves = overview?.proxies || {};
     for (const sysName of systemGroups) {
       const stripped = stripLeadingGroupEmoji(sysName);
-      if (stripped && stripped !== sysName) {
+      if (stripped && stripped !== sysName && !Object.prototype.hasOwnProperty.call(leaves, stripped)) {
         map.set(stripped, sysName);
       }
     }
     return map;
-  }, []);
+  }, [overview]);
 
   const groupsByStrippedName = useMemo(() => {
     const map = new Map<string, RuntimeGroup>();
+    const leaves = overview?.proxies || {};
     for (const grp of overview?.groups || []) {
       const stripped = stripLeadingGroupEmoji(grp.name);
-      if (stripped && stripped !== grp.name && !groupsByName.has(stripped) && !map.has(stripped)) {
+      if (
+        stripped &&
+        stripped !== grp.name &&
+        !groupsByName.has(stripped) &&
+        !Object.prototype.hasOwnProperty.call(leaves, stripped) &&
+        !map.has(stripped)
+      ) {
         map.set(stripped, grp);
       }
-      if (grp.policy_name && !groupsByName.has(grp.policy_name) && !map.has(grp.policy_name)) {
+      if (
+        grp.policy_name &&
+        !groupsByName.has(grp.policy_name) &&
+        !Object.prototype.hasOwnProperty.call(leaves, grp.policy_name) &&
+        !map.has(grp.policy_name)
+      ) {
         map.set(grp.policy_name, grp);
       }
     }
     return map;
   }, [overview, groupsByName]);
+
+  // 与导出层一致的重名碰撞保护：若剥离前缀 Emoji 后的名称已被现有其他策略组、节点或前序组占用，则保留原名 Emoji。
+  const allowedStripGroupNames = useMemo(() => {
+    const allowed = new Set<string>();
+    if (!stripEmojiEnabled) return allowed;
+    const taken = new Set<string>([
+      "DIRECT",
+      "REJECT",
+      "REJECT-DROP",
+      "REJECT-TINYGIF",
+      "REJECT-NO-DROP",
+      "COMPATIBLE",
+      "PASS",
+      "GLOBAL",
+    ]);
+    for (const leafName of Object.keys(overview?.proxies || {})) {
+      taken.add(leafName);
+    }
+    for (const grp of overview?.groups || []) {
+      taken.add(grp.name);
+    }
+    const candidates = [
+      ...(overview?.groups || []).map((g) => g.name),
+      ...systemGroups,
+    ];
+    for (const orig of candidates) {
+      if (!orig || allowed.has(orig)) continue;
+      const stripped = stripLeadingGroupEmoji(orig);
+      if (!stripped || stripped === orig || taken.has(stripped)) continue;
+      taken.add(stripped);
+      allowed.add(orig);
+    }
+    return allowed;
+  }, [overview, stripEmojiEnabled]);
 
   const resolveGroupIconByName = useCallback(
     (name: string, fallbackCategory?: RuntimeGroup["category"]): string => {
@@ -595,7 +642,7 @@ export function Overview({
     [strippedSystemGroupMap, liveIconsCfg]
   );
 
-  // 仅对已知策略组（含内置系统组及其剥离名）在开启 strip_emoji 且 Clash 端配备有效图标时剥离前缀 Emoji，保留真实代理节点的国旗。
+  // 仅对已知策略组（含内置系统组及其剥离名）在开启 strip_emoji、无重名碰撞且 Clash 端配备有效图标时剥离前缀 Emoji，保留真实代理节点的国旗。
   const formatOverviewTargetName = useCallback(
     (name: string): string => {
       if (!name) return name;
@@ -605,9 +652,20 @@ export function Overview({
         systemGroups.includes(name) ||
         strippedSystemGroupMap.has(name);
       if (!isGroup) return name;
-      return formatGroupDisplayName(name, Boolean(resolveGroupIconByName(name)), stripEmojiEnabled);
+      return formatGroupDisplayName(
+        name,
+        Boolean(resolveGroupIconByName(name)),
+        stripEmojiEnabled && allowedStripGroupNames.has(name)
+      );
     },
-    [groupsByName, groupsByStrippedName, strippedSystemGroupMap, resolveGroupIconByName, stripEmojiEnabled]
+    [
+      groupsByName,
+      groupsByStrippedName,
+      strippedSystemGroupMap,
+      resolveGroupIconByName,
+      stripEmojiEnabled,
+      allowedStripGroupNames,
+    ]
   );
 
   // Sort VPS monitors by risk: suspended -> fetch error -> over warn threshold -> descending used_pct (disabled last)
@@ -817,7 +875,11 @@ export function Overview({
     };
 
     const groupIconUrl = resolveRuntimeGroupIcon(g);
-    const displayName = formatGroupDisplayName(g.name, Boolean(groupIconUrl), stripEmojiEnabled);
+    const displayName = formatGroupDisplayName(
+      g.name,
+      Boolean(groupIconUrl),
+      stripEmojiEnabled && allowedStripGroupNames.has(g.name)
+    );
     const groupTypeLabel = formatRuntimeGroupTypeLabel(g.type, g.policy_type);
     const displayNow = g.now ? formatOverviewTargetName(g.now) : "-";
     const displayResolved = g.resolved_node ? formatOverviewTargetName(g.resolved_node) : "";

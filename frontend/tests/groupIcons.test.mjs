@@ -633,6 +633,7 @@ test("stripLeadingGroupEmoji, formatGroupDisplayName and cleanGroupIcons strip_e
     ["⌀ Servers", "⌀ Servers"],
     ["⌘ Mac", "⌘ Mac"],
     ["★ VIP", "★ VIP"],
+    ["\u{1F6D8} Unassigned", "\u{1F6D8} Unassigned"],
     ["🐸\uFEFF手动选择", "\uFEFF手动选择"],
     ["5G 专线", "5G 专线"],
     ["123 节点", "123 节点"],

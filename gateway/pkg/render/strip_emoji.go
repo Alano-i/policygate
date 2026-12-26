@@ -6,7 +6,9 @@ import (
 )
 
 func validStrippedGroupName(name string) bool {
-	if !NodeDetourTarget(name) ||
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed != name ||
+		omitDetour[strings.ToLower(trimmed)] || !NodeDetourTarget(name) ||
 		strings.HasPrefix(name, "#") || strings.HasPrefix(name, ";") ||
 		strings.ContainsAny(name, ",=\"'") {
 		return false

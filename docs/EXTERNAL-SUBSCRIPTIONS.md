@@ -62,6 +62,7 @@ group_icons:
   base_url: https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons
   emoji_base_url: ""                # 留空自动；填镜像前缀则强制 Clash 端 EMOJI:: 走 Twemoji
   clash_b1_icons: false             # 兼容选项：仅将直接填写的顶层 B1:: 映射为 Icons8 PNG
+  strip_emoji: false                # 开启后，自动隐藏有图标策略组名称开头的重复前缀 Emoji
   system_overrides:
     "♻️ 自动选择": "preset:auto"
     "🍃 延迟辅助": "none"
@@ -77,6 +78,7 @@ group_icons:
 - **可选分端覆写（`{ surge, clash }`）**：当需要为两套客户端分别定制时，可在 `icon` 或 `system_overrides` 写入对象形式（例如 `{ surge: "SF::sparkles", clash: "preset:ai" }`）。任一侧留空将继续继承系统覆写或全局自动匹配；设为 `"none"` 表示仅禁用该端；`clash` 侧明确拒绝 Surge 专有的 `SF::` 与 `B1::` 语法（HTTP 422）。
 - **Surge 原生图标库与显式在线搜索**：面板「通用图标」与「Emoji」均纯本地瞬时检索；「Surge 原生」内置 96 项本地精选 `B1::` 图标与 `SF::` 输入区，输入关键词仅在本地筛选，**仅在用户主动点击「在线搜索」按钮时**才会向 `search.icons8.com` 发起扩展检索。
 - **5 个内置系统策略组**（`🐸 手动选择`、`♻️ 自动选择`、`🍃 延迟辅助`、`GLOBAL`、`🎯 全球直连`）保留原有名称；未启用 `auto_match` 且未手动覆写时保持 0 外链，优先级依次为单组 `icon`、`system_overrides`、全局自动匹配。
+- **有图标策略组自动去前缀 Emoji（`strip_emoji`）**：默认 `false` 不改变任何组名；开启后，面板展示以及导出 `Surge` / `Clash` 订阅时，仅对**当前目标端实际产出了非空有效图标**的策略组自动剥离名称开头的装饰性 Emoji 并同步重写规则与子项引用（无图标端与 `sing-box` 网关配置原样保留；若剥离后与现有节点、保留字或其他策略组重名，或形成不安全行首标识符，则自动回退保留原名）。
 - **校验与安全边界**：`base_url` 与 `emoji_base_url` 最长 440 字节、禁止查询参数，图标地址不经过 `settings.gh_proxy`；自定义外链须为 HTTP(S) 且最长 512 字节，禁止凭据、片段、空白、控制字符、逗号、引号和竖线等；`preset:<id>` 须在 106 项内置清单内；非法值在保存、重命名与编译时均会被拒绝（HTTP 422 且不回显用户输入）。预览图加载受限会自动降级为本地 Emoji 或徽章，不影响保存。
 
 ## 场景组策略类型、自建节点直选与策略组级联重命名

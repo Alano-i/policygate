@@ -188,137 +188,17 @@ function isSkinToneModifier(code: number): boolean {
   return code >= 0x1f3fb && code <= 0x1f3ff;
 }
 
-// 与 Go 端 isActualStripEmojiRune 1:1 严格对齐的 Unicode 标准 Emoji 基础码点判定（排除 ⌀ U+2300 等非 Emoji 技术符号）。
+const ASSIGNED_STRIP_EMOJI_RE = /^(?:\p{Emoji_Presentation}|\p{Extended_Pictographic})$/u;
+const UNICODE_EMOJI_PROP_RE = /^\p{Emoji}$/u;
+
+// 与 Go 端 isActualStripEmojiRune 1:1 严格对齐的已分配 Unicode 标准 Emoji 基础码点判定
+// （排除 ⌀ U+2300 等非 Emoji 技术符号以及 U+1F6D8 等未分配空洞码点）。
 function isActualStripEmojiCode(code: number): boolean {
-  if (code >= 0x1f300 && code <= 0x1faff) {
-    if (code >= 0x1f3fb && code <= 0x1f3ff) return false;
-    if (code >= 0x1f700 && code <= 0x1f90b) {
-      return (code >= 0x1f7e0 && code <= 0x1f7eb) || code === 0x1f7f0;
-    }
-    return true;
-  }
-  return (
-    code === 0x1f004 ||
-    code === 0x1f0cf ||
-    code === 0x1f170 ||
-    code === 0x1f171 ||
-    code === 0x1f17e ||
-    code === 0x1f17f ||
-    code === 0x1f18e ||
-    (code >= 0x1f191 && code <= 0x1f19a) ||
-    code === 0x1f201 ||
-    code === 0x1f202 ||
-    code === 0x1f21a ||
-    code === 0x1f22f ||
-    (code >= 0x1f232 && code <= 0x1f23a) ||
-    code === 0x1f250 ||
-    code === 0x1f251 ||
-    code === 0x203c ||
-    code === 0x2049 ||
-    (code >= 0x2194 && code <= 0x2199) ||
-    code === 0x21a9 ||
-    code === 0x21aa ||
-    code === 0x231a ||
-    code === 0x231b ||
-    code === 0x2328 ||
-    code === 0x23cf ||
-    (code >= 0x23e9 && code <= 0x23f3) ||
-    (code >= 0x23f8 && code <= 0x23fa) ||
-    code === 0x24c2 ||
-    code === 0x25aa ||
-    code === 0x25ab ||
-    code === 0x25b6 ||
-    code === 0x25c0 ||
-    (code >= 0x25fb && code <= 0x25fe) ||
-    (code >= 0x2600 && code <= 0x2604) ||
-    code === 0x260e ||
-    code === 0x2611 ||
-    code === 0x2614 ||
-    code === 0x2615 ||
-    code === 0x2618 ||
-    code === 0x261d ||
-    code === 0x2620 ||
-    code === 0x2622 ||
-    code === 0x2623 ||
-    code === 0x2626 ||
-    code === 0x262a ||
-    code === 0x262e ||
-    code === 0x262f ||
-    (code >= 0x2638 && code <= 0x263a) ||
-    code === 0x2640 ||
-    code === 0x2642 ||
-    (code >= 0x2648 && code <= 0x2653) ||
-    code === 0x265f ||
-    code === 0x2660 ||
-    code === 0x2663 ||
-    code === 0x2665 ||
-    code === 0x2666 ||
-    code === 0x2668 ||
-    code === 0x267b ||
-    code === 0x267e ||
-    code === 0x267f ||
-    (code >= 0x2692 && code <= 0x2697) ||
-    code === 0x2699 ||
-    code === 0x269b ||
-    code === 0x269c ||
-    code === 0x26a0 ||
-    code === 0x26a1 ||
-    code === 0x26a7 ||
-    code === 0x26aa ||
-    code === 0x26ab ||
-    code === 0x26b0 ||
-    code === 0x26b1 ||
-    code === 0x26bd ||
-    code === 0x26be ||
-    code === 0x26c4 ||
-    code === 0x26c5 ||
-    code === 0x26c8 ||
-    code === 0x26ce ||
-    code === 0x26cf ||
-    code === 0x26d1 ||
-    code === 0x26d3 ||
-    code === 0x26d4 ||
-    code === 0x26e9 ||
-    code === 0x26ea ||
-    (code >= 0x26f0 && code <= 0x26f5) ||
-    (code >= 0x26f7 && code <= 0x26fa) ||
-    code === 0x26fd ||
-    code === 0x2702 ||
-    code === 0x2705 ||
-    (code >= 0x2708 && code <= 0x270d) ||
-    code === 0x270f ||
-    code === 0x2712 ||
-    code === 0x2714 ||
-    code === 0x2716 ||
-    code === 0x271d ||
-    code === 0x2721 ||
-    code === 0x2728 ||
-    code === 0x2733 ||
-    code === 0x2734 ||
-    code === 0x2744 ||
-    code === 0x2747 ||
-    code === 0x274c ||
-    code === 0x274e ||
-    (code >= 0x2753 && code <= 0x2755) ||
-    code === 0x2757 ||
-    code === 0x2763 ||
-    code === 0x2764 ||
-    (code >= 0x2795 && code <= 0x2797) ||
-    code === 0x27a1 ||
-    code === 0x27b0 ||
-    code === 0x27bf ||
-    code === 0x2934 ||
-    code === 0x2935 ||
-    (code >= 0x2b05 && code <= 0x2b07) ||
-    code === 0x2b1b ||
-    code === 0x2b1c ||
-    code === 0x2b50 ||
-    code === 0x2b55 ||
-    code === 0x3030 ||
-    code === 0x303d ||
-    code === 0x3297 ||
-    code === 0x3299
-  );
+  if (code <= 0x7f) return false;
+  if (code === 0x00a9 || code === 0x00ae || code === 0x2122 || code === 0x2139) return false;
+  if (isRegionalIndicator(code) || isSkinToneModifier(code)) return false;
+  const ch = String.fromCodePoint(code);
+  return UNICODE_EMOJI_PROP_RE.test(ch) && ASSIGNED_STRIP_EMOJI_RE.test(ch);
 }
 
 // 与 Go 标准库 unicode.IsSpace 1:1 对齐的空白判定（不包含 U+FEFF BOM）。
