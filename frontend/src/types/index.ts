@@ -1796,11 +1796,15 @@ export interface UniFiTestResponse {
   error: string | null;
 }
 
+export type IkuaiAuthMode = "token" | "password";
+
 export interface IkuaiSettingsResponse {
   configured: boolean;
+  auth_mode: IkuaiAuthMode;
   url: string;
   username: string;
   verify_ssl: boolean;
+  has_token: boolean;
   has_password: boolean;
   synced_count: number;
   synced_at: string | null;
@@ -1809,6 +1813,7 @@ export interface IkuaiSettingsResponse {
 
 export interface IkuaiTestResponse {
   ok: boolean;
+  auth_mode?: IkuaiAuthMode;
   device_count: number;
   latency_ms: number;
   error: string | null;
@@ -2678,4 +2683,52 @@ export interface DashboardLatencyHistoryResponse {
     node_name: string;
     points: { ts: number; delay_ms: number | null; ok: boolean }[];
   }[];
+}
+
+// ---------------- System Online Update & Rollback ----------------
+
+export interface SystemUpdateReleaseNotes {
+  tag: string;
+  version: string;
+  published_at: string;
+  body: string;
+}
+
+export interface SystemUpdateTask {
+  id: string;
+  action: "upgrade" | "rollback" | "";
+  state: "idle" | "running" | "succeeded" | "failed";
+  target: string;
+  progress: number;
+  message: string;
+  source?: "manual" | "auto" | "";
+  rolled_back?: boolean;
+  error?: string;
+  updated_at?: string;
+}
+
+export interface SystemUpdateBackupSlot {
+  id: string;
+  version: string;
+  created_at: string;
+}
+
+export interface SystemUpdateStatusResponse {
+  current_version: string;
+  arch: string;
+  deployment_kind: "systemd" | "docker";
+  can_self_update: boolean;
+  self_update_reason?: string;
+  docker_upgrade_cmd?: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  checked_at: string;
+  check_error?: string;
+  release_notes: SystemUpdateReleaseNotes | null;
+  auto_update: boolean;
+  auto_update_hour: number;
+  skipped_version?: string;
+  task: SystemUpdateTask;
+  previous_backup: SystemUpdateBackupSlot | null;
 }

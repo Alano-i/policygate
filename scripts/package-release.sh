@@ -26,9 +26,9 @@ cp -R "$FRONTEND_DIST" "$pkg/frontend/dist"
     -ldflags="-s -w -X main.version=$version -X main.commit=$commit -X main.buildTime=$built" \
     -o "$pkg/bin/policygate" ./cmd/policygate)
 install -m 755 gateway/scripts/{policygate-dataplane,fetch-singbox,fetch-nexttrace}.sh "$pkg/libexec/"
-install -m 755 scripts/policygate-systemd.sh "$pkg/scripts/"
+install -m 755 scripts/policygate-systemd.sh scripts/policygate-updater.sh "$pkg/scripts/"
 cp gateway/bootstrap-config.json scripts/systemd/policygate.env.example "$pkg/etc/"
-cp scripts/systemd/*.service "$pkg/systemd/"
+cp scripts/systemd/*.service scripts/systemd/*.path "$pkg/systemd/"
 cp gateway/{singbox,nexttrace}-checksums.txt "$pkg/checksums/"
 for dep in SINGBOX_VERSION NEXTTRACE_VERSION; do
     pin=$(awk -v key="$dep" '$1=="ARG" && index($2,key"=")==1 {print $2}' Dockerfile | sort -u)

@@ -14,11 +14,11 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 tar -xzf "$pkg" -C "$dir"
 cd "$dir"
-for file in bin/policygate libexec/{policygate-dataplane,fetch-singbox,fetch-nexttrace}.sh scripts/policygate-systemd.sh; do
+for file in bin/policygate libexec/{policygate-dataplane,fetch-singbox,fetch-nexttrace}.sh scripts/{policygate-systemd,policygate-updater}.sh; do
     test -x "$file"
 done
 for file in frontend/dist/index.html etc/{bootstrap-config.json,policygate.env.example} \
-    checksums/{versions,singbox-checksums.txt,nexttrace-checksums.txt} systemd/policygate-{panel,gateway,aio}.service; do
+    checksums/{versions,singbox-checksums.txt,nexttrace-checksums.txt} systemd/policygate-{panel,gateway,aio,updater}.service systemd/policygate-updater.path; do
     test -s "$file"
 done
 readelf -l bin/policygate > headers

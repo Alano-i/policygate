@@ -252,6 +252,9 @@ check_units() {
 validate_stage() {
     local config=${GATEWAY_CONFIG_PATH:-$state/config.json}
     bash -n "$stage/scripts/policygate-systemd.sh"
+    if [[ -f $stage/scripts/policygate-updater.sh ]]; then
+        bash -n "$stage/scripts/policygate-updater.sh"
+    fi
     sh -n "$stage/libexec/policygate-dataplane.sh"
     "$stage/bin/policygate-panel" --version --role panel
     [[ $scope != panel ]] || return 0
@@ -406,7 +409,14 @@ activate() {
         for unit in "${units[@]}"; do
             install -m 644 "$live/systemd/$unit" "$unitdir/$unit"
         done
+        if [[ -f $live/systemd/policygate-updater.service && -f $live/systemd/policygate-updater.path ]]; then
+            install -m 644 "$live/systemd/policygate-updater.service" "$unitdir/policygate-updater.service"
+            install -m 644 "$live/systemd/policygate-updater.path" "$unitdir/policygate-updater.path"
+        fi
         systemctl daemon-reload
+        if [[ -f $unitdir/policygate-updater.path ]]; then
+            systemctl enable --now policygate-updater.path || :
+        fi
         if [[ $action == install ]]; then
             systemctl enable --now "${units[@]}"
         else
@@ -485,8 +495,10 @@ uninstall() {
     fi
     check_units
     systemctl disable --now "${units[@]}"
+    systemctl disable --now policygate-updater.path 2>/dev/null || :
     cleanup_network
     for unit in "${units[@]}"; do rm "$unitdir/$unit"; done
+    rm -f "$unitdir/policygate-updater.path" "$unitdir/policygate-updater.service"
     systemctl daemon-reload
     if [[ ! -L $sysfile ]] && cmp -s "$sysfile" "$app/sysctl.conf"; then rm "$sysfile"; fi
     if [[ $(readlink "$link") == "$live/scripts/policygate-systemd.sh" ]]; then rm "$link"; fi
