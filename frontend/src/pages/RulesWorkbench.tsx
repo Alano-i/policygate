@@ -2882,7 +2882,7 @@ export function RulesWorkbench({
                     </div>
                     <button
                       type="button"
-                      className="text-[11px] underline cursor-pointer"
+                      className="pg-inline-action text-[11px] cursor-pointer"
                       style={{ color: "var(--accent)" }}
                       onClick={() => setOverrideScope("edit_matched_rule")}
                     >

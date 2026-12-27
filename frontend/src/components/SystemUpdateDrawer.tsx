@@ -420,7 +420,7 @@ export function SystemUpdateDrawer({
                       {markdownBlocks.length > 0 && notesOverflow && (
                         <button
                           type="button"
-                          className="bg-transparent border-0 p-0 text-[11.5px] font-medium cursor-pointer hover:underline"
+                          className="pg-inline-action bg-transparent border-0 text-[11.5px] font-medium cursor-pointer"
                           style={{ color: "var(--accent)" }}
                           onClick={() => setNotesExpanded((v) => !v)}
                         >

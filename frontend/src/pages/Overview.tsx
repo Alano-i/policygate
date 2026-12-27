@@ -1706,7 +1706,7 @@ export function Overview({
               临时生效 · 改永久默认 →
               <button
                 type="button"
-                className="underline font-medium cursor-pointer"
+                className="pg-inline-action font-medium cursor-pointer"
                 style={{ color: "var(--accent)" }}
                 onClick={onGoScenes}
               >

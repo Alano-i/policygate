@@ -459,7 +459,7 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
               >
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 text-[11px] cursor-pointer hover:underline bg-transparent border-0 p-0"
+                  className="pg-inline-action pg-inline-action-muted inline-flex items-center gap-1 text-[11px] cursor-pointer bg-transparent border-0"
                   style={{ color: "var(--text-muted)" }}
                   aria-expanded={showRaw}
                   data-testid={`diag-toggle-raw-${item.id}`}
@@ -470,7 +470,7 @@ function CheckCard({ item }: { item: DiagnosticCheckItem }) {
                 </button>
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 text-[11px] cursor-pointer hover:underline bg-transparent border-0 p-0"
+                  className={`pg-inline-action ${copiedRaw ? "" : "pg-inline-action-muted"} inline-flex items-center gap-1 text-[11px] cursor-pointer bg-transparent border-0`}
                   style={{ color: copiedRaw ? "var(--good-ink)" : "var(--text-muted)" }}
                   data-testid={`diag-copy-raw-${item.id}`}
                   onClick={() => void handleCopyRawJson()}

@@ -353,7 +353,7 @@ export function Topbar({
                       <span className="mono font-semibold truncate">{result.domain}</span>
                       <button
                         type="button"
-                        className="text-xs underline cursor-pointer shrink-0"
+                        className="pg-inline-action pg-inline-action-muted text-xs cursor-pointer shrink-0"
                         style={{ color: "var(--text-muted)" }}
                         onClick={closePopover}
                       >
@@ -416,7 +416,7 @@ export function Topbar({
                         data-testid="topbar-open-trace-empty"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => openTraceModal("")}
-                        className="inline-flex items-center gap-1 shrink-0 font-medium cursor-pointer hover:underline"
+                        className="pg-inline-action inline-flex items-center gap-1 shrink-0 font-medium cursor-pointer"
                         style={{ color: "var(--accent)" }}
                       >
                         <span>打开追踪窗口</span>

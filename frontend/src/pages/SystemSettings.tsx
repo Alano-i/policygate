@@ -2917,11 +2917,9 @@ export function SystemSettings({
                         </span>
                         <button
                           type="button"
-                          className="cursor-pointer underline"
+                          className={`pg-inline-action ${owForm.clearPrivateKey ? "" : "pg-inline-action-muted"} cursor-pointer bg-transparent border-0`}
                           style={{
                             color: owForm.clearPrivateKey ? "var(--accent)" : "var(--text-secondary)",
-                            background: "transparent",
-                            border: "none",
                           }}
                           onClick={() =>
                             setOwForm((prev) =>
@@ -3025,11 +3023,9 @@ export function SystemSettings({
                     <div className="flex items-center justify-end text-[11px]">
                       <button
                         type="button"
-                        className="cursor-pointer underline"
+                        className={`pg-inline-action ${owForm.clearPassword ? "" : "pg-inline-action-muted"} cursor-pointer bg-transparent border-0`}
                         style={{
                           color: owForm.clearPassword ? "var(--accent)" : "var(--text-secondary)",
-                          background: "transparent",
-                          border: "none",
                         }}
                         onClick={() =>
                           setOwForm((prev) =>

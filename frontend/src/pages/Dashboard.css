@@ -401,7 +401,7 @@
 .pg-dashboard .originSettings .action{padding:0 18px;background:var(--pgd-hover);font-size:13px}
 .pg-dashboard .originSettings .action:enabled:hover{border-color:var(--pgd-accent)}
 .pg-dashboard .originSettings .resetOrigin{font-size:13px;margin-top:12px;color:var(--pgd-accent)}
-.pg-dashboard .originSettings .resetOrigin:hover{text-decoration:underline}
+.pg-dashboard .originSettings .resetOrigin:enabled:hover{color:var(--pgd-fg)}
 .pg-dashboard .originSettings [role=alert]{color:var(--pgd-amber);margin-bottom:0}
 @media(min-width:971px){
  .pg-dashboard .rail{text-shadow:0 1px 5px var(--pgd-bg)}

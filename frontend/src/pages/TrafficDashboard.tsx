@@ -771,7 +771,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
             <button
               type="button"
-              className="text-[11px] underline cursor-pointer bg-transparent border-0 ml-auto"
+              className="pg-inline-action pg-inline-action-muted text-[11px] cursor-pointer bg-transparent border-0 !ml-auto"
               style={{ color: "var(--text-secondary)" }}
               onClick={clearAllFilters}
             >

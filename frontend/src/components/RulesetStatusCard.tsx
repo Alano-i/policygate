@@ -378,7 +378,7 @@ export function RulesetStatusCard({
               </span>
               <button
                 type="button"
-                className="inline-flex items-center gap-1 cursor-pointer hover:underline shrink-0"
+                className="pg-inline-action inline-flex items-center gap-1 cursor-pointer shrink-0"
                 style={{ color: "var(--accent)" }}
                 disabled={refreshingStatus}
                 onClick={onRefreshStatus}
@@ -412,7 +412,7 @@ export function RulesetStatusCard({
               </span>
               <button
                 type="button"
-                className="inline-flex items-center gap-1 cursor-pointer hover:underline shrink-0 font-semibold"
+                className="pg-inline-action inline-flex items-center gap-1 cursor-pointer shrink-0 font-semibold"
                 style={{ color: "var(--warning-ink)" }}
                 disabled={refreshingStatus}
                 onClick={onRefreshStatus}
@@ -527,7 +527,7 @@ export function RulesetStatusCard({
               <span style={{ color: "var(--text-muted)" }}>点击重试以同步网关日志与状态</span>
               <button
                 type="button"
-                className="inline-flex items-center gap-1 cursor-pointer hover:underline shrink-0"
+                className="pg-inline-action inline-flex items-center gap-1 cursor-pointer shrink-0"
                 style={{ color: "var(--accent)" }}
                 disabled={refreshingStatus}
                 onClick={onRefreshStatus}
@@ -549,7 +549,7 @@ export function RulesetStatusCard({
               <button
                 type="button"
                 onClick={() => openDetails()}
-                className="inline-flex items-center gap-0.5 cursor-pointer hover:underline"
+                className="pg-inline-action inline-flex items-center gap-0.5 cursor-pointer"
                 style={{ color: "var(--accent)" }}
               >
                 <span>{detailsOpen ? "收起详情" : "查看详情"}</span>
@@ -694,7 +694,7 @@ export function RulesetStatusCard({
               {!syncingPolicy && onRetryPolicySync && (
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 cursor-pointer hover:underline shrink-0 font-semibold"
+                  className="pg-inline-action inline-flex items-center gap-1 cursor-pointer shrink-0 font-semibold"
                   style={{ color: "var(--warning-ink)" }}
                   disabled={policyBusy}
                   onClick={onRetryPolicySync}
