@@ -1,6 +1,6 @@
 ---
 name: policygate-ops
-description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.1 (native systemd, 2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
+description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.2 (native systemd, 2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
 ---
 
 # PolicyGate Operations Skill (`policygate-ops`)
@@ -83,7 +83,7 @@ Choose the deployment architecture with the user:
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
    docker compose -f docker-compose.stack.yml --env-file .env.stack config --services
-   # Default GHCR 2.1.0 images, no compilation (~17 s in the ARM64 drill).
+   # Default GHCR 2.2.0 images, no compilation (~17 s in the ARM64 drill).
    docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
    # Local source build instead: docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    curl -fsS http://127.0.0.1:8080/health
@@ -100,7 +100,7 @@ umask 077
 mkdir -p ./data ./secrets && chmod 700 ./secrets
 cp -n .env.aio.example .env.aio
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-# Default GHCR 2.1.0 images, no compilation (~17 s in the ARM64 drill).
+# Default GHCR 2.2.0 images, no compilation (~17 s in the ARM64 drill).
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 # Local source build instead: docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 docker exec policygate policygate healthcheck
@@ -129,10 +129,10 @@ Verify `curl -fsS http://127.0.0.1:8080/health` returns `{"status":"ok"}` and `d
 
 > `[NEED_HUMAN]` Gate: Upgrading or restarting the `gateway` data-plane container DOES briefly interrupt active traffic. Always confirm a maintenance window and run read-only preflight with an explicit target tag first:
 > ```bash
-> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.1.0 --dry-run
+> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.2.0 --dry-run
 > ```
 
-Use a published PolicyGate release tag such as `2.1.0` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
+Use a published PolicyGate release tag such as `2.2.0` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
 
 ### Upgrading Legacy 3+1 Split Installations (External AdGuard Home)
 
@@ -165,7 +165,7 @@ Because `dns` is now gated under `profiles: ["agh"]`, restarting a legacy 3+1 st
    **Clash API reachability check**: Default `clash_api` listens on `127.0.0.1:9095` only, which a Linux bridge `panel` cannot reach via `host.docker.internal`. Either run `panel` on `network_mode: host` (with `cap_drop: [ALL]`, `ADMIN_TOKEN`, and `GATEWAY_API_URL=http://127.0.0.1:9095`) or switch `clash_api` to a protected bridge/LAN listener with a strong secret and matching `GATEWAY_API_URL`.
 3. Stop AIO and launch the 2-container split stack preserving `./data` and `./secrets`:
    ```bash
-   # Default GHCR 2.1.0 images, no compilation (~17 s in the ARM64 drill).
+   # Default GHCR 2.2.0 images, no compilation (~17 s in the ARM64 drill).
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q &&
    docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
    docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
@@ -239,6 +239,6 @@ If an outage requires restoring connectivity immediately, instruct the human on 
 ## Policy & Group Management Notes
 
 - **Cascading group rename (`POST /api/policy/rename-group`)**: Atomically renames a scene or region group across `policy.yaml`, `nodes.json` detours, `device_boosts.json`, `singbox-overlay.json` (including `route/dns` rules and `rule_set[].download_detour`), and `client-overlay.json`, rolling back on failure. Always preview and publish afterward so live gateway and client subscriptions pick up the draft.
-- **Scene strategy types (`scenes[].type`) & manual node exits**: Supports `selector` (default), `urltest`, and `fallback` on scene groups, and allows selecting enabled manual nodes (excluding subscription nodes) directly as scene candidates with cross-layer detour cycle detection, per-client compatibility pruning, duplicate-name protection on create/rename, and delete/disable reference guards. Region match rules (`filter` / `prefer`) and group strategy types are managed from each card's `⋯` menu.
-- **Policy group icons (`group_icons`)**: Supports 106 built-in cross-client `preset:<id>` icons, dual icon packs (`preset`: `qure` PNG or `clash-verge` SVG with Qure PNG fallback), Surge rendering preference (`surge_mode`: `""` / `native` / `image`), deterministic `EMOJI::` to Twemoji PNG bridging (`emoji_base_url`), optional per-client `{ surge, clash }` split overrides (Clash rejects `SF::` / `B1::` with HTTP 422), HTTPS URLs, and Surge built-in icons (`B1::`, `EMOJI::`, `SF::`) across scenes, regions, and the 5 built-in system groups (`🐸 手动选择`, `♻️ 自动选择`, `🍃 延迟辅助`, `GLOBAL`, `🎯 全球直连`). Panel search is local-first with an explicit button for remote Icons8 queries. Legacy `clash_b1_icons: true` remains supported; default keeps zero external icon requests and sing-box always ignores icon config.
+- **Scene & node-pool strategy types (`scenes[].type`, `regions.list[].type`, `regions.auto_type`) & manual node exits**: Supports `selector` (default), `urltest`, and `fallback` on scene groups, plus first-class `smart` on node-pool groups (`regions.list[].type` and `regions.auto_type`: native `smart` on Surge, deterministic `urltest`/`url-test` on `sing-box` and Clash), and allows selecting enabled manual nodes (excluding subscription nodes) directly as scene candidates with cross-layer detour cycle detection, per-client compatibility pruning, duplicate-name protection on create/rename, and delete/disable reference guards. Region match rules (`filter` / `prefer`) and group strategy types are managed from each card's `⋯` menu.
+- **Policy group icons (`group_icons`)**: Supports 106 built-in cross-client `preset:<id>` icons, dual icon packs (`preset`: `qure` PNG or `clash-verge` SVG with Qure PNG fallback), Surge rendering preference (`surge_mode`: `""` / `native` / `image`), optional leading decorative Emoji stripping (`group_icons.strip_emoji`, default `false`, strips redundant prefix Emoji on icon-equipped groups in Surge/Clash exports with collision fallback and reuses icons in Overview), deterministic `EMOJI::` to Twemoji PNG bridging (`emoji_base_url`), optional per-client `{ surge, clash }` split overrides (Clash rejects `SF::` / `B1::` with HTTP 422), HTTPS URLs, and Surge built-in icons (`B1::`, `EMOJI::`, `SF::`) across scenes, regions, and the 5 built-in system groups (`🐸 手动选择`, `♻️ 自动选择`, `🍃 延迟辅助`, `GLOBAL`, `🎯 全球直连`). Panel search is local-first with an explicit button for remote Icons8 queries. Legacy `clash_b1_icons: true` remains supported; default keeps zero external icon requests and sing-box always ignores icon config.
 - **Native gateway `fallback` controller (`POST /api/runtime/fallback/resume`)**: Only active under the native `policygate-gateway` runtime (standalone exported `sing-box` configs remain standard `selector` outbounds). Upgrading from older releases without `live/fallback_spec.json` marks publish diff as changed and also reconstructs `fallback_spec` from same-generation `live/rules.json` on `POST /api/publish/reapply`. Native `sing-box 1.14.9` fallback probes default to HTTPS (`https://cp.cloudflare.com/generate_204`) because plain HTTP delay URLs in `sing-box 1.14.9` Clash API connect to `www.gstatic.com:443`. Use `POST /api/runtime/fallback/resume` with `{}` (resume all overridden groups) or `{"group": "<tag>"}` (resume one group) to exit `manual_override` immediately; unknown keys or non-string/blank `group` return HTTP 422.
