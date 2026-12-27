@@ -245,6 +245,8 @@ func TestIconCatalogMultiSourceSearchCachingAndDegradation(t *testing.T) {
 				"family_ids":{"2":"Smart Speaker","3":"Game Console"},
 				"dev_type_ids":{"3":"Audio","4":"Console"}
 			}`, unifiKey)
+		case "/devicelist.json":
+			fmt.Fprint(w, `{"dev_ids":{"4454":{"name":"PlayStation 5","vendor_id":"2"}},"vendor_ids":{"2":"Sony"}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -311,15 +313,16 @@ func TestIconCatalogMultiSourceSearchCachingAndDegradation(t *testing.T) {
 			hitsAppBefore, appHits.Load(), hitsUIBefore, uiHits.Load(), hitsUniFiBefore, unifiHits.Load())
 	}
 
-	// 4. Unconfigured UniFi silently skips unifi source with available=false.
+	// 4. Without a controller the unifi source loads the public index instead.
 	catNoUniFi := NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), filepath.Join(t.TempDir(), "missing.env"))
 	catNoUniFi.appMetaURL = srv.URL + "/metadata.json"
 	catNoUniFi.uiPublicURL = srv.URL + "/public.json"
+	catNoUniFi.unifiPublicURL = srv.URL + "/devicelist.json"
 	catNoUniFi.fetcher.direct = srv.Client()
 	resNoUniFi := catNoUniFi.Search(context.Background(), "all", "qbittorrent", 10)
 	sources := api.Obj(resNoUniFi["sources"])
-	if api.Obj(sources["unifi"])["available"] != false {
-		t.Fatalf("expected unifi available=false, got %v", sources["unifi"])
+	if u := api.Obj(sources["unifi"]); u["available"] != true || u["ready"] != true || u["count"] != 1 {
+		t.Fatalf("expected the public unifi index to be available, got %v", u)
 	}
 	if len(resNoUniFi["items"].([]IconCatalogItem)) != 1 {
 		t.Fatalf("expected qbittorrent match without unifi, got %v", resNoUniFi["items"])
@@ -579,7 +582,9 @@ func uniFiCatalog(t *testing.T, handler http.HandlerFunc) *IconCatalog {
 	if err := config.WriteEnv(env, "UNIFI_HOST="+srv.URL, "UNIFI_API_KEY=test-key"); err != nil {
 		t.Fatal(err)
 	}
-	return NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), env)
+	cat := NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), env)
+	cat.unifiPublicURL = "https://catalog.example.test/devicelist.json" // blocked by the host list
+	return cat
 }
 
 func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
@@ -588,6 +593,164 @@ func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	case <-ch:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+const publicFingerprints = `{
+	"dev_ids":{
+		"4456":{"name":"  Apple\u0000\tHome\u0007Pod\n mini ","vendor_id":"1","family_id":"2","dev_type_id":"3"},
+		"7":{"name":" \u0000\n ","vendor_id":"1"},
+		"0":{"name":"InvalidZero"}
+	},
+	"vendor_ids":{"1":"Apple \r\n Inc."},
+	"family_ids":{"2":"Smart\u0000  Speaker"},
+	"dev_type_ids":{"3":"\tAudio\u001b"}
+}`
+
+// publicFingerprintServer points cat at a counted stand-in for the public index.
+func publicFingerprintServer(t *testing.T, cat *IconCatalog, handler http.HandlerFunc) *atomic.Int32 {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("X-API-Key") != "" {
+			t.Error("controller key sent to the public index")
+		}
+		handler(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cat.unifiPublicURL, cat.fetcher.direct = srv.URL+"/devicelist.json", srv.Client()
+	return &hits
+}
+
+func searchItems(cat *IconCatalog, source, query string) []IconCatalogItem {
+	return cat.Search(context.Background(), source, query, 10)["items"].([]IconCatalogItem)
+}
+
+func TestUniFiPublicIndexWithoutController(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.env")
+	cat := NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), missing)
+	if cat.unifiPublicURL != "https://static.ui.com/fingerprint/0/devicelist.json" {
+		t.Fatalf("default public index = %q", cat.unifiPublicURL)
+	}
+	if u, err := url.Parse(cat.unifiPublicURL); err != nil || !isAllowedIconURL(u) {
+		t.Fatalf("default public index is not on the host list: %v", err)
+	}
+	hits := publicFingerprintServer(t, cat, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, publicFingerprints) })
+
+	res := cat.Search(context.Background(), "unifi", "", 10)
+	if u := api.Obj(api.Obj(res["sources"])["unifi"]); u["available"] != true || u["ready"] != true || u["count"] != 1 {
+		t.Fatalf("unifi source = %v", u)
+	}
+	// Control characters and extra whitespace are cleaned without a controller key too.
+	items := searchItems(cat, "unifi", "homepod")
+	if len(items) != 1 || items[0].Name != "Apple HomePod mini" || items[0].Subtitle != "Apple Inc. · Smart Speaker" ||
+		strings.Join(items[0].Keywords, "|") != "Apple Inc.|Smart Speaker|Audio" || items[0].IconURL != "/api/devices/icon/4456" {
+		t.Fatalf("public fingerprint items = %+v", items)
+	}
+	if fi, err := os.Stat(cat.diskPath("unifi")); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("disk cache = %v, %v", fi, err)
+	}
+	cold := NewIconCatalog(cat.dir, missing)
+	cold.unifiPublicURL, cold.fetcher.direct = cat.unifiPublicURL, cat.fetcher.direct
+	if got := searchItems(cold, "unifi", "homepod"); len(got) != 1 || hits.Load() != 1 {
+		t.Fatalf("cold start items = %+v, public hits = %d", got, hits.Load())
+	}
+}
+
+func TestUniFiControllerIsPreferredOverPublicIndex(t *testing.T) {
+	cat := uniFiCatalog(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"dev_ids":{"1":{"name":"Controller Device"}}}`)
+	})
+	hits := publicFingerprintServer(t, cat, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, publicFingerprints) })
+	if items := searchItems(cat, "unifi", ""); len(items) != 1 || items[0].Name != "Controller Device" || hits.Load() != 0 {
+		t.Fatalf("items = %+v, public hits = %d", items, hits.Load())
+	}
+
+	// Removing the controller and clearing its catalog switches to the public index.
+	if err := os.Remove(cat.unifiEnvPath); err != nil {
+		t.Fatal(err)
+	}
+	cat.ClearUniFi()
+	if items := searchItems(cat, "unifi", ""); len(items) != 1 || items[0].ID != "4456" || hits.Load() != 1 {
+		t.Fatalf("after clear: items = %+v, public hits = %d", items, hits.Load())
+	}
+}
+
+func TestUniFiControllerFailureFallsBackToPublicIndex(t *testing.T) {
+	for name, controller := range map[string]http.HandlerFunc{
+		"status":  func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) },
+		"invalid": func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "<html>") },
+		"empty":   func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"dev_ids":{}}`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cat := uniFiCatalog(t, controller)
+			hits := publicFingerprintServer(t, cat, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, publicFingerprints) })
+			if items := searchItems(cat, "unifi", "homepod"); len(items) != 1 || hits.Load() != 1 {
+				t.Fatalf("items = %+v, public hits = %d", items, hits.Load())
+			}
+		})
+	}
+}
+
+func TestUniFiControllerTimeoutKeepsPublicFetchBudget(t *testing.T) {
+	asked := make(chan time.Time, 1)
+	release := make(chan struct{})
+	cat := uniFiCatalog(t, func(http.ResponseWriter, *http.Request) {
+		asked <- time.Now()
+		<-release
+	})
+	t.Cleanup(func() { close(release) }) // before the server closes
+	cat.unifiTimeout = 200 * time.Millisecond
+	publicFingerprintServer(t, cat, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, publicFingerprints) })
+	var deadline time.Time
+	base := cat.fetcher.direct.Transport
+	cat.fetcher.direct = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, _ = r.Context().Deadline()
+		return base.RoundTrip(r)
+	})}
+	if items := searchItems(cat, "unifi", "homepod"); len(items) != 1 {
+		t.Fatalf("items = %+v", items)
+	}
+	// A budget shared with the controller attempt would have started before it was asked.
+	if got := deadline.Sub(<-asked); got <= iconCatalogFetchBudget {
+		t.Fatalf("public fetch deadline is %v after the controller request, want more than %v", got, iconCatalogFetchBudget)
+	}
+}
+
+func TestUniFiPublicIndexFailureIsIsolatedAndCoolsDown(t *testing.T) {
+	cat := NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), filepath.Join(t.TempDir(), "missing.env"))
+	var down atomic.Bool
+	down.Store(true)
+	hits := publicFingerprintServer(t, cat, func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, publicFingerprints)
+	})
+	if err := os.MkdirAll(cat.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for source, item := range map[string]diskCatalogItem{
+		"app": {Source: "app", ID: "docker", Name: "Docker", IconURL: "/api/devices/icon/app/docker"},
+		"ui":  {Source: "ui", ID: "gw", Name: "Gateway", IconURL: "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e"},
+	} {
+		if err := store.WriteJSON(cat.diskPath(source), diskCatalog{FetchedAt: time.Now().Unix(), Items: []diskCatalogItem{item}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ { // the second search is within the cooldown
+		res := cat.Search(context.Background(), "all", "", 10)
+		u := api.Obj(api.Obj(res["sources"])["unifi"])
+		if len(res["items"].([]IconCatalogItem)) != 2 || u["available"] != true || u["ready"] != false || hits.Load() != 1 {
+			t.Fatalf("search %d: %v, public hits = %d", i, res, hits.Load())
+		}
+	}
+	down.Store(false)
+	cat.now = func() time.Time { return time.Now().Add(iconCatalogFailCooldown + time.Second) }
+	if items := searchItems(cat, "all", "homepod"); len(items) != 1 || hits.Load() != 2 {
+		t.Fatalf("after cooldown: items = %+v, public hits = %d", items, hits.Load())
 	}
 }
 

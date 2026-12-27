@@ -344,7 +344,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索应用或硬件，如 flaresolverr、qbittorrent、emby、cloud gateway、proxmox、sonos…"
+                placeholder="搜索应用或硬件，如 qbittorrent、emby、proxmox、cloud gateway、iphone、homepod…"
                 aria-label="搜索图标"
                 autoFocus
               />

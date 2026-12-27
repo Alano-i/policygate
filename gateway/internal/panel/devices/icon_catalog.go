@@ -22,16 +22,17 @@ import (
 )
 
 const (
-	defaultUIPublicCatalogURL    = "https://static.ui.com/fingerprint/ui/public.json"
-	defaultDashboardIconsMetaURL = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/metadata.json"
-	iconCatalogCacheTTL          = 24 * time.Hour
-	iconCatalogFailCooldown      = 60 * time.Second
-	iconCatalogFetchTimeout      = 15 * time.Second // one attempt
-	iconCatalogFetchBudget       = 25 * time.Second // proxy attempt plus direct fallback
-	maxCatalogResponseBytes      = 16 * 1024 * 1024
-	defaultCatalogLimit          = 48
-	maxCatalogLimit              = 100
-	maxCatalogQueryRunes         = 100
+	defaultUIPublicCatalogURL        = "https://static.ui.com/fingerprint/ui/public.json"
+	defaultUniFiPublicFingerprintURL = "https://static.ui.com/fingerprint/0/devicelist.json"
+	defaultDashboardIconsMetaURL     = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/metadata.json"
+	iconCatalogCacheTTL              = 24 * time.Hour
+	iconCatalogFailCooldown          = 60 * time.Second
+	iconCatalogFetchTimeout          = 15 * time.Second // one attempt
+	iconCatalogFetchBudget           = 25 * time.Second // proxy attempt plus direct fallback
+	maxCatalogResponseBytes          = 16 * 1024 * 1024
+	defaultCatalogLimit              = 48
+	maxCatalogLimit                  = 100
+	maxCatalogQueryRunes             = 100
 )
 
 // IconCatalogItem describes one searchable icon entry returned by /api/devices/icons/catalog.
@@ -74,18 +75,21 @@ type catalogSourceState struct {
 }
 
 // IconCatalog lazily loads, caches on disk (24h TTL), and searches icons across
-// dashboard-icons ("app"), Ubiquiti public.json ("ui"), and optional local UniFi
-// client fingerprint database ("unifi").
+// dashboard-icons ("app"), Ubiquiti public.json ("ui"), and the UniFi client
+// fingerprint database ("unifi"), read from the local controller when one is
+// configured and from the public Ubiquiti index otherwise.
 type IconCatalog struct {
-	dir          string
-	unifiEnvPath string
-	appMetaURL   string
-	uiPublicURL  string
-	fetcher      iconFetcher
-	ttl          time.Duration
-	failCooldown time.Duration
-	now          func() time.Time
-	readFile     func(string) ([]byte, error)
+	dir            string
+	unifiEnvPath   string
+	appMetaURL     string
+	uiPublicURL    string
+	unifiPublicURL string
+	unifiTimeout   time.Duration // local controller attempt
+	fetcher        iconFetcher
+	ttl            time.Duration
+	failCooldown   time.Duration
+	now            func() time.Time
+	readFile       func(string) ([]byte, error)
 
 	mu      sync.Mutex
 	sources map[string]*catalogSourceState
@@ -93,15 +97,17 @@ type IconCatalog struct {
 
 func NewIconCatalog(dir, unifiEnvPath string) *IconCatalog {
 	return &IconCatalog{
-		dir:          dir,
-		unifiEnvPath: unifiEnvPath,
-		appMetaURL:   defaultDashboardIconsMetaURL,
-		uiPublicURL:  defaultUIPublicCatalogURL,
-		fetcher:      iconFetcher{direct: newSafePublicClient(iconCatalogFetchTimeout), timeout: iconCatalogFetchTimeout},
-		ttl:          iconCatalogCacheTTL,
-		failCooldown: iconCatalogFailCooldown,
-		now:          time.Now,
-		readFile:     os.ReadFile,
+		dir:            dir,
+		unifiEnvPath:   unifiEnvPath,
+		appMetaURL:     defaultDashboardIconsMetaURL,
+		uiPublicURL:    defaultUIPublicCatalogURL,
+		unifiPublicURL: defaultUniFiPublicFingerprintURL,
+		unifiTimeout:   iconCatalogFetchTimeout,
+		fetcher:        iconFetcher{direct: newSafePublicClient(iconCatalogFetchTimeout), timeout: iconCatalogFetchTimeout},
+		ttl:            iconCatalogCacheTTL,
+		failCooldown:   iconCatalogFailCooldown,
+		now:            time.Now,
+		readFile:       os.ReadFile,
 		sources: map[string]*catalogSourceState{
 			"app":   {},
 			"ui":    {},
@@ -233,7 +239,10 @@ func (c *IconCatalog) writeTemp(fetchedAt time.Time, items []diskCatalogItem) (s
 	return tmpName, nil
 }
 
-func (c *IconCatalog) fetchPublicBody(ctx context.Context, target string) ([]byte, error) {
+// fetchPublicBody downloads one public catalog within its own fetch budget.
+func (c *IconCatalog) fetchPublicBody(target string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchBudget)
+	defer cancel()
 	data, status, err := c.fetcher.get(ctx, target, "application/json", maxCatalogResponseBytes)
 	if err != nil {
 		return nil, err
@@ -421,16 +430,28 @@ func parseUIPublicCatalog(raw []byte) ([]diskCatalogItem, error) {
 	return items, nil
 }
 
-func (c *IconCatalog) fetchUniFiFingerprints(ctx context.Context) ([]diskCatalogItem, error) {
-	u := Load(c.unifiEnvPath)
-	if !u.Configured() {
-		return nil, errors.New("unifi not configured")
+// fetchUniFiFingerprints prefers the configured local controller and falls back
+// to the public index when there is none or it yields no usable catalog. The
+// controller timeout does not count against the public fetch budget.
+func (c *IconCatalog) fetchUniFiFingerprints() ([]diskCatalogItem, error) {
+	if u := Load(c.unifiEnvPath); u.Configured() {
+		if items, err := c.fetchControllerFingerprints(u); err == nil && len(items) > 0 {
+			return items, nil
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.Host+"/proxy/network/v2/api/fingerprint_devices/0", nil)
+	raw, err := c.fetchPublicBody(c.unifiPublicURL)
 	if err != nil {
 		return nil, err
 	}
-	client := gwdriver.Client(iconCatalogFetchTimeout)
+	return parseUniFiFingerprintCatalog(raw, UniFi{})
+}
+
+func (c *IconCatalog) fetchControllerFingerprints(u UniFi) ([]diskCatalogItem, error) {
+	req, err := http.NewRequest(http.MethodGet, u.Host+"/proxy/network/v2/api/fingerprint_devices/0", nil)
+	if err != nil {
+		return nil, err
+	}
+	client := gwdriver.Client(c.unifiTimeout)
 	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: !u.Verify}
 	req.Header.Set("X-API-Key", u.Key)
 	req.Header.Set("Accept", "application/json")
@@ -464,18 +485,20 @@ func parseUniFiFingerprintCatalog(raw []byte, u UniFi) ([]diskCatalogItem, error
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
+	// Redact the controller key first: u.text alone leaves text as is without a key.
+	text := func(s string) string { return cleanCatalogText(u.text(s)) }
 	items := make([]diskCatalogItem, 0, len(doc.DevIDs))
 	for devID, dev := range doc.DevIDs {
 		if !validIconID(devID) {
 			continue
 		}
-		name := u.text(dev.Name)
+		name := text(dev.Name)
 		if name == "" {
 			continue
 		}
-		vendor := u.text(doc.VendorIDs[dev.VendorID])
-		family := u.text(doc.FamilyIDs[dev.FamilyID])
-		devType := u.text(doc.DevTypeIDs[dev.DevTypeID])
+		vendor := text(doc.VendorIDs[dev.VendorID])
+		family := text(doc.FamilyIDs[dev.FamilyID])
+		devType := text(doc.DevTypeIDs[dev.DevTypeID])
 		subParts := []string{}
 		if vendor != "" {
 			subParts = append(subParts, vendor)
@@ -511,9 +534,6 @@ func parseUniFiFingerprintCatalog(raw []byte, u UniFi) ([]diskCatalogItem, error
 // c.mu, with at most one current load per source.
 func (c *IconCatalog) ensureSource(ctx context.Context, source string) ([]IconCatalogItem, map[string]IconCatalogItem, bool) {
 	for {
-		if source == "unifi" && !Load(c.unifiEnvPath).Configured() {
-			return nil, nil, false
-		}
 		now := c.now()
 		c.mu.Lock()
 		st := c.sources[source]
@@ -610,23 +630,21 @@ func (st *catalogSourceState) finish() {
 }
 
 func (c *IconCatalog) fetchSource(source string) ([]diskCatalogItem, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchBudget)
-	defer cancel()
 	switch source {
 	case "app":
-		raw, err := c.fetchPublicBody(ctx, c.appMetaURL)
+		raw, err := c.fetchPublicBody(c.appMetaURL)
 		if err != nil {
 			return nil, err
 		}
 		return parseDashboardIconsCatalog(raw)
 	case "ui":
-		raw, err := c.fetchPublicBody(ctx, c.uiPublicURL)
+		raw, err := c.fetchPublicBody(c.uiPublicURL)
 		if err != nil {
 			return nil, err
 		}
 		return parseUIPublicCatalog(raw)
 	case "unifi":
-		return c.fetchUniFiFingerprints(ctx)
+		return c.fetchUniFiFingerprints()
 	}
 	return nil, errors.New("unknown icon catalog source")
 }
@@ -743,7 +761,6 @@ func (c *IconCatalog) Search(ctx context.Context, source, query string, limit in
 	if source == "" {
 		source = "all"
 	}
-	unifiAvailable := Load(c.unifiEnvPath).Configured()
 	targets := []string{"app", "ui", "unifi"}
 	if source != "all" {
 		targets = []string{source}
@@ -779,7 +796,7 @@ func (c *IconCatalog) Search(ctx context.Context, source, query string, limit in
 		}
 		m := M{"count": count, "ready": count > 0}
 		if name == "unifi" {
-			m["available"] = unifiAvailable
+			m["available"] = true // the public index needs no controller
 		}
 		return m
 	}
@@ -797,7 +814,7 @@ func (c *IconCatalog) Search(ctx context.Context, source, query string, limit in
 			appQuota := min(limit, max(16, limit/2))
 			uiQuota := min(limit-appQuota, max(10, limit/4))
 			unifiQuota := max(0, limit-appQuota-uiQuota)
-			if !unifiAvailable || len(results["unifi"].items) == 0 {
+			if len(results["unifi"].items) == 0 {
 				uiQuota = limit - appQuota
 				unifiQuota = 0
 			}
