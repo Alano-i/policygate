@@ -452,7 +452,12 @@ export function ConnectionInspectorDrawer({
                     className="inline-flex items-center gap-1.5 font-semibold text-xs break-all"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    <Box size={13} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    <DeviceIcon
+                      iconUrl={conn.containerIconUrl}
+                      alt=""
+                      size={24}
+                      fallback={<Box size={13} className="shrink-0" style={{ color: "var(--accent)" }} />}
+                    />
                     <span>
                       {conn.containerHost} · {conn.containerName}
                     </span>

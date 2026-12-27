@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
-import { DeviceIcon } from "../components/DeviceIcon";
+import { DeviceIcon, isSafeDeviceIconUrl } from "../components/DeviceIcon";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
@@ -870,13 +870,11 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
           </div>
           <div className="flex items-center gap-2 min-w-0">
-            {!kpis?.top_client?.container_name && (
-              <DeviceIcon
-                iconUrl={kpis?.top_client?.device_icon_url}
-                alt=""
-                size={26}
-              />
-            )}
+            <DeviceIcon
+              iconUrl={kpis?.top_client?.device_icon_url}
+              alt=""
+              size={26}
+            />
             <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
               {kpis?.top_client?.display_name || "暂无数据"}
             </div>
@@ -982,13 +980,27 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {isContainer ? (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
-                          <Box size={11} />
-                          {c.container_host} · {c.container_name}
-                        </span>
+                        isSafeDeviceIconUrl(c.device_icon_url) ? (
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <DeviceIcon
+                              iconUrl={c.device_icon_url}
+                              alt=""
+                              size={24}
+                              fallback={<Box size={13} style={{ color: "var(--accent)" }} />}
+                            />
+                            <span className="font-medium truncate" title={`${c.container_host} · ${c.container_name}`}>
+                              {c.container_host} · {c.container_name}
+                            </span>
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            <Box size={11} />
+                            {c.container_host} · {c.container_name}
+                          </span>
+                        )
                       ) : (
                         <>
                           <DeviceIcon

@@ -98,6 +98,7 @@ export interface ResolvedConnectionSource {
   deviceName: string;
   deviceSource: string;
   deviceIconUrl?: string;
+  containerIconUrl?: string;
   isContainer: boolean;
   containerHost: string;
   containerName: string;
@@ -154,6 +155,7 @@ export interface EnrichedConn extends ClashConnectionItem {
   deviceName: string;
   deviceSource: string;
   deviceIconUrl?: string;
+  containerIconUrl?: string;
 }
 
 export interface HistoryConnection extends ClashConnectionItem {
@@ -206,11 +208,13 @@ function mergeAttribution(
   const device = isMeaningfulDeviceName(next.device_name, next.source_ip, next.device_source) ? next : prev;
   const container = next.container_host && next.container_name ? next : prev;
   const iconUrl = (next.device_icon_url || prev.device_icon_url || "").trim();
+  const containerIconUrl = (next.container_icon_url || prev.container_icon_url || "").trim();
   return {
     source_ip: next.source_ip || prev.source_ip,
     device_name: device.device_name,
     device_source: device.device_source,
     ...(iconUrl ? { device_icon_url: iconUrl } : {}),
+    ...(containerIconUrl ? { container_icon_url: containerIconUrl } : {}),
     container_host: container.container_host,
     container_name: container.container_name,
     container_mode: container.container_mode,
@@ -453,6 +457,7 @@ export function resolveConnectionSource(
   const isContainer = Boolean(containerHost && containerName);
   const cached = cleanIp ? ipDeviceMap[cleanIp] : undefined;
   const deviceIconUrl = (metaEnr?.device_icon_url || cached?.iconUrl || "").trim();
+  const containerIconUrl = isContainer ? (metaEnr?.container_icon_url || "").trim() : "";
 
   let deviceName: string;
   let deviceSource: string;
@@ -476,6 +481,7 @@ export function resolveConnectionSource(
     deviceName,
     deviceSource: isContainer ? "container" : deviceSource,
     ...(deviceIconUrl ? { deviceIconUrl } : {}),
+    ...(containerIconUrl ? { containerIconUrl } : {}),
     isContainer,
     containerHost,
     containerName,
@@ -713,10 +719,12 @@ export function aggregateSourcePills(
     isContainer: boolean;
     sourceIp: string;
     deviceIconUrl?: string;
+    containerIconUrl?: string;
   }[]
 ): SourcePillItem[] {
   const map = new Map<string, SourcePillItem>();
   for (const item of items) {
+    const pillIcon = item.isContainer ? item.containerIconUrl : item.deviceIconUrl;
     const existing = map.get(item.sourceKey);
     if (existing) {
       existing.count += 1;
@@ -729,8 +737,8 @@ export function aggregateSourcePills(
       ) {
         existing.label = item.sourceLabel;
       }
-      if (!existing.isContainer && !existing.iconUrl && item.deviceIconUrl) {
-        existing.iconUrl = item.deviceIconUrl;
+      if (!existing.iconUrl && pillIcon) {
+        existing.iconUrl = pillIcon;
       }
     } else {
       map.set(item.sourceKey, {
@@ -738,7 +746,7 @@ export function aggregateSourcePills(
         label: item.sourceLabel,
         isContainer: item.isContainer,
         count: 1,
-        ...(!item.isContainer && item.deviceIconUrl ? { iconUrl: item.deviceIconUrl } : {}),
+        ...(pillIcon ? { iconUrl: pillIcon } : {}),
       });
     }
   }

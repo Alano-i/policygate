@@ -210,7 +210,7 @@ func (c *TrafficCollector) summary(q *report, params url.Values, d devices.Snaps
 	for _, r := range clients {
 		k := api.S(r, "client_key")
 		r["display_name"], r["device_name"], r["device_source"] = display(d, r)
-		r["device_icon_url"] = d.IconURL(api.S(r, "source_ip"))
+		r["device_icon_url"] = d.EffectiveIconURL(api.S(r, "source_ip"), api.S(r, "container_host"), api.S(r, "container_name"))
 		r["metered_bytes"] = bill[k]
 		r["top_outbound"] = top[k]
 		share(r)

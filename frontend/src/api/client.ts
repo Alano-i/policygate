@@ -8,6 +8,12 @@ import type {
   RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
+  CustomDeviceIconImportResponse,
+  CustomDeviceIconsResponse,
+  DeviceIconCatalogResponse,
+  DeviceIconCatalogSource,
+  DeviceIconOverrideRequest,
+  DeviceIconOverrideTarget,
   DashboardGeoEntry,
   DashboardOrigin,
   DashboardLatencyHistoryResponse,
@@ -664,6 +670,46 @@ export const api = {
   syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
   syncIkuaiDevices: () => req<IkuaiSyncResponse>("/api/traffic/devices/sync-ikuai", { method: "POST" }),
   syncOpenwrtDevices: () => req<OpenWrtSyncResponse>("/api/traffic/devices/sync-openwrt", { method: "POST" }),
+  getDeviceIconCatalog: (params?: { source?: DeviceIconCatalogSource; q?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.source) qs.set("source", params.source);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<DeviceIconCatalogResponse>(`/api/devices/icons/catalog${suffix}`);
+  },
+  setDeviceIconOverride: (payload: DeviceIconOverrideRequest) =>
+    req<{ ok: boolean; key: string; icon_url: string }>("/api/devices/icon-override", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteDeviceIconOverride: (payload: DeviceIconOverrideTarget) =>
+    req<{ ok: boolean; key: string; removed: boolean }>("/api/devices/icon-override", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    }),
+  listCustomDeviceIcons: () => req<CustomDeviceIconsResponse>("/api/devices/icons/custom"),
+  importDeviceIconUrl: (url: string) =>
+    req<CustomDeviceIconImportResponse>("/api/devices/icons/import-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  uploadDeviceIcon: async (file: File): Promise<CustomDeviceIconImportResponse> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await adminFetch("/api/devices/icons/upload", {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return res.json();
+  },
+  deleteCustomDeviceIcon: (file: string) =>
+    req<{ ok: boolean; deleted: boolean }>(`/api/devices/icons/custom/${encodeURIComponent(file)}`, {
+      method: "DELETE",
+    }),
   getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
   enrichConnections: (
     connections: {

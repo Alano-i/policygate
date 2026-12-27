@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { countdown, routeBadge, validDeviceIP, visibleDevices } from "../src/utils/deviceCenter.ts";
+import { countdown, isSafeDeviceIconUrl, routeBadge, validDeviceIP, visibleDevices } from "../src/utils/deviceCenter.ts";
 import { buildRouteUrl, parseRoute } from "../src/utils/router.ts";
 
 test("route URLs retain device filters through history", () => {
@@ -65,6 +65,7 @@ test("mobile device card uses semantic 3-row layout without 145px traffic clamp"
 
 test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls back cleanly on error", () => {
   const iconTsx = fs.readFileSync(new URL("../src/components/DeviceIcon.tsx", import.meta.url), "utf8");
+  const pickerTsx = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
   const indexCss = fs.readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
   const centerCss = fs.readFileSync(new URL("../src/pages/DevicesCenter.css", import.meta.url), "utf8");
   const centerTsx = fs.readFileSync(new URL("../src/pages/DevicesCenter.tsx", import.meta.url), "utf8");
@@ -78,6 +79,46 @@ test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls b
   assert.match(centerTsx, /has-real-icon/);
   assert.match(centerTsx, /<DeviceIcon\b[\s\S]*?onError=\{\(\) => \{\s*if \(candidateIconUrl\) setFailedIconUrl\(candidateIconUrl\);\s*\}\}/);
   assert.match(centerTsx, /failedIconUrl !== candidateIconUrl/);
+  assert.match(centerTsx, /DeviceIconPickerModal/);
+  assert.match(pickerTsx, /getDeviceIconCatalog/);
+  assert.match(pickerTsx, /setDeviceIconOverride/);
+  assert.match(pickerTsx, /deleteDeviceIconOverride/);
+  assert.match(pickerTsx, /importDeviceIconUrl/);
+  assert.match(pickerTsx, /uploadDeviceIcon/);
+  assert.match(pickerTsx, /listCustomDeviceIcons/);
+
+  for (const good of [
+    "/api/devices/icon/4456",
+    "/api/devices/icon/4456?engine=2",
+    "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e",
+    "/api/devices/icon/app/flaresolverr",
+    "/api/devices/icon/app/adguard-home",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.png",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.webp",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.jpg",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.gif",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.ico",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.svg",
+  ]) {
+    assert.equal(isSafeDeviceIconUrl(good), true, good);
+  }
+  for (const bad of [
+    "",
+    "https://static.ui.com/fingerprint/0/4456_101x101.png",
+    "javascript:alert(1)",
+    "data:image/png;base64,abc",
+    "/api/devices/icon/ui/INVALID-UUID",
+    "/api/devices/icon/app/foo..bar",
+    "/api/devices/icon/app/UpperCase",
+    "/api/devices/icon/0",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.html",
+    "/api/devices/icon/custom/0123456789ABCDEF0123456789ABCDEF.png",
+    "/api/devices/icon/custom/short.png",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.png?x=1",
+    "/api/devices/icon/custom/../0123456789abcdef0123456789abcdef.png",
+  ]) {
+    assert.equal(isSafeDeviceIconUrl(bad), false, bad);
+  }
 });
 
 test("device icons next to a visible name are decorative for screen readers", () => {
@@ -87,4 +128,8 @@ test("device icons next to a visible name are decorative for screen readers", ()
     assert.ok(icons.length > 0, file);
     for (const icon of icons) assert.match(icon.slice(0, icon.indexOf("/>")), /\balt=""/, file);
   }
+  // In the picker, only an imported icon has no visible name of its own.
+  const picker = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
+  const alts = picker.split(/<DeviceIcon\s/).slice(1).map((icon) => icon.match(/\balt=(""|\{[^}]*\})/)?.[1]);
+  assert.deepEqual(alts, ['""', "{item.file}", '""']);
 });

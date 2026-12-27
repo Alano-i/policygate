@@ -391,10 +391,15 @@ function ConnectionDetailPanel({
             <div className="flex items-center gap-1.5 flex-wrap">
               {conn.isContainer ? (
                 <span
-                  className="inline-flex items-center gap-1 font-semibold"
+                  className="inline-flex items-center gap-1.5 font-semibold"
                   style={{ color: "var(--text-primary)" }}
                 >
-                  <Box size={12} style={{ color: "var(--accent)" }} />
+                  <DeviceIcon
+                    iconUrl={conn.containerIconUrl}
+                    alt=""
+                    size={22}
+                    fallback={<Box size={12} style={{ color: "var(--accent)" }} />}
+                  />
                   <span className="break-all">
                     {conn.containerHost} · {conn.containerName}
                   </span>
@@ -1430,10 +1435,17 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                   onClick={() => setSourceFilter(active ? "ALL" : p.key)}
                 >
                   {p.isContainer ? (
-                    <Box
-                      size={12}
-                      className="shrink-0"
-                      style={{ color: active ? "rgba(255, 255, 255, 0.92)" : "var(--accent)" }}
+                    <DeviceIcon
+                      iconUrl={p.iconUrl}
+                      alt=""
+                      size={16}
+                      fallback={
+                        <Box
+                          size={12}
+                          className="shrink-0"
+                          style={{ color: active ? "rgba(255, 255, 255, 0.92)" : "var(--accent)" }}
+                        />
+                      }
                     />
                   ) : (
                     <DeviceIcon iconUrl={p.iconUrl} alt="" size={16} />
@@ -1795,33 +1807,38 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                     {/* Source Device / Container */}
                     <td className="py-2 px-2 align-middle">
                       {c.isContainer ? (
-                        <div className="min-w-0">
-                          <div
-                            className="inline-flex items-center gap-1.5 max-w-full min-w-0"
-                            title={`${c.containerHost} · ${c.containerName} (${c.sourceIp || "-"}:${
-                              c.metadata?.sourcePort || ""
-                            })`}
-                          >
-                            <Box
-                              size={12}
-                              className="shrink-0"
-                              style={{ color: "var(--accent)" }}
-                            />
-                            <span
+                        <div className="flex items-center gap-2 min-w-0">
+                          <DeviceIcon
+                            iconUrl={c.containerIconUrl}
+                            alt=""
+                            size={26}
+                            fallback={
+                              <Box
+                                size={12}
+                                className="shrink-0"
+                                style={{ color: "var(--accent)" }}
+                              />
+                            }
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div
                               className="font-medium truncate text-[11.5px]"
                               style={{ color: "var(--text-primary)" }}
+                              title={`${c.containerHost} · ${c.containerName} (${c.sourceIp || "-"}:${
+                                c.metadata?.sourcePort || ""
+                              })`}
                             >
                               {c.containerHost} · {c.containerName}
-                            </span>
-                          </div>
-                          {c.sourceIp && (
-                            <div
-                              className="mono text-[10.5px] mt-0.5 truncate tabular-nums"
-                              style={{ color: "var(--text-muted)" }}
-                            >
-                              {c.sourceIp}
                             </div>
-                          )}
+                            {c.sourceIp && (
+                              <div
+                                className="mono text-[10.5px] mt-0.5 truncate tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {c.sourceIp}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       ) : (
                         <div className="flex items-center gap-2 min-w-0">
@@ -2062,10 +2079,15 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                     <div className="flex items-center gap-1.5 flex-wrap text-[11px] mt-1">
                       {c.isContainer ? (
                         <span
-                          className="inline-flex items-center gap-1 font-medium"
+                          className="inline-flex items-center gap-1.5 font-medium"
                           style={{ color: "var(--text-primary)" }}
                         >
-                          <Box size={11} style={{ color: "var(--accent)" }} />
+                          <DeviceIcon
+                            iconUrl={c.containerIconUrl}
+                            alt=""
+                            size={20}
+                            fallback={<Box size={11} style={{ color: "var(--accent)" }} />}
+                          />
                           <span>
                             {c.containerHost} · {c.containerName}
                           </span>

@@ -23,6 +23,7 @@ type row struct {
 	Name        string     `json:"name"`
 	IP          string     `json:"ip"`
 	IconURL     string     `json:"device_icon_url,omitempty"`
+	IconCustom  bool       `json:"icon_custom,omitempty"`
 	MAC         string     `json:"mac,omitempty"`
 	Alias       string     `json:"alias,omitempty"`
 	Hostname    string     `json:"hostname,omitempty"`
@@ -140,15 +141,16 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 		}
 		d := &row{
 			Kind: "device", IP: ip, Name: name,
-			IconURL:  s.IconURL(ip),
-			MAC:      strings.ToLower(api.Or(api.S(v, "mac"), api.S(ik, "mac"), api.S(ow, "mac"))),
-			Alias:    api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name"), api.S(ow, "name")),
-			Hostname: api.Or(api.S(v, "hostname"), api.S(ik, "hostname"), api.S(ow, "hostname")),
-			Vendor:   api.Or(api.S(v, "vendor"), api.S(v, "oui"), api.S(ik, "vendor")),
-			Network:  api.Or(api.S(v, "network"), api.S(ik, "network"), api.S(ow, "network")),
-			VLAN:     vlan,
-			Wired:    wired,
-			Online:   v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)) || (ow["online"] == true && s.openwrtOnlineFresh(now)),
+			IconURL:    s.IconURL(ip),
+			IconCustom: s.HasCustomIcon(ip),
+			MAC:        strings.ToLower(api.Or(api.S(v, "mac"), api.S(ik, "mac"), api.S(ow, "mac"))),
+			Alias:      api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name"), api.S(ow, "name")),
+			Hostname:   api.Or(api.S(v, "hostname"), api.S(ik, "hostname"), api.S(ow, "hostname")),
+			Vendor:     api.Or(api.S(v, "vendor"), api.S(v, "oui"), api.S(ik, "vendor")),
+			Network:    api.Or(api.S(v, "network"), api.S(ik, "network"), api.S(ow, "network")),
+			VLAN:       vlan,
+			Wired:      wired,
+			Online:     v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)) || (ow["online"] == true && s.openwrtOnlineFresh(now)),
 		}
 		byIP[ip] = d
 		return d
@@ -193,6 +195,8 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 				d = byIP[key]
 			}
 			d.Kind, d.Host, d.Name = "container", host, name
+			d.IconURL = s.ContainerIconURL(host, name)
+			d.IconCustom = d.IconURL != ""
 		}
 		d.observe(item)
 	}

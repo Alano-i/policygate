@@ -28,8 +28,10 @@ const openwrtClientsFile = "cache/openwrt_clients.json"
 type DeviceRegistry struct {
 	*api.State
 	icons                          *IconCache
+	catalog                        *IconCatalog
 	mu                             sync.RWMutex
 	aliases, clients               map[string]M
+	iconOverrides                  map[string]string
 	updated, lastError             any
 	timestamp                      float64
 	generation                     uint64
@@ -89,12 +91,17 @@ func New(s *api.State) *DeviceRegistry {
 	d := &DeviceRegistry{
 		State:          s,
 		icons:          NewIconCache(filepath.Join(s.DataDir, "cache", "device_icons")),
+		catalog:        NewIconCatalog(filepath.Join(s.DataDir, "cache", "icon_catalogs"), s.Config.UnifiEnvPath),
 		aliases:        map[string]M{},
 		clients:        map[string]M{},
+		iconOverrides:  map[string]string{},
 		ikuaiClients:   map[string]M{},
 		openwrtClients: map[string]M{},
 	}
 	d.icons.fetcher.proxyFunc = d.iconProxy
+	d.icons.customImportClient = newCustomImportClient(d.iconProxy)
+	d.catalog.fetcher.proxyFunc = d.iconProxy
+	d.iconOverrides = d.loadIconOverrides()
 	var data M
 	if file, err := store.OpenFile(s.DataDir, aliasesFile); err == nil {
 		file.Chmod(0600)
@@ -179,6 +186,7 @@ func (d *DeviceRegistry) Set(ip, alias, note string, remove bool) *api.Failure {
 
 type Snapshot struct {
 	aliases, clients, ikuaiClients, openwrtClients map[string]M
+	iconOverrides                                  map[string]string
 	wg                                             map[string]string
 	updated, lastError                             any
 	ikuaiUpdated, ikuaiLastError                   any
@@ -210,6 +218,7 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 	s := Snapshot{
 		aliases:          d.aliases,
 		clients:          d.clients,
+		iconOverrides:    d.iconOverrides,
 		ikuaiClients:     d.ikuaiClients,
 		openwrtClients:   d.openwrtClients,
 		wg:               map[string]string{},
@@ -239,14 +248,39 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 func (d *DeviceRegistry) RegisterIcons(m *http.ServeMux) {
 	if d.icons != nil {
 		d.icons.Register(m)
+		api.Bind(m, "POST /api/devices/icons/import-url", d.handleImportCustomIconURL)
+		m.HandleFunc("POST /api/devices/icons/upload", d.handleUploadCustomIcon)
+		api.Bind(m, "GET /api/devices/icons/custom", d.handleListCustomIcons)
+		api.Bind(m, "DELETE /api/devices/icons/custom/{file}", d.handleDeleteCustomIcon)
 	}
+	if d.catalog != nil {
+		api.Bind(m, "GET /api/devices/icons/catalog", d.handleIconCatalog)
+	}
+	api.Bind(m, "PUT /api/devices/icon-override", d.handleIconOverride)
+	api.Bind(m, "DELETE /api/devices/icon-override", d.handleIconOverride)
 }
 
 func (d *DeviceRegistry) IconCache() *IconCache {
 	return d.icons
 }
 
+func (d *DeviceRegistry) IconCatalog() *IconCatalog {
+	return d.catalog
+}
+
+func (s Snapshot) HasCustomIcon(ip string) bool {
+	if key := DeviceIconKey(ip); key != "" {
+		return s.iconOverrides[key] != ""
+	}
+	return false
+}
+
 func (s Snapshot) IconURL(ip string) string {
+	if key := DeviceIconKey(ip); key != "" {
+		if custom := s.iconOverrides[key]; custom != "" {
+			return custom
+		}
+	}
 	c := s.clients[clean(ip)]
 	if c == nil {
 		return ""
@@ -257,6 +291,20 @@ func (s Snapshot) IconURL(ip string) string {
 	}
 	engine := parseIconEngine(c["icon_engine"])
 	return IconURL(id, engine)
+}
+
+func (s Snapshot) ContainerIconURL(host, name string) string {
+	if key := ContainerIconKey(host, name); key != "" {
+		return s.iconOverrides[key]
+	}
+	return ""
+}
+
+func (s Snapshot) EffectiveIconURL(ip, containerHost, containerName string) string {
+	if strings.TrimSpace(containerHost) != "" && strings.TrimSpace(containerName) != "" {
+		return s.ContainerIconURL(containerHost, containerName)
+	}
+	return s.IconURL(ip)
 }
 
 func (s Snapshot) Resolve(ip string) (string, string) {
@@ -323,15 +371,17 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 	for _, ip := range slices.Sorted(maps.Keys(ips)) {
 		name, src := s.Resolve(ip)
 		iconURL := s.IconURL(ip)
+		iconCustom := s.HasCustomIcon(ip)
 		a, c, ik, ow := s.aliases[ip], s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip]
 		if ip == clean(selected) {
-			out["device"] = M{"ip": ip, "display_name": name, "source": src, "note": a["note"], "device_icon_url": iconURL}
+			out["device"] = M{"ip": ip, "display_name": name, "source": src, "note": a["note"], "device_icon_url": iconURL, "icon_custom": iconCustom}
 		}
 		items = append(items, M{
 			"ip":               ip,
 			"display_name":     name,
 			"source":           src,
 			"device_icon_url":  iconURL,
+			"icon_custom":      iconCustom,
 			"manual_alias":     api.S(a, "alias"),
 			"manual_note":      api.S(a, "note"),
 			"unifi_name":       api.S(c, "name"),
@@ -358,6 +408,9 @@ func (d *DeviceRegistry) Clear() {
 	d.timestamp = 0
 	d.lastError = nil
 	os.Remove(filepath.Join(d.DataDir, clientsFile))
+	if d.catalog != nil {
+		d.catalog.ClearUniFi()
+	}
 }
 
 func (d *DeviceRegistry) View() M {

@@ -13,6 +13,7 @@ export interface Device {
   kind: "device" | "container";
   ip: string;
   device_icon_url?: string;
+  icon_custom?: boolean;
   mac?: string;
   alias?: string;
   hostname?: string;
@@ -53,6 +54,24 @@ export interface BoostRequest {
 
 export type DeviceFilter = "all" | "active" | "boost" | "fixed" | "container";
 export type DeviceSort = "default" | "traffic" | "connections" | "name";
+
+export function isSafeDeviceIconUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (/^\/api\/devices\/icon\/[1-9][0-9]{0,7}(\?engine=[0-9]{1,2})?$/.test(trimmed)) {
+    return true;
+  }
+  if (/^\/api\/devices\/icon\/ui\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(trimmed)) {
+    return true;
+  }
+  if (/^\/api\/devices\/icon\/app\/[a-z0-9][a-z0-9._-]{0,80}$/.test(trimmed) && !trimmed.includes("..")) {
+    return true;
+  }
+  if (/^\/api\/devices\/icon\/custom\/[0-9a-f]{32}\.(png|webp|jpg|gif|ico|svg)$/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
 
 export function validDeviceIP(value: string): boolean {
   const [ip, bits, extra] = value.trim().split("/");

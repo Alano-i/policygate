@@ -197,4 +197,66 @@ func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
 	if api.S(item, "device_name") != "Sonos Arc Ultra" || api.S(item, "device_source") != "manual" || api.S(item, "device_icon_url") != "/api/devices/icon/4456" {
 		t.Fatalf("unexpected enrich item: %v", item)
 	}
+
+	// 4. Container custom icons propagate to /api/traffic/summary (clients + top_client)
+	// and /api/traffic/enrich-connections without leaking host device icon to unconfigured containers.
+	if _, _, fail := reg.SetIconOverride("container", "", "docker-host", "flaresolverr", "/api/devices/icon/app/flaresolverr"); fail != nil {
+		t.Fatalf("set container icon override failed: %v", fail)
+	}
+	c.mu.Lock()
+	if c.direct == nil {
+		c.direct = map[string]container{}
+	}
+	c.direct["192.168.1.30"] = container{host: "docker-host", name: "flaresolverr", mode: "macvlan"}
+	c.direct["192.168.1.31"] = container{host: "docker-host", name: "plain-container", mode: "macvlan"}
+	c.mu.Unlock()
+	c.process(context.Background(), []any{
+		M{
+			"id":       "conn-container-1",
+			"metadata": M{"host": "example.org", "sourceIP": "192.168.1.30"},
+			"upload":   2000,
+			"download": 8000,
+			"chains":   []any{"DIRECT"},
+		},
+		M{
+			"id":       "conn-container-2",
+			"metadata": M{"host": "example.net", "sourceIP": "192.168.1.31"},
+			"upload":   100,
+			"download": 200,
+			"chains":   []any{"DIRECT"},
+		},
+	}, now)
+	if err := c.flush(now); err != nil {
+		t.Fatal(err)
+	}
+
+	wSum2 := httptest.NewRecorder()
+	mux.ServeHTTP(wSum2, httptest.NewRequest("GET", "/api/traffic/summary?range=24h&scope=all", nil))
+	var sumOut2 M
+	if wSum2.Code != 200 || json.Unmarshal(wSum2.Body.Bytes(), &sumOut2) != nil {
+		t.Fatalf("summary2: %d %s", wSum2.Code, wSum2.Body.String())
+	}
+	topClient2 := api.Obj(api.Obj(sumOut2["kpis"])["top_client"])
+	if api.S(topClient2, "container_name") != "flaresolverr" || api.S(topClient2, "device_icon_url") != "/api/devices/icon/app/flaresolverr" {
+		t.Fatalf("expected top_client container icon, got %v", topClient2)
+	}
+	for _, raw := range api.Arr(sumOut2["clients"]) {
+		row := api.Obj(raw)
+		if api.S(row, "container_name") == "plain-container" && api.S(row, "device_icon_url") != "" {
+			t.Fatalf("unconfigured container should not have icon: %v", row)
+		}
+	}
+
+	enriched2 := c.Enrich(context.Background(), map[string]M{
+		"conn-container-1": {"id": "conn-container-1", "sourceIP": "192.168.1.30"},
+		"conn-container-2": {"id": "conn-container-2", "sourceIP": "192.168.1.31"},
+	})
+	enr1 := api.Obj(api.Obj(enriched2["results"])["conn-container-1"])
+	if api.S(enr1, "container_icon_url") != "/api/devices/icon/app/flaresolverr" {
+		t.Fatalf("expected flaresolverr container_icon_url, got %v", enr1)
+	}
+	enr2 := api.Obj(api.Obj(enriched2["results"])["conn-container-2"])
+	if api.S(enr2, "container_icon_url") != "" {
+		t.Fatalf("expected empty container_icon_url for plain-container, got %v", enr2)
+	}
 }

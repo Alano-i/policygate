@@ -1,0 +1,509 @@
+package devices
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/store"
+)
+
+func TestMultiSourceIconProxySecurityAndCaching(t *testing.T) {
+	icon := minimalPNG()
+	var uiHits, appHits atomic.Int32
+
+	uiUUID := "1ec20a87-b6e0-74f4-6a7b-b85bd507200e"
+	uiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uiHits.Add(1)
+		switch r.URL.Path {
+		case "/ui/icons/" + uiUUID + "_101x101.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(icon)
+		case "/ui/icons/11111111-1111-1111-1111-111111111111_101x101.png":
+			w.Header().Set("Location", "http://127.0.0.1/evil.png")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer uiSrv.Close()
+
+	appSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		appHits.Add(1)
+		switch r.URL.Path {
+		case "/flaresolverr.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(icon)
+		case "/bad-magic.png":
+			_, _ = w.Write([]byte("<svg>not png</svg>"))
+		case "/huge.png":
+			_, _ = w.Write(append(append([]byte(nil), pngMagic...), bytes.Repeat([]byte("X"), maxIconBytes+128)...))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer appSrv.Close()
+
+	cacheDir := filepath.Join(t.TempDir(), "device_icons")
+	ic := NewIconCache(cacheDir)
+	ic.baseURL = uiSrv.URL
+	ic.appBaseURL = appSrv.URL
+	// Keep no-redirect behavior even with httptest client.
+	client := uiSrv.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	ic.fetcher.direct = client
+
+	mux := http.NewServeMux()
+	ic.Register(mux)
+
+	// 1. UI hardware icon fetches, validates PNG, writes 0600 disk cache, and hits cache on 2nd request.
+	w1 := httptest.NewRecorder()
+	mux.ServeHTTP(w1, httptest.NewRequest("GET", "/api/devices/icon/ui/"+uiUUID, nil))
+	if w1.Code != http.StatusOK || !bytes.Equal(w1.Body.Bytes(), icon) {
+		t.Fatalf("ui icon first fetch: code=%d len=%d", w1.Code, w1.Body.Len())
+	}
+	if fi, err := os.Stat(filepath.Join(cacheDir, "ui_"+uiUUID+".png")); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("ui cached file perm = %v err = %v", fi, err)
+	}
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, httptest.NewRequest("GET", "/api/devices/icon/ui/"+uiUUID, nil))
+	if w2.Code != http.StatusOK || uiHits.Load() != 1 {
+		t.Fatalf("ui cache miss: code=%d hits=%d", w2.Code, uiHits.Load())
+	}
+
+	// 2. Dashboard-icons app icon fetches and caches cleanly.
+	a1 := httptest.NewRecorder()
+	mux.ServeHTTP(a1, httptest.NewRequest("GET", "/api/devices/icon/app/flaresolverr", nil))
+	if a1.Code != http.StatusOK || !bytes.Equal(a1.Body.Bytes(), icon) {
+		t.Fatalf("app icon first fetch: code=%d len=%d", a1.Code, a1.Body.Len())
+	}
+	if fi, err := os.Stat(filepath.Join(cacheDir, "app_flaresolverr.png")); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("app cached file perm = %v err = %v", fi, err)
+	}
+	a2 := httptest.NewRecorder()
+	mux.ServeHTTP(a2, httptest.NewRequest("GET", "/api/devices/icon/app/flaresolverr", nil))
+	if a2.Code != http.StatusOK || appHits.Load() != 1 {
+		t.Fatalf("app cache miss: code=%d hits=%d", a2.Code, appHits.Load())
+	}
+
+	// 3. Redirects, invalid magic bytes, and oversized responses are rejected (502) and never cached.
+	for _, target := range []string{
+		"/api/devices/icon/ui/11111111-1111-1111-1111-111111111111",
+		"/api/devices/icon/app/bad-magic",
+		"/api/devices/icon/app/huge",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("GET", target, nil))
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s status = %d, want 502", target, rec.Code)
+		}
+	}
+
+	// 4. Invalid UUIDs and slugs (path traversal, uppercase, symbols, too long) return 400 without hitting upstream.
+	beforeUI, beforeApp := uiHits.Load(), appHits.Load()
+	for _, bad := range []string{
+		"/api/devices/icon/ui/NOT-A-UUID",
+		"/api/devices/icon/ui/1EC20A87-B6E0-74F4-6A7B-B85BD507200E",
+		"/api/devices/icon/ui/..%2Fetc%2Fpasswd",
+		"/api/devices/icon/app/..%2Fsecret",
+		"/api/devices/icon/app/foo..bar",
+		"/api/devices/icon/app/-leading-dash",
+		"/api/devices/icon/app/UpperCase",
+		"/api/devices/icon/app/" + strings.Repeat("a", 85),
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("GET", bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad path %q status = %d, want 400", bad, rec.Code)
+		}
+	}
+	if uiHits.Load() != beforeUI || appHits.Load() != beforeApp {
+		t.Fatalf("invalid params hit upstream: ui=%d->%d app=%d->%d", beforeUI, uiHits.Load(), beforeApp, appHits.Load())
+	}
+
+	// 5. Public IP filter blocks private, loopback, CGNAT, and link-local addresses (anti-SSRF).
+	for _, blocked := range []string{"127.0.0.1", "10.0.0.8", "192.168.1.1", "172.16.0.0", "100.64.0.1", "169.254.169.254", "::1", "fc00::1", "fe80::1"} {
+		if isPublicIconIP(netip.MustParseAddr(blocked)) {
+			t.Fatalf("expected %s to be blocked as non-public IP", blocked)
+		}
+	}
+	if !isPublicIconIP(netip.MustParseAddr("1.1.1.1")) {
+		t.Fatal("expected 1.1.1.1 to be allowed as public IP")
+	}
+
+	// 6. Redirect whitelist only permits HTTPS redirects to approved CDN hosts.
+	for _, allowed := range []string{
+		"https://raw.githubusercontent.com/homarr-labs/dashboard-icons/HEAD/png/flaresolverr.png",
+		"https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/docker.png",
+		"https://static.ui.com/fingerprint/ui/icons/1ec20a87-b6e0-74f4-6a7b-b85bd507200e_101x101.png",
+	} {
+		u, _ := url.Parse(allowed)
+		if !isAllowedIconURL(u) {
+			t.Fatalf("expected redirect %q to be allowed", allowed)
+		}
+	}
+	for _, denied := range []string{
+		"http://raw.githubusercontent.com/homarr-labs/dashboard-icons/HEAD/png/flaresolverr.png",
+		"https://127.0.0.1/evil.png",
+		"https://10.0.0.8/secret.png",
+		"https://evil.example/icon.png",
+		"https://user:pass@raw.githubusercontent.com/x.png",
+	} {
+		u, _ := url.Parse(denied)
+		if isAllowedIconURL(u) {
+			t.Fatalf("expected redirect %q to be denied", denied)
+		}
+	}
+}
+
+func TestNormalizeSafeIconURL(t *testing.T) {
+	validCases := map[string]string{
+		"/api/devices/icon/4456":                                    "/api/devices/icon/4456",
+		"/api/devices/icon/4456?engine=0":                           "/api/devices/icon/4456",
+		"/api/devices/icon/4456?engine=2":                           "/api/devices/icon/4456?engine=2",
+		"/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e": "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e",
+		"/api/devices/icon/app/flaresolverr":                        "/api/devices/icon/app/flaresolverr",
+		"/api/devices/icon/app/adguard-home":                        "/api/devices/icon/app/adguard-home",
+		"/api/devices/icon/app/node.js_1":                           "/api/devices/icon/app/node.js_1",
+	}
+	for in, want := range validCases {
+		got, ok := NormalizeSafeIconURL(in)
+		if !ok || got != want {
+			t.Fatalf("NormalizeSafeIconURL(%q) = (%q, %v), want (%q, true)", in, got, ok, want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"https://static.ui.com/fingerprint/0/4456_101x101.png",
+		"//evil.example/icon.png",
+		"javascript:alert(1)",
+		"data:image/png;base64,iVBORw0KGgo=",
+		"/api/devices/icon/0",
+		"/api/devices/icon/4456?engine=2&foo=1",
+		"/api/devices/icon/ui/invalid-uuid",
+		"/api/devices/icon/app/foo..bar",
+		"/api/devices/icon/app/foo/bar",
+		"/api/devices/icon/app/flaresolverr#hash",
+	} {
+		if got, ok := NormalizeSafeIconURL(bad); ok {
+			t.Fatalf("NormalizeSafeIconURL(%q) unexpectedly accepted as %q", bad, got)
+		}
+	}
+}
+
+func TestIconCatalogMultiSourceSearchCachingAndDegradation(t *testing.T) {
+	const unifiKey = "secret-unifi-catalog-key"
+	var appHits, uiHits, unifiHits atomic.Int32
+	var failUI atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metadata.json":
+			appHits.Add(1)
+			fmt.Fprint(w, `{
+				"flaresolverr":{"base":"svg","aliases":["FlareSolverr"],"categories":["Proxy","Media"]},
+				"qbittorrent":{"base":"svg","aliases":["qBittorrent"],"categories":["Downloads"]},
+				"docker":{"base":"svg","aliases":[],"categories":["Containers"]},
+				"bad..slug":{"base":"png","aliases":["Evil"],"categories":[]}
+			}`)
+		case "/public.json":
+			uiHits.Add(1)
+			if failUI.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprint(w, `{"version":"1","devices":[
+				{"deviceType":"console","shortnames":["UCG-Fiber","UCGF"],"sku":"UCG-Fiber","icon":{"id":"1ec20a87-b6e0-74f4-6a7b-b85bd507200e"},"line":{"name":"UniFi"},"product":{"name":"Cloud Gateway Fiber","abbrev":"UCG Fiber"}},
+				{"deviceType":"switch","shortnames":["USW-Pro-HD-24-PoE"],"sku":"USW-Pro-HD-24-PoE","icon":{"id":"2ec20a87-b6e0-74f4-6a7b-b85bd507200e"},"line":{"name":"UniFi"},"product":{"name":"Pro HD 24 PoE"}}
+			]}`)
+		case "/proxy/network/v2/api/fingerprint_devices/0":
+			unifiHits.Add(1)
+			fmt.Fprintf(w, `{
+				"dev_ids":{
+					"4456":{"name":"Apple HomePod %s","vendor_id":"1","family_id":"2","dev_type_id":"3"},
+					"4454":{"name":"PlayStation 5","vendor_id":"2","family_id":"3","dev_type_id":"4"},
+					"0":{"name":"InvalidZero","vendor_id":"1"}
+				},
+				"vendor_ids":{"1":"Apple","2":"Sony"},
+				"family_ids":{"2":"Smart Speaker","3":"Game Console"},
+				"dev_type_ids":{"3":"Audio","4":"Console"}
+			}`, unifiKey)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unifiEnv := filepath.Join(st.SecretsDir, "unifi.env")
+	if err := config.WriteEnv(unifiEnv, "UNIFI_HOST="+srv.URL, "UNIFI_API_KEY="+unifiKey); err != nil {
+		t.Fatal(err)
+	}
+
+	catalogDir := filepath.Join(st.DataDir, "cache", "icon_catalogs")
+	cat := NewIconCatalog(catalogDir, unifiEnv)
+	cat.appMetaURL = srv.URL + "/metadata.json"
+	cat.uiPublicURL = srv.URL + "/public.json"
+	cat.fetcher.direct = srv.Client()
+
+	// 1. Partial failure on ui source must not break app or unifi search.
+	failUI.Store(true)
+	resPartial := cat.Search(context.Background(), "all", "flaresolverr", 20)
+	itemsPartial := resPartial["items"].([]IconCatalogItem)
+	if len(itemsPartial) != 1 || itemsPartial[0].IconURL != "/api/devices/icon/app/flaresolverr" {
+		t.Fatalf("partial search failed: %+v", itemsPartial)
+	}
+	// Verify UniFi API key is redacted from fingerprint entries.
+	resHomePod := cat.Search(context.Background(), "unifi", "homepod", 20)
+	itemsHP := resHomePod["items"].([]IconCatalogItem)
+	if len(itemsHP) != 1 || strings.Contains(itemsHP[0].Name, unifiKey) || itemsHP[0].IconURL != "/api/devices/icon/4456" {
+		t.Fatalf("unifi fingerprint item = %+v", itemsHP)
+	}
+
+	// 2. Recover UI source after cooldown and verify disk cache files + permissions.
+	failUI.Store(false)
+	cat.now = func() time.Time { return time.Now().Add(iconCatalogFailCooldown + 2*time.Second) }
+	resUI := cat.Search(context.Background(), "ui", "gateway fiber", 20)
+	itemsUI := resUI["items"].([]IconCatalogItem)
+	if len(itemsUI) != 1 || itemsUI[0].IconURL != "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e" {
+		t.Fatalf("ui public.json search failed: %+v", itemsUI)
+	}
+	for _, fn := range []string{"dashboard_icons.json", "ui_public.json", "unifi_fingerprints.json"} {
+		fi, err := os.Stat(filepath.Join(catalogDir, fn))
+		if err != nil || fi.Mode().Perm() != 0600 {
+			t.Fatalf("catalog cache %s perm = %v err = %v", fn, fi, err)
+		}
+	}
+
+	// 3. Cold-start second catalog instance must serve directly from 24h disk cache without upstream calls.
+	hitsAppBefore, hitsUIBefore, hitsUniFiBefore := appHits.Load(), uiHits.Load(), unifiHits.Load()
+	catCold := NewIconCatalog(catalogDir, unifiEnv)
+	catCold.appMetaURL = srv.URL + "/metadata.json"
+	catCold.uiPublicURL = srv.URL + "/public.json"
+	catCold.fetcher.direct = srv.Client()
+	catCold.now = cat.now
+	resCold := catCold.Search(context.Background(), "all", "", 48)
+	if len(resCold["items"].([]IconCatalogItem)) < 5 {
+		t.Fatalf("expected featured items from disk cache, got %v", resCold["items"])
+	}
+	if appHits.Load() != hitsAppBefore || uiHits.Load() != hitsUIBefore || unifiHits.Load() != hitsUniFiBefore {
+		t.Fatalf("disk cache missed on cold restart: app=%d->%d ui=%d->%d unifi=%d->%d",
+			hitsAppBefore, appHits.Load(), hitsUIBefore, uiHits.Load(), hitsUniFiBefore, unifiHits.Load())
+	}
+
+	// 4. Unconfigured UniFi silently skips unifi source with available=false.
+	catNoUniFi := NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), filepath.Join(t.TempDir(), "missing.env"))
+	catNoUniFi.appMetaURL = srv.URL + "/metadata.json"
+	catNoUniFi.uiPublicURL = srv.URL + "/public.json"
+	catNoUniFi.fetcher.direct = srv.Client()
+	resNoUniFi := catNoUniFi.Search(context.Background(), "all", "qbittorrent", 10)
+	sources := api.Obj(resNoUniFi["sources"])
+	if api.Obj(sources["unifi"])["available"] != false {
+		t.Fatalf("expected unifi available=false, got %v", sources["unifi"])
+	}
+	if len(resNoUniFi["items"].([]IconCatalogItem)) != 1 {
+		t.Fatalf("expected qbittorrent match without unifi, got %v", resNoUniFi["items"])
+	}
+}
+
+func TestIconOverrideCRUDPriorityAndOverview(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed UniFi client icon for 192.168.1.20 and alias for 192.168.1.1.
+	if err := store.WriteJSON(filepath.Join(st.DataDir, clientsFile), M{
+		"updated_at":    "2026-12-27T00:00:00Z",
+		"updated_at_ts": float64(time.Now().Unix()),
+		"clients": M{
+			"192.168.1.20": M{"name": "Sonos", "icon_id": "4456", "icon_engine": "0", "online": true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir:    st.DataDir,
+		SecretsDir: st.SecretsDir,
+		Runtime: config.Runtime{
+			ConnAgents: []config.Agent{{Name: "192.168.1.10", URL: "http://192.168.1.10:9876"}},
+		},
+	}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	reg := New(state)
+	if fail := reg.Set("192.168.1.1", "Main Gateway", "", false); fail != nil {
+		t.Fatal(fail)
+	}
+
+	mux := http.NewServeMux()
+	reg.RegisterIcons(mux)
+
+	// 1. Reject arbitrary external URLs or invalid targets.
+	for _, payload := range []string{
+		`{"kind":"device","ip":"192.168.1.1","icon_url":"https://evil.test/x.png"}`,
+		`{"kind":"device","ip":"192.168.1.1","icon_url":"javascript:alert(1)"}`,
+		`{"kind":"container","container_host":"docker-host","container_name":"","icon_url":"/api/devices/icon/app/flaresolverr"}`,
+		`{"kind":"device","ip":"not-an-ip","icon_url":"/api/devices/icon/app/docker"}`,
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/devices/icon-override", strings.NewReader(payload)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("payload %s status = %d, want 400", payload, rec.Code)
+		}
+	}
+
+	// 2. Save custom icons for a physical device (overriding UniFi), main gateway, and Docker container.
+	gwIcon := "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e"
+	appIcon := "/api/devices/icon/app/flaresolverr"
+	sonosOverride := "/api/devices/icon/app/sonos"
+	for _, payload := range []string{
+		fmt.Sprintf(`{"kind":"device","ip":"192.168.1.1","icon_url":"%s"}`, gwIcon),
+		fmt.Sprintf(`{"kind":"device","ip":"192.168.1.20","icon_url":"%s"}`, sonosOverride),
+		fmt.Sprintf(`{"kind":"container","container_host":"docker-host","container_name":"flaresolverr","icon_url":"%s"}`, appIcon),
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/devices/icon-override", strings.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s failed: %d %s", payload, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Verify persistence file mode is 0600 and reload into a new registry.
+	if fi, err := os.Stat(filepath.Join(st.DataDir, iconOverridesFile)); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("override file perm = %v err = %v", fi, err)
+	}
+	reloaded := New(state)
+	snap := reloaded.Snapshot()
+
+	// Priority: manual override beats UniFi auto icon.
+	if got := snap.IconURL("192.168.1.20"); got != sonosOverride || !snap.HasCustomIcon("192.168.1.20") {
+		t.Fatalf("manual override should beat UniFi: got=%q custom=%v", got, snap.HasCustomIcon("192.168.1.20"))
+	}
+	if got := snap.IconURL("192.168.1.1"); got != gwIcon {
+		t.Fatalf("gateway icon = %q, want %q", got, gwIcon)
+	}
+	// Case-insensitive container key normalization.
+	if got := snap.ContainerIconURL("DOCKER-HOST", "FlareSolverr"); got != appIcon {
+		t.Fatalf("container icon = %q, want %q", got, appIcon)
+	}
+	// Container without override must NOT inherit host physical icon.
+	if got := snap.EffectiveIconURL("192.168.1.20", "docker-host", "other-container"); got != "" {
+		t.Fatalf("container without override should be empty, got %q", got)
+	}
+
+	// 3. Verify overview exposes both physical device and container custom icons accurately.
+	center := &Center{DeviceRegistry: reloaded}
+	rows := center.rows(
+		[]any{
+			M{"id": "c1", "metadata": M{"sourceIP": "192.168.1.10"}, "download": 100, "upload": 50, "chains": []any{"DIRECT"}},
+			M{"id": "c2", "metadata": M{"sourceIP": "192.168.1.10"}, "download": 100, "upload": 50, "chains": []any{"DIRECT"}},
+		},
+		M{
+			"c1": M{"container_host": "docker-host", "container_name": "flaresolverr"},
+			"c2": M{"container_host": "docker-host", "container_name": "unconfigured-app"},
+		},
+		M{}, nil, time.Now(),
+	)
+	var foundGW, foundFlare, foundUnconf *row
+	for _, r := range rows {
+		switch {
+		case r.Kind == "device" && r.IP == "192.168.1.1":
+			foundGW = r
+		case r.Kind == "container" && r.Name == "flaresolverr":
+			foundFlare = r
+		case r.Kind == "container" && r.Name == "unconfigured-app":
+			foundUnconf = r
+		}
+	}
+	if foundGW == nil || foundGW.IconURL != gwIcon || !foundGW.IconCustom {
+		t.Fatalf("overview gateway row = %+v", foundGW)
+	}
+	if foundFlare == nil || foundFlare.IconURL != appIcon || !foundFlare.IconCustom {
+		t.Fatalf("overview flaresolverr row = %+v", foundFlare)
+	}
+	if foundUnconf == nil || foundUnconf.IconURL != "" || foundUnconf.IconCustom {
+		t.Fatalf("overview unconfigured container row = %+v", foundUnconf)
+	}
+
+	// 4. Delete physical device override -> falls back cleanly to UniFi auto icon.
+	mux2 := http.NewServeMux()
+	reloaded.RegisterIcons(mux2)
+	delReq := httptest.NewRequest("DELETE", "/api/devices/icon-override?kind=device&ip=192.168.1.20", nil)
+	delRec := httptest.NewRecorder()
+	mux2.ServeHTTP(delRec, delReq)
+	var delBody M
+	if delRec.Code != http.StatusOK || json.Unmarshal(delRec.Body.Bytes(), &delBody) != nil || delBody["removed"] != true {
+		t.Fatalf("DELETE override failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	if got := reloaded.Snapshot().IconURL("192.168.1.20"); got != "/api/devices/icon/4456" || reloaded.Snapshot().HasCustomIcon("192.168.1.20") {
+		t.Fatalf("after delete should fall back to UniFi 4456, got %q custom=%v", got, reloaded.Snapshot().HasCustomIcon("192.168.1.20"))
+	}
+}
+
+// Icon metadata and app icons share the live fetch proxy setting.
+func TestIconCatalogAndAppIconsUseSubFetchProxy(t *testing.T) {
+	icon := minimalPNG()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host + r.URL.Path {
+		case "cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/metadata.json":
+			fmt.Fprint(w, `{"proxmox-backup-server":{"aliases":["Proxmox Backup Server"],"categories":["Backup"]}}`)
+		case "cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/proxmox-backup-server.png":
+			http.Redirect(w, r, "https://raw.githubusercontent.com/homarr-labs/dashboard-icons/HEAD/png/proxmox-backup-server.png", http.StatusMovedPermanently)
+		case "raw.githubusercontent.com/homarr-labs/dashboard-icons/HEAD/png/proxmox-backup-server.png":
+			_, _ = w.Write(icon)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer origin.Close()
+	proxy := newConnectProxy(t, origin)
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}
+	cfg.SubFetchProxy = proxy.URL
+	reg := New(&api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)})
+	var direct atomic.Int32
+	insecure := &tls.Config{InsecureSkipVerify: true}
+	reg.catalog.fetcher.direct, reg.catalog.fetcher.proxyTLS = failingClient(&direct), insecure
+	reg.icons.fetcher.direct, reg.icons.fetcher.proxyTLS = failingClient(&direct), insecure
+
+	items := reg.catalog.Search(context.Background(), "app", "proxmox", 10)["items"].([]IconCatalogItem)
+	if len(items) != 1 || items[0].IconURL != "/api/devices/icon/app/proxmox-backup-server" {
+		t.Fatalf("catalog via proxy = %+v", items)
+	}
+	got, err := reg.icons.GetApp(context.Background(), "proxmox-backup-server")
+	if err != nil || !bytes.Equal(got, icon) {
+		t.Fatalf("app icon via proxy: %d bytes, %v", len(got), err)
+	}
+	if want := "cdn.jsdelivr.net:443 cdn.jsdelivr.net:443 raw.githubusercontent.com:443"; strings.Join(proxy.seen(), " ") != want || direct.Load() != 0 {
+		t.Fatalf("tunnels = %v direct = %d", proxy.seen(), direct.Load())
+	}
+	for name, want := range map[string]bool{
+		"app_proxmox-backup-server.png": true, "ui_1ec20a87-b6e0-74f4-6a7b-b85bd507200e.png": true, "2_4456.png": true,
+		"app_Bad.png": false, "ui_x.png": false, "custom": false, "app_x.txt": false,
+	} {
+		if isProxyCacheFile(name) != want {
+			t.Errorf("isProxyCacheFile(%q) = %v", name, !want)
+		}
+	}
+}

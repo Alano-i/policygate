@@ -1,4 +1,7 @@
 import { useState, type ReactNode } from "react";
+import { isSafeDeviceIconUrl } from "../utils/deviceCenter";
+
+export { isSafeDeviceIconUrl };
 
 export interface DeviceIconProps {
   iconUrl?: string | null;
@@ -8,12 +11,6 @@ export interface DeviceIconProps {
   className?: string;
   framed?: boolean;
   onError?: () => void;
-}
-
-export function isSafeDeviceIconUrl(url?: string | null): boolean {
-  if (!url) return false;
-  const trimmed = url.trim();
-  return /^\/api\/devices\/icon\/[1-9][0-9]{0,7}(\?engine=[0-9]{1,2})?$/.test(trimmed);
 }
 
 export function DeviceIcon({

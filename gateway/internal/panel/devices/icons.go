@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	defaultIconCDNBase = "https://static.ui.com/fingerprint"
-	maxIconBytes       = 512 * 1024
-	maxIconDimension   = 4096
-	iconFetchTimeout   = 8 * time.Second  // one attempt
-	iconFetchBudget    = 14 * time.Second // proxy attempt plus direct fallback
-	iconQueueTimeout   = 10 * time.Second
+	defaultIconCDNBase    = "https://static.ui.com/fingerprint"
+	defaultAppIconCDNBase = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png"
+	maxIconBytes          = 512 * 1024
+	maxIconDimension      = 4096
+	iconFetchTimeout      = 8 * time.Second  // one attempt
+	iconFetchBudget       = 14 * time.Second // proxy attempt plus direct fallback
+	iconQueueTimeout      = 10 * time.Second
 
 	iconNegCacheTTL  = 10 * time.Minute // upstream says the icon does not exist
 	iconTempCooldown = 15 * time.Second // timeouts, 5xx and other transient failures
@@ -64,6 +65,44 @@ func validIconEngine(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validUIIconUUID matches ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ strictly.
+func validUIIconUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// validAppIconSlug matches ^[a-z0-9][a-z0-9._-]{0,80}$ and rejects "..".
+func validAppIconSlug(s string) bool {
+	if len(s) == 0 || len(s) > 81 || strings.Contains(s, "..") {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
 			return false
 		}
 	}
@@ -140,6 +179,67 @@ func IconURL(iconID, iconEngine string) string {
 	return "/api/devices/icon/" + iconID + "?engine=" + engine
 }
 
+// UIIconURL formats a validated panel-local URL for a Ubiquiti official hardware icon (public.json).
+func UIIconURL(uuid string) string {
+	u := strings.ToLower(strings.TrimSpace(uuid))
+	if !validUIIconUUID(u) {
+		return ""
+	}
+	return "/api/devices/icon/ui/" + u
+}
+
+// AppIconURL formats a validated panel-local URL for a dashboard-icons application/container icon.
+func AppIconURL(slug string) string {
+	s := strings.TrimSpace(slug)
+	if !validAppIconSlug(s) {
+		return ""
+	}
+	return "/api/devices/icon/app/" + s
+}
+
+// NormalizeSafeIconURL validates and normalizes a controlled same-origin device icon path.
+// Only the three whitelisted local proxy formats are permitted; arbitrary URLs are rejected.
+func NormalizeSafeIconURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "#\r\n\t ") {
+		return "", false
+	}
+	if rest, ok := strings.CutPrefix(s, "/api/devices/icon/custom/"); ok {
+		if _, _, valid := validCustomIconFile(rest); !valid {
+			return "", false
+		}
+		return "/api/devices/icon/custom/" + rest, true
+	}
+	if rest, ok := strings.CutPrefix(s, "/api/devices/icon/ui/"); ok {
+		u := strings.ToLower(rest)
+		if !validUIIconUUID(u) {
+			return "", false
+		}
+		return "/api/devices/icon/ui/" + u, true
+	}
+	if rest, ok := strings.CutPrefix(s, "/api/devices/icon/app/"); ok {
+		if !validAppIconSlug(rest) {
+			return "", false
+		}
+		return "/api/devices/icon/app/" + rest, true
+	}
+	if rest, ok := strings.CutPrefix(s, "/api/devices/icon/"); ok {
+		id, query, hasQuery := strings.Cut(rest, "?")
+		if !validIconID(id) {
+			return "", false
+		}
+		if !hasQuery {
+			return "/api/devices/icon/" + id, true
+		}
+		engine, ok := strings.CutPrefix(query, "engine=")
+		if !ok || !validIconEngine(engine) {
+			return "", false
+		}
+		return IconURL(id, engine), true
+	}
+	return "", false
+}
+
 type iconCall struct {
 	done chan struct{}
 	data []byte
@@ -151,39 +251,47 @@ type iconFailure struct {
 	err   error
 }
 
-// IconCache caches validated UniFi device PNG icons on disk with singleflight
-// deduplication, bounded upstream concurrency, a bounded disk footprint and
-// short negative caching.
+// IconCache caches validated PNG icons on disk with singleflight deduplication,
+// bounded upstream concurrency, a bounded disk footprint and short negative
+// caching across UniFi fingerprint, Ubiquiti public.json and dashboard-icons.
 type IconCache struct {
-	dir      string
-	baseURL  string
-	fetcher  iconFetcher
-	now      func() time.Time
-	maxFiles int
-	maxBytes int64
-	sem      chan struct{}
-	onWait   func() // tests only: a caller is about to wait for an in-flight fetch
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	inflight map[string]*iconCall
-	neg      map[string]iconFailure
+	dir                string
+	baseURL            string
+	appBaseURL         string
+	fetcher            iconFetcher
+	customImportClient *http.Client
+	now                func() time.Time
+	maxFiles           int
+	maxBytes           int64
+	sem                chan struct{}
+	onWait             func() // tests only: a caller is about to wait for an in-flight fetch
+	writeMu            sync.Mutex
+	customMu           sync.Mutex
+	mu                 sync.Mutex
+	inflight           map[string]*iconCall
+	neg                map[string]iconFailure
 }
 
 func NewIconCache(dir string) *IconCache {
 	return &IconCache{
-		dir:      dir,
-		baseURL:  defaultIconCDNBase,
-		fetcher:  iconFetcher{direct: newSafePublicClient(iconFetchTimeout), timeout: iconFetchTimeout},
-		now:      time.Now,
-		maxFiles: maxIconCacheFiles,
-		maxBytes: maxIconCacheBytes,
-		sem:      make(chan struct{}, maxConcurrentIconFetches),
-		inflight: map[string]*iconCall{},
-		neg:      map[string]iconFailure{},
+		dir:                dir,
+		baseURL:            defaultIconCDNBase,
+		appBaseURL:         defaultAppIconCDNBase,
+		fetcher:            iconFetcher{direct: newSafePublicClient(iconFetchTimeout), timeout: iconFetchTimeout},
+		customImportClient: newCustomImportClient(nil),
+		now:                time.Now,
+		maxFiles:           maxIconCacheFiles,
+		maxBytes:           maxIconCacheBytes,
+		sem:                make(chan struct{}, maxConcurrentIconFetches),
+		inflight:           map[string]*iconCall{},
+		neg:                map[string]iconFailure{},
 	}
 }
 
 func (c *IconCache) Register(m *http.ServeMux) {
+	m.HandleFunc("GET /api/devices/icon/custom/{file}", c.ServeCustomIcon)
+	m.HandleFunc("GET /api/devices/icon/ui/{uuid}", c.ServeUIIcon)
+	m.HandleFunc("GET /api/devices/icon/app/{slug}", c.ServeAppIcon)
 	m.HandleFunc("GET /api/devices/icon/{id}", c.ServeHTTP)
 }
 
@@ -198,6 +306,26 @@ func (c *IconCache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := c.Get(r.Context(), engine, id)
+	writeIconResponse(w, data, err)
+}
+
+func (c *IconCache) ServeUIIcon(w http.ResponseWriter, r *http.Request) {
+	uuid := r.PathValue("uuid")
+	if !validUIIconUUID(uuid) {
+		auth.WriteJSON(w, http.StatusBadRequest, map[string]string{"detail": "Invalid UI hardware icon UUID"})
+		return
+	}
+	data, err := c.GetUI(r.Context(), uuid)
+	writeIconResponse(w, data, err)
+}
+
+func (c *IconCache) ServeAppIcon(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	if !validAppIconSlug(slug) {
+		auth.WriteJSON(w, http.StatusBadRequest, map[string]string{"detail": "Invalid application icon slug"})
+		return
+	}
+	data, err := c.GetApp(r.Context(), slug)
 	writeIconResponse(w, data, err)
 }
 
@@ -250,8 +378,17 @@ func isProxyCacheFile(name string) bool {
 	if !ok {
 		return false
 	}
-	engine, id, ok := strings.Cut(stem, "_")
-	return ok && validIconEngine(engine) && validIconID(id)
+	source, id, ok := strings.Cut(stem, "_")
+	if !ok {
+		return false
+	}
+	switch source {
+	case "ui":
+		return validUIIconUUID(id)
+	case "app":
+		return validAppIconSlug(id)
+	}
+	return validIconEngine(source) && validIconID(id)
 }
 
 // makeRoom evicts the oldest cached icons until one more file of the given
@@ -440,4 +577,20 @@ func (c *IconCache) Get(ctx context.Context, engine, id string) ([]byte, error) 
 	}
 	target := fmt.Sprintf("%s/%s/%s_101x101.png", strings.TrimRight(c.baseURL, "/"), engine, id)
 	return c.getCached(ctx, engine+"_"+id, target)
+}
+
+func (c *IconCache) GetUI(ctx context.Context, uuid string) ([]byte, error) {
+	if !validUIIconUUID(uuid) {
+		return nil, errIconNotFound
+	}
+	target := fmt.Sprintf("%s/ui/icons/%s_101x101.png", strings.TrimRight(c.baseURL, "/"), uuid)
+	return c.getCached(ctx, "ui_"+uuid, target)
+}
+
+func (c *IconCache) GetApp(ctx context.Context, slug string) ([]byte, error) {
+	if !validAppIconSlug(slug) {
+		return nil, errIconNotFound
+	}
+	target := fmt.Sprintf("%s/%s.png", strings.TrimRight(c.appBaseURL, "/"), slug)
+	return c.getCached(ctx, "app_"+slug, target)
 }

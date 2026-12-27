@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowDown, ArrowUp, Box, Clock3, MonitorSmartphone, Pin, Plus, RefreshCw, Search, Zap } from "lucide-react";
+import { Activity, ArrowDown, ArrowUp, Box, Clock3, MonitorSmartphone, Pencil, Pin, Plus, RefreshCw, Search, Zap } from "lucide-react";
 import { api } from "../api/client";
 import { DeviceBoostModal } from "../components/DeviceBoostModal";
 import { DeviceIcon, isSafeDeviceIconUrl } from "../components/DeviceIcon";
+import { DeviceIconPickerModal } from "../components/DeviceIconPickerModal";
 import { useToast } from "../components/ToastProvider";
 import { countdown, routeBadge, visibleDevices, type BoostRequest, type Device,
   type DeviceFilter, type DeviceOverview, type DeviceSort } from "../utils/deviceCenter";
@@ -17,16 +18,24 @@ const metrics = [
 ] as const;
 const filters = [["all", "全部"], ["active", "活跃中"], ["boost", "临时加速中"], ["fixed", "固定策略"], ["container", "容器"]] as const;
 
-function Identity({ device: d }: { device: Device }) {
+function Identity({ device: d, onEditIcon }: { device: Device; onEditIcon: (device: Device) => void }) {
   const [failedIconUrl, setFailedIconUrl] = useState<string | null>(null);
   const Icon = d.kind === "container" ? Box : MonitorSmartphone;
   const info = [d.mac, d.vendor, d.container_host, d.network, d.vlan && `VLAN ${d.vlan}`,
     d.wired === undefined ? "" : d.wired ? "有线" : "无线"].filter(Boolean).join(" · ");
-  const candidateIconUrl = d.kind === "container" ? undefined : d.device_icon_url?.trim();
+  const candidateIconUrl = d.device_icon_url?.trim();
   const hasRealIcon = isSafeDeviceIconUrl(candidateIconUrl) && failedIconUrl !== candidateIconUrl;
+  const canEditIcon = d.kind === "container" ? Boolean(d.container_host && d.name) : Boolean(d.ip);
   return (
     <div className="device-identity flex gap-2.5 items-center min-w-0">
-      <span className={hasRealIcon ? "device-icon has-real-icon" : "device-icon"}>
+      <button
+        type="button"
+        disabled={!canEditIcon}
+        onClick={() => onEditIcon(d)}
+        className={hasRealIcon ? "device-icon device-icon-btn has-real-icon" : "device-icon device-icon-btn"}
+        title={canEditIcon ? "点击更换图标" : "暂无可绑定标识"}
+        aria-label={`更换 ${d.name} 的图标`}
+      >
         <DeviceIcon
           iconUrl={candidateIconUrl}
           alt=""
@@ -36,8 +45,13 @@ function Identity({ device: d }: { device: Device }) {
             if (candidateIconUrl) setFailedIconUrl(candidateIconUrl);
           }}
         />
+        {canEditIcon && (
+          <span className="device-icon-edit-badge" aria-hidden="true">
+            <Pencil size={9} />
+          </span>
+        )}
         <i data-online={d.online} title={d.online ? "在线" : "空闲"} />
-      </span>
+      </button>
       <div className="min-w-0">
         <div className="break-all font-semibold text-[13px]" title={d.name}>{d.name}</div>
         {d.ip && d.name !== d.ip && <div className="mono text-xs break-all">{d.ip}</div>}
@@ -65,6 +79,7 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<DeviceSort>("default");
   const [modal, setModal] = useState<Device | null>();
+  const [iconPickerDevice, setIconPickerDevice] = useState<Device | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -92,10 +107,10 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
     return () => { ++request.current; };
   }, [refresh]);
   useEffect(() => {
-    if (busy || modal !== undefined) return;
+    if (busy || modal !== undefined || iconPickerDevice !== null) return;
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
     return () => window.clearInterval(timer);
-  }, [refresh, busy, modal]);
+  }, [refresh, busy, modal, iconPickerDevice]);
 
   const devices = useMemo(() => visibleDevices(overview?.devices ?? [], filter, sort, query), [overview, filter, sort, query]);
   const disabled = !overview?.boost_supported || busy;
@@ -132,7 +147,7 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
     const scope = b?.display_ip.includes("/") ? b.display_ip : "";
     return (
       <article key={[d.ip, d.mac, d.container_host, d.name].join("|")} className="device-row" data-boost={!!b}>
-        <Identity device={d} />
+        <Identity device={d} onEditIcon={setIconPickerDevice} />
         <div className="device-policy min-w-0 space-y-1 text-xs break-words">
           {b ? <>
             <button className="device-route" disabled={disabled || d.shared_ip} onClick={() => open(d)}
@@ -233,6 +248,15 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
         <DeviceBoostModal device={modal} options={overview.outbound_options} error={formError} busy={busy}
           onClose={() => setModal(undefined)} onSubmit={submit} />
       )}
+      <DeviceIconPickerModal
+        device={iconPickerDevice}
+        onClose={() => setIconPickerDevice(null)}
+        onSaved={(message) => {
+          setIconPickerDevice(null);
+          flash("ok", message);
+          void refresh();
+        }}
+      />
     </section>
   );
 }

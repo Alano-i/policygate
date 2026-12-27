@@ -1088,6 +1088,43 @@ test("history shares search, source and exit filters and sorts by close time or 
   assert.deepEqual(sortConnections(rows, parseSortOption("traffic:desc")), [edge, direct]);
 });
 
+test("container_icon_url takes precedence over the host icon in container source pills", () => {
+  const containerResolved = resolveConnectionSource("192.168.1.10", {
+    source_ip: "192.168.1.10",
+    device_name: "docker-host",
+    device_source: "unifi",
+    device_icon_url: "/api/devices/icon/5254",
+    container_icon_url: "/api/devices/icon/app/flaresolverr",
+    container_host: "docker-host",
+    container_name: "flaresolverr",
+    container_mode: "bridge",
+    display_label: "docker-host · flaresolverr",
+  }, {});
+  assert.equal(containerResolved.isContainer, true);
+  assert.equal(containerResolved.containerIconUrl, "/api/devices/icon/app/flaresolverr");
+  assert.equal(containerResolved.deviceIconUrl, "/api/devices/icon/5254");
+
+  const containerPills = aggregateSourcePills([
+    {
+      sourceKey: containerResolved.sourceKey,
+      sourceLabel: containerResolved.sourceLabel,
+      isContainer: containerResolved.isContainer,
+      sourceIp: "192.168.1.10",
+      deviceIconUrl: containerResolved.deviceIconUrl,
+      containerIconUrl: containerResolved.containerIconUrl,
+    },
+  ]);
+  assert.deepEqual(containerPills, [
+    {
+      key: "container:docker-host:flaresolverr",
+      label: "docker-host · flaresolverr",
+      isContainer: true,
+      count: 1,
+      iconUrl: "/api/devices/icon/app/flaresolverr",
+    },
+  ]);
+});
+
 test("device_icon_url propagates through device directory cache, enrichment, and source pills", () => {
   const dirMap = buildIpDeviceMapFromDevices([
     {
