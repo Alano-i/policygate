@@ -20,6 +20,7 @@ import {
   syncPanelDocumentTheme,
   THEME_BG_COLORS,
   THEME_STORAGE_KEY,
+  togglePanelTheme,
 } from "../src/utils/startup.ts";
 
 const themeInitSource = fs.readFileSync(
@@ -472,4 +473,105 @@ test("app version stays in desktop sidebar and SystemSettings without an extra m
   assert.match(appSource, /className="fixed bottom-16 left-3 right-3 md:bottom-5/);
   assert.match(appSource, /showDirtyBanner \? "pb-36 md:pb-20" : "pb-24 md:pb-12"/);
   assert.match(settingsSource, /displayVer\(sysUpdate\.current_version\)/);
+});
+
+test("togglePanelTheme immediately syncs document theme, clears dashboard override, and persists safely", () => {
+  const store = new Map([
+    [THEME_STORAGE_KEY, "light"],
+    [DASHBOARD_THEME_STORAGE_KEY, "light"],
+  ]);
+  const mockWin = {
+    localStorage: {
+      getItem: (key) => store.get(key) ?? null,
+      setItem: (key, val) => store.set(key, val),
+    },
+    matchMedia: () => ({ matches: false }),
+  };
+
+  let metaContent = THEME_BG_COLORS.dashboardLight;
+  const mockDoc = {
+    documentElement: {
+      dataset: { theme: "light", dashboardTheme: "light" },
+      style: { colorScheme: "light", backgroundColor: THEME_BG_COLORS.dashboardLight },
+    },
+    querySelector(selector) {
+      return selector === 'meta[name="theme-color"]'
+        ? { setAttribute(_name, value) { metaContent = value; } }
+        : null;
+    },
+  };
+
+  // Toggling from light -> dark immediately updates DOM, clears dashboardTheme, and persists pp-theme only.
+  const nextDark = togglePanelTheme(false, mockDoc, mockWin);
+  assert.equal(nextDark, true);
+  assert.equal(mockDoc.documentElement.dataset.theme, "dark");
+  assert.equal(mockDoc.documentElement.dataset.dashboardTheme, undefined);
+  assert.equal(mockDoc.documentElement.style.colorScheme, "dark");
+  assert.equal(mockDoc.documentElement.style.backgroundColor, "");
+  assert.equal(metaContent, THEME_BG_COLORS.dark);
+  assert.equal(store.get(THEME_STORAGE_KEY), "dark");
+  assert.equal(store.get(DASHBOARD_THEME_STORAGE_KEY), "light");
+
+  // Toggling back dark -> light updates DOM and persistence cleanly.
+  const nextLight = togglePanelTheme(true, mockDoc, mockWin);
+  assert.equal(nextLight, false);
+  assert.equal(mockDoc.documentElement.dataset.theme, "light");
+  assert.equal(mockDoc.documentElement.dataset.dashboardTheme, undefined);
+  assert.equal(mockDoc.documentElement.style.colorScheme, "light");
+  assert.equal(mockDoc.documentElement.style.backgroundColor, "");
+  assert.equal(metaContent, THEME_BG_COLORS.light);
+  assert.equal(store.get(THEME_STORAGE_KEY), "light");
+  assert.equal(store.get(DASHBOARD_THEME_STORAGE_KEY), "light");
+
+  // Blocked storage getter or throwing setItem must never crash theme toggling.
+  const blockedWin = createBlockedStorageWindow({ prefersDark: false });
+  assert.doesNotThrow(() => {
+    const toggled = togglePanelTheme(false, mockDoc, blockedWin);
+    assert.equal(toggled, true);
+  });
+  assert.equal(mockDoc.documentElement.dataset.theme, "dark");
+  assert.equal(metaContent, THEME_BG_COLORS.dark);
+
+  const throwingWriteWin = {
+    localStorage: {
+      getItem: () => "dark",
+      setItem: () => {
+        throw createSecurityError("quota exceeded");
+      },
+    },
+  };
+  assert.doesNotThrow(() => {
+    const toggled = togglePanelTheme(true, mockDoc, throwingWriteWin);
+    assert.equal(toggled, false);
+  });
+  assert.equal(mockDoc.documentElement.dataset.theme, "light");
+  assert.equal(metaContent, THEME_BG_COLORS.light);
+});
+
+test("login page renders non-submitting theme toggle button and shares lifted theme state with Panel", () => {
+  const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Theme state is lifted to top-level App and passed down to Panel (no duplicate state in Panel).
+  const readInitialMatches = appSource.match(/useState<boolean>\(\(\) => readInitialDarkTheme\(\)\)/g) ?? [];
+  assert.equal(readInitialMatches.length, 1, "dark theme state must be lifted once in App");
+  assert.match(appSource, /<Panel[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
+
+  // Login view syncs panel theme on entry/return (e.g. from light Dashboard) without interfering with !auth loading.
+  assert.match(appSource, /const isLoginView = Boolean\(auth && auth\.auth_required && !auth\.authenticated\);/);
+  assert.match(appSource, /useLayoutEffect\(\(\) => \{\s*if \(!isLoginView\) return;\s*syncPanelDocumentTheme\(dark\);\s*\}, \[dark, isLoginView\]\);/);
+
+  // Login card header button must explicitly be type="button" so clicking inside <form> never submits.
+  const toggleBtnMatch = appSource.match(/<button[\s\S]*?data-testid="login-theme-toggle"[\s\S]*?<\/button>/);
+  assert.ok(toggleBtnMatch, "login page must render login-theme-toggle button");
+  const toggleBtn = toggleBtnMatch[0];
+  assert.match(toggleBtn, /type="button"/);
+  assert.match(toggleBtn, /className="pp-btn !p-1\.5 shrink-0"/);
+  assert.match(toggleBtn, /onClick=\{toggleTheme\}/);
+  assert.match(toggleBtn, /title=\{dark \? "切换到浅色模式" : "切换到深色模式"\}/);
+  assert.match(toggleBtn, /aria-label="切换深浅色"/);
+  assert.match(toggleBtn, /aria-pressed=\{dark\}/);
+  assert.match(toggleBtn, /\{dark \? <Sun size=\{15\} \/> : <Moon size=\{15\} \/>\}/);
+
+  // Dashboard independent theme sync inside Panel remains intact.
+  assert.match(appSource, /if \(onDashboard\) \{\s*syncDashboardDocumentTheme\(dashboardTheme \?\? "dark"\);\s*return;\s*\}/);
 });

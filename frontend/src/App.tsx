@@ -4,12 +4,14 @@ import {
   ArrowRight,
   Globe2,
   MonitorSmartphone,
+  Moon,
   Network,
   Rocket,
   Route,
   Server,
   Settings,
   Shield,
+  Sun,
   TrendingUp,
 } from "lucide-react";
 import { api, subscribeAuthChanges, type AuthStatus } from "./api/client";
@@ -56,6 +58,7 @@ import {
   syncDashboardDocumentTheme,
   syncPanelDocumentTheme,
   THEME_BG_COLORS,
+  togglePanelTheme,
 } from "./utils/startup";
 import { displayVer } from "./utils/systemUpdate";
 
@@ -101,6 +104,7 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
 export function App() {
   const logoutBusyRef = useRef(false);
   const authLoadingRevealedRef = useRef(false);
+  const [dark, setDark] = useState<boolean>(() => readInitialDarkTheme());
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -109,6 +113,15 @@ export function App() {
   if (showAuthLoading) {
     authLoadingRevealedRef.current = true;
   }
+  const isLoginView = Boolean(auth && auth.auth_required && !auth.authenticated);
+  const toggleTheme = useCallback(() => {
+    setDark((prev) => togglePanelTheme(prev));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isLoginView) return;
+    syncPanelDocumentTheme(dark);
+  }, [dark, isLoginView]);
 
   useEffect(() => {
     let revision = 0;
@@ -196,9 +209,22 @@ export function App() {
           setBusy(false);
         }
       }}>
-        <div>
-          <h1 className="flex gap-2 items-center font-semibold text-xl"><BrandLogo size={26} /> PolicyGate</h1>
-          <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>统一网关控制与策略中心</p>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h1 className="flex gap-2 items-center font-semibold text-xl"><BrandLogo size={26} /> PolicyGate</h1>
+            <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>统一网关控制与策略中心</p>
+          </div>
+          <button
+            type="button"
+            className="pp-btn !p-1.5 shrink-0"
+            onClick={toggleTheme}
+            title={dark ? "切换到浅色模式" : "切换到深色模式"}
+            aria-label="切换深浅色"
+            aria-pressed={dark}
+            data-testid="login-theme-toggle"
+          >
+            {dark ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
         </div>
         <input type="text" name="username" value="admin" readOnly autoComplete="username" tabIndex={-1} aria-hidden="true" className="sr-only" />
         <label className="block text-sm">管理令牌
@@ -244,6 +270,8 @@ export function App() {
   return (
     <ToastProvider>
       <Panel
+        dark={dark}
+        onToggleTheme={toggleTheme}
         initialLoadingVisible={authLoadingRevealedRef.current}
         onLogout={auth.auth_required ? () => logout(false) : undefined}
         onLogoutAll={auth.auth_required ? () => logout(true) : undefined}
@@ -253,10 +281,14 @@ export function App() {
 }
 
 function Panel({
+  dark,
+  onToggleTheme,
   initialLoadingVisible = false,
   onLogout,
   onLogoutAll,
 }: {
+  dark: boolean;
+  onToggleTheme: () => void;
   initialLoadingVisible?: boolean;
   onLogout?: () => void;
   onLogoutAll?: () => void;
@@ -268,7 +300,6 @@ function Panel({
   const tab = route.tab;
   const onDashboard = tab === "dashboard";
   const dashboardTheme = onDashboard ? readDashboardTheme() : null;
-  const [dark, setDark] = useState<boolean>(() => readInitialDarkTheme());
 
   const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
   const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
@@ -742,7 +773,7 @@ function Panel({
         liveShortSha={status?.live?.short_sha}
         dark={dark}
         routeTraceEnabled={routeTraceEnabled}
-        onToggleTheme={() => setDark((d) => !d)}
+        onToggleTheme={onToggleTheme}
         onJumpQuickAdd={jumpToRuleWithDomain}
         onGoDashboard={() => navigateTab("dashboard")}
         onGoPublish={() => navigateTab("publish")}
