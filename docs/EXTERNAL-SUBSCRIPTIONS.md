@@ -86,6 +86,8 @@ group_icons:
 ## 场景组策略类型、自建节点直选与策略组级联重命名
 
 - **场景组策略类型（`scenes[].type`）**：支持 `selector`（默认，省略字段）、`urltest`（自动测速）与 `fallback`（故障转移），可在「场景与地区」卡片右上角 `⋯` 菜单中切换；卡片上的「N 条规则」徽章支持一键跳转「路由规则工作台」并自动按该目标组筛选。
+  - **三端 `fallback` 行为说明**：Clash 与 Surge 使用各自原生 `fallback` 策略组；`sing-box` 本身无原生 `fallback` 出站类型，渲染产物保持标准合法 `selector`（含首项 `default`，不注入私有字段，保证独立导出与 `legacy_ssh` 模式可直接 `sing-box check`）；原生 `policygate-gateway` 会依据发布时同步下发的 `fallback_spec` 通过本地 Clash API 驱动按优先级定 IP 故障转移（主节点健康不切备、连续失败自动切备、恢复防抖回切、手动切节点自动进入 `rescue` 接管模式并支持在概览页一键「恢复自动」）。
+  - **可选参数**：`regions.list[].interval` 与 `scenes[].interval` 支持按组覆写探测周期（`10s`~`1h`）；`regions.fallback_max_failed`（`1..10`，默认 `3`）、`regions.fallback_recover_times`（`1..10`，默认 `2`）、`regions.fallback_cooldown`（`1s`~`1h`，默认 `30s`）与 `regions.fallback_auto_failback`（默认 `true`）用于按需微调故障转移灵敏度。
 - **场景组直选已启用自建节点**：在「管理候选出口」弹窗与新建场景下拉框中，可将已启用的自建节点（不含外部订阅节点）直接选入单个场景的候选出口，无需额外创建仅含单节点的地区组；编译器与后端自动拦截重名遮蔽（含新建与重命名策略组）、跨层中转循环依赖，并同步提供三端兼容裁剪与防误删/防误停用保护。
 - **地区组卡片与匹配规则入口**：「地区组 (Regions)」与「场景组 (Scenes)」统一采用等高无描边大图标卡片；匹配正则与优先关键词收纳在地区组卡片右上角 `⋯` 菜单的「管理匹配规则」弹窗内（同时提供三段策略类型切换与重命名），点击 `+N` 或节点数徽章可在悬浮面板中查看全部命中节点。
 - **策略组级联重命名（`POST /api/policy/rename-group`）**：支持在卡片标题或 `⋯` 菜单中重命名场景组/地区组（可选一键去除前缀 Emoji 并迁移为 `EMOJI::` 图标），自动事务化同步 `policy.yaml`（场景候选、分流规则、设备分流、高级 DNS/路由/HTTP 客户端、图标覆写与 `final`）、`nodes.json` 中转、`device_boosts.json`、`singbox-overlay.json`（含 `route/dns` 规则与 `rule_set[].download_detour`）以及 `client-overlay.json` 关联引用；失败时自动回滚，完成后仍需预演并发布生效。

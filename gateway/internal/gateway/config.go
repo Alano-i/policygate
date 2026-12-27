@@ -214,6 +214,23 @@ func (c Config) GenerationMetaPath() string {
 	return filepath.Join(filepath.Dir(c.ConfigPath), ".ra_generation.json")
 }
 
+// FallbackSpecPath returns the private file storing the active sing-box fallback specification.
+func (c Config) FallbackSpecPath() string {
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.ConfigPath), ".fallback_spec.json")
+}
+
+// FallbackSpecLKGPath returns the private LKG backup path for the sing-box fallback specification.
+func (c Config) FallbackSpecLKGPath() string {
+	p := c.FallbackSpecPath()
+	if p == "" {
+		return ""
+	}
+	return p + ".lkg"
+}
+
 // PrivateTempRoot returns a private 0700 directory for temporary config checks instead of system /tmp.
 func (c Config) PrivateTempRoot() string {
 	if strings.TrimSpace(c.ConfigPath) == "" {

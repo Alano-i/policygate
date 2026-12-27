@@ -288,9 +288,11 @@ check_info ./secrets/gateway-ctl.token  # 401
 | `/v1/readyz` | `GET` | 容器和升级脚本的就绪探针。检查进程稳定时间、已配置的 Clash API 和所需策略路由。未就绪返回 503。`none` 模式跳过数据面 |
 | `/v1/info` | `GET` | `sing-box` 版本、编译标签（`with_quic`/`with_utls` 等）、能力矩阵与当前端口/缓存路径（替代 SSH 探测） |
 | `/v1/validate` | `POST` | 在 `0700` 临时目录执行目标容器真实 `sing-box check`（不触碰线上进程） |
-| `/v1/apply` | `POST` | 互斥原子生效（并发返回 `409`）：校验（失败返回 `422`）→ 备份 LKG → `fsync` 落盘 → 重启探活 → 失败自动回滚 LKG（返回 `rolled_back: true`） |
+| `/v1/apply` | `POST` | 互斥原子生效（并发返回 `409`）：校验（失败返回 `422`）→ 备份 LKG → `fsync` 落盘 → 重启探活 → 失败自动回滚 LKG（返回 `rolled_back: true`）；支持可选 `fallback_spec` 同步下发并随 LKG 备份和恢复，按配置摘要校验 |
 | `/v1/reload` / `/v1/rollback` | `POST` | 重载当前磁盘配置 / 手动恢复至 `config.json.lkg` |
-| `/v1/logs` | `GET` | 内存 2000 行脱敏环形日志，支持快照与 `?stream=sse` 实时流（含启动崩溃 stderr） |
+| `/v1/fallback/status` | `GET` | 查询 `sing-box` 故障转移控制器运行状态（模式 `auto`/`failover`/`degraded`/`manual_override`、主备节点、探测延迟与最近切换原因）；未配置 `clash_api` 时安全降级为 `enabled: false` |
+| `/v1/fallback/resume` | `POST` | 将指定策略组（或全部处于 `manual_override` 的策略组）退出手动接管并立即恢复自动故障转移 |
+| `/v1/logs` | `GET` | 内存 2000 行脱敏环形日志，支持快照与 `?stream=sse` 实时流（含启动崩溃 stderr 与 `source=failover` 故障转移事件） |
 | `/v1/diagnostics` | `GET` | 只读采集 `sysctl`、`nftables` 包计数、`ip rule` 与 DNS 端口监听状态 |
 
 ---

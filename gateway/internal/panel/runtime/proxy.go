@@ -32,6 +32,7 @@ func (s *Service) Register(m *http.ServeMux) {
 	api.Bind(m, "GET /api/runtime/mode", s.mode)
 	api.Bind(m, "PATCH /api/runtime/mode", s.mode)
 	api.Bind(m, "POST /api/runtime/delay-test", s.delay)
+	api.Bind(m, "POST /api/runtime/fallback/resume", s.resumeFallback)
 }
 
 func sanitize(data []byte, secrets ...string) []byte {

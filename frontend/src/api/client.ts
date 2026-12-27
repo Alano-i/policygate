@@ -1092,6 +1092,12 @@ export const api = {
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
     }),
+
+  resumeFallbackGroup: (group?: string) =>
+    req<{ ok: boolean; resumed: number }>("/api/runtime/fallback/resume", {
+      method: "POST",
+      body: JSON.stringify(group ? { group } : {}),
+    }),
 };
 
 export interface SSEHandlers {

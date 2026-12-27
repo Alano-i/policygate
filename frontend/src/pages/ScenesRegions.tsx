@@ -47,7 +47,7 @@ interface ScenesRegionsProps {
 }
 
 const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
-  { value: "fallback", label: "故障转移 · 默认 (fallback)", shortLabel: "故障转移" },
+  { value: "fallback", label: "故障转移 · 默认 (fallback · PolicyGate 原生网关运行时支持自动切备，独立导出的 sing-box 配置仍为标准 selector)", shortLabel: "故障转移" },
   { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
   { value: "selector", label: "手动选择 (selector)", shortLabel: "手动选择" },
 ];
@@ -55,7 +55,7 @@ const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: 
 const SCENE_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
   { value: "selector", label: "手动选择 · 默认 (selector)", shortLabel: "手动选择" },
   { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
-  { value: "fallback", label: "故障转移 (fallback)", shortLabel: "故障转移" },
+  { value: "fallback", label: "故障转移 (fallback · PolicyGate 原生网关运行时支持自动切备，独立导出的 sing-box 配置仍为标准 selector)", shortLabel: "故障转移" },
 ];
 
 const CARD_VISIBLE_OPTIONS = 4;

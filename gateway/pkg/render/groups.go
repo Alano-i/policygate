@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -86,11 +87,17 @@ var durationPattern = regexp.MustCompile(`^([0-9]+)([smhd])$`)
 
 func seconds(raw any, fallback int) int {
 	s := strings.ToLower(strings.TrimSpace(str(raw)))
+	if s == "" {
+		return fallback
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return max(1, int(d/time.Second))
+	}
 	if m := durationPattern.FindStringSubmatch(s); m != nil {
 		n, _ := strconv.Atoi(m[1])
-		return n * map[string]int{"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+		return max(1, n*map[string]int{"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]])
 	}
-	if n, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
+	if n, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n > 0 {
 		return max(1, int(n))
 	}
 	return fallback

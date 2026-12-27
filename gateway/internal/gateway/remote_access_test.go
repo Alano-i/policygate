@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"policygate/gateway/internal/fallbackspec"
 )
 
 func TestRemoteAccessStatusUDSOnlyAndNoSecrets(t *testing.T) {
@@ -821,5 +823,174 @@ func TestStrictRevocationsSchemaValidationAndInMemoryEviction(t *testing.T) {
 	_, st2 := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/remote-access/status", token, nil)
 	if st2["singbox_running"] != false || st2["ready"] != false || st2["error_code"] != "RA_LIVE_REVOCATION_STOPPED" {
 		t.Fatalf("expected stopped/unready status after mutated-file eviction, got: %v", st2)
+	}
+}
+
+func TestFallbackSpecValidationFailureEnforcesRevocationsAndClearsController(t *testing.T) {
+	srv, sup, udsClient, token, dir := startTestEnv(t, true)
+
+	mockClash := newMockClashServer(t, "")
+	mockClash.setProxy("us-group", "Selector", "US-1")
+	mockClash.setProxy("US-1", "Trojan", "")
+	mockClash.setProxy("US-2", "Trojan", "")
+	mockClash.setDelay("US-1", 40)
+	mockClash.setDelay("US-2", 80)
+
+	certPath := filepath.Join(dir, "chain.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	_ = os.WriteFile(certPath, []byte("CERT\n"), 0o600)
+	_ = os.WriteFile(keyPath, []byte("KEY\n"), 0o600)
+
+	makeCfg := func(user string) string {
+		return fmt.Sprintf(`{
+			"inbounds": [
+				{"type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 7895},
+				{
+					"type": "trojan",
+					"tag": "ra-main",
+					"listen": "192.0.2.10",
+					"listen_port": 24443,
+					"users": [{"name": %q, "password": "SYNTH_FB_REV_PASS"}],
+					"tls": {"enabled": true, "certificate_path": %q, "key_path": %q}
+				}
+			],
+			"outbounds": [
+				{"type": "selector", "tag": "us-group", "outbounds": ["US-1", "US-2"], "default": "US-1"},
+				{"type": "direct", "tag": "direct"}
+			],
+			"route": {"final": "direct"},
+			"experimental": {"clash_api": {"external_controller": %q}}
+		}`, user, certPath, keyPath, mockClash.srv.URL)
+	}
+
+	validSpec := map[string]any{
+		"version": 1,
+		"groups": []map[string]any{
+			{"tag": "us-group", "kind": "region", "members": []string{"US-1", "US-2"}, "interval_sec": 30, "auto_failback": true},
+		},
+	}
+
+	// 1. Apply v1 with active managed user and valid fallback_spec.
+	cfg1 := makeCfg("ra-u-fb1")
+	sha1 := fallbackspec.ConfigDigest([]byte(cfg1))
+	resp, r1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           cfg1,
+		"generation":            "gen-20261227010101-11111111",
+		"managed_remote_access": true,
+		"fallback_spec":         validSpec,
+	})
+	if resp.StatusCode != http.StatusOK || r1["ok"] != true {
+		t.Fatalf("apply v1 failed (%d): %v", resp.StatusCode, r1)
+	}
+	_, fbBefore := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/fallback/status", token, nil)
+	if fbBefore["enabled"] != true || fbBefore["config_sha256"] != sha1 {
+		t.Fatalf("expected fallback enabled for v1 sha=%s, got %v", sha1, fbBefore)
+	}
+
+	// 2. Apply v2 with revoked_users AND invalid fallback_spec (returns 422 VAL_FALLBACK_SPEC_INVALID).
+	// Must STILL enforce revocation (degraded restart) AND must NOT keep reporting v1's pre-eviction SHA!
+	resp, r2 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           `{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`,
+		"generation":            "gen-20261227010102-22222222",
+		"managed_remote_access": true,
+		"revoked_users":         []string{"ra-u-fb1"},
+		"fallback_spec": map[string]any{
+			"version": 1,
+			"groups":  []map[string]any{{"tag": "", "kind": "region", "members": []string{"US-1"}}},
+		},
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity || r2["error_code"] != "VAL_FALLBACK_SPEC_INVALID" {
+		t.Fatalf("expected 422 VAL_FALLBACK_SPEC_INVALID, got (%d): %v", resp.StatusCode, r2)
+	}
+	afterDisk, _ := os.ReadFile(srv.cfg.ConfigPath)
+	if bytes.Contains(afterDisk, []byte("ra-u-fb1")) {
+		t.Fatalf("revoked user ra-u-fb1 was not evicted on VAL_FALLBACK_SPEC_INVALID")
+	}
+	_, fbDegraded := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/fallback/status", token, nil)
+	if fbDegraded["enabled"] != false || fbDegraded["config_sha256"] == sha1 {
+		t.Fatalf("expected fallback disabled and not reporting pre-eviction sha=%s after degraded restart, got %v", sha1, fbDegraded)
+	}
+
+	// 3. Hard fail-closed stop path: apply v3 with active fallback, delete disk config, fail validation with revocation.
+	cfg3 := makeCfg("ra-u-fb2")
+	sha3 := fallbackspec.ConfigDigest([]byte(cfg3))
+	resp, r3 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           cfg3,
+		"generation":            "gen-20261227010103-33333333",
+		"managed_remote_access": true,
+		"fallback_spec":         validSpec,
+	})
+	if resp.StatusCode != http.StatusOK || r3["ok"] != true {
+		t.Fatalf("apply v3 failed (%d): %v", resp.StatusCode, r3)
+	}
+	if err := os.Remove(srv.cfg.ConfigPath); err != nil {
+		t.Fatal(err)
+	}
+	resp, r4 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json":           `{"__fail_check__": true, "outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`,
+		"generation":            "gen-20261227010104-44444444",
+		"managed_remote_access": true,
+		"revoked_users":         []string{"ra-u-fb2"},
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid candidate, got (%d): %v", resp.StatusCode, r4)
+	}
+	if sup.CurrentPID() != 0 {
+		t.Fatalf("expected hard stop PID=0, got %d", sup.CurrentPID())
+	}
+	_, fbStopped := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/fallback/status", token, nil)
+	if shaGot, _ := fbStopped["config_sha256"].(string); fbStopped["enabled"] != false || shaGot == sha3 || shaGot != "" {
+		t.Fatalf("expected fallback stopped with empty config_sha256 after hard stop, got %v", fbStopped)
+	}
+}
+
+func TestRollbackFailurePreservesActiveFallbackSpec(t *testing.T) {
+	srv, _, udsClient, token, _ := startTestEnv(t, true)
+
+	mockClash := newMockClashServer(t, "")
+	mockClash.setProxy("us-group", "Selector", "US-1")
+	mockClash.setProxy("US-1", "Trojan", "")
+	mockClash.setProxy("US-2", "Trojan", "")
+	mockClash.setDelay("US-1", 30)
+	mockClash.setDelay("US-2", 60)
+
+	cfgV1 := fmt.Sprintf(`{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"},"experimental":{"clash_api":{"external_controller":%q}}}`, mockClash.srv.URL)
+	cfgV2 := fmt.Sprintf(`{"outbounds":[{"type":"selector","tag":"us-group","outbounds":["US-1","US-2"],"default":"US-1"},{"type":"direct","tag":"direct"}],"route":{"final":"direct"},"experimental":{"clash_api":{"external_controller":%q}}}`, mockClash.srv.URL)
+	shaV2 := fallbackspec.ConfigDigest([]byte(cfgV2))
+
+	resp, r1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{"config_json": cfgV1})
+	if resp.StatusCode != http.StatusOK || r1["ok"] != true {
+		t.Fatalf("apply v1 failed (%d): %v", resp.StatusCode, r1)
+	}
+	resp, r2 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json": cfgV2,
+		"fallback_spec": map[string]any{
+			"version": 1,
+			"groups":  []map[string]any{{"tag": "us-group", "kind": "region", "members": []string{"US-1", "US-2"}, "interval_sec": 30, "auto_failback": true}},
+		},
+	})
+	if resp.StatusCode != http.StatusOK || r2["ok"] != true {
+		t.Fatalf("apply v2 failed (%d): %v", resp.StatusCode, r2)
+	}
+
+	// Corrupt LKG so manual rollback fails during startup and must restore v2 (curActiveSnap).
+	crashingLKG := `{"__crash_on_run__": true, "outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	if err := atomicWriteFile(srv.cfg.LKGPath(), []byte(crashingLKG), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, rbRes := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/rollback", token, nil)
+	if resp.StatusCode == http.StatusOK || rbRes["ok"] == true {
+		t.Fatalf("expected rollback to fail on crashing LKG, got (%d): %v", resp.StatusCode, rbRes)
+	}
+
+	// Active .fallback_spec.json must NOT be deleted when restoring curActiveSnap!
+	reloaded := loadFallbackSpec(srv.cfg.FallbackSpecPath(), shaV2)
+	if reloaded == nil || len(reloaded.Groups) != 1 || reloaded.ConfigSHA256 != shaV2 {
+		t.Fatalf("expected active .fallback_spec.json preserved after failed rollback, got %+v", reloaded)
+	}
+	_, fbAfter := doAuthedJSON(t, udsClient, http.MethodGet, "/v1/fallback/status", token, nil)
+	if fbAfter["enabled"] != true || fbAfter["config_sha256"] != shaV2 {
+		t.Fatalf("expected fallback controller still enabled for v2 after failed rollback, got %v", fbAfter)
 	}
 }

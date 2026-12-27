@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
@@ -241,6 +242,35 @@ func compiledIcons(cfg api.M) api.M {
 	return out
 }
 
+func parsePositiveIntInRange(v any, minVal, maxVal int) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, n >= minVal && n <= maxVal
+	case int64:
+		return int(n), n >= int64(minVal) && n <= int64(maxVal)
+	case float64:
+		if float64(int(n)) != n {
+			return 0, false
+		}
+		return int(n), int(n) >= minVal && int(n) <= maxVal
+	default:
+		return 0, false
+	}
+}
+
+func parseBoundedDuration(v any, minD, maxD time.Duration) (string, bool) {
+	s, ok := v.(string)
+	if !ok {
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	d, err := time.ParseDuration(s)
+	if err != nil || d < minD || d > maxD {
+		return "", false
+	}
+	return s, true
+}
+
 func (c *Result) probe(m api.M, t string) api.M {
 	switch typ := api.S(m, "type"); typ {
 	case "urltest", "url-test":
@@ -348,9 +378,56 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			g[k] = x
 		}
 		if g["type"] != "selector" {
-			g["interval"] = api.Default(reg["probe_interval"], "60s")
+			if raw, exists := m["interval"]; exists && raw != nil {
+				if str, ok := raw.(string); !ok {
+					c.bad("区域 %s interval 无效，须在 10s 到 1h 之间", api.S(m, "name"))
+				} else if strings.TrimSpace(str) != "" {
+					if iv, ok := parseBoundedDuration(str, 10*time.Second, time.Hour); ok {
+						g["interval"] = iv
+					} else {
+						c.bad("区域 %s interval 无效，须在 10s 到 1h 之间", api.S(m, "name"))
+					}
+				} else {
+					g["interval"] = api.Default(reg["probe_interval"], "60s")
+				}
+			} else {
+				g["interval"] = api.Default(reg["probe_interval"], "60s")
+			}
 		}
 		regions = append(regions, g)
+	}
+	fallbackCfg := api.M{}
+	if v, exists := reg["fallback_max_failed"]; exists && v != nil {
+		if n, ok := parsePositiveIntInRange(v, 1, 10); ok {
+			fallbackCfg["max_failed_times"] = n
+		} else {
+			c.bad("regions.fallback_max_failed 必须是 1 到 10 的整数")
+		}
+	}
+	if v, exists := reg["fallback_recover_times"]; exists && v != nil {
+		if n, ok := parsePositiveIntInRange(v, 1, 10); ok {
+			fallbackCfg["recover_success_times"] = n
+		} else {
+			c.bad("regions.fallback_recover_times 必须是 1 到 10 的整数")
+		}
+	}
+	if v, exists := reg["fallback_cooldown"]; exists && v != nil {
+		if str, ok := v.(string); !ok {
+			c.bad("regions.fallback_cooldown 必须是 1s 到 1h 的有效时长")
+		} else if strings.TrimSpace(str) != "" {
+			if cd, ok := parseBoundedDuration(str, time.Second, time.Hour); ok {
+				fallbackCfg["switch_cooldown"] = cd
+			} else {
+				c.bad("regions.fallback_cooldown 必须是 1s 到 1h 的有效时长")
+			}
+		}
+	}
+	if v, exists := reg["fallback_auto_failback"]; exists && v != nil {
+		if b, ok := v.(bool); ok {
+			fallbackCfg["auto_failback"] = b
+		} else {
+			c.bad("regions.fallback_auto_failback 必须是布尔值")
+		}
 	}
 	regions = append(regions, api.M{"id": manual, "type": "selector", "filter": ".*"}, api.M{
 		"id":        auto,
@@ -378,6 +455,23 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		}
 		graph[n] = opts
 		g["children"] = opts
+		if g["type"] != "selector" {
+			if raw, exists := m["interval"]; exists && raw != nil {
+				if str, ok := raw.(string); !ok {
+					c.bad("场景 %s interval 无效，须在 10s 到 1h 之间", n)
+				} else if strings.TrimSpace(str) != "" {
+					if iv, ok := parseBoundedDuration(str, 10*time.Second, time.Hour); ok {
+						g["interval"] = iv
+					} else {
+						c.bad("场景 %s interval 无效，须在 10s 到 1h 之间", n)
+					}
+				} else if g["type"] == "fallback" {
+					g["interval"] = api.Default(reg["probe_interval"], "60s")
+				}
+			} else if g["type"] == "fallback" {
+				g["interval"] = api.Default(reg["probe_interval"], "60s")
+			}
+		}
 		groups = append(groups, g)
 	}
 	if Cycle(graph) {
@@ -482,6 +576,9 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 	}
 	if len(icons) > 0 {
 		c.Rules["group_icons"] = icons
+	}
+	if len(fallbackCfg) > 0 {
+		c.Rules["fallback"] = fallbackCfg
 	}
 	settings := api.Obj(c.Rules["settings"])
 	for _, key := range []string{"bittorrent_direct", "block_quic"} {

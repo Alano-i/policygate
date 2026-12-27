@@ -26,6 +26,7 @@ export interface RegionConfig {
   filter: string;
   prefer?: string;
   type?: RegionGroupType;
+  interval?: string;
 }
 
 export interface SceneConfig {
@@ -33,6 +34,7 @@ export interface SceneConfig {
   name: string;
   note?: string;
   type?: RegionGroupType;
+  interval?: string;
   options: string[];
 }
 
@@ -139,6 +141,10 @@ export interface PolicyDocument {
     list: RegionConfig[];
     auto_interval?: string;
     auto_tolerance?: number;
+    fallback_max_failed?: number;
+    fallback_recover_times?: number;
+    fallback_cooldown?: string;
+    fallback_auto_failback?: boolean;
   };
   scenes: SceneConfig[];
   routes: RouteRule[];
@@ -907,6 +913,25 @@ export interface SubscriptionNodesPreviewResponse {
 
 // ---------------- Live Runtime (Gateway Clash API) ----------------
 
+export type RuntimeFallbackMode = "auto" | "failover" | "degraded" | "manual_override";
+
+export interface RuntimeFallbackState {
+  tag: string;
+  kind: "region" | "scene" | string;
+  mode: RuntimeFallbackMode;
+  primary: string;
+  expected_now: string;
+  actual_now: string;
+  interval: string;
+  auto_failback: boolean;
+  consecutive_failures: number;
+  primary_recover_successes: number;
+  last_probe_at?: string;
+  last_probe_latency_ms: number;
+  last_switch_at?: string;
+  last_reason?: string;
+}
+
 export interface RuntimeGroup {
   name: string;
   type: string;
@@ -920,6 +945,7 @@ export interface RuntimeGroup {
   delay: number | null;
   alive: boolean;
   selectable: boolean;
+  fallback?: RuntimeFallbackState;
 }
 
 export interface RuntimeProxyLeaf {
@@ -953,6 +979,7 @@ export interface RuntimeOverview {
   gateway_driver?: string;
   deployment_mode?: DeploymentMode;
   gateway_configured?: boolean;
+  fallback_enabled?: boolean;
   group_icons?: GroupIconsConfig;
   groups: RuntimeGroup[];
   proxies: Record<string, RuntimeProxyLeaf>;

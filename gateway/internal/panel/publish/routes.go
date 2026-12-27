@@ -158,7 +158,7 @@ func (s *Service) history(r *http.Request, b api.M) (api.M, *api.Failure) {
 		rules := compiler.Compile(p).Rules
 		s.Live.RLock()
 		defer s.Live.RUnlock()
-		return api.M{"sha": sha, "policy_yaml": raw, "diff_vs_live": diff(s.State, raw, rules, s.Manifest(), nil, "")}, nil
+		return api.M{"sha": sha, "policy_yaml": raw, "diff_vs_live": diff(s.State, raw, rules, s.Manifest(), nil, "", nil)}, nil
 	}
 	s = s.bound()
 	s.Draft.Lock()
@@ -241,7 +241,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	remoteChanged := s.Remote != nil && s.Remote.DraftChanged()
 	var delta api.M
 	if j != nil {
-		delta = diff(s.State, j.raw, j.result.Rules, m, j.rendered, j.fp)
+		delta = diff(s.State, j.raw, j.result.Rules, m, j.rendered, j.fp, j.fallbackSpec)
 		if remoteChanged {
 			delta["has_changes"] = true
 			delta["remote_access_changed"] = true
@@ -251,7 +251,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	synced := s.synced(m)
 	res := api.M{"gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced, "publish_busy": publishBusy}
 	draft, _ := s.ReadPolicy()
-	dirty := remoteChanged || string(draft) != string(live) || nodeparser.Dirty(s.State, m)
+	dirty := remoteChanged || string(draft) != string(live) || nodeparser.Dirty(s.State, m) || (delta != nil && delta["fallback_spec_changed"] == true)
 	if j != nil {
 		maps.Copy(delta, res)
 		res["diff"] = delta

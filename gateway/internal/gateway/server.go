@@ -90,6 +90,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/rollback", s.handleRollback)
 	s.mux.HandleFunc("/v1/logs", s.handleLogs)
 	s.mux.HandleFunc("/v1/logs/failover", s.handleFailoverLogs)
+	s.mux.HandleFunc("/v1/fallback/status", s.handleFallbackStatus)
+	s.mux.HandleFunc("/v1/fallback/resume", s.handleFallbackResume)
 	s.mux.HandleFunc("/v1/diagnostics", s.handleDiagnostics)
 	s.mux.HandleFunc("/v1/diagnostics/pbr-return", s.handleDiagnostics)
 }
@@ -422,6 +424,80 @@ func (s *Server) handleFailoverLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL.RawQuery = q.Encode()
 	s.handleLogs(w, r)
+}
+
+func (s *Server) handleFallbackStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.supervisor.FallbackStatus())
+}
+
+func (s *Server) handleFallbackResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	type resumeReq struct {
+		Group json.RawMessage `json:"group"`
+	}
+	var req *resumeReq
+	if err := s.decodeStrictJSONBody(w, r, &req); err != nil {
+		if !errors.Is(err, io.EOF) {
+			writeDecodeError(w, err)
+			return
+		}
+	} else if req == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "invalid JSON request body: expected JSON object",
+		})
+		return
+	}
+	groupTag := ""
+	if req != nil && len(req.Group) > 0 {
+		trimmedRaw := strings.TrimSpace(string(req.Group))
+		if trimmedRaw == "null" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "group must be a non-empty string when provided",
+			})
+			return
+		}
+		var parsed string
+		if err := json.Unmarshal(req.Group, &parsed); err != nil || strings.TrimSpace(parsed) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "group must be a non-empty string when provided",
+			})
+			return
+		}
+		groupTag = strings.TrimSpace(parsed)
+	}
+	resumed, err := s.supervisor.ResumeFallback(r.Context(), groupTag)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		} else if strings.Contains(err.Error(), "not enabled") || errors.Is(err, context.Canceled) {
+			status = http.StatusConflict
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeJSON(w, status, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"resumed": resumed,
+		"status":  s.supervisor.FallbackStatus(),
+	})
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {

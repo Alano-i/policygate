@@ -69,7 +69,7 @@ func (j job) outbounds() []obj {
 					b.set("tolerance", n)
 				}
 			}
-		} else if g.kind == "region" && g.raw.s("type") == "fallback" {
+		} else if g.raw.s("type") == "fallback" && len(g.children) > 0 {
 			b.set("default", g.children[0])
 		}
 		out = append(out, b)

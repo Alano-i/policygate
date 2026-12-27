@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"policygate/gateway/internal/exitprobe"
+	"policygate/gateway/internal/fallbackspec"
 	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
@@ -30,6 +31,12 @@ type GatewayController interface {
 	Apply(context.Context, string, []byte) error
 	Call(context.Context, string, string, api.M) (api.M, error)
 	Metadata() api.M
+}
+
+// FallbackApplier is an optional extension implemented by drivers that support
+// passing a sing-box fallback specification alongside /v1/apply.
+type FallbackApplier interface {
+	ApplyWithFallback(context.Context, string, []byte, *fallbackspec.Spec) error
 }
 
 type Manager struct {
@@ -267,6 +274,11 @@ func controlResult(path string, resp *http.Response, err error, secrets ...strin
 		}
 		return diagnostic(out), ErrUnavailable
 	}
+	if path == "/v1/fallback/resume" && err == nil && (resp.StatusCode == 400 || resp.StatusCode == 404 || resp.StatusCode == 409 || resp.StatusCode == 422) {
+		defer resp.Body.Close()
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)
+		return nil, ErrInvalid
+	}
 	if path == "/v1/dns/upstreams" && err == nil && (resp.StatusCode == 400 || resp.StatusCode == 409 || resp.StatusCode == 422) {
 		defer resp.Body.Close()
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)
@@ -310,8 +322,12 @@ func validate(ctx context.Context, d GatewayController, raw []byte) error {
 	return nil
 }
 
-func apply(ctx context.Context, d GatewayController, sha string, raw []byte) error {
-	out, e := d.Call(ctx, "POST", "/v1/apply", api.M{"config_json": string(raw), "commit_sha": sha, "verify_timeout_sec": 10})
+func applyWithFallback(ctx context.Context, d GatewayController, sha string, raw []byte, spec *fallbackspec.Spec) error {
+	body := api.M{"config_json": string(raw), "commit_sha": sha, "verify_timeout_sec": 10}
+	if spec != nil && len(spec.Groups) > 0 {
+		body["fallback_spec"] = spec.BindConfig(raw)
+	}
+	out, e := d.Call(ctx, "POST", "/v1/apply", body)
 	if e != nil || out["ok"] != true || out["applied"] == false {
 		return ErrUnavailable
 	}
@@ -321,9 +337,17 @@ func apply(ctx context.Context, d GatewayController, sha string, raw []byte) err
 func (d *NativeAgentDriver) Validate(ctx context.Context, b []byte) error { return validate(ctx, d, b) }
 func (d *InProcessDriver) Validate(ctx context.Context, b []byte) error   { return validate(ctx, d, b) }
 func (d *NativeAgentDriver) Apply(ctx context.Context, sha string, b []byte) error {
-	return apply(ctx, d, sha, b)
+	return applyWithFallback(ctx, d, sha, b, nil)
 }
 
 func (d *InProcessDriver) Apply(ctx context.Context, sha string, b []byte) error {
-	return apply(ctx, d, sha, b)
+	return applyWithFallback(ctx, d, sha, b, nil)
+}
+
+func (d *NativeAgentDriver) ApplyWithFallback(ctx context.Context, sha string, b []byte, spec *fallbackspec.Spec) error {
+	return applyWithFallback(ctx, d, sha, b, spec)
+}
+
+func (d *InProcessDriver) ApplyWithFallback(ctx context.Context, sha string, b []byte, spec *fallbackspec.Spec) error {
+	return applyWithFallback(ctx, d, sha, b, spec)
 }

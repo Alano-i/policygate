@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"policygate/gateway/internal/fallbackspec"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/compiler"
 	"policygate/gateway/internal/panel/devices"
@@ -61,6 +62,7 @@ type batch struct {
 	nodes                            []api.M
 	result                           compiler.Result
 	rendered                         map[string]string
+	fallbackSpec                     *fallbackspec.Spec
 }
 
 func normalize(v any) api.M { b, _ := json.Marshal(v); var m api.M; json.Unmarshal(b, &m); return m }
@@ -174,6 +176,11 @@ func (s *Service) render(j *batch) error {
 	}
 	j.rendered = out.Results
 	j.meta = out.Meta
+	if spec, err := render.ExtractFallbackSpec(j.result.Rules, []byte(j.rendered["singbox"]), s.Runtime().DelayTestURL); err == nil && spec != nil && len(spec.Groups) > 0 {
+		j.fallbackSpec = spec
+	} else {
+		j.fallbackSpec = nil
+	}
 	// The legacy reload command pulls the public subscription. Never add
 	// enrollment material to that subscription, even with a tagged binary.
 	if j.tailscale.Enabled && j.tailscale.AuthKey != "" && j.compat["driver"] == "legacy_ssh" && j.compat["tailscale_fingerprint"] != nil {
@@ -364,7 +371,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	}
 	step(4, "running", "正在计算差异")
 	manifest := s.Manifest()
-	delta := diff(s.State, j.raw, j.result.Rules, manifest, j.rendered, j.fp)
+	delta := diff(s.State, j.raw, j.result.Rules, manifest, j.rendered, j.fp, j.fallbackSpec)
 	if j.compat["tailscale_fingerprint"] != api.Obj(manifest["singbox_compat"])["tailscale_fingerprint"] || j.plan != nil && j.plan.Changed(manifest) {
 		delta["has_changes"] = true
 		delta["remote_access_changed"] = true
@@ -403,6 +410,9 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	var e error
 	if j.plan != nil {
 		i := api.M{"policy_yaml": j.raw, "rules_json": j.result.Rules, "commit_message": message, "nodes_fingerprint": j.fp, "singbox_compat": j.compat, "target_kernel": j.kernel, "degradations": j.meta["degradations"]}
+		if j.fallbackSpec != nil && len(j.fallbackSpec.Groups) > 0 {
+			i["fallback_spec"] = j.fallbackSpec
+		}
 		m, e = s.Remote.Publish(commitCtx, j.plan, i, j.rendered)
 		if e != nil {
 			if strings.HasPrefix(e.Error(), "RA_") {
@@ -451,7 +461,11 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 		data, err = remoteaccess.GatewayConfig(data, ts, api.Obj(m["singbox_compat"]))
 	}
 	valid := func() bool { return s.Drivers == nil || s.generation == s.Settings.Generation() }
-	ok := err == nil && data != nil && s.Controller != nil && valid() && s.Controller.Apply(ctx, sha, data) == nil
+	var fbSpec *fallbackspec.Spec
+	if err == nil && data != nil {
+		fbSpec = s.loadLiveFallbackSpec(data)
+	}
+	ok := err == nil && data != nil && s.Controller != nil && valid() && s.applyToGateway(ctx, sha, data, fbSpec) == nil
 	sync := api.M{"driver": api.Or(s.driver, s.Runtime().GatewayDriver), "endpoint": s.target, "sha": sha, "ok": ok, "applied_at": nil, "error": nil}
 	if ok {
 		sync["applied_at"] = api.Now()

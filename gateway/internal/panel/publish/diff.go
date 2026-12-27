@@ -1,10 +1,13 @@
 package publish
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
+	"policygate/gateway/internal/fallbackspec"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
@@ -147,7 +150,7 @@ func Unified(old, new string) string {
 	return buf.String()
 }
 
-func diff(s *api.State, raw string, rules, manifest api.M, rendered map[string]string, fp string) api.M {
+func diff(s *api.State, raw string, rules, manifest api.M, rendered map[string]string, fp string, candidateFallback *fallbackspec.Spec) api.M {
 	old, _ := store.ReadFile(s.DataDir, "live/policy.yaml")
 	var live api.M
 	store.ReadJSON(s.DataDir, "live/rules.json", &live)
@@ -229,10 +232,12 @@ func diff(s *api.State, raw string, rules, manifest api.M, rendered map[string]s
 	slices.Sort(targets)
 	delta := Unified(string(old), raw)
 	nodes := fp != "" && api.S(manifest, "nodes_fingerprint") != "" && fp != api.S(manifest, "nodes_fingerprint") || len(targets) > 0 && delta == ""
+	fbChanged := rendered != nil && fallbackSpecChanged(s, candidateFallback, rendered["singbox"])
 	return api.M{
-		"has_changes":              live == nil || delta != "" || nodes || len(targets) > 0 || len(added)+len(removed)+len(changed)+len(add)+len(del) > 0 || final != nil || !slices.Equal(ca, cb),
+		"has_changes":              live == nil || delta != "" || nodes || len(targets) > 0 || len(added)+len(removed)+len(changed)+len(add)+len(del) > 0 || final != nil || !slices.Equal(ca, cb) || fbChanged,
 		"has_live":                 live != nil,
 		"nodes_changed":            nodes,
+		"fallback_spec_changed":    fbChanged,
 		"rendered_changed_targets": targets,
 		"groups":                   api.M{"added": added, "removed": removed, "changed": changed},
 		"rules":                    api.M{"added": add, "removed": del, "order_changed": !slices.Equal(ca, cb)},
@@ -242,6 +247,28 @@ func diff(s *api.State, raw string, rules, manifest api.M, rendered map[string]s
 		"gateway_sync":             manifest["gateway_sync"],
 		"gateway_out_of_sync":      false,
 	}
+}
+
+func fallbackSpecChanged(s *api.State, candidate *fallbackspec.Spec, singboxRendered string) bool {
+	raw, err := store.ReadFile(s.DataDir, "live/fallback_spec.json")
+	hasLive := err == nil && len(strings.TrimSpace(string(raw))) > 0
+	if candidate == nil || len(candidate.Groups) == 0 {
+		return hasLive
+	}
+	if !hasLive {
+		return true
+	}
+	var liveSpec fallbackspec.Spec
+	if json.Unmarshal(raw, &liveSpec) != nil {
+		return true
+	}
+	liveSpec.Normalize()
+	cand := candidate.Clone()
+	if singboxRendered != "" {
+		cand = cand.BindConfig([]byte(singboxRendered))
+	}
+	cand.Normalize()
+	return !reflect.DeepEqual(&liveSpec, cand)
 }
 
 func samePrivate(s *api.State, m api.M, key, content string) bool {

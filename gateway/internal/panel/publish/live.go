@@ -1,7 +1,9 @@
 package publish
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,9 +14,12 @@ import (
 	"strings"
 	"time"
 
+	"policygate/gateway/internal/fallbackspec"
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
+	"policygate/gateway/pkg/render"
 )
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -60,6 +65,11 @@ func (s *Service) install(job *batch, message string) (api.M, error) {
 	}
 	if e = store.WriteJSON(filepath.Join(stage, "rules.json"), job.result.Rules); e != nil {
 		return nil, e
+	}
+	if job.fallbackSpec != nil && len(job.fallbackSpec.Groups) > 0 {
+		if e = store.WriteJSON(filepath.Join(stage, "fallback_spec.json"), job.fallbackSpec); e != nil {
+			return nil, e
+		}
 	}
 	digests, sizes, dev := api.M{}, api.M{}, api.M{}
 	for k, raw := range job.rendered {
@@ -184,6 +194,15 @@ func (s *Service) InstallPrivate(i, idx, sync api.M) (api.M, error) {
 	j := &batch{fp: api.S(i, "nodes_fingerprint"), compat: api.Obj(i["singbox_compat"]), kernel: api.Obj(i["target_kernel"]), meta: i, private: api.M{"artifact_storage": "private", "private_generation": idx["generation"], "sizes": idx["sizes"], "device_sizes": idx["device_sizes"], "remote_access": ra, "gateway_sync": sync}}
 	j.raw, _ = i["policy_yaml"].(string)
 	j.result.Rules = api.Obj(i["rules_json"])
+	if rawSpec, ok := i["fallback_spec"]; ok && rawSpec != nil {
+		if b, err := json.Marshal(rawSpec); err == nil {
+			var spec fallbackspec.Spec
+			if json.Unmarshal(b, &spec) == nil && len(spec.Groups) > 0 {
+				spec.Normalize()
+				j.fallbackSpec = &spec
+			}
+		}
+	}
 	if j.raw == "" || j.result.Rules == nil {
 		return nil, os.ErrInvalid
 	}
@@ -191,4 +210,56 @@ func (s *Service) InstallPrivate(i, idx, sync api.M) (api.M, error) {
 }
 func (s *Service) SaveSync(m api.M) error {
 	return store.WriteJSON(filepath.Join(s.DataDir, "live/manifest.json"), m)
+}
+
+func (s *Service) loadLiveFallbackSpec(finalBytes []byte) *fallbackspec.Spec {
+	if s.DataDir == "" {
+		return nil
+	}
+	s.Live.RLock()
+	raw, err := store.ReadFile(s.DataDir, "live/fallback_spec.json")
+	var liveRules api.M
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(raw) == 0) {
+		_ = store.ReadJSON(s.DataDir, "live/rules.json", &liveRules)
+	}
+	s.Live.RUnlock()
+	if err == nil && len(raw) > 0 {
+		var spec fallbackspec.Spec
+		if json.Unmarshal(raw, &spec) != nil || len(spec.Groups) == 0 {
+			return nil
+		}
+		bound := spec.BindConfig(finalBytes)
+		bound.Normalize()
+		if bound.Validate() != nil {
+			return nil
+		}
+		return bound
+	}
+	if len(liveRules) == 0 || len(finalBytes) == 0 {
+		return nil
+	}
+	// Legacy published artifacts created before fallback_spec.json existed can be
+	// deterministically reconstructed from the same-generation live/rules.json
+	// and verified sing-box artifact (never from draft).
+	delayURL := ""
+	if s.Settings != nil {
+		delayURL = s.Runtime().DelayTestURL
+	}
+	spec, extractErr := render.ExtractFallbackSpec(liveRules, finalBytes, delayURL)
+	if extractErr != nil || spec == nil || len(spec.Groups) == 0 {
+		return nil
+	}
+	bound := spec.BindConfig(finalBytes)
+	bound.Normalize()
+	if bound.Validate() != nil {
+		return nil
+	}
+	return bound
+}
+
+func (s *Service) applyToGateway(ctx context.Context, sha string, data []byte, spec *fallbackspec.Spec) error {
+	if fa, ok := s.Controller.(gwdriver.FallbackApplier); ok && spec != nil && len(spec.Groups) > 0 {
+		return fa.ApplyWithFallback(ctx, sha, data, spec)
+	}
+	return s.Controller.Apply(ctx, sha, data)
 }

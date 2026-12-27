@@ -70,7 +70,8 @@ func (s *Service) boostGateway() devices.Gateway {
 		if err != nil {
 			return err
 		}
-		return s.Controller.Apply(ctx, api.S(m, "commit_sha"), data)
+		fbSpec := s.loadLiveFallbackSpec(data)
+		return s.applyToGateway(ctx, api.S(m, "commit_sha"), data, fbSpec)
 	}
 	return g
 }

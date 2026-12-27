@@ -803,6 +803,7 @@ func (s *Supervisor) enforceRevocationsOnRunningProcess(ctx context.Context, rev
 		if stripErr == nil && changed {
 			if writeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: stripped, commit: curCommit}); writeErr == nil {
 				_ = writeGenerationMeta(s.cfg.GenerationMetaPath(), stripped, "", "")
+				_ = writeFallbackSpec(s.cfg.FallbackSpecPath(), nil)
 				evictCtx, cancel := context.WithTimeout(s.lifecycle, verifyTimeout)
 				defer cancel()
 				if probeErr := s.restartAndProbe(evictCtx, s.cfg.ConfigPath, verifyTimeout); probeErr == nil {
@@ -810,6 +811,7 @@ func (s *Supervisor) enforceRevocationsOnRunningProcess(ctx context.Context, rev
 					s.raErrorCode = "RA_LIVE_REVOCATION_DEGRADED"
 					s.mu.Unlock()
 					s.commitAppliedMetadata("", "", false)
+					s.reconfigureFallback(true)
 					s.setManagedPause(prevPaused)
 					return
 				}
@@ -820,6 +822,9 @@ func (s *Supervisor) enforceRevocationsOnRunningProcess(ctx context.Context, rev
 	// Hard fail-closed fallback: stop the running process IMMEDIATELY without scheduling auto-restart
 	// so the revoked user is disconnected and an unverified/missing disk file cannot be respawned.
 	s.stopCurrent(s.cfg.StopGraceTimeout)
+	if s.fallback != nil {
+		s.fallback.Stop()
+	}
 	s.mu.Lock()
 	s.managedPause = prevPaused
 	s.cancelRestartLocked()

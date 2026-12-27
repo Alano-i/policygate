@@ -102,6 +102,7 @@ type Supervisor struct {
 	lastApply                 *LastApplyStatus
 	versionInfo               SingBoxVersionInfo
 	certManager               *CertManager
+	fallback                  *FallbackController
 	lkgMetaWriteFn            func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
 }
 
@@ -118,6 +119,7 @@ func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Super
 		},
 	}
 	sup.certManager = NewCertManager(sup)
+	sup.fallback = NewFallbackController(logs)
 	return sup
 }
 
@@ -150,6 +152,7 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 	} else {
 		s.commitLoadedMetadata(false)
 	}
+	s.reconfigureFallback(false)
 	return nil
 }
 
@@ -307,6 +310,7 @@ func (s *Supervisor) Start() error {
 	} else {
 		s.commitLoadedMetadata(false)
 	}
+	s.reconfigureFallback(false)
 	return nil
 }
 
@@ -504,6 +508,7 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 	} else {
 		s.commitLoadedMetadata(false)
 	}
+	s.reconfigureFallback(false)
 }
 
 // stopCurrent requires applyMu. watchChild publishes the exit before closing doneCh.
@@ -551,6 +556,9 @@ func (s *Supervisor) BeginShutdown() {
 
 func (s *Supervisor) Shutdown(_ context.Context) {
 	s.BeginShutdown()
+	if s.fallback != nil {
+		s.fallback.Stop()
+	}
 	if s.certManager != nil {
 		s.certManager.WaitWatcherStopped()
 	}
@@ -727,4 +735,36 @@ func (s *Supervisor) CurrentPID() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pid
+}
+
+func (s *Supervisor) reconfigureFallback(resetForNewConfig bool) {
+	if s.fallback == nil {
+		return
+	}
+	s.mu.Lock()
+	activePath := s.activePath
+	activeSHA := s.activeSHA256
+	clashInfo := s.clashInfo
+	s.mu.Unlock()
+
+	if activePath != s.cfg.ConfigPath {
+		s.fallback.Apply(s.lifecycle, nil, activeSHA, clashInfo, false)
+		return
+	}
+	spec := loadFallbackSpec(s.cfg.FallbackSpecPath(), activeSHA)
+	s.fallback.Apply(s.lifecycle, spec, activeSHA, clashInfo, resetForNewConfig)
+}
+
+func (s *Supervisor) FallbackStatus() FallbackStatusSnapshot {
+	if s.fallback == nil {
+		return FallbackStatusSnapshot{Enabled: false, Reason: "controller_uninitialized", Groups: []FallbackGroupStatus{}}
+	}
+	return s.fallback.StatusSnapshot()
+}
+
+func (s *Supervisor) ResumeFallback(ctx context.Context, groupTag string) (int, error) {
+	if s.fallback == nil {
+		return 0, errors.New("fallback controller not initialized")
+	}
+	return s.fallback.Resume(ctx, groupTag)
 }

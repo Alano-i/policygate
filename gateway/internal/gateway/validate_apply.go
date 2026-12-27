@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"policygate/gateway/internal/fallbackspec"
 )
 
 var (
@@ -53,6 +55,7 @@ type ApplyRequest struct {
 	ManagedRemoteAccess  bool                     `json:"managed_remote_access,omitempty"`
 	RevokedUsers         []string                 `json:"revoked_users,omitempty"`
 	CertBinding          *RemoteAccessCertBinding `json:"cert_binding,omitempty"`
+	FallbackSpec         *fallbackspec.Spec       `json:"fallback_spec,omitempty"`
 }
 
 type ApplyResponse struct {
@@ -472,6 +475,29 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 
 	// Step 1: Pre-validate candidate configuration (with optional bound staged cert generation, never mutating active/).
 	// If revocations were persisted and pre-check fails, immediately enforce revocations against any running process.
+	var candFallbackSpec *fallbackspec.Spec
+	if req.FallbackSpec != nil {
+		candFallbackSpec = req.FallbackSpec.BindConfig([]byte(rawJSON))
+		candFallbackSpec.Normalize()
+		if err := candFallbackSpec.Validate(); err != nil {
+			if len(persistedRevoked) > 0 {
+				s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
+			}
+			errText := s.logs.Redact(fmt.Sprintf("invalid fallback_spec: %v", err))
+			s.logs.Append("agent", "warn", fmt.Sprintf("apply rejected by fallback_spec validation (commit=%s): %s", commitSHA, errText))
+			return ApplyResponse{
+				OK:           false,
+				Applied:      false,
+				RolledBack:   false,
+				ActiveSHA256: s.currentCommittedSHA256(),
+				Generation:   s.currentCommittedGeneration(),
+				PID:          s.CurrentPID(),
+				DurationMS:   time.Since(start).Milliseconds(),
+				ErrorCode:    "VAL_FALLBACK_SPEC_INVALID",
+				Error:        &errText,
+			}, 422
+		}
+	}
 	valRes := s.ValidateConfigWithBinding(ctx, rawJSON, false, req.ManagedRemoteAccess, req.RevokedUsers, req.CertBinding)
 	if !valRes.OK {
 		if len(persistedRevoked) > 0 {
@@ -572,6 +598,9 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 
 	appliedAt := time.Now().UTC().Format(time.RFC3339)
 	candBytes := []byte(rawJSON)
+	prevActiveSHA := s.currentActiveSHA256()
+	candSHA := fallbackspec.ConfigDigest(candBytes)
+	isNewConfig := !strings.EqualFold(prevActiveSHA, candSHA)
 	probeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: candBytes, commit: commitSHA})
 	if probeErr != nil && len(persistedRevoked) > 0 {
 		s.enforceRevocationsOnRunningProcess(opCtx, persistedRevoked, verifyTimeout)
@@ -582,11 +611,15 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	if probeErr == nil {
 		probeErr = writeGenerationMeta(s.cfg.GenerationMetaPath(), candBytes, generation, appliedAt)
 	}
+	if probeErr == nil {
+		probeErr = writeFallbackSpec(s.cfg.FallbackSpecPath(), candFallbackSpec)
+	}
 	if probeErr == nil && certSnap != nil && s.certManager != nil {
 		probeErr = s.certManager.CommitApplyCertActivation(certSnap)
 	}
 	if probeErr == nil {
 		s.commitAppliedAndFinish(generation, appliedAt, true)
+		s.reconfigureFallback(isNewConfig)
 		s.recordLastApply(true, commitSHA, false, "")
 		s.logs.Append("agent", "info", fmt.Sprintf("applied config successfully (commit=%s, generation=%s, pid=%d)", commitSHA, generation, s.CurrentPID()))
 		return ApplyResponse{
@@ -744,6 +777,7 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		}, 500
 	}
 	s.commitLoadedMetadata(true)
+	s.reconfigureFallback(false)
 	return ApplyResponse{
 		OK:           true,
 		Applied:      true,
@@ -873,6 +907,7 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 			appliedAt:      curApplied,
 			certGeneration: curCertGen,
 			watchConfig:    curWatchCfg,
+			fallbackSpec:   loadFallbackSpec(s.cfg.FallbackSpecPath(), fallbackspec.ConfigDigest(curRaw)),
 		}
 	}
 
@@ -1163,6 +1198,7 @@ type configSnapshot struct {
 	appliedAt      string
 	certGeneration string
 	watchConfig    *CertWatchConfig
+	fallbackSpec   *fallbackspec.Spec
 	metaValid      bool
 }
 
@@ -1224,6 +1260,7 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 				appliedAt:      appliedAt,
 				certGeneration: snapCertGen,
 				watchConfig:    snapWatchCfg,
+				fallbackSpec:   loadFallbackSpec(s.cfg.FallbackSpecPath(), digest),
 				metaValid:      true,
 			}
 			if err := writeSnapshot(s.cfg.LKGPath(), s.cfg.LKGPath()+".commit", snap); err != nil {
@@ -1231,6 +1268,9 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 			}
 			if err := s.writeLKGMeta(s.cfg.LKGPath()+".generation.json", raw, gen, appliedAt, snapCertGen, snapWatchCfg); err != nil {
 				return nil, fmt.Errorf("write LKG generation metadata: %w", err)
+			}
+			if err := writeFallbackSpec(s.cfg.FallbackSpecLKGPath(), snap.fallbackSpec); err != nil {
+				return nil, fmt.Errorf("write LKG fallback spec: %w", err)
 			}
 			return &snap, nil
 		}
@@ -1271,6 +1311,7 @@ func (s *Supervisor) verifiedLKG(ctx context.Context) (*configSnapshot, error) {
 		return nil, err
 	}
 	lkgMeta, metaValid := readGenerationMetaFull(path+".generation.json", raw)
+	lkgSHA := fallbackspec.ConfigDigest(raw)
 	return &configSnapshot{
 		raw:            raw,
 		commit:         commit,
@@ -1278,6 +1319,7 @@ func (s *Supervisor) verifiedLKG(ctx context.Context) (*configSnapshot, error) {
 		appliedAt:      lkgMeta.AppliedAt,
 		certGeneration: lkgMeta.CertGeneration,
 		watchConfig:    lkgMeta.WatchConfig,
+		fallbackSpec:   loadFallbackSpec(s.cfg.FallbackSpecLKGPath(), lkgSHA),
 		metaValid:      metaValid,
 	}, nil
 }
@@ -1294,7 +1336,11 @@ func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration,
 	if err := writeGenerationMetaWithCert(s.cfg.GenerationMetaPath(), snap.raw, snap.generation, snap.appliedAt, snap.certGeneration, snap.watchConfig); err != nil {
 		return fmt.Errorf("restore generation metadata: %w", err)
 	}
+	if err := writeFallbackSpec(s.cfg.FallbackSpecPath(), snap.fallbackSpec); err != nil {
+		return fmt.Errorf("restore fallback spec: %w", err)
+	}
 	s.commitAppliedMetadata(snap.generation, snap.appliedAt, clearErrCode)
+	s.reconfigureFallback(true)
 	return nil
 }
 

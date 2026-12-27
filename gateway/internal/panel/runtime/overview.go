@@ -295,9 +295,9 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
-	var data [5]api.M
+	var data [6]api.M
 	var wg sync.WaitGroup
-	for i, path := range []string{"version", "proxies", "connections", "/v1/logs?source=all&tail=30", "configs"} {
+	for i, path := range []string{"version", "proxies", "connections", "/v1/logs?source=all&tail=30", "configs", "/v1/fallback/status"} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -305,6 +305,13 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 				d := s.ForCurrent(rt)
 				if d.Metadata()["control_available"] == true {
 					data[i], _ = d.Call(ctx, "GET", path, nil)
+				}
+			} else if i == 5 {
+				d := s.ForCurrent(rt)
+				if d.Metadata()["control_available"] == true && rt.GatewayDriver != "legacy_ssh" {
+					fbCtx, fbCancel := context.WithTimeout(ctx, 2*time.Second)
+					defer fbCancel()
+					data[i], _ = d.Call(fbCtx, "GET", path, nil)
 				}
 			} else if path == "configs" {
 				data[i], _ = Clash(ctx, rt, path, 900*time.Millisecond)
@@ -338,7 +345,31 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 		policy, _, _ = s.Policy()
 		s.Draft.RUnlock()
 	}
-	out["groups"], out["proxies"] = Topology(proxies, policy)
+	groups, leaf := Topology(proxies, policy)
+	if fbStatus := data[5]; fbStatus != nil {
+		out["fallback_enabled"] = fbStatus["enabled"] == true
+		if fbStatus["enabled"] == true {
+			fbByTag := map[string]api.M{}
+			for _, item := range api.Arr(fbStatus["groups"]) {
+				g := api.Obj(item)
+				if tag := api.S(g, "tag"); tag != "" {
+					fbByTag[tag] = g
+				}
+			}
+			for _, grp := range groups {
+				name := api.S(grp, "name")
+				pName := api.S(grp, "policy_name")
+				if fb, ok := fbByTag[name]; ok {
+					grp["fallback"] = fb
+				} else if pName != "" {
+					if fb, ok := fbByTag[pName]; ok {
+						grp["fallback"] = fb
+					}
+				}
+			}
+		}
+	}
+	out["groups"], out["proxies"] = groups, leaf
 	if gi := api.Obj(policy["group_icons"]); len(gi) > 0 {
 		out["group_icons"] = gi
 	}
@@ -363,5 +394,39 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	}
 	slices.Reverse(logs)
 	out["failover_logs"] = logs[:min(len(logs), 30)]
+	return out, nil
+}
+
+func (s *Service) resumeFallback(r *http.Request, b api.M) (api.M, *api.Failure) {
+	rt := s.Runtime()
+	if rt.DeploymentMode == "client_only" || rt.GatewayDriver == "legacy_ssh" {
+		return api.Fail(409, "当前网关模式不支持 sing-box 自动故障转移控制")
+	}
+	d := s.ForCurrent(rt)
+	if d.Metadata()["control_available"] != true {
+		return api.Fail(503, "网关控制端不可用")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	payload := api.M{}
+	for k := range b {
+		if k != "group" {
+			return api.Fail(422, "包含未知参数："+k)
+		}
+	}
+	if rawGroup, exists := b["group"]; exists {
+		str, ok := rawGroup.(string)
+		if !ok || strings.TrimSpace(str) == "" {
+			return api.Fail(422, "group 参数必须为非空字符串")
+		}
+		payload["group"] = strings.TrimSpace(str)
+	}
+	out, err := d.Call(ctx, "POST", "/v1/fallback/resume", payload)
+	if err != nil {
+		if err == gwdriver.ErrInvalid {
+			return api.Fail(422, "故障转移策略组名称无效或当前未启用")
+		}
+		return api.Fail(502, "无法通知网关恢复自动故障转移")
+	}
 	return out, nil
 }

@@ -379,3 +379,118 @@ func TestSelectorRegionSkipsURLValidationAndCopy(t *testing.T) {
 		}
 	})
 }
+
+func TestFallbackPolicyCompilationAndValidation(t *testing.T) {
+	t.Run("valid_fallback_globals_and_intervals", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"probe_interval":         "45s",
+				"fallback_max_failed":    4,
+				"fallback_recover_times": 3,
+				"fallback_cooldown":      "2m",
+				"fallback_auto_failback": false,
+				"list": []any{
+					api.M{"name": "hk-default", "filter": "^HK"},
+					api.M{"name": "us-custom", "filter": "^US", "type": "fallback", "interval": "30s"},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-fb-default", "type": "fallback", "options": []any{"hk-default", "us-custom"}},
+				api.M{"name": "scene-fb-custom", "type": "fallback", "interval": "90s", "options": []any{"us-custom", "DIRECT"}},
+			},
+			"routes": []any{},
+			"final":  "scene-fb-default",
+		}
+		res := Compile(p)
+		if !res.OK {
+			t.Fatalf("expected compile OK, got errors: %v", res.Errors)
+		}
+		fb := api.Obj(res.Rules["fallback"])
+		if fb == nil {
+			t.Fatalf("expected rules.fallback to be populated")
+		}
+		if fb["max_failed_times"] != 4 || fb["recover_success_times"] != 3 || fb["switch_cooldown"] != "2m" || fb["auto_failback"] != false {
+			t.Fatalf("unexpected rules.fallback: %v", fb)
+		}
+		byRegion := map[string]api.M{}
+		for _, r := range res.Rules["regions"].([]api.M) {
+			byRegion[api.S(r, "id")] = r
+		}
+		if byRegion["hk-default"]["interval"] != "45s" || byRegion["us-custom"]["interval"] != "30s" {
+			t.Fatalf("unexpected region intervals: hk=%v us=%v", byRegion["hk-default"]["interval"], byRegion["us-custom"]["interval"])
+		}
+		byScene := map[string]api.M{}
+		for _, g := range res.Rules["groups"].([]api.M) {
+			byScene[api.S(g, "id")] = g
+		}
+		if byScene["scene-fb-default"]["interval"] != "45s" || byScene["scene-fb-custom"]["interval"] != "90s" {
+			t.Fatalf("unexpected scene intervals: default=%v custom=%v", byScene["scene-fb-default"]["interval"], byScene["scene-fb-custom"]["interval"])
+		}
+	})
+
+	t.Run("invalid_fallback_parameters_rejected", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"fallback_max_failed":    0,
+				"fallback_recover_times": 99,
+				"fallback_cooldown":      "0s",
+				"fallback_auto_failback": "yes",
+				"list": []any{
+					api.M{"name": "hk-bad", "filter": "^HK", "type": "fallback", "interval": "2s"},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-bad", "type": "fallback", "interval": "3h", "options": []any{"hk-bad"}},
+			},
+			"routes": []any{},
+			"final":  "scene-bad",
+		}
+		res := Compile(p)
+		if res.OK {
+			t.Fatalf("expected compile errors for invalid fallback fields")
+		}
+		joined := strings.Join(res.Errors, "\n")
+		for _, want := range []string{
+			"regions.fallback_max_failed",
+			"regions.fallback_recover_times",
+			"regions.fallback_cooldown",
+			"regions.fallback_auto_failback",
+			"区域 hk-bad interval 无效",
+			"场景 scene-bad interval 无效",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected error %q in %q", want, joined)
+			}
+		}
+	})
+
+	t.Run("non-string interval and fallback_cooldown rejected", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"fallback_cooldown": 30,
+				"list": []any{
+					api.M{"name": "hk-num", "filter": "^HK", "type": "fallback", "interval": 45},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-bool", "type": "fallback", "interval": true, "options": []any{"hk-num"}},
+			},
+			"routes": []any{},
+			"final":  "scene-bool",
+		}
+		res := Compile(p)
+		if res.OK {
+			t.Fatalf("expected compile errors for non-string interval/fallback_cooldown")
+		}
+		joined := strings.Join(res.Errors, "\n")
+		for _, want := range []string{
+			"regions.fallback_cooldown",
+			"区域 hk-num interval 无效",
+			"场景 scene-bool interval 无效",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected error %q in %q", want, joined)
+			}
+		}
+	})
+}

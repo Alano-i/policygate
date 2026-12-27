@@ -13,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"policygate/gateway/internal/fallbackspec"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
 )
 
 const (
@@ -369,6 +371,9 @@ func (a *Service) Publish(ctx context.Context, p *Plan, i M, rendered map[string
 	defer cancel()
 	req := p.payload(string(raw))
 	maps.Copy(req, M{"generation": gen, "commit_sha": "ra:" + gen, "verify_timeout_sec": 10, "expected_active_sha256": i["gateway_previous_sha256"]})
+	if spec := bindFallbackSpecValue(i["fallback_spec"], raw); spec != nil {
+		req["fallback_spec"] = spec
+	}
 	out, applyErr := p.driver.Call(commitCtx, "POST", "/v1/apply", req)
 	post, _ := p.driver.Call(commitCtx, "GET", prefix+"status", nil)
 	// A simultaneous revocation or emergency shutdown supersedes the
@@ -588,6 +593,9 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	defer cancel()
 	b := p.payload(string(raw))
 	maps.Copy(b, M{"commit_sha": m["commit_sha"], "generation": gen, "expected_active_sha256": pre["active_sha256"], "verify_timeout_sec": 10})
+	if spec := a.loadLiveFallbackSpec(raw); spec != nil {
+		b["fallback_spec"] = spec
+	}
 	out, e := p.driver.Call(commitCtx, "POST", "/v1/apply", b)
 	post, _ := p.driver.Call(commitCtx, "GET", prefix+"status", nil)
 	a.lock()
@@ -701,4 +709,54 @@ func (a *Service) evict(parent context.Context, p *Plan, post M, sha string) boo
 	}
 	after, err := p.driver.Call(ctx, "GET", prefix+"status", nil)
 	return err == nil && ready(after) && after["active_sha256"] == expected
+}
+
+func bindFallbackSpecValue(rawSpec any, configBytes []byte) *fallbackspec.Spec {
+	if rawSpec == nil {
+		return nil
+	}
+	if sp, ok := rawSpec.(*fallbackspec.Spec); ok && sp != nil && len(sp.Groups) > 0 {
+		bound := sp.BindConfig(configBytes)
+		bound.Normalize()
+		if bound.Validate() == nil {
+			return bound
+		}
+		return nil
+	}
+	encoded, err := json.Marshal(rawSpec)
+	if err != nil {
+		return nil
+	}
+	var spec fallbackspec.Spec
+	if json.Unmarshal(encoded, &spec) != nil || len(spec.Groups) == 0 {
+		return nil
+	}
+	bound := spec.BindConfig(configBytes)
+	bound.Normalize()
+	if bound.Validate() != nil {
+		return nil
+	}
+	return bound
+}
+
+func (a *Service) loadLiveFallbackSpec(configBytes []byte) *fallbackspec.Spec {
+	if a.DataDir == "" {
+		return nil
+	}
+	a.Live.RLock()
+	raw, err := store.ReadFile(a.DataDir, "live/fallback_spec.json")
+	a.Live.RUnlock()
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var spec fallbackspec.Spec
+	if json.Unmarshal(raw, &spec) != nil || len(spec.Groups) == 0 {
+		return nil
+	}
+	bound := spec.BindConfig(configBytes)
+	bound.Normalize()
+	if bound.Validate() != nil {
+		return nil
+	}
+	return bound
 }
