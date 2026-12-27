@@ -192,17 +192,6 @@ export function syncPanelDocumentTheme(
   }
 }
 
-export function togglePanelTheme(
-  currentDark: boolean,
-  doc?: DocumentThemeTarget | null,
-  win?: BrowserEnvLike | null
-): boolean {
-  const nextDark = !currentDark;
-  syncPanelDocumentTheme(nextDark, doc);
-  persistAppTheme(nextDark, win);
-  return nextDark;
-}
-
 export interface DelayedLoadingTimerEnv {
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(id: unknown): void;
