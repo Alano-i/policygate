@@ -722,6 +722,40 @@ func pickFeatured(source string, items []IconCatalogItem, byID map[string]IconCa
 	return out
 }
 
+// catalogQuery holds the forms of one search text, most literal first.
+type catalogQuery struct {
+	full   string   // lower-cased input
+	words  []string // split on separators
+	parts  []string // also split on camelCase; nil when that adds nothing
+	spaced string   // words joined by single spaces
+	split  string   // parts joined by single spaces
+}
+
+func newCatalogQuery(raw string) catalogQuery {
+	raw = strings.TrimSpace(raw)
+	q := catalogQuery{full: strings.ToLower(raw)}
+	if q.words = splitQueryWords(q.full); len(q.words) == 0 {
+		q.words = strings.Fields(q.full)
+	}
+	parts := splitQueryParts(raw)
+	if !slices.Equal(parts, q.words) && slices.ContainsFunc(parts, func(p string) bool { return len([]rune(p)) > 1 }) {
+		q.parts, q.split = parts, strings.Join(parts, " ")
+	}
+	q.spaced = strings.Join(q.words, " ")
+	return q
+}
+
+func (q catalogQuery) score(it IconCatalogItem) int {
+	if s := max(scoreCatalogItem(it, q.full, q.words), scoreCatalogItem(it, q.spaced, q.words)); s > 0 {
+		return s
+	}
+	if len(q.parts) == 0 {
+		return 0
+	}
+	// Below every literal match, in the same relative order.
+	return min(99, scoreCatalogItem(it, q.split, q.parts)/10)
+}
+
 func scoreCatalogItem(it IconCatalogItem, fullQuery string, tokens []string) int {
 	for _, tok := range tokens {
 		if !strings.Contains(it.searchBlob, tok) {
@@ -807,8 +841,8 @@ func (c *IconCatalog) Search(ctx context.Context, source, query string, limit in
 	}
 	c.mu.Unlock()
 
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
+	q := newCatalogQuery(query)
+	if q.full == "" {
 		var out []IconCatalogItem
 		if source == "all" {
 			appQuota := min(limit, max(16, limit/2))
@@ -855,7 +889,6 @@ func (c *IconCatalog) Search(ctx context.Context, source, query string, limit in
 		}
 	}
 
-	tokens := strings.Fields(q)
 	type scored struct {
 		item  IconCatalogItem
 		score int
@@ -863,7 +896,7 @@ func (c *IconCatalog) Search(ctx context.Context, source, query string, limit in
 	matched := make([]scored, 0, min(limit*4, 256))
 	for _, src := range targets {
 		for _, it := range results[src].items {
-			if sc := scoreCatalogItem(it, q, tokens); sc > 0 {
+			if sc := q.score(it); sc > 0 {
 				matched = append(matched, scored{item: it, score: sc})
 			}
 		}

@@ -275,6 +275,8 @@ func (s Snapshot) HasCustomIcon(ip string) bool {
 	return false
 }
 
+// IconURL resolves the icon of a physical/LAN device: the user's choice, then the
+// exact UniFi fingerprint, then a default inferred from its names.
 func (s Snapshot) IconURL(ip string) string {
 	if key := DeviceIconKey(ip); key != "" {
 		if custom := s.iconOverrides[key]; custom != "" {
@@ -282,15 +284,10 @@ func (s Snapshot) IconURL(ip string) string {
 		}
 	}
 	c := s.clients[clean(ip)]
-	if c == nil {
-		return ""
+	if id := parsePositiveIconID(c["icon_id"]); id != "" {
+		return IconURL(id, parseIconEngine(c["icon_engine"]))
 	}
-	id := parsePositiveIconID(c["icon_id"])
-	if id == "" {
-		return ""
-	}
-	engine := parseIconEngine(c["icon_engine"])
-	return IconURL(id, engine)
+	return s.inferredIconURL(ip)
 }
 
 func (s Snapshot) ContainerIconURL(host, name string) string {

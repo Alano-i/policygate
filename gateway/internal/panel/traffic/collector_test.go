@@ -275,3 +275,82 @@ func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
 		t.Fatalf("expected the device icon of the same IP to be set, got %v", enr2)
 	}
 }
+
+func TestTrafficDevicesInferDefaultIcons(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Obviously fake; the cached OpenWrt clients load only when it is configured.
+	if err := config.WriteEnv(filepath.Join(st.SecretsDir, "openwrt.env"),
+		"OPENWRT_HOST=192.168.1.1", "OPENWRT_AUTH_MODE=password", "OPENWRT_USERNAME=root", "OPENWRT_PASSWORD=fixture-only"); err != nil {
+		t.Fatal(err)
+	}
+	for file, clients := range map[string]M{
+		"cache/ikuai_clients.json": {
+			"192.168.1.20": M{"name": "iPhone-15-Pro"},
+			"192.168.1.21": M{"name": "network-switch"},
+			"192.168.1.30": M{"name": "Synology"},
+		},
+		"cache/openwrt_clients.json": {"192.168.1.22": M{"name": "AppleTV"}},
+	} {
+		if err := store.WriteJSON(filepath.Join(st.DataDir, file), M{"updated_at_ts": float64(time.Now().Unix()), "clients": clients}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, Runtime: config.Runtime{DNSProvider: "auto"}}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	c, err := New(state, devices.New(state), &vps.Service{State: state}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	mux := http.NewServeMux()
+	c.Register(mux)
+
+	get := func(path string) M {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		var out M
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+		return out
+	}
+	want := map[string]string{
+		"192.168.1.20": "/api/devices/icon/5665",
+		"192.168.1.21": "",
+		"192.168.1.22": "/api/devices/icon/4405",
+		"192.168.1.30": "/api/devices/icon/2295",
+	}
+	rows := api.Arr(get("/api/traffic/devices")["devices"])
+	if len(rows) != len(want) {
+		t.Fatalf("got %d devices: %v", len(rows), rows)
+	}
+	for _, raw := range rows {
+		d := api.Obj(raw)
+		ip := api.S(d, "ip")
+		icon, expected := want[ip]
+		if !expected || api.S(d, "device_icon_url") != icon || d["icon_custom"] != false {
+			t.Errorf("%s = %v, want icon %q and icon_custom false", ip, d, icon)
+		}
+		delete(want, ip) // each address must appear exactly once
+	}
+
+	// A container on an IP whose device name is recognizable keeps no icon.
+	c.mu.Lock()
+	c.direct = map[string]container{"192.168.1.30": {host: "docker-host", name: "plain", mode: "macvlan"}}
+	c.mu.Unlock()
+	now := time.Now()
+	c.process(context.Background(), []any{M{
+		"id": "conn-1", "metadata": M{"host": "example.org", "sourceIP": "192.168.1.30"},
+		"upload": 10, "download": 20, "chains": []any{"DIRECT"},
+	}}, now)
+	if err := c.flush(now); err != nil {
+		t.Fatal(err)
+	}
+	clients := api.Arr(get("/api/traffic/summary?range=24h&scope=all")["clients"])
+	if len(clients) != 1 || api.S(api.Obj(clients[0]), "container_name") != "plain" || api.S(api.Obj(clients[0]), "device_icon_url") != "" {
+		t.Fatalf("container inherited a device icon: %v", clients)
+	}
+}

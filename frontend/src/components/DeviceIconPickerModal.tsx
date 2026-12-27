@@ -9,6 +9,7 @@ import type {
   DeviceIconOverrideTarget,
 } from "../types";
 import type { Device } from "../utils/deviceCenter";
+import { iconSuggestionRequest, loadIconSuggestions } from "../utils/deviceIconSuggestions";
 import { formatBytes } from "../utils/format";
 import { DeviceIcon } from "./DeviceIcon";
 import { Modal } from "./Modal";
@@ -50,6 +51,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [catalog, setCatalog] = useState<DeviceIconCatalogResponse | null>(null);
   const [catalogSource, setCatalogSource] = useState<PickerTab | null>(null);
+  const [suggestions, setSuggestions] = useState<{ device: Device; items: DeviceIconCatalogItem[] } | null>(null);
   const [customIcons, setCustomIcons] = useState<CustomDeviceIconItem[]>([]);
   const [customLoading, setCustomLoading] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -64,6 +66,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   const [selectedUrl, setSelectedUrl] = useState("");
   const reqSeq = useRef(0);
   const openSeq = useRef(0);
+  const recSeq = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadCustomIcons = useCallback(async () => {
@@ -127,6 +130,27 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
       });
   }, [device, tab, debouncedQuery]);
 
+  // Suggest icons for the current name while no search is typed. Independent of
+  // the main catalog request, so it can neither block nor fail it.
+  const suggestActive = Boolean(device) && tab !== "custom" && query.trim() === "";
+  const suggestionsLoaded = suggestions?.device === device;
+  useEffect(() => {
+    const request = iconSuggestionRequest(device);
+    if (!device || !request || !suggestActive || suggestionsLoaded) return;
+    const open = openSeq.current;
+    const rec = ++recSeq.current;
+    void loadIconSuggestions(
+      request,
+      api.getDeviceIconCatalog,
+      () => open === openSeq.current && rec === recSeq.current,
+    ).then((found) => {
+      if (found) setSuggestions({ device, items: found });
+    });
+    return () => {
+      recSeq.current++;
+    };
+  }, [device, suggestActive, suggestionsLoaded]);
+
   const target = useMemo(() => (device ? targetForDevice(device) : null), [device]);
 
   if (!device) return null;
@@ -136,6 +160,8 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   const unifiAvailable = Boolean(catalog?.sources?.unifi?.available);
   // Never offer another source's icons while this tab's request is pending.
   const items = catalogSource === tab ? catalog?.items ?? [] : [];
+  const suggestedItems = (suggestActive && suggestions?.device === device ? suggestions.items : [])
+    .filter((item) => tab === "all" || item.source === tab);
   const catalogPending = loading || (catalogSource !== tab && !error);
   const currentUrl = device.device_icon_url?.trim() || "";
   const previewUrl = selectedUrl || currentUrl;
@@ -554,7 +580,41 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
             </div>
           </div>
         ) : (
-          /* Catalog icon grid */
+          <>
+          {suggestedItems.length > 0 && (
+            <div role="group" aria-label="智能推荐">
+              <div className="text-[11px] mb-1.5" style={{ color: "var(--text-muted)" }}>
+                智能推荐（匹配当前名称）
+              </div>
+              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1">
+                {suggestedItems.map((item) => {
+                  const selected = selectedUrl === item.icon_url;
+                  return (
+                    <button
+                      key={`${item.source}:${item.id}`}
+                      type="button"
+                      onClick={() => setSelectedUrl(item.icon_url)}
+                      aria-pressed={selected}
+                      className="flex flex-col items-center gap-1 px-1 py-1.5 min-w-0 rounded-lg border-0 cursor-pointer transition"
+                      style={{ background: selected ? "var(--accent-soft)" : "transparent" }}
+                      title={`${item.name}${item.subtitle ? ` · ${item.subtitle}` : ""}`}
+                    >
+                      <span className="h-9 flex items-center justify-center">
+                        <DeviceIcon iconUrl={item.icon_url} alt="" size={34} />
+                      </span>
+                      <span
+                        className="w-full text-center text-[10.5px] truncate"
+                        style={{ color: selected ? "var(--accent)" : "var(--text-secondary)" }}
+                      >
+                        {item.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {/* Catalog icon grid */}
           <div className="min-h-[260px] max-h-[380px] overflow-y-auto pr-1">
             {catalogPending && items.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-14 gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -630,6 +690,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
               </>
             )}
           </div>
+          </>
         )}
 
         {/* Footer actions */}
