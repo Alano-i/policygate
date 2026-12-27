@@ -18,6 +18,7 @@ import (
 	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 const (
@@ -745,18 +746,29 @@ func (a *Service) loadLiveFallbackSpec(configBytes []byte) *fallbackspec.Spec {
 	}
 	a.Live.RLock()
 	raw, err := store.ReadFile(a.DataDir, "live/fallback_spec.json")
+	// Legacy private generations must use published rules, never the draft.
+	var liveRules M
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(raw) == 0) {
+		_ = store.ReadJSON(a.DataDir, "live/rules.json", &liveRules)
+	}
 	a.Live.RUnlock()
-	if err != nil || len(raw) == 0 {
+	if err == nil && len(raw) > 0 {
+		var spec fallbackspec.Spec
+		if json.Unmarshal(raw, &spec) != nil || len(spec.Groups) == 0 {
+			return nil
+		}
+		return bindFallbackSpecValue(&spec, configBytes)
+	}
+	if len(liveRules) == 0 || len(configBytes) == 0 {
 		return nil
 	}
-	var spec fallbackspec.Spec
-	if json.Unmarshal(raw, &spec) != nil || len(spec.Groups) == 0 {
+	delayURL := ""
+	if a.Settings != nil {
+		delayURL = a.Runtime().DelayTestURL
+	}
+	spec, err := render.ExtractFallbackSpec(liveRules, configBytes, delayURL)
+	if err != nil || spec == nil {
 		return nil
 	}
-	bound := spec.BindConfig(configBytes)
-	bound.Normalize()
-	if bound.Validate() != nil {
-		return nil
-	}
-	return bound
+	return bindFallbackSpecValue(spec, configBytes)
 }

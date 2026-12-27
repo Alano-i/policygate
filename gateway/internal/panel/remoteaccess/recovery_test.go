@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"policygate/gateway/internal/fallbackspec"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
@@ -27,6 +28,7 @@ type fakeGatewayState struct {
 	onValidate      func()
 	onPreStatus     func()
 	onApply         func()
+	applyBody       M
 	applied         bool
 	applyCalls      atomic.Int32
 }
@@ -92,6 +94,7 @@ func udsService(t *testing.T, st *fakeGatewayState) (*Service, string) {
 		st.applyCtxErr = r.Context().Err()
 		st.gen = gen
 		st.activeSHA = sha
+		st.applyBody = body
 		st.applied = true
 		st.mu.Unlock()
 		json.NewEncoder(w).Encode(M{"ok": true, "applied": true, "generation": gen, "active_sha256": sha})
@@ -141,10 +144,14 @@ func udsService(t *testing.T, st *fakeGatewayState) (*Service, string) {
 
 func seedPrivateGeneration(t *testing.T, a *Service) (string, string, M) {
 	t.Helper()
+	return seedPrivateArtifact(t, a, `{"outbounds":[{"tag":"direct","type":"direct"}],"route":{}}`)
+}
+
+func seedPrivateArtifact(t *testing.T, a *Service, raw string) (string, string, M) {
+	t.Helper()
 	cfg := defaults()
 	cfg["enabled"] = false
 	gen := generation()
-	raw := `{"outbounds":[{"tag":"direct","type":"direct"}],"route":{}}`
 	plan := &Plan{Config: cfg, scope: map[string][]M{}}
 	if err := a.stage(gen, plan, map[string]string{"singbox": raw, "clash": "proxies: []", "surge": "[General]"}); err != nil {
 		t.Fatal(err)
@@ -201,6 +208,42 @@ func TestPublishDetachesContextAfterBegin(t *testing.T) {
 	}
 	if str(m, "private_generation") != str(a.load("intent"), "generation") {
 		t.Fatalf("manifest mismatch: %v", m)
+	}
+}
+
+func TestReapplyLegacyPrivateFallback(t *testing.T) {
+	gw := &fakeGatewayState{}
+	a, _ := udsService(t, gw)
+	gen, sha, _ := seedPrivateArtifact(t, a, `{"outbounds":[{"type":"selector","tag":"Live","outbounds":["A","B"]},{"type":"direct","tag":"A"},{"type":"direct","tag":"B"}],"route":{}}`)
+	gw.gen, gw.activeSHA = gen, sha
+	m := M{"commit_sha": "abcdef1234567890", "private_generation": gen, "artifact_storage": "private", "singbox_compat": M{}}
+	if err := store.WriteJSON(filepath.Join(a.DataDir, "live/manifest.json"), m); err != nil {
+		t.Fatal(err)
+	}
+	rules := M{"regions": []M{{"id": "Live", "type": "fallback", "interval": "45s"}}}
+	if err := store.WriteJSON(filepath.Join(a.DataDir, "live/rules.json"), rules); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.WritePolicy([]byte("regions:\n  list:\n    - name: Draft\n      type: fallback\n      interval: 90s\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, fail := a.Reapply(context.Background(), m, defaults()); fail != nil {
+		t.Fatal(fail)
+	}
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	spec := obj(gw.applyBody["fallback_spec"])
+	groups, _ := spec["groups"].([]any)
+	if len(groups) != 1 {
+		t.Fatalf("expected one published fallback group, got %d", len(groups))
+	}
+	group := obj(groups[0])
+	if group["tag"] != "Live" || num(group["interval_sec"]) != 45 || group["url"] != fallbackspec.DefaultProbeURL {
+		t.Fatalf("unexpected fallback group: %v", group)
+	}
+	config, _ := gw.applyBody["config_json"].(string)
+	if config == "" || spec["config_sha256"] != fallbackspec.ConfigDigest([]byte(config)) {
+		t.Fatal("fallback spec must bind the final apply config")
 	}
 }
 
