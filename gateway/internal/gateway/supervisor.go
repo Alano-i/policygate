@@ -302,19 +302,14 @@ func (s *Supervisor) Start() error {
 			return err
 		}
 	}
-	if err := s.spawnLockedStart(s.lifecycle, safePath); err != nil {
+	if err := s.spawnLockedStart(s.lifecycle, safePath, true); err != nil {
 		return err
-	}
-	if degraded {
-		s.commitAppliedMetadata("", "", false)
-	} else {
-		s.commitLoadedMetadata(false)
 	}
 	s.reconfigureFallback(false)
 	return nil
 }
 
-func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error {
+func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string, commitOnStart bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -371,6 +366,10 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error
 	s.runningManagedUsers = launchUsers
 	s.runningConfigSHA256 = launchSHA
 	s.startedAt = time.Now()
+	// Publish startup metadata with the PID. Apply candidates must pass probes first.
+	if commitOnStart {
+		s.commitLoadedMetadataLocked(false)
+	}
 	s.mu.Unlock()
 
 	s.logs.Append("agent", "info", fmt.Sprintf("started sing-box (pid=%d, config=%s)", pid, cfgPath))
@@ -490,7 +489,7 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 	s.mu.Unlock()
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
-	safePath, degraded, err := s.enforceRevocationGuardOnPath(path)
+	safePath, _, err := s.enforceRevocationGuardOnPath(path)
 	if err != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("restart blocked by revocation guard: %v", err))
 		return
@@ -499,14 +498,9 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 		s.logs.Append("agent", "error", fmt.Sprintf("failed to reload restart config: %v", err))
 		return
 	}
-	if err := s.spawnLockedStart(s.lifecycle, safePath); err != nil {
+	if err := s.spawnLockedStart(s.lifecycle, safePath, true); err != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("failed to restart sing-box: %v", err))
 		return
-	}
-	if degraded {
-		s.commitAppliedMetadata("", "", false)
-	} else {
-		s.commitLoadedMetadata(false)
 	}
 	s.reconfigureFallback(false)
 }

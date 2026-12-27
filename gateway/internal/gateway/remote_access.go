@@ -525,6 +525,11 @@ func (s *Supervisor) setApplyInProgress(inProgress bool) {
 
 func (s *Supervisor) commitLoadedMetadata(clearErrCode bool) {
 	s.mu.Lock()
+	s.commitLoadedMetadataLocked(clearErrCode)
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) commitLoadedMetadataLocked(clearErrCode bool) {
 	s.committedSHA256 = s.activeSHA256
 	s.committedCommitSHA = s.commitSHA
 	s.committedGeneration = s.activeGeneration
@@ -534,7 +539,6 @@ func (s *Supervisor) commitLoadedMetadata(clearErrCode bool) {
 	if clearErrCode {
 		s.raErrorCode = ""
 	}
-	s.mu.Unlock()
 }
 
 func (s *Supervisor) commitAppliedMetadata(generation, appliedAt string, clearErrCode bool) {

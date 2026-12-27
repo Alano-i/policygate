@@ -641,10 +641,22 @@ func TestCrashAutoRestartEnforcesRevocationGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitUntil(t, func() bool {
-		pid := sup.CurrentPID()
-		return pid > 0 && pid != pidBefore
-	})
+	waitForRestart := func(previousPID int) {
+		t.Helper()
+		waitUntil(t, func() bool {
+			sup.mu.Lock()
+			defer sup.mu.Unlock()
+			if !sup.running || sup.pid == previousPID {
+				return false
+			}
+			// Check the first observable running snapshot even if restart work is ongoing.
+			if len(sup.committedListeners) != 0 || sup.committedGeneration != "" || sup.committedSHA256 != sup.runningConfigSHA256 {
+				t.Fatalf("guarded restart published pid %d with stale metadata", sup.pid)
+			}
+			return !sup.managedPause
+		})
+	}
+	waitForRestart(pidBefore)
 
 	restartedBytes, err := os.ReadFile(sup.currentActivePath())
 	if err != nil {
@@ -679,10 +691,7 @@ func TestCrashAutoRestartEnforcesRevocationGuard(t *testing.T) {
 	if err := proc2.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, func() bool {
-		pid := sup.CurrentPID()
-		return pid > 0 && pid != pidBefore2
-	})
+	waitForRestart(pidBefore2)
 	restartedBytes2, err := os.ReadFile(sup.currentActivePath())
 	if err != nil {
 		t.Fatal(err)

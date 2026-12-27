@@ -1085,7 +1085,7 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 	if err := s.loadConfigMetadata(configPath); err != nil {
 		return err
 	}
-	if err := s.spawnLockedStart(ctx, configPath); err != nil {
+	if err := s.spawnLockedStart(ctx, configPath, false); err != nil {
 		return err
 	}
 
