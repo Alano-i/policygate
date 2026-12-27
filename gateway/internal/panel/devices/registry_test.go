@@ -55,7 +55,7 @@ func TestSyncAndWAN(t *testing.T) {
 		t.Fatal("sync")
 	}
 	d = New(s)
-	if d.Sync(context.Background(), false)["cached"] != true || calls.Load() != 4 {
+	if d.Sync(context.Background(), false)["cached"] != true || calls.Load() != 5 {
 		t.Fatal("disk TTL")
 	}
 	row := d.List(nil, "")["devices"].([]M)[0]

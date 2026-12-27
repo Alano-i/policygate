@@ -85,6 +85,8 @@
   --toast-info-badge: #2563eb;
   --toast-info-badge-ink: #ffffff;
   --toast-info-shadow: 0 12px 30px rgba(15, 23, 42, 0.14), inset 0 1px 0 var(--toast-rim);
+  --device-icon-bg: rgba(15, 23, 42, 0.045);
+  --device-icon-border: rgba(15, 23, 42, 0.08);
 }
 
 :root[data-theme="dark"] {
@@ -158,6 +160,8 @@
   --toast-warn-bg: rgba(56, 37, 10, 0.88);
   --toast-warn-border: #f59e0b;
   --toast-warn-text: #fffbeb;
+  --device-icon-bg: rgba(255, 255, 255, 0.075);
+  --device-icon-border: rgba(255, 255, 255, 0.11);
   --toast-warn-badge: #f59e0b;
   --toast-warn-badge-ink: #451a03;
   --toast-warn-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 24px rgba(245, 158, 11, 0.22), inset 0 1px 0 var(--toast-rim);
@@ -1436,3 +1440,35 @@ samp {
 }
 .pg-ts-toggle:checked { background: var(--accent); }
 .pg-ts-toggle:checked::before { transform: translateX(16px); }
+
+.pg-device-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  overflow: visible;
+  vertical-align: middle;
+}
+
+.pg-device-icon-framed {
+  background: var(--device-icon-bg);
+  border: 1px solid var(--device-icon-border);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.pg-device-icon img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  filter: drop-shadow(0 1px 1.5px rgba(15, 23, 42, 0.12));
+}
+
+:root[data-theme="dark"] .pg-device-icon img {
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.38)) drop-shadow(0 0 1px rgba(255, 255, 255, 0.14));
+}

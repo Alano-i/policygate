@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -167,5 +168,125 @@ func TestAutoDNSProviderSummary(t *testing.T) {
 	mgr.choose(ctx, true)
 	if got := mgr.EffectiveProvider(ctx); got != "builtin" {
 		t.Fatalf("failed probe replaced last successful observation with %q", got)
+	}
+}
+
+func TestDNSQuerylogAndTopClientsIncludeDeviceIconURL(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/dns/status":
+			_ = json.NewEncoder(w).Encode(api.M{"enabled": true, "running": true})
+		case "/v1/dns/querylog":
+			_ = json.NewEncoder(w).Encode(api.M{
+				"total": 1,
+				"items": []api.M{{
+					"time":     "2026-12-27T01:00:00Z",
+					"client":   "10.0.0.81",
+					"question": api.M{"name": "sonos.com", "type": "A"},
+					"status":   "forwarded",
+					"reason":   "Processed",
+					"cached":   false,
+					"answer":   []any{},
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir: st.DataDir, SecretsDir: st.SecretsDir,
+		Runtime: config.Runtime{
+			DNSProvider:     "builtin",
+			GatewayDriver:   "native_agent",
+			GatewayCtlURL:   gw.URL,
+			GatewayCtlToken: "test-token",
+		},
+	}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	mgr := &Manager{
+		Manager: &gwdriver.Manager{State: state},
+		DeviceLookup: func() (func(string) (string, string), func(string) string) {
+			return func(ip string) (string, string) {
+					if ip == "10.0.0.81" {
+						return "Sonos Arc Ultra", "manual"
+					}
+					return ip, "ip"
+				}, func(ip string) string {
+					if ip == "10.0.0.81" {
+						return "/api/devices/icon/4456"
+					}
+					return ""
+				}
+		},
+	}
+	mux := http.NewServeMux()
+	mgr.Register(mux)
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/dns/querylog?limit=10", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("querylog status = %d body = %s", w.Code, w.Body.String())
+	}
+	var out api.M
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	items := api.Arr(out["items"])
+	if len(items) != 1 {
+		t.Fatalf("items = %v", items)
+	}
+	row := api.Obj(items[0])
+	if api.S(row, "device_name") != "Sonos Arc Ultra" || api.S(row, "device_source") != "manual" || api.S(row, "device_icon_url") != "/api/devices/icon/4456" {
+		t.Fatalf("unexpected row: %v", row)
+	}
+
+	// top_clients comes from the AdGuard Home statistics behind /api/dns/status.
+	agh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/control/status":
+			_ = json.NewEncoder(w).Encode(api.M{"running": true, "protection_enabled": true, "version": "v0"})
+		case "/control/stats":
+			_ = json.NewEncoder(w).Encode(api.M{"num_dns_queries": 9, "top_clients": []api.M{{"10.0.0.81": 7}, {"10.0.0.82": 2}}})
+		default:
+			_ = json.NewEncoder(w).Encode(api.M{})
+		}
+	}))
+	defer agh.Close()
+	aghCfg := config.Settings{
+		DataDir: st.DataDir, SecretsDir: st.SecretsDir, AGHEnvPath: filepath.Join(st.SecretsDir, "adguard.env"),
+		Runtime: config.Runtime{DNSProvider: "adguard"},
+	}
+	aghState := &api.State{PolicyStore: st, Config: aghCfg, Settings: config.NewRuntimeSettingsStore(aghCfg, st)}
+	if err := config.WriteEnv(aghCfg.AGHEnvPath, "AGH_URL="+agh.URL); err != nil {
+		t.Fatal(err)
+	}
+	aghMux := http.NewServeMux()
+	(&Manager{Manager: &gwdriver.Manager{State: aghState}, DeviceLookup: mgr.DeviceLookup}).Register(aghMux)
+	w = httptest.NewRecorder()
+	aghMux.ServeHTTP(w, httptest.NewRequest("GET", "/api/dns/status", nil))
+	out = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("status = %d %v %s", w.Code, err, w.Body)
+	}
+	clients := api.Arr(out["top_clients"])
+	if len(clients) != 2 {
+		t.Fatalf("top_clients = %v", out)
+	}
+	for i, want := range []api.M{
+		{"client": "10.0.0.81", "device_name": "Sonos Arc Ultra", "device_source": "manual", "device_icon_url": "/api/devices/icon/4456"},
+		{"client": "10.0.0.82", "device_name": "10.0.0.82", "device_source": "ip", "device_icon_url": ""},
+	} {
+		got := api.Obj(clients[i])
+		for key, value := range want {
+			if got[key] != value {
+				t.Errorf("top_clients[%d].%s = %v, want %v", i, key, got[key], value)
+			}
+		}
 	}
 }

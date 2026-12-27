@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,7 @@ const openwrtClientsFile = "cache/openwrt_clients.json"
 
 type DeviceRegistry struct {
 	*api.State
+	icons                          *IconCache
 	mu                             sync.RWMutex
 	aliases, clients               map[string]M
 	updated, lastError             any
@@ -75,8 +77,24 @@ func (d *DeviceRegistry) openwrtSecretsDir() string {
 	return ""
 }
 
+// iconProxy reads the live setting so a panel change applies without restart.
+func (d *DeviceRegistry) iconProxy() string {
+	if d.Settings == nil {
+		return strings.TrimSpace(d.Config.SubFetchProxy)
+	}
+	return strings.TrimSpace(d.Runtime().SubFetchProxy)
+}
+
 func New(s *api.State) *DeviceRegistry {
-	d := &DeviceRegistry{State: s, aliases: map[string]M{}, clients: map[string]M{}, ikuaiClients: map[string]M{}, openwrtClients: map[string]M{}}
+	d := &DeviceRegistry{
+		State:          s,
+		icons:          NewIconCache(filepath.Join(s.DataDir, "cache", "device_icons")),
+		aliases:        map[string]M{},
+		clients:        map[string]M{},
+		ikuaiClients:   map[string]M{},
+		openwrtClients: map[string]M{},
+	}
+	d.icons.fetcher.proxyFunc = d.iconProxy
 	var data M
 	if file, err := store.OpenFile(s.DataDir, aliasesFile); err == nil {
 		file.Chmod(0600)
@@ -218,6 +236,29 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 	return s
 }
 
+func (d *DeviceRegistry) RegisterIcons(m *http.ServeMux) {
+	if d.icons != nil {
+		d.icons.Register(m)
+	}
+}
+
+func (d *DeviceRegistry) IconCache() *IconCache {
+	return d.icons
+}
+
+func (s Snapshot) IconURL(ip string) string {
+	c := s.clients[clean(ip)]
+	if c == nil {
+		return ""
+	}
+	id := parsePositiveIconID(c["icon_id"])
+	if id == "" {
+		return ""
+	}
+	engine := parseIconEngine(c["icon_engine"])
+	return IconURL(id, engine)
+}
+
 func (s Snapshot) Resolve(ip string) (string, string) {
 	ip = clean(ip)
 	if v := api.S(s.aliases[ip], "alias"); v != "" {
@@ -281,18 +322,21 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 	items := []M{}
 	for _, ip := range slices.Sorted(maps.Keys(ips)) {
 		name, src := s.Resolve(ip)
+		iconURL := s.IconURL(ip)
 		a, c, ik, ow := s.aliases[ip], s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip]
 		if ip == clean(selected) {
-			out["device"] = M{"ip": ip, "display_name": name, "source": src, "note": a["note"]}
+			out["device"] = M{"ip": ip, "display_name": name, "source": src, "note": a["note"], "device_icon_url": iconURL}
 		}
 		items = append(items, M{
 			"ip":               ip,
 			"display_name":     name,
 			"source":           src,
+			"device_icon_url":  iconURL,
 			"manual_alias":     api.S(a, "alias"),
 			"manual_note":      api.S(a, "note"),
 			"unifi_name":       api.S(c, "name"),
 			"unifi_hostname":   api.S(c, "hostname"),
+			"unifi_model":      api.S(c, "model_name"),
 			"ikuai_name":       api.S(ik, "name"),
 			"ikuai_hostname":   api.S(ik, "hostname"),
 			"openwrt_name":     api.S(ow, "name"),

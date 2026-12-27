@@ -1087,3 +1087,72 @@ test("history shares search, source and exit filters and sorts by close time or 
   assert.deepEqual(sortConnections(rows, parseSortOption("duration:asc")), [edge, direct]);
   assert.deepEqual(sortConnections(rows, parseSortOption("traffic:desc")), [edge, direct]);
 });
+
+test("device_icon_url propagates through device directory cache, enrichment, and source pills", () => {
+  const dirMap = buildIpDeviceMapFromDevices([
+    {
+      ip: "10.0.0.81",
+      display_name: "Sonos Arc Ultra",
+      source: "manual",
+      device_icon_url: "/api/devices/icon/4456",
+      manual_alias: "Sonos Arc Ultra",
+      manual_note: "",
+      unifi_name: "Sonos",
+      unifi_hostname: "sonos-arc",
+      mac: "aa:bb:cc:dd:ee:81",
+      wg_name: "",
+    },
+  ]);
+  assert.deepEqual(dirMap, {
+    "10.0.0.81": {
+      displayName: "Sonos Arc Ultra",
+      source: "manual",
+      iconUrl: "/api/devices/icon/4456",
+    },
+  });
+
+  const resolvedFromCache = resolveConnectionSource("10.0.0.81", undefined, dirMap);
+  assert.equal(resolvedFromCache.deviceName, "Sonos Arc Ultra");
+  assert.equal(resolvedFromCache.deviceIconUrl, "/api/devices/icon/4456");
+
+  const learned = learnIpDevicesFromEnrichment({}, {
+    c1: {
+      source_ip: "10.0.0.12",
+      device_name: "RS1221",
+      device_source: "unifi",
+      device_icon_url: "/api/devices/icon/2222?engine=2",
+      container_host: "",
+      container_name: "",
+      container_mode: "",
+      display_label: "RS1221",
+    },
+  });
+  assert.deepEqual(learned, {
+    "10.0.0.12": {
+      displayName: "RS1221",
+      source: "unifi",
+      iconUrl: "/api/devices/icon/2222?engine=2",
+    },
+  });
+
+  const pills = aggregateSourcePills([
+    {
+      sourceKey: "10.0.0.81",
+      sourceLabel: "Sonos Arc Ultra",
+      isContainer: false,
+      sourceIp: "10.0.0.81",
+      deviceIconUrl: "/api/devices/icon/4456",
+    },
+    {
+      sourceKey: "container:pve:nginx",
+      sourceLabel: "pve · nginx",
+      isContainer: true,
+      sourceIp: "10.0.0.12",
+      deviceIconUrl: "/api/devices/icon/2222",
+    },
+  ]);
+  assert.deepEqual(pills, [
+    { key: "container:pve:nginx", label: "pve · nginx", isContainer: true, count: 1 },
+    { key: "10.0.0.81", label: "Sonos Arc Ultra", isContainer: false, count: 1, iconUrl: "/api/devices/icon/4456" },
+  ]);
+});

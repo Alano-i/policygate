@@ -26,6 +26,7 @@ import {
   type ExitKind,
 } from "../utils/connectionHelpers";
 import { formatBytes, formatSpeed } from "../utils/format";
+import { DeviceIcon } from "./DeviceIcon";
 
 export interface ConnectionInspectorDrawerProps {
   conn: EnrichedConn | null;
@@ -458,10 +459,11 @@ export function ConnectionInspectorDrawer({
                   </span>
                 ) : (
                   <span
-                    className="font-semibold text-xs break-all"
+                    className="inline-flex items-center gap-1.5 font-semibold text-xs break-all"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    {conn.deviceName}
+                    <DeviceIcon iconUrl={conn.deviceIconUrl} alt="" size={24} />
+                    <span>{conn.deviceName}</span>
                   </span>
                 )}
 

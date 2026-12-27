@@ -77,6 +77,7 @@ func (h *closedHistory) add(tr tracked, directory devices.Snapshot, now time.Tim
 		"process_path":     api.S(meta, "processPath"),
 		"device_name":      name,
 		"device_source":    source,
+		"device_icon_url":  directory.IconURL(tr.ip),
 		"container_host":   tr.host,
 		"container_name":   tr.name,
 		"container_mode":   tr.mode,

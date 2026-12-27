@@ -62,3 +62,29 @@ test("mobile device card uses semantic 3-row layout without 145px traffic clamp"
   assert.match(css, /@media\s*\(max-width:\s*520px\)[\s\S]*\.device-row\[data-boost="true"\]\s*\.device-policy/);
   assert.match(css, /@media\s*\(max-width:\s*520px\)[\s\S]*\.device-row\[data-boost="true"\]\s*\.device-actions/);
 });
+
+test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls back cleanly on error", () => {
+  const iconTsx = fs.readFileSync(new URL("../src/components/DeviceIcon.tsx", import.meta.url), "utf8");
+  const indexCss = fs.readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+  const centerCss = fs.readFileSync(new URL("../src/pages/DevicesCenter.css", import.meta.url), "utf8");
+  const centerTsx = fs.readFileSync(new URL("../src/pages/DevicesCenter.tsx", import.meta.url), "utf8");
+
+  assert.match(iconTsx, /framed\s*=\s*false/);
+  // A failed image must flip the error state, not merely declare it.
+  assert.match(iconTsx, /onError=\{\(\) => \{\s*setFailedUrl\(normalized\);\s*onError\?\.\(\);\s*\}\}/);
+  assert.match(iconTsx, /fallback != null \? <>\{fallback\}<\/> : null/);
+  assert.match(indexCss, /\.pg-device-icon\s*\{[\s\S]*background:\s*transparent/);
+  assert.match(centerCss, /\.device-icon\.has-real-icon\s*\{[\s\S]*background:\s*transparent[\s\S]*border-color:\s*transparent/);
+  assert.match(centerTsx, /has-real-icon/);
+  assert.match(centerTsx, /<DeviceIcon\b[\s\S]*?onError=\{\(\) => \{\s*if \(candidateIconUrl\) setFailedIconUrl\(candidateIconUrl\);\s*\}\}/);
+  assert.match(centerTsx, /failedIconUrl !== candidateIconUrl/);
+});
+
+test("device icons next to a visible name are decorative for screen readers", () => {
+  for (const file of ["pages/Connections", "pages/TrafficDashboard", "pages/DnsManager", "pages/DevicesCenter", "components/ConnectionInspectorDrawer"]) {
+    const tsx = fs.readFileSync(new URL(`../src/${file}.tsx`, import.meta.url), "utf8");
+    const icons = tsx.split(/<DeviceIcon\s/).slice(1);
+    assert.ok(icons.length > 0, file);
+    for (const icon of icons) assert.match(icon.slice(0, icon.indexOf("/>")), /\balt=""/, file);
+  }
+});

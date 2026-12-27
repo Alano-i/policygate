@@ -210,13 +210,14 @@ func (c *TrafficCollector) summary(q *report, params url.Values, d devices.Snaps
 	for _, r := range clients {
 		k := api.S(r, "client_key")
 		r["display_name"], r["device_name"], r["device_source"] = display(d, r)
+		r["device_icon_url"] = d.IconURL(api.S(r, "source_ip"))
 		r["metered_bytes"] = bill[k]
 		r["top_outbound"] = top[k]
 		share(r)
 	}
 	out["clients"] = clients
 	if len(clients) > 0 {
-		kpi["top_client"] = api.Copy(clients[0], "client_key", "display_name", "source_ip", "container_host", "container_name", "total_bytes")
+		kpi["top_client"] = api.Copy(clients[0], "client_key", "display_name", "source_ip", "device_icon_url", "container_host", "container_name", "total_bytes")
 	}
 	primary := map[string]M{}
 	for _, r := range f.group(q, "domain_root,scene,outbound,rule,SUM(upload_bytes+download_bytes) total_bytes", "domain_root,scene,outbound,rule", "") {

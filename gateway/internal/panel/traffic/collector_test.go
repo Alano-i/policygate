@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,9 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/internal/panel/vps"
 )
 
 func fixture(t *testing.T) *TrafficCollector {
@@ -109,5 +112,89 @@ func TestAgentSecrets(t *testing.T) {
 		if row["online"] != true || strings.Contains(fmt.Sprint(row), "fixture") {
 			t.Fatal("agent health")
 		}
+	}
+}
+
+func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteJSON(filepath.Join(st.DataDir, "cache/unifi_clients.json"), M{
+		"updated_at":    "2026-12-27T00:00:00Z",
+		"updated_at_ts": float64(time.Now().Unix()),
+		"clients": M{
+			"10.0.0.81": M{"name": "Sonos", "icon_id": "4456", "icon_engine": "0"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, Runtime: config.Runtime{DNSProvider: "auto"}}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	reg := devices.New(state)
+	if fail := reg.Set("10.0.0.81", "Sonos Arc Ultra", "", false); fail != nil {
+		t.Fatal(fail)
+	}
+	c, err := New(state, reg, &vps.Service{State: state}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	now := time.Now()
+	c.process(context.Background(), []any{
+		M{
+			"id":       "conn-1",
+			"metadata": M{"host": "sonos.com", "sourceIP": "10.0.0.81"},
+			"upload":   120,
+			"download": 480,
+			"chains":   []any{"DIRECT"},
+		},
+	}, now)
+	if err := c.flush(now); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	c.Register(mux)
+
+	// 1. /api/traffic/devices
+	wDev := httptest.NewRecorder()
+	mux.ServeHTTP(wDev, httptest.NewRequest("GET", "/api/traffic/devices", nil))
+	var devOut M
+	if wDev.Code != 200 || json.Unmarshal(wDev.Body.Bytes(), &devOut) != nil {
+		t.Fatalf("devices: %d %s", wDev.Code, wDev.Body.String())
+	}
+	devs := api.Arr(devOut["devices"])
+	if len(devs) != 1 || api.S(api.Obj(devs[0]), "display_name") != "Sonos Arc Ultra" || api.S(api.Obj(devs[0]), "device_icon_url") != "/api/devices/icon/4456" {
+		t.Fatalf("unexpected traffic devices: %v", devs)
+	}
+
+	// 2. /api/traffic/summary
+	wSum := httptest.NewRecorder()
+	mux.ServeHTTP(wSum, httptest.NewRequest("GET", "/api/traffic/summary?range=24h&scope=all", nil))
+	var sumOut M
+	if wSum.Code != 200 || json.Unmarshal(wSum.Body.Bytes(), &sumOut) != nil {
+		t.Fatalf("summary: %d %s", wSum.Code, wSum.Body.String())
+	}
+	clients := api.Arr(sumOut["clients"])
+	if len(clients) != 1 || api.S(api.Obj(clients[0]), "device_icon_url") != "/api/devices/icon/4456" {
+		t.Fatalf("unexpected summary clients: %v", clients)
+	}
+	topClient := api.Obj(api.Obj(sumOut["kpis"])["top_client"])
+	if api.S(topClient, "device_icon_url") != "/api/devices/icon/4456" {
+		t.Fatalf("unexpected top_client: %v", topClient)
+	}
+
+	// 3. /api/traffic/enrich-connections
+	wEnrich := httptest.NewRecorder()
+	mux.ServeHTTP(wEnrich, httptest.NewRequest("POST", "/api/traffic/enrich-connections", strings.NewReader(`{"connections":[{"id":"conn-1","sourceIP":"10.0.0.81","sourcePort":"50000"}]}`)))
+	var enriched M
+	if wEnrich.Code != 200 || json.Unmarshal(wEnrich.Body.Bytes(), &enriched) != nil {
+		t.Fatalf("enrich: %d %s", wEnrich.Code, wEnrich.Body.String())
+	}
+	item := api.Obj(api.Obj(enriched["results"])["conn-1"])
+	if api.S(item, "device_name") != "Sonos Arc Ultra" || api.S(item, "device_source") != "manual" || api.S(item, "device_icon_url") != "/api/devices/icon/4456" {
+		t.Fatalf("unexpected enrich item: %v", item)
 	}
 }

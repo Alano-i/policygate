@@ -22,6 +22,7 @@ type row struct {
 	Kind        string     `json:"kind"`
 	Name        string     `json:"name"`
 	IP          string     `json:"ip"`
+	IconURL     string     `json:"device_icon_url,omitempty"`
 	MAC         string     `json:"mac,omitempty"`
 	Alias       string     `json:"alias,omitempty"`
 	Hostname    string     `json:"hostname,omitempty"`
@@ -139,6 +140,7 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 		}
 		d := &row{
 			Kind: "device", IP: ip, Name: name,
+			IconURL:  s.IconURL(ip),
 			MAC:      strings.ToLower(api.Or(api.S(v, "mac"), api.S(ik, "mac"), api.S(ow, "mac"))),
 			Alias:    api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name"), api.S(ow, "name")),
 			Hostname: api.Or(api.S(v, "hostname"), api.S(ik, "hostname"), api.S(ow, "hostname")),

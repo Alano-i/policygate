@@ -108,6 +108,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	live := &runtime.Service{Manager: drivers, Kernel: kernel}
 	live.Register(m)
 	registry := devices.New(state)
+	registry.RegisterIcons(m)
 	monitors := &vps.Service{State: state}
 	monitors.Register(m)
 	collector, err := traffic.New(state, registry, monitors, idx)
@@ -116,7 +117,14 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	}
 	collector.Register(m)
 	live.ConnectionsClosed = collector.ConnectionsClosed
-	resolver := &dns.Manager{Manager: drivers, DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve }}
+	resolver := &dns.Manager{
+		Manager:        drivers,
+		DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve },
+		DeviceLookup: func() (func(string) (string, string), func(string) string) {
+			snap := registry.Snapshot()
+			return snap.Resolve, snap.IconURL
+		},
+	}
 	resolver.Register(m)
 	prefs := &settings.Service{Devices: registry, Reconnect: collector.Reconnect, Manager: drivers, Kernel: kernel, AGHConfigured: func() bool { return resolver.URL() != "" }}
 	prefs.Register(m)

@@ -12,6 +12,7 @@ export interface Device {
   name: string;
   kind: "device" | "container";
   ip: string;
+  device_icon_url?: string;
   mac?: string;
   alias?: string;
   hostname?: string;

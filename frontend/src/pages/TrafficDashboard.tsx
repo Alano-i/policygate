@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { DeviceIcon } from "../components/DeviceIcon";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
@@ -868,8 +869,17 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <Laptop size={12} style={{ color: "var(--text-muted)" }} />
             )}
           </div>
-          <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
-            {kpis?.top_client?.display_name || "暂无数据"}
+          <div className="flex items-center gap-2 min-w-0">
+            {!kpis?.top_client?.container_name && (
+              <DeviceIcon
+                iconUrl={kpis?.top_client?.device_icon_url}
+                alt=""
+                size={26}
+              />
+            )}
+            <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
+              {kpis?.top_client?.display_name || "暂无数据"}
+            </div>
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
             <span className="mono tabular-nums">{kpis?.top_client ? formatBytes(kpis.top_client.total_bytes) : "-"}</span>
@@ -980,9 +990,16 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                           {c.container_host} · {c.container_name}
                         </span>
                       ) : (
-                        <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
-                          {c.display_name}
-                        </span>
+                        <>
+                          <DeviceIcon
+                            iconUrl={c.device_icon_url}
+                            alt=""
+                            size={24}
+                          />
+                          <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
+                            {c.display_name}
+                          </span>
+                        </>
                       )}
                       {!isContainer && c.display_name !== c.source_ip && (
                         <span className="mono text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>

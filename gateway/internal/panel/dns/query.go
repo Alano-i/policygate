@@ -60,7 +60,7 @@ func (m *Manager) stats(ctx context.Context, a agh, out api.M) {
 		out["cache_hit_sample_size"] = len(rows)
 		out["cache_hit_source"] = "recent_querylog_sample"
 	}
-	resolve := m.devices()
+	resolve, resolveIcon := m.deviceResolvers()
 	for key, field := range map[string]string{"top_clients": "client", "top_queried_domains": "domain"} {
 		items := []api.M{}
 		for _, v := range api.Arr(stats[key]) {
@@ -68,6 +68,7 @@ func (m *Manager) stats(ctx context.Context, a agh, out api.M) {
 				row := api.M{field: name, "count": api.Int(count)}
 				if field == "client" {
 					row["device_name"], row["device_source"] = resolve(name)
+					row["device_icon_url"] = resolveIcon(name)
 				}
 				items = append(items, row)
 			}
@@ -98,7 +99,7 @@ func (m *Manager) query(r *http.Request, p provider, disabled bool) (api.M, *api
 	if q.Get("older_than") != "" {
 		args.Set("older_than", q.Get("older_than"))
 	}
-	resolve := m.devices()
+	resolve, resolveIcon := m.deviceResolvers()
 	var rows []any
 	if builtin {
 		if p.status["enabled"] != true {
@@ -214,6 +215,7 @@ func (m *Manager) query(r *http.Request, p provider, disabled bool) (api.M, *api
 		row["blocked"] = blocked
 		row["device_name"] = name
 		row["device_source"] = source
+		row["device_icon_url"] = resolveIcon(ip)
 		row["domain"] = domain
 		row["query_type"] = api.S(question, "type")
 		row["answers"] = answers

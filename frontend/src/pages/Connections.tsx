@@ -24,6 +24,7 @@ import { validDeviceIP } from "../utils/deviceCenter";
 import { api, recheckSession } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ConnectionInspectorDrawer } from "../components/ConnectionInspectorDrawer";
+import { DeviceIcon } from "../components/DeviceIcon";
 import { SmoothCollapse, SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -399,8 +400,11 @@ function ConnectionDetailPanel({
                   </span>
                 </span>
               ) : (
-                <span className="font-medium break-all" style={{ color: "var(--text-primary)" }}>
-                  {conn.deviceName}
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <DeviceIcon iconUrl={conn.deviceIconUrl} alt="" size={22} />
+                  <span className="font-medium break-all" style={{ color: "var(--text-primary)" }}>
+                    {conn.deviceName}
+                  </span>
                 </span>
               )}
               {srcTag && (
@@ -1425,12 +1429,14 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                   title={`${p.label} (${p.count} 条连接)`}
                   onClick={() => setSourceFilter(active ? "ALL" : p.key)}
                 >
-                  {p.isContainer && (
+                  {p.isContainer ? (
                     <Box
                       size={12}
                       className="shrink-0"
                       style={{ color: active ? "rgba(255, 255, 255, 0.92)" : "var(--accent)" }}
                     />
+                  ) : (
+                    <DeviceIcon iconUrl={p.iconUrl} alt="" size={16} />
                   )}
                   <span className="truncate max-w-[168px]">{p.label}</span>
                   <span className="mono tabular-nums text-[10px] opacity-75">{p.count}</span>
@@ -1818,26 +1824,29 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                           )}
                         </div>
                       ) : (
-                        <div className="min-w-0">
-                          <div
-                            className="font-medium truncate text-[11.5px]"
-                            style={{ color: "var(--text-primary)" }}
-                            title={
-                              c.sourceIp && c.deviceName !== c.sourceIp
-                                ? `${c.deviceName} (${c.sourceIp})`
-                                : c.deviceName
-                            }
-                          >
-                            {c.deviceName}
-                          </div>
-                          {c.sourceIp && c.deviceName !== c.sourceIp && (
+                        <div className="flex items-center gap-2 min-w-0">
+                          <DeviceIcon iconUrl={c.deviceIconUrl} alt="" size={26} />
+                          <div className="min-w-0 flex-1">
                             <div
-                              className="mono text-[10.5px] mt-0.5 truncate tabular-nums"
-                              style={{ color: "var(--text-muted)" }}
+                              className="font-medium truncate text-[11.5px]"
+                              style={{ color: "var(--text-primary)" }}
+                              title={
+                                c.sourceIp && c.deviceName !== c.sourceIp
+                                  ? `${c.deviceName} (${c.sourceIp})`
+                                  : c.deviceName
+                              }
                             >
-                              {c.sourceIp}
+                              {c.deviceName}
                             </div>
-                          )}
+                            {c.sourceIp && c.deviceName !== c.sourceIp && (
+                              <div
+                                className="mono text-[10.5px] mt-0.5 truncate tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {c.sourceIp}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       )}
                     </td>
@@ -2062,8 +2071,9 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                           </span>
                         </span>
                       ) : (
-                        <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                          {c.deviceName}
+                        <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                          <DeviceIcon iconUrl={c.deviceIconUrl} alt="" size={20} />
+                          <span>{c.deviceName}</span>
                         </span>
                       )}
                       <span

@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { DeviceIcon } from "../components/DeviceIcon";
 import { DnsSingboxEnhancementsCard } from "../components/DnsSingboxEnhancementsCard";
 import { Modal } from "../components/Modal";
 import { SmoothCollapseRow } from "../components/SmoothCollapse";
@@ -1429,7 +1430,7 @@ export function DnsManager({
                           setClientFilter(next);
                           void fetchQuerylog({ client: next });
                         }}
-                        className="px-2 py-0.5 rounded-full cursor-pointer transition"
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full cursor-pointer transition"
                         style={{
                           background: active ? "var(--accent)" : "var(--surface-2)",
                           color: active ? "#fff" : "var(--text-secondary)",
@@ -1437,7 +1438,8 @@ export function DnsManager({
                         }}
                         title={`${c.client} (${c.count} 次查询)`}
                       >
-                        {c.device_name !== c.client ? `${c.device_name} (${c.client})` : c.client}
+                        <DeviceIcon iconUrl={c.device_icon_url} alt="" size={16} />
+                        <span>{c.device_name !== c.client ? `${c.device_name} (${c.client})` : c.client}</span>
                       </button>
                     );
                   })}
@@ -1449,7 +1451,7 @@ export function DnsManager({
                 <table className="w-full table-fixed min-w-[820px] text-xs border-collapse">
                   <colgroup>
                     <col className="w-[72px]" />
-                    <col className="w-[196px]" />
+                    <col className="w-[224px]" />
                     <col className="w-[24%]" />
                     <col className="w-auto" />
                     <col className="w-[72px]" />
@@ -1525,36 +1527,43 @@ export function DnsManager({
                               {formatShortTime(row.time)}
                             </td>
                             <td className="py-2 px-3 align-middle min-w-0">
-                              {row.device_name && row.device_name !== row.client ? (
-                                <div className="min-w-0">
-                                  <div className="flex items-center min-w-0">
-                                    <span
-                                      className="pp-chip pp-chip-scene text-[11px] max-w-full min-w-0 overflow-hidden"
-                                      title={row.device_name}
-                                    >
-                                      <span className="truncate">{row.device_name}</span>
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
-                                    <span
-                                      className="mono text-[11px] truncate"
-                                      style={{ color: "var(--text-muted)" }}
-                                      title={row.client}
-                                    >
-                                      {row.client}
-                                    </span>
-                                    {srcTag && (
-                                      <span className="text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
-                                        {srcTag}
+                              <div className="flex items-center gap-2 min-w-0">
+                                <DeviceIcon
+                                  iconUrl={row.device_icon_url}
+                                  alt=""
+                                  size={26}
+                                />
+                                {row.device_name && row.device_name !== row.client ? (
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center min-w-0">
+                                      <span
+                                        className="pp-chip pp-chip-scene text-[11px] max-w-full min-w-0 overflow-hidden"
+                                        title={row.device_name}
+                                      >
+                                        <span className="truncate">{row.device_name}</span>
                                       </span>
-                                    )}
+                                    </div>
+                                    <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+                                      <span
+                                        className="mono text-[11px] truncate"
+                                        style={{ color: "var(--text-muted)" }}
+                                        title={row.client}
+                                      >
+                                        {row.client}
+                                      </span>
+                                      {srcTag && (
+                                        <span className="text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
+                                          {srcTag}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
-                                </div>
-                              ) : (
-                                <span className="mono block truncate" title={row.client || "-"}>
-                                  {row.client || "-"}
-                                </span>
-                              )}
+                                ) : (
+                                  <span className="mono block truncate min-w-0" title={row.client || "-"}>
+                                    {row.client || "-"}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2 px-3 align-middle min-w-0">
                               <div className="flex items-center gap-1.5 min-w-0">
@@ -1650,8 +1659,13 @@ export function DnsManager({
                                   style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                                 >
                                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1" style={{ color: "var(--text-secondary)" }}>
-                                    <span>
-                                      客户端：
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span>客户端：</span>
+                                      <DeviceIcon
+                                        iconUrl={row.device_icon_url}
+                                        alt=""
+                                        size={20}
+                                      />
                                       <span className="mono font-medium" style={{ color: "var(--text-primary)" }}>
                                         {row.device_name && row.device_name !== row.client
                                           ? `${row.device_name} (${row.client})`
@@ -1773,8 +1787,15 @@ export function DnsManager({
                         </div>
 
                         <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
-                          <span style={{ color: "var(--text-secondary)" }}>
-                            {row.device_name !== row.client ? `${row.device_name} (${row.client})` : row.client}
+                          <span className="inline-flex items-center gap-1.5 min-w-0" style={{ color: "var(--text-secondary)" }}>
+                            <DeviceIcon
+                              iconUrl={row.device_icon_url}
+                              alt=""
+                              size={22}
+                            />
+                            <span className="truncate">
+                              {row.device_name !== row.client ? `${row.device_name} (${row.client})` : row.client}
+                            </span>
                           </span>
                           {row.answers.length > 0 && (
                             <span className="mono truncate max-w-[200px]">{row.answers.slice(0, 2).join(", ")}</span>

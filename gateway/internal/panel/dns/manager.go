@@ -28,6 +28,7 @@ type Manager struct {
 	remoteDNS      atomic.Pointer[remoteDNSStatus]
 	ResolveDevice  func(string) (string, string)
 	DeviceSnapshot func() func(string) (string, string)
+	DeviceLookup   func() (func(string) (string, string), func(string) string)
 }
 
 func (m *Manager) devices() func(string) (string, string) {
@@ -38,6 +39,20 @@ func (m *Manager) devices() func(string) (string, string) {
 		return m.ResolveDevice
 	}
 	return func(ip string) (string, string) { return ip, "ip" }
+}
+
+func (m *Manager) deviceResolvers() (func(string) (string, string), func(string) string) {
+	if m.DeviceLookup != nil {
+		resolve, icon := m.DeviceLookup()
+		if resolve == nil {
+			resolve = m.devices()
+		}
+		if icon == nil {
+			icon = func(string) string { return "" }
+		}
+		return resolve, icon
+	}
+	return m.devices(), func(string) string { return "" }
 }
 
 func (m *Manager) Register(mux *http.ServeMux) {

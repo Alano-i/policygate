@@ -70,18 +70,46 @@ func (u UniFi) fetch(ctx context.Context, path string) ([]any, int, error) {
 		c.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: !u.Verify}
 		req.Header.Set("X-API-Key", u.Key)
 		req.Header.Set("Accept", "application/json")
-		var data M
-		if gwdriver.JSON(c, req, &data) == nil && api.Arr(data["data"]) != nil {
-			return api.Arr(data["data"]), api.Int(data["totalCount"]), nil
+		var raw any
+		if gwdriver.JSON(c, req, &raw) == nil {
+			if rows, ok := raw.([]any); ok {
+				return rows, len(rows), nil
+			}
+			if data := api.Obj(raw); data != nil && api.Arr(data["data"]) != nil {
+				return api.Arr(data["data"]), api.Int(data["totalCount"]), nil
+			}
 		}
 	}
 	return nil, 0, errors.New("UniFi API 请求失败")
 }
 
 func (u UniFi) classic() string { return "api/s/" + url.PathEscape(u.Site) + "/" }
+func (u UniFi) v2() string      { return "v2/api/site/" + url.PathEscape(u.Site) + "/" }
+
+// extractUniFiIcon returns the first usable fingerprint ID. A present but zero
+// or malformed candidate falls through to the next one.
+func extractUniFiIcon(v M) (id, engine string, rank int) {
+	fp := api.Obj(v["fingerprint"])
+	engine = api.Or(parseIconEngine(fp["computed_engine"]), parseIconEngine(v["icon_engine"]))
+	for _, candidate := range []struct {
+		value any
+		rank  int
+	}{
+		{v["dev_id_override"], 3},
+		{fp["dev_id_override"], 3},
+		{fp["computed_dev_id"], 2},
+		{v["dev_id"], 1},
+	} {
+		if id = parsePositiveIconID(candidate.value); id != "" {
+			return id, engine, candidate.rank
+		}
+	}
+	return "", engine, 0
+}
 
 func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 	clients := map[string]M{}
+	iconRank := map[string]int{}
 	ok := false
 	// Visit higher-priority sources first and only backfill missing values.
 	collect := func(path, source string, fields ...string) (int, int) {
@@ -97,6 +125,9 @@ func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 			if name == "" && host == "" && mac == "" {
 				continue
 			}
+			fp := api.Obj(v["fingerprint"])
+			modelName := u.text(api.Or(api.S(v, "model_name"), api.S(fp, "model_name")))
+			iconID, iconEngine, rank := extractUniFiIcon(v)
 			for _, k := range fields {
 				ip := clean(u.text(api.S(v, k)))
 				if ip == "" {
@@ -112,6 +143,22 @@ func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 				c["mac"] = api.Or(api.S(c, "mac"), mac)
 				c["vendor"] = api.Or(api.S(c, "vendor"), u.text(api.Or(api.S(v, "oui"), api.S(v, "vendor"), api.S(v, "manufacturer"))))
 				c["network"] = api.Or(api.S(c, "network"), u.text(api.Or(api.S(v, "network"), api.S(v, "network_name"), api.S(v, "networkName"), api.S(api.Obj(v["network"]), "name"))))
+				if modelName != "" && api.S(c, "model_name") == "" {
+					c["model_name"] = modelName
+				}
+				if rank > 0 {
+					if rank > iconRank[ip] {
+						c["icon_id"] = iconID
+						if iconEngine != "" {
+							c["icon_engine"] = iconEngine
+						}
+						iconRank[ip] = rank
+					} else if rank == iconRank[ip] && api.S(c, "icon_engine") == "" && iconEngine != "" {
+						c["icon_engine"] = iconEngine
+					}
+				} else if iconEngine != "" && api.S(c, "icon_engine") == "" {
+					c["icon_engine"] = iconEngine
+				}
 				if c["vlan"] == nil {
 					if n := api.Int(api.Default(v["vlan"], v["vlanId"])); n > 0 {
 						c["vlan"] = n
@@ -146,10 +193,21 @@ func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 			}
 		}
 	}
+	collect(u.v2()+"clients/active", "unifi-v2", "ip", "fixed_ip", "last_ip")
 	collect(u.classic()+"stat/sta", "unifi-sta", "ip", "fixed_ip")
 	collect(u.classic()+"rest/user", "unifi-user", "fixed_ip", "last_ip", "ip")
 	if !ok {
 		return nil, errors.New("UniFi API 请求失败")
+	}
+	for _, c := range clients {
+		if parsePositiveIconID(c["icon_id"]) != "" {
+			if parseIconEngine(c["icon_engine"]) == "" {
+				c["icon_engine"] = "0"
+			}
+		} else {
+			delete(c, "icon_id")
+			delete(c, "icon_engine")
+		}
 	}
 	return clients, nil
 }

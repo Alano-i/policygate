@@ -49,6 +49,35 @@ func TestDeviceCenterAuthAndOffline(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(st.SecretsDir, "device_boosts.json")); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+
+	// Device icon proxy requires auth when AdminToken is configured, and rejects invalid IDs with 400.
+	unauthIcon := httptest.NewRequest("GET", "/api/devices/icon/4456", nil)
+	wIcon := httptest.NewRecorder()
+	p.ServeHTTP(wIcon, unauthIcon)
+	if wIcon.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated icon status = %d, want 401", wIcon.Code)
+	}
+	badIcon := httptest.NewRequest("GET", "/api/devices/icon/abc", nil)
+	badIcon.Header.Set("X-Admin-Token", cfg.AdminToken)
+	wBad := httptest.NewRecorder()
+	p.ServeHTTP(wBad, badIcon)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid icon id status = %d, want 400", wBad.Code)
+	}
+
+	// Without an AdminToken the panel is open, but icons stay admin-only like
+	// every /api/devices/ route: no anonymous upstream fetch or cache write.
+	open := cfg
+	open.AdminToken = ""
+	po := testPanel(t, open, st, config.NewRuntimeSettingsStore(open, st))
+	wOpen := httptest.NewRecorder()
+	po.ServeHTTP(wOpen, httptest.NewRequest("GET", "/api/devices/icon/4456", nil))
+	if wOpen.Code != http.StatusUnauthorized {
+		t.Fatalf("icon without AdminToken status = %d, want 401", wOpen.Code)
+	}
+	if _, err := os.Stat(filepath.Join(st.DataDir, "cache", "device_icons")); !os.IsNotExist(err) {
+		t.Fatalf("anonymous request touched the icon cache: %v", err)
+	}
 }
 
 func TestBootRevertsExpiredDeviceBoost(t *testing.T) {

@@ -1172,6 +1172,7 @@ export interface TrafficClientRow {
   display_name: string;
   device_name: string;
   device_source: "container" | "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
+  device_icon_url?: string;
   upload_bytes: number;
   download_bytes: number;
   total_bytes: number;
@@ -1247,6 +1248,7 @@ export interface TrafficSummaryResponse {
       client_key: string;
       display_name: string;
       source_ip: string;
+      device_icon_url?: string;
       container_host: string;
       container_name: string;
       total_bytes: number;
@@ -1334,10 +1336,12 @@ export interface TrafficDeviceItem {
   ip: string;
   display_name: string;
   source: "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
+  device_icon_url?: string;
   manual_alias: string;
   manual_note: string;
   unifi_name: string;
   unifi_hostname: string;
+  unifi_model?: string;
   ikuai_name?: string;
   ikuai_hostname?: string;
   openwrt_name?: string;
@@ -1415,6 +1419,7 @@ export interface ConnectionEnrichmentItem {
   source_ip: string;
   device_name: string;
   device_source: string;
+  device_icon_url?: string;
   container_host: string;
   container_name: string;
   container_mode: string;
@@ -1510,6 +1515,7 @@ export interface DnsTopClient {
   count: number;
   device_name: string;
   device_source: string;
+  device_icon_url?: string;
 }
 
 export interface DnsStatusResponse {
@@ -1557,6 +1563,7 @@ export interface DnsQuerylogItem {
   client: string;
   device_name: string;
   device_source: string;
+  device_icon_url?: string;
   domain: string;
   query_type: string;
   answers: string[];

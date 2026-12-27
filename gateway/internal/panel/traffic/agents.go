@@ -199,13 +199,14 @@ func (c *TrafficCollector) Enrich(ctx context.Context, items map[string]M) M {
 		name, source := devices.Resolve(ip)
 		v := resolved[id]
 		out[id] = M{
-			"source_ip":      ip,
-			"device_name":    name,
-			"device_source":  source,
-			"container_host": v.host,
-			"container_name": v.name,
-			"container_mode": v.mode,
-			"display_label":  v.label(name),
+			"source_ip":       ip,
+			"device_name":     name,
+			"device_source":   source,
+			"device_icon_url": devices.IconURL(ip),
+			"container_host":  v.host,
+			"container_name":  v.name,
+			"container_mode":  v.mode,
+			"display_label":   v.label(name),
 		}
 		if v.name != "" {
 			c.mu.Lock()

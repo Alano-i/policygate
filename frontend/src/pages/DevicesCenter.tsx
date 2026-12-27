@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ArrowDown, ArrowUp, Box, Clock3, MonitorSmartphone, Pin, Plus, RefreshCw, Search, Zap } from "lucide-react";
 import { api } from "../api/client";
 import { DeviceBoostModal } from "../components/DeviceBoostModal";
+import { DeviceIcon, isSafeDeviceIconUrl } from "../components/DeviceIcon";
 import { useToast } from "../components/ToastProvider";
 import { countdown, routeBadge, visibleDevices, type BoostRequest, type Device,
   type DeviceFilter, type DeviceOverview, type DeviceSort } from "../utils/deviceCenter";
@@ -17,13 +18,24 @@ const metrics = [
 const filters = [["all", "全部"], ["active", "活跃中"], ["boost", "临时加速中"], ["fixed", "固定策略"], ["container", "容器"]] as const;
 
 function Identity({ device: d }: { device: Device }) {
+  const [failedIconUrl, setFailedIconUrl] = useState<string | null>(null);
   const Icon = d.kind === "container" ? Box : MonitorSmartphone;
   const info = [d.mac, d.vendor, d.container_host, d.network, d.vlan && `VLAN ${d.vlan}`,
     d.wired === undefined ? "" : d.wired ? "有线" : "无线"].filter(Boolean).join(" · ");
+  const candidateIconUrl = d.kind === "container" ? undefined : d.device_icon_url?.trim();
+  const hasRealIcon = isSafeDeviceIconUrl(candidateIconUrl) && failedIconUrl !== candidateIconUrl;
   return (
-    <div className="device-identity flex gap-2 items-center min-w-0">
-      <span className="device-icon">
-        <Icon size={17} />
+    <div className="device-identity flex gap-2.5 items-center min-w-0">
+      <span className={hasRealIcon ? "device-icon has-real-icon" : "device-icon"}>
+        <DeviceIcon
+          iconUrl={candidateIconUrl}
+          alt=""
+          size={34}
+          fallback={<Icon size={17} />}
+          onError={() => {
+            if (candidateIconUrl) setFailedIconUrl(candidateIconUrl);
+          }}
+        />
         <i data-online={d.online} title={d.online ? "在线" : "空闲"} />
       </span>
       <div className="min-w-0">
