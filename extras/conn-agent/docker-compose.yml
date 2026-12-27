@@ -6,9 +6,15 @@ services:
     restart: unless-stopped
     network_mode: host
     pid: host
+    read_only: true
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
       - SYS_PTRACE
+    security_opt:
+      - no-new-privileges:true
+      - "apparmor:${CONN_AGENT_APPARMOR_PROFILE:-unconfined}"
     environment:
       # Friendly display name shown in PolicyGate Traffic Dashboard (e.g. docker-host-1, nas)
       HOST_LABEL: "${HOST_LABEL:-docker-host}"
