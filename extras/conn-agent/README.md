@@ -32,4 +32,12 @@ CONN_AGENTS=192.168.1.50=http://192.168.1.50:9105
 
 > 若无需按 Docker 容器粒度归因，直接将 `CONN_AGENTS=` 留空即可，PolicyGate 会自动隐藏容器探针状态条。
 >
-> **AppArmor / SELinux 宿主机注意**：Compose 文件默认已包含 `security_opt: [apparmor:unconfined]`，用于允许容器内 `ss -tunapH` 读取 Debian / Ubuntu / TrueNAS 等 AppArmor 宿主机上 `unconfined` 进程的 `/proc/<pid>/fd`，避免触发 `docker-default` 策略拒绝并高频刷写内核 `AVC apparmor="DENIED"` 审计日志（未启用 AppArmor 的宿主机将自动忽略该选项）；若宿主机启用了 SELinux Enforcing（如 RHEL / Fedora），可按需在 `docker-compose.override.yml` 中追加 `label:disable`。
+> **AppArmor / SELinux 宿主机注意**：
+> - Compose 默认配置 `read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true` 与 `apparmor:${CONN_AGENT_APPARMOR_PROFILE:-unconfined}`，以保证在 TrueNAS SCALE（只读系统分区无法预装自定义宿主机策略）及未启用 AppArmor 的宿主机上均可开箱启动，同时避免 Debian / Ubuntu / TrueNAS 默认 `docker-default` 策略拦截 `ss -tunapH` 读取宿主机 `unconfined` 进程 `/proc/<pid>/fd` 并高频刷写内核 `AVC apparmor="DENIED"` 审计日志。
+> - **可选最小权限 AppArmor 收敛**：在支持持久化宿主机策略的常规 Debian / Ubuntu 服务器上，建议加载随附的只读 `ptrace (read)` 策略文件以进一步限制容器无法 `ptrace (trace)` 修改宿主机进程：
+>   ```bash
+>   sudo cp extras/conn-agent/apparmor.profile /etc/apparmor.d/policygate-conn-agent
+>   sudo apparmor_parser -r -W /etc/apparmor.d/policygate-conn-agent
+>   export CONN_AGENT_APPARMOR_PROFILE=policygate-conn-agent
+>   ```
+> - **SELinux Enforcing 宿主机**（如 RHEL / Fedora）：请优先配置仅放行所需 `/proc/<pid>/fd` 与 `docker.sock` 只读访问的最小范围 SELinux 策略；`label:disable` 会关闭该容器的 SELinux 标签隔离，仅应在明确评估安全风险后作为最后手段在本地 `docker-compose.override.yml` 中使用。

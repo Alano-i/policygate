@@ -140,13 +140,15 @@ services:
     restart: unless-stopped
     network_mode: host
     pid: host
+    read_only: true
     cap_drop:
       - ALL
     cap_add:
       - NET_ADMIN
       - SYS_PTRACE
     security_opt:
-      - apparmor:unconfined
+      - no-new-privileges:true
+      - "apparmor:${CONN_AGENT_APPARMOR_PROFILE:-unconfined}"
     environment:
       HOST_LABEL: "${CONN_AGENT_HOST_LABEL:-docker-host}"
       HOST_IP: "${CONN_AGENT_HOST_IP:-192.168.1.2}"
