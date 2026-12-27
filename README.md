@@ -85,7 +85,7 @@
 
 ### 设备中心
 
-自动汇总 UniFi / 爱快 / OpenWrt 局域网设备、Docker 容器、实时连接数与固定分流策略。管理员可按设备 IP 或网段设置 5 分钟至 24 小时的临时出口切换，支持随时续期或手动恢复，到期自动切回原策略且不改动 `policy.yaml` 与客户端订阅。
+自动汇总 UniFi / 爱快 / OpenWrt 局域网设备、Docker 容器、实时连接数与固定分流策略。管理员可按设备 IP 或网段设置 5 分钟至 24 小时的临时出口切换，支持随时续期或手动恢复，到期自动切回原策略且不改动 `policy.yaml` 与客户端订阅。点击设备或容器图标可打开图标选择器，按需检索应用图标库、Ubiquiti 硬件库或本地 UniFi 指纹库，也可通过受控图片链接导入或本地上传自定义图标并缓存于本地，跨设备中心、流量大盘与实时连接保持一致展示。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-devices-dark.png" />
@@ -115,7 +115,7 @@
 
 ## 快速部署
 
-三个容器镜像共用同一个 Go 二进制 `policygate`，提供 `linux/amd64` 与 `linux/arm64` 构建。Compose 默认拉取 GHCR 预构建镜像（`ghcr.io/jsl9208/policygate:2.2.0`、`policygate-panel`、`policygate-gateway`，版本号可按 Release 替换，亦支持通过 `POLICYGATE_VERSION` 或 `GATEWAY_IMAGE` / `PANEL_IMAGE` / `AIO_IMAGE` 指定镜像）。
+三个容器镜像共用同一个 Go 二进制 `policygate`，提供 `linux/amd64` 与 `linux/arm64` 构建。Compose 默认拉取 GHCR 预构建镜像（`ghcr.io/jsl9208/policygate:2.3.0`、`policygate-panel`、`policygate-gateway`，版本号可按 Release 替换，亦支持通过 `POLICYGATE_VERSION` 或 `GATEWAY_IMAGE` / `PANEL_IMAGE` / `AIO_IMAGE` 指定镜像）。
 
 | 部署模式 | 入口 | 运行形态与体积 | 适用场景与升级特性 |
 | :--- | :--- | :--- | :--- |
@@ -135,7 +135,7 @@ umask 077
 mkdir -p data secrets
 cp -n .env.aio.example .env.aio
 # 编辑 .env.aio，设置 ADMIN_TOKEN 和客户端可达的 SUB_BASE_URL
-# 默认拉取 GHCR 2.2.0 预构建镜像，无需本地编译
+# 默认拉取 GHCR 2.3.0 预构建镜像，无需本地编译
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 ```
