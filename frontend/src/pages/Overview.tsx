@@ -59,6 +59,7 @@ import {
 import {
   classifyLatencyBucket,
   formatGatewayLogDisplay,
+  formatRuntimeGroupTypeLabel,
   isGatewayWarnOrError,
   summarizeLatencyBuckets,
 } from "../utils/uiHelpers";
@@ -167,24 +168,6 @@ function formatFallbackBadge(fb?: RuntimeFallbackState): { label: string; color:
     default:
       return null;
   }
-}
-
-function formatRuntimeGroupTypeLabel(runtimeType: string, configuredType?: string): string {
-  const rt = (runtimeType || "").trim().toLowerCase();
-  const pt = (configuredType || "").trim().toLowerCase();
-  if (rt === "urltest" || rt === "url-test") return "自动测速";
-  if (rt === "fallback") return "故障转移";
-  if (rt === "selector" || rt === "select") {
-    if (pt === "fallback") return "故障转移";
-    if (pt === "urltest" || pt === "url-test") return "自动测速";
-    return "手动选择";
-  }
-  if (rt === "loadbalance" || rt === "load-balance") return "负载均衡";
-  if (rt === "relay") return "链式代理";
-  if (rt === "direct") return "直连";
-  if (rt === "reject" || rt === "rejectdrop" || rt === "reject-drop" || rt === "block") return "拦截";
-  if (rt === "pass") return "跳过";
-  return runtimeType;
 }
 
 function LatencyBar({ delays }: { delays: (number | null)[] }) {
@@ -995,7 +978,16 @@ export function Overview({
               >
                 {displayName}
               </button>
-              <span className="shrink-0 text-[10px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+              <span
+                className="shrink-0 text-[10px] tabular-nums"
+                style={{ color: "var(--text-muted)" }}
+                title={
+                  (g.policy_type || "").trim().toLowerCase() === "smart" &&
+                  (g.type || "").trim().toLowerCase() !== "smart"
+                    ? `策略配置为智能选路 · 当前网关按 ${g.type} 运行`
+                    : undefined
+                }
+              >
                 {groupTypeLabel} · {aliveCount}/{g.all.length}
               </span>
               {fallbackBadge && (

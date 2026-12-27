@@ -272,16 +272,24 @@ func parseBoundedDuration(v any, minD, maxD time.Duration) (string, bool) {
 }
 
 func (c *Result) probe(m api.M, t string) api.M {
-	switch typ := api.S(m, "type"); typ {
+	defaultType := t
+	rawType := api.S(m, "type")
+	switch typ := strings.ToLower(strings.TrimSpace(rawType)); typ {
 	case "urltest", "url-test":
 		t = "urltest"
 	case "fallback":
 		t = "fallback"
 	case "selector", "select":
 		t = "selector"
+	case "smart":
+		if defaultType == "fallback" {
+			t = "smart"
+		} else {
+			c.bad("场景 %s 不支持 smart 类型，smart 仅适用于地区组与 ♻️ 自动选择", api.S(m, "name"))
+		}
 	default:
-		if t == "fallback" && strings.TrimSpace(typ) != "" {
-			c.Warnings = append(c.Warnings, fmt.Sprintf("区域 %s 的 type %q 未知，已按 fallback 处理", api.S(m, "name"), typ))
+		if defaultType == "fallback" && strings.TrimSpace(rawType) != "" {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("区域 %s 的 type %q 未知，已按 fallback 处理", api.S(m, "name"), rawType))
 		}
 	}
 	g := api.M{"id": api.S(m, "name"), "type": t}
@@ -429,9 +437,24 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			c.bad("regions.fallback_auto_failback 必须是布尔值")
 		}
 	}
+	autoType := "urltest"
+	if v, exists := reg["auto_type"]; exists && v != nil {
+		if str, ok := v.(string); !ok {
+			c.bad("regions.auto_type 必须是 urltest 或 smart")
+		} else {
+			switch strings.ToLower(strings.TrimSpace(str)) {
+			case "", "urltest", "url-test":
+				autoType = "urltest"
+			case "smart":
+				autoType = "smart"
+			default:
+				c.bad("regions.auto_type 仅支持 urltest 或 smart")
+			}
+		}
+	}
 	regions = append(regions, api.M{"id": manual, "type": "selector", "filter": ".*"}, api.M{
 		"id":        auto,
-		"type":      "urltest",
+		"type":      autoType,
 		"filter":    ".*",
 		"interval":  api.Default(reg["auto_interval"], "10m"),
 		"tolerance": api.Default(reg["auto_tolerance"], 100),

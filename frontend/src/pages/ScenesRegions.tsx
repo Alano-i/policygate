@@ -20,11 +20,23 @@ import {
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
-import type { GroupIconValue, NodesResponse, PolicyDocument, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
+import type {
+  AutoRegionGroupType,
+  GroupIconValue,
+  NodesResponse,
+  PolicyDocument,
+  PolicyResponse,
+  RegionConfig,
+  RegionGroupType,
+  SceneConfig,
+  SceneGroupType,
+} from "../types";
 import {
+  applyAutoRegionType,
   applyRegionPatch,
   applyScenePatch,
   buildRegionConfig,
+  normalizeAutoRegionType,
   normalizeRegionType,
   normalizeSceneType,
 } from "../utils/policyForms";
@@ -49,13 +61,19 @@ interface ScenesRegionsProps {
 const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
   { value: "fallback", label: "故障转移 · 默认 (fallback · PolicyGate 原生网关运行时支持自动切备，独立导出的 sing-box 配置仍为标准 selector)", shortLabel: "故障转移" },
   { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
+  { value: "smart", label: "智能选路 (smart · Surge 原生 smart，网关 sing-box 与 Clash 按 urltest 运行)", shortLabel: "智能选路" },
   { value: "selector", label: "手动选择 (selector)", shortLabel: "手动选择" },
 ];
 
-const SCENE_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
+const SCENE_TYPE_OPTIONS: { value: SceneGroupType; label: string; shortLabel: string }[] = [
   { value: "selector", label: "手动选择 · 默认 (selector)", shortLabel: "手动选择" },
   { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
   { value: "fallback", label: "故障转移 (fallback · PolicyGate 原生网关运行时支持自动切备，独立导出的 sing-box 配置仍为标准 selector)", shortLabel: "故障转移" },
+];
+
+const AUTO_REGION_TYPE_OPTIONS: { value: AutoRegionGroupType; shortLabel: string }[] = [
+  { value: "urltest", shortLabel: "自动测速" },
+  { value: "smart", shortLabel: "智能选路" },
 ];
 
 const CARD_VISIBLE_OPTIONS = 4;
@@ -99,7 +117,7 @@ export function ScenesRegions({
     name: string;
     note: string;
     defaultTarget: string;
-    type?: RegionGroupType;
+    type?: SceneGroupType;
     icon?: string;
   }>(() => ({
     name: "",
@@ -241,7 +259,7 @@ export function ScenesRegions({
     return savePolicy({ ...policy, scenes });
   };
 
-  const changeSceneType = async (idx: number, nextType: RegionGroupType) => {
+  const changeSceneType = async (idx: number, nextType: SceneGroupType) => {
     const current = policy.scenes[idx];
     if (!current) return;
     if (normalizeSceneType(current.type) === nextType) {
@@ -462,6 +480,11 @@ export function ScenesRegions({
   };
 
   // --- 地区组操作辅助 ---
+  const updateAutoRegionType = (nextType: AutoRegionGroupType) => {
+    if (normalizeAutoRegionType(policy.regions.auto_type) === nextType) return;
+    void savePolicy({ ...policy, regions: applyAutoRegionType(policy.regions, nextType) });
+  };
+
   const updateRegion = (idx: number, patch: Partial<RegionConfig>): Promise<boolean> => {
     const list = policy.regions.list.map((r, i) => (i === idx ? applyRegionPatch(r, patch) : r));
     return savePolicy({ ...policy, regions: { ...policy.regions, list } });
@@ -1120,6 +1143,66 @@ export function ScenesRegions({
           </div>
         </div>
 
+        {(() => {
+          const autoType = normalizeAutoRegionType(policy.regions.auto_type);
+          return (
+            <div
+              className="rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+              style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                    ♻️ 自动选择
+                  </span>
+                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    系统内置全节点组
+                  </span>
+                </div>
+                {autoType === "smart" && (
+                  <p className="m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                    Surge 客户端使用原生 smart 智能选路，网关 sing-box 与 Clash 订阅自动按 urltest 测速运行。
+                  </p>
+                )}
+              </div>
+              <div
+                className="inline-grid grid-cols-2 gap-0.5 rounded-lg p-0.5 shrink-0"
+                style={{ background: "var(--surface-2)" }}
+                role="group"
+                aria-label="自动选择策略类型"
+              >
+                {AUTO_REGION_TYPE_OPTIONS.map((opt) => {
+                  const active = autoType === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={saving}
+                      aria-pressed={active}
+                      onClick={() => updateAutoRegionType(opt.value)}
+                      className="rounded-md border-0 py-1 px-2.5 text-[11px] leading-tight whitespace-nowrap cursor-pointer transition disabled:opacity-60"
+                      style={
+                        active
+                          ? {
+                              background: "var(--surface-1)",
+                              color: "var(--accent)",
+                              fontWeight: 600,
+                            }
+                          : {
+                              background: "transparent",
+                              color: "var(--text-secondary)",
+                            }
+                      }
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-stretch">
           {policy.regions.list.map((reg, idx) => {
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
@@ -1127,6 +1210,8 @@ export function ScenesRegions({
             if (!result) return null;
             const regionType = normalizeRegionType(reg.type);
             const isUrlTest = regionType === "urltest";
+            const isSmart = regionType === "smart";
+            const hidePrimaryStar = isUrlTest || isSmart;
             const menuKey = `region:${reg.name}`;
             const isMenuOpen = openMenuKey === menuKey;
             const isTrayOpen = openTrayKey === menuKey;
@@ -1140,7 +1225,7 @@ export function ScenesRegions({
               : `匹配正则：${reg.filter}`;
 
             const renderNodePill = (node: string, nIdx: number, inTray = false) => {
-              const isPrimary = !isUrlTest && node === primaryNode;
+              const isPrimary = !hidePrimaryStar && node === primaryNode;
               const isSearchHit = Boolean(searchTerm && nIdx < result.hitCount);
               return (
                 <span
@@ -1208,8 +1293,13 @@ export function ScenesRegions({
                           <span
                             className="shrink-0 rounded-[5px] border-0 px-1.5 py-[2.5px] text-[10.5px] font-medium leading-none"
                             style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                            title={
+                              isSmart
+                                ? "Surge 使用原生 smart 智能选路，网关 sing-box 与 Clash 自动按 urltest 测速运行"
+                                : undefined
+                            }
                           >
-                            {regionType === "urltest" ? "自动测速" : "手动选择"}
+                            {isSmart ? "智能选路" : isUrlTest ? "自动测速" : "手动选择"}
                           </span>
                         )}
                       </div>
@@ -1288,7 +1378,7 @@ export function ScenesRegions({
                                   策略类型
                                 </div>
                                 <div
-                                  className="grid grid-cols-3 gap-0.5 rounded-lg p-0.5"
+                                  className="grid grid-cols-2 gap-0.5 rounded-lg p-0.5"
                                   style={{ background: "var(--surface-2)" }}
                                 >
                                   {REGION_TYPE_OPTIONS.map((opt) => {
@@ -1323,6 +1413,11 @@ export function ScenesRegions({
                                     );
                                   })}
                                 </div>
+                                {isSmart && (
+                                  <div className="text-[10.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
+                                    Surge 使用原生 smart，网关与 Clash 按 urltest 运行
+                                  </div>
+                                )}
                               </div>
 
                               <div className="my-1 h-px" style={{ background: "var(--border)" }} />
@@ -1382,7 +1477,7 @@ export function ScenesRegions({
                   ) : (
                     <>
                       {renderNodePill(shownNodes[0], 0, false)}
-                      {!isUrlTest && shownNodes[0] === primaryNode && shownNodes.length > 1 && (
+                      {!hidePrimaryStar && shownNodes[0] === primaryNode && shownNodes.length > 1 && (
                         <span
                           aria-hidden="true"
                           className="w-px h-3.5 mx-0.5 shrink-0"
@@ -1426,11 +1521,13 @@ export function ScenesRegions({
                           全部 {result.nodes.length} 个命中节点
                         </div>
                         <div className="text-xs leading-snug truncate" style={{ color: "var(--text-muted)" }}>
-                          {isUrlTest
-                            ? "自动测速选最快"
-                            : primaryNode
-                              ? `主节点：${primaryNode}`
-                              : "按匹配顺序切换"}{" "}
+                          {isSmart
+                            ? "Surge 智能选路 · 网关与 Clash 按测速"
+                            : isUrlTest
+                              ? "自动测速选最快"
+                              : primaryNode
+                                ? `主节点：${primaryNode}`
+                                : "按匹配顺序切换"}{" "}
                           · Surge 兼容 {preview.matched_surge.length} 个
                         </div>
                       </div>
@@ -1655,7 +1752,7 @@ export function ScenesRegions({
               <select
                 className="pp-input w-full"
                 value={normalizeSceneType(newScene.type)}
-                onChange={(e) => setNewScene({ ...newScene, type: e.target.value as RegionGroupType })}
+                onChange={(e) => setNewScene({ ...newScene, type: e.target.value as SceneGroupType })}
               >
                 {SCENE_TYPE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -1738,6 +1835,11 @@ export function ScenesRegions({
                 </option>
               ))}
             </select>
+            {normalizeRegionType(newRegion.type) === "smart" && (
+              <p className="mt-1 m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                Surge 客户端使用原生 smart 智能选路，网关 sing-box 与 Clash 订阅自动按 urltest 测速运行。
+              </p>
+            )}
           </div>
           <GroupIconField
             value={typeof newRegion.icon === "string" ? newRegion.icon : ""}

@@ -285,6 +285,12 @@ func (j job) clientGroup(g group) obj {
 		item.set("type", "fallback", "url", j.delay(g.raw), "interval", seconds(g.raw.or("interval", "60s"), 60))
 	case "urltest", "url-test":
 		item.set("type", "url-test", "url", j.delay(g.raw), "interval", seconds(g.raw.or("interval", "10m"), 600), "tolerance", g.raw.num("tolerance", 100))
+	case "smart":
+		if j.target == "surge" {
+			item.set("type", "smart")
+		} else {
+			item.set("type", "url-test", "url", j.delay(g.raw), "interval", seconds(g.raw.or("interval", "10m"), 600), "tolerance", g.raw.num("tolerance", 100))
+		}
 	}
 	if icon := resolveGroupIconFor(j.target, g.id, g.kind, g.raw.get("icon"), j.cfg.sub("group_icons")); icon != "" {
 		item.set("icon", icon)
@@ -324,9 +330,13 @@ func (j job) clientGroups() ([]obj, []group, set) {
 	if len(all) == 0 {
 		all = []string{"DIRECT"}
 	}
+	autoItem := newObj("name", auto, "type", "url-test", "proxies", all, "url", j.delay(j.autoRegion()), "interval", 600, "tolerance", 100)
+	if j.target == "surge" && j.autoRegion().s("type") == "smart" && len(j.nodes) > 0 {
+		autoItem = newObj("name", auto, "type", "smart", "proxies", all)
+	}
 	system := []obj{
 		newObj("name", manual, "type", "select", "proxies", all),
-		newObj("name", auto, "type", "url-test", "proxies", all, "url", j.delay(j.autoRegion()), "interval", 600, "tolerance", 100),
+		autoItem,
 		newObj("name", helper, "type", "url-test", "proxies", aux, "url", j.delay(nil), "interval", 300, "tolerance", 50),
 		newObj("name", "GLOBAL", "type", "select", "proxies", all),
 		newObj("name", direct, "type", "select", "proxies", []string{"DIRECT"}),

@@ -83,7 +83,7 @@ func Sampleable(name string, p api.M) bool {
 	}
 	for _, v := range []string{name, api.S(p, "type")} {
 		switch strings.ToLower(v) {
-		case "direct", "reject", "rejectdrop", "reject-drop", "block", "pass", "selector", "urltest", "url-test", "fallback", "loadbalance", "load-balance", "relay", "compatible":
+		case "direct", "reject", "rejectdrop", "reject-drop", "block", "pass", "selector", "urltest", "url-test", "smart", "fallback", "loadbalance", "load-balance", "relay", "compatible":
 			return false
 		}
 	}
@@ -123,6 +123,8 @@ func normalizeConfiguredGroupType(raw, defaultType string) string {
 		return "fallback"
 	case "urltest", "url-test":
 		return "urltest"
+	case "smart":
+		return "smart"
 	case "selector", "select":
 		return "selector"
 	default:
@@ -196,6 +198,9 @@ func Topology(proxies, policy api.M) ([]api.M, api.M) {
 		if name != "" {
 			registerPolicyGroup(name, "region", normalizeConfiguredGroupType(api.S(reg, "type"), "fallback"), reg["icon"])
 		}
+	}
+	if normalizeConfiguredGroupType(api.S(api.Obj(policy["regions"]), "auto_type"), "urltest") == "smart" {
+		registerPolicyGroup("♻️ 自动选择", "utility", "smart", nil)
 	}
 	names := slices.Sorted(maps.Keys(proxies))
 	for _, name := range names {

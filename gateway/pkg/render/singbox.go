@@ -61,7 +61,7 @@ func (j job) outbounds() []obj {
 			}
 		}
 		b := newObj("type", "selector", "tag", g.id, "outbounds", g.children)
-		if g.raw.s("type") == "urltest" {
+		if typ := g.raw.s("type"); typ == "urltest" || typ == "smart" {
 			b.set("type", "urltest", "url", j.delay(g.raw))
 			if g.kind == "region" {
 				b.set("interval", g.raw.or("interval", "10m"))

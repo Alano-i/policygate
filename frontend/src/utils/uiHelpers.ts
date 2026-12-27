@@ -333,3 +333,26 @@ export function resolveTrendHoverIndex(
   }
   return hasTrendPointTraffic(points[candidateIdx]) ? candidateIdx : null;
 }
+
+export function formatRuntimeGroupTypeLabel(runtimeType: string, configuredType?: string): string {
+  const rt = (runtimeType || "").trim().toLowerCase();
+  const pt = (configuredType || "").trim().toLowerCase();
+  if (rt === "urltest" || rt === "url-test") {
+    if (pt === "smart") return "智能选路";
+    return "自动测速";
+  }
+  if (rt === "smart") return "智能选路";
+  if (rt === "fallback") return "故障转移";
+  if (rt === "selector" || rt === "select") {
+    if (pt === "fallback") return "故障转移";
+    if (pt === "urltest" || pt === "url-test") return "自动测速";
+    if (pt === "smart") return "智能选路";
+    return "手动选择";
+  }
+  if (rt === "loadbalance" || rt === "load-balance") return "负载均衡";
+  if (rt === "relay") return "链式代理";
+  if (rt === "direct") return "直连";
+  if (rt === "reject" || rt === "rejectdrop" || rt === "reject-drop" || rt === "block") return "拦截";
+  if (rt === "pass") return "跳过";
+  return runtimeType;
+}

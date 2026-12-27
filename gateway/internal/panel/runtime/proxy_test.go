@@ -132,3 +132,69 @@ func TestTopologyPolicyTypes(t *testing.T) {
 		t.Fatalf("unexpected stripped helper system metadata: %+v", g)
 	}
 }
+
+func TestSmartGroupOverviewMetadataAndSampleable(t *testing.T) {
+	if Sampleable("sg-smart", api.M{"type": "smart"}) {
+		t.Fatal("smart group must not be sampleable")
+	}
+	if Sampleable("sg-smart-upper", api.M{"type": "Smart"}) {
+		t.Fatal("Smart group must not be sampleable")
+	}
+	if !Sampleable("hk-node-1", api.M{"type": "AnyTLS"}) {
+		t.Fatal("leaf proxy node must remain sampleable")
+	}
+
+	proxies := api.M{
+		"香港":     api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
+		"♻️ 自动选择": api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
+		"hk-1":   api.M{"type": "AnyTLS"},
+	}
+	policy := api.M{
+		"regions": api.M{
+			"auto_type": "smart",
+			"list": []any{
+				api.M{"name": "香港", "filter": "hk", "type": "smart"},
+			},
+		},
+		"scenes": []any{},
+	}
+	groups, _ := Topology(proxies, policy)
+	byName := map[string]api.M{}
+	for _, g := range groups {
+		byName[api.S(g, "name")] = g
+	}
+	if got := api.S(byName["香港"], "policy_type"); got != "smart" {
+		t.Fatalf("region 香港 policy_type = %q, want smart", got)
+	}
+	if got := api.S(byName["♻️ 自动选择"], "policy_type"); got != "smart" {
+		t.Fatalf("auto group policy_type = %q, want smart", got)
+	}
+
+	// Verify strip_emoji mapping still resolves policy_type: smart for both region and auto group.
+	strippedProxies := api.M{
+		"香港":   api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
+		"自动选择": api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
+		"hk-1": api.M{"type": "AnyTLS"},
+	}
+	strippedPolicy := api.M{
+		"group_icons": api.M{"auto_match": true, "strip_emoji": true},
+		"regions": api.M{
+			"auto_type": "smart",
+			"list": []any{
+				api.M{"name": "🇭🇰 香港", "filter": "hk", "type": "smart"},
+			},
+		},
+		"scenes": []any{},
+	}
+	strippedGroups, _ := Topology(strippedProxies, strippedPolicy)
+	byStripped := map[string]api.M{}
+	for _, g := range strippedGroups {
+		byStripped[api.S(g, "name")] = g
+	}
+	if g := byStripped["香港"]; api.S(g, "policy_type") != "smart" || api.S(g, "policy_name") != "🇭🇰 香港" {
+		t.Fatalf("unexpected stripped smart region: %+v", g)
+	}
+	if g := byStripped["自动选择"]; api.S(g, "policy_type") != "smart" || api.S(g, "policy_name") != "♻️ 自动选择" {
+		t.Fatalf("unexpected stripped smart auto group: %+v", g)
+	}
+}

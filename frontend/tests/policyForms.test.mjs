@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyAutoRegionType,
   applyRegionPatch,
   applyScenePatch,
   buildRegionConfig,
@@ -10,6 +11,7 @@ import {
   draftWarning,
   evaluateDnsEnhancementsCardState,
   needsEvaluationRepair,
+  normalizeAutoRegionType,
   normalizeRegionType,
   normalizeSceneType,
   readDnsForm,
@@ -103,10 +105,20 @@ test("region group type normalizes aliases and omits default fallback on save", 
   assert.equal(normalizeRegionType("select"), "selector");
   assert.equal(normalizeRegionType("urltest"), "urltest");
   assert.equal(normalizeRegionType("url-test"), "urltest");
+  assert.equal(normalizeRegionType("smart"), "smart");
+  assert.equal(normalizeRegionType(" Smart "), "smart");
 
   const existing = { name: "🇯🇵 日本", filter: "JP", prefer: "IEPL", url: "http://cp.cloudflare.com/generate_204" };
   const asSelector = applyRegionPatch(existing, { type: "selector" });
   assert.deepEqual(asSelector, { ...existing, type: "selector" });
+
+  const asSmart = applyRegionPatch(existing, { type: "smart" });
+  assert.deepEqual(asSmart, { ...existing, type: "smart" });
+  assert.deepEqual(buildRegionConfig({ name: " 🇭🇰 香港 ", filter: " HK ", type: "smart" }), {
+    name: "🇭🇰 香港",
+    filter: "HK",
+    type: "smart",
+  });
 
   // Editing unrelated fields preserves existing type without stripping unknown properties.
   assert.deepEqual(applyRegionPatch(asSelector, { filter: "JP|Tokyo" }), {
@@ -202,4 +214,20 @@ test("scene group types default to selector and omit default fields cleanly", ()
     name: "日本",
     filter: "JP",
   });
+});
+
+test("auto region type normalizes smart/urltest and omits default urltest on save", () => {
+  assert.equal(normalizeAutoRegionType(undefined), "urltest");
+  assert.equal(normalizeAutoRegionType(""), "urltest");
+  assert.equal(normalizeAutoRegionType("url-test"), "urltest");
+  assert.equal(normalizeAutoRegionType("smart"), "smart");
+  assert.equal(normalizeAutoRegionType(" Smart "), "smart");
+
+  const regions = { probe_interval: "60s", list: [] };
+  const withSmart = applyAutoRegionType(regions, "smart");
+  assert.deepEqual(withSmart, { probe_interval: "60s", list: [], auto_type: "smart" });
+
+  const backToDefault = applyAutoRegionType(withSmart, "urltest");
+  assert.equal("auto_type" in backToDefault, false);
+  assert.deepEqual(backToDefault, regions);
 });

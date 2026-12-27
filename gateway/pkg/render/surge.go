@@ -252,6 +252,18 @@ func (j job) surge() string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func onlyCompatibleMembers(members []string) bool {
+	if len(members) == 0 {
+		return false
+	}
+	for _, m := range members {
+		if !strings.EqualFold(strings.TrimSpace(m), "COMPATIBLE") {
+			return false
+		}
+	}
+	return true
+}
+
 func cleanSurge(lines []string) {
 	sections := make([]string, len(lines))
 	var section string
@@ -305,9 +317,15 @@ func cleanSurge(lines []string) {
 					lines[i] = "# [skipped: no available members] " + line
 					sections[i] = ""
 					changed = true
-				} else if len(kept) != len(g.children) {
-					lines[i] = g.id + " = " + g.typ + ", " + strings.Join(append(kept, g.options...), ", ")
-					changed = true
+				} else {
+					newTyp := g.typ
+					if strings.EqualFold(newTyp, "smart") && !g.dynamic && onlyCompatibleMembers(kept) {
+						newTyp = "select"
+					}
+					if len(kept) != len(g.children) || newTyp != g.typ {
+						lines[i] = g.id + " = " + newTyp + ", " + strings.Join(append(kept, g.options...), ", ")
+						changed = true
+					}
 				}
 			}
 		}

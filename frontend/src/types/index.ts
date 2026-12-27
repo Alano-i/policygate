@@ -1,4 +1,6 @@
-export type RegionGroupType = "fallback" | "urltest" | "selector";
+export type RegionGroupType = "fallback" | "urltest" | "smart" | "selector";
+export type SceneGroupType = "selector" | "urltest" | "fallback";
+export type AutoRegionGroupType = "urltest" | "smart";
 
 export interface SplitGroupIcon {
   surge?: string;
@@ -33,7 +35,7 @@ export interface SceneConfig {
   icon?: GroupIconValue;
   name: string;
   note?: string;
-  type?: RegionGroupType;
+  type?: SceneGroupType;
   interval?: string;
   options: string[];
 }
@@ -139,6 +141,7 @@ export interface PolicyDocument {
   regions: {
     probe_interval?: string;
     list: RegionConfig[];
+    auto_type?: AutoRegionGroupType;
     auto_interval?: string;
     auto_tolerance?: number;
     fallback_max_failed?: number;

@@ -1,4 +1,13 @@
-import type { PolicyDnsConfig, PolicyResponse, RegionConfig, RegionGroupType, SceneConfig } from "../types";
+import type {
+  AutoRegionGroupType,
+  PolicyDnsConfig,
+  PolicyDocument,
+  PolicyResponse,
+  RegionConfig,
+  RegionGroupType,
+  SceneConfig,
+  SceneGroupType,
+} from "../types";
 import { isGroupIconEmpty } from "./groupIcons.ts";
 
 export type OptimisticMode = "inherit" | "on" | "off";
@@ -147,10 +156,30 @@ export function compileError(res: PolicyResponse) {
 }
 
 export function normalizeRegionType(value?: string): RegionGroupType {
-  const raw = text(value);
+  const raw = text(value).toLowerCase();
   if (raw === "selector" || raw === "select") return "selector";
   if (raw === "urltest" || raw === "url-test") return "urltest";
+  if (raw === "smart") return "smart";
   return "fallback";
+}
+
+export function normalizeAutoRegionType(value?: string): AutoRegionGroupType {
+  const raw = text(value).toLowerCase();
+  if (raw === "smart") return "smart";
+  return "urltest";
+}
+
+export function applyAutoRegionType(
+  regions: PolicyDocument["regions"],
+  nextType: AutoRegionGroupType
+): PolicyDocument["regions"] {
+  const next = { ...regions };
+  if (normalizeAutoRegionType(nextType) === "urltest") {
+    delete next.auto_type;
+  } else {
+    next.auto_type = "smart";
+  }
+  return next;
 }
 
 export function applyRegionPatch(region: RegionConfig, patch: Partial<RegionConfig>): RegionConfig {
@@ -187,8 +216,8 @@ export function buildRegionConfig(draft: RegionConfig): RegionConfig {
   return next;
 }
 
-export function normalizeSceneType(value?: string): RegionGroupType {
-  const raw = text(value);
+export function normalizeSceneType(value?: string): SceneGroupType {
+  const raw = text(value).toLowerCase();
   if (raw === "urltest" || raw === "url-test") return "urltest";
   if (raw === "fallback") return "fallback";
   return "selector";

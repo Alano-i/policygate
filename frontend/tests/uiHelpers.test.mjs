@@ -10,6 +10,7 @@ import {
   formatArtifactDeltaBytes,
   formatGatewayLogDisplay,
   formatRenderTargetName,
+  formatRuntimeGroupTypeLabel,
   getRouteRuleFingerprint,
   hasAnyTrendTraffic,
   hasOrderChanged,
@@ -245,4 +246,17 @@ test("trend chart hover helpers suppress hover on empty buckets and all-zero dat
   assert.equal(resolveTrendHoverIndex(mixed, 99), null);
   assert.equal(resolveTrendHoverIndex(mixed, 1.5), null);
   assert.equal(resolveTrendHoverIndex([], 0), null);
+});
+
+test("formatRuntimeGroupTypeLabel maps smart groups consistently across runtime and configured types", () => {
+  assert.equal(formatRuntimeGroupTypeLabel("smart"), "智能选路");
+  assert.equal(formatRuntimeGroupTypeLabel("Smart"), "智能选路");
+  assert.equal(formatRuntimeGroupTypeLabel("urltest", "smart"), "智能选路");
+  assert.equal(formatRuntimeGroupTypeLabel("url-test", "smart"), "智能选路");
+  assert.equal(formatRuntimeGroupTypeLabel("selector", "smart"), "智能选路");
+  assert.equal(formatRuntimeGroupTypeLabel("urltest", "urltest"), "自动测速");
+  assert.equal(formatRuntimeGroupTypeLabel("urltest"), "自动测速");
+  assert.equal(formatRuntimeGroupTypeLabel("selector", "fallback"), "故障转移");
+  assert.equal(formatRuntimeGroupTypeLabel("selector", "urltest"), "自动测速");
+  assert.equal(formatRuntimeGroupTypeLabel("selector"), "手动选择");
 });
