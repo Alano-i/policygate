@@ -160,6 +160,56 @@ func TestUniFiIconPriorityAndFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("override_resets_stale_computed_engine", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/v2/api/site/default/clients/active"):
+				fmt.Fprint(w, `[
+					{"ip":"10.0.0.61","name":"NAS","fingerprint":{"computed_dev_id":2222,"computed_engine":2}},
+					{"ip":"10.0.0.62","name":"Speaker","dev_id_override":4456,"fingerprint":{"computed_dev_id":1111,"computed_engine":2}},
+					{"ip":"10.0.0.63","name":"Console","dev_id":3333}
+				]`)
+			case strings.HasSuffix(r.URL.Path, "/stat/sta"):
+				fmt.Fprint(w, `{"data":[
+					{"ip":"10.0.0.63","name":"Console","fingerprint":{"computed_engine":2}}
+				]}`)
+			case strings.HasSuffix(r.URL.Path, "/rest/user"):
+				fmt.Fprint(w, `{"data":[
+					{"fixed_ip":"10.0.0.61","name":"NAS","dev_id_override":5555}
+				]}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		st, err := store.New(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(st.SecretsDir, "unifi.env")
+		if err := config.WriteEnv(path, "UNIFI_HOST="+srv.URL, "UNIFI_API_KEY=k"); err != nil {
+			t.Fatal(err)
+		}
+		reg := New(&api.State{PolicyStore: st, Config: config.Settings{UnifiEnvPath: path}})
+		if res := reg.Sync(context.Background(), true); res["ok"] != true {
+			t.Fatalf("sync failed: %v", res)
+		}
+		snap := reg.Snapshot()
+		// Cross-source: rest/user dev_id_override (rank 3, no icon_engine) must reset stale computed_engine=2.
+		if got := snap.IconURL("10.0.0.61"); got != "/api/devices/icon/5555" {
+			t.Fatalf("10.0.0.61 icon url = %q, want /api/devices/icon/5555", got)
+		}
+		// Same-record: dev_id_override must not inherit fingerprint.computed_engine=2.
+		if got := snap.IconURL("10.0.0.62"); got != "/api/devices/icon/4456" {
+			t.Fatalf("10.0.0.62 icon url = %q, want /api/devices/icon/4456", got)
+		}
+		// Rank-0 source with computed_engine must not backfill icon_engine onto an existing icon.
+		if got := snap.IconURL("10.0.0.63"); got != "/api/devices/icon/3333" {
+			t.Fatalf("10.0.0.63 icon url = %q, want /api/devices/icon/3333", got)
+		}
+	})
+
 	t.Run("legacy_cache_without_icon_fields", func(t *testing.T) {
 		st, err := store.New(t.TempDir(), t.TempDir())
 		if err != nil {

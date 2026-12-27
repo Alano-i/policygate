@@ -86,25 +86,28 @@ func (u UniFi) fetch(ctx context.Context, path string) ([]any, int, error) {
 func (u UniFi) classic() string { return "api/s/" + url.PathEscape(u.Site) + "/" }
 func (u UniFi) v2() string      { return "v2/api/site/" + url.PathEscape(u.Site) + "/" }
 
-// extractUniFiIcon returns the first usable fingerprint ID. A present but zero
-// or malformed candidate falls through to the next one.
+// extractUniFiIcon returns the first usable fingerprint ID paired with the
+// engine belonging to that candidate. A present but zero or malformed
+// candidate falls through to the next one.
 func extractUniFiIcon(v M) (id, engine string, rank int) {
 	fp := api.Obj(v["fingerprint"])
-	engine = api.Or(parseIconEngine(fp["computed_engine"]), parseIconEngine(v["icon_engine"]))
+	explicitEngine := parseIconEngine(v["icon_engine"])
+	computedEngine := api.Or(parseIconEngine(fp["computed_engine"]), explicitEngine)
 	for _, candidate := range []struct {
-		value any
-		rank  int
+		value  any
+		engine string
+		rank   int
 	}{
-		{v["dev_id_override"], 3},
-		{fp["dev_id_override"], 3},
-		{fp["computed_dev_id"], 2},
-		{v["dev_id"], 1},
+		{v["dev_id_override"], explicitEngine, 3},
+		{fp["dev_id_override"], explicitEngine, 3},
+		{fp["computed_dev_id"], computedEngine, 2},
+		{v["dev_id"], explicitEngine, 1},
 	} {
 		if id = parsePositiveIconID(candidate.value); id != "" {
-			return id, engine, candidate.rank
+			return id, candidate.engine, candidate.rank
 		}
 	}
-	return "", engine, 0
+	return "", "", 0
 }
 
 func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
@@ -151,13 +154,13 @@ func (u UniFi) Clients(ctx context.Context) (map[string]M, error) {
 						c["icon_id"] = iconID
 						if iconEngine != "" {
 							c["icon_engine"] = iconEngine
+						} else {
+							delete(c, "icon_engine")
 						}
 						iconRank[ip] = rank
 					} else if rank == iconRank[ip] && api.S(c, "icon_engine") == "" && iconEngine != "" {
 						c["icon_engine"] = iconEngine
 					}
-				} else if iconEngine != "" && api.S(c, "icon_engine") == "" {
-					c["icon_engine"] = iconEngine
 				}
 				if c["vlan"] == nil {
 					if n := api.Int(api.Default(v["vlan"], v["vlanId"])); n > 0 {
