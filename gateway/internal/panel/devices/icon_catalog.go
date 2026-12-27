@@ -31,6 +31,7 @@ const (
 	maxCatalogResponseBytes      = 16 * 1024 * 1024
 	defaultCatalogLimit          = 48
 	maxCatalogLimit              = 100
+	maxCatalogQueryRunes         = 100
 )
 
 // IconCatalogItem describes one searchable icon entry returned by /api/devices/icons/catalog.
@@ -69,6 +70,7 @@ type catalogSourceState struct {
 	fetchedAt time.Time
 	failedAt  time.Time
 	inflight  chan struct{}
+	gen       uint64 // bumped on clear; a load started under an older value is discarded
 }
 
 // IconCatalog lazily loads, caches on disk (24h TTL), and searches icons across
@@ -83,6 +85,7 @@ type IconCatalog struct {
 	ttl          time.Duration
 	failCooldown time.Duration
 	now          func() time.Time
+	readFile     func(string) ([]byte, error)
 
 	mu      sync.Mutex
 	sources map[string]*catalogSourceState
@@ -98,6 +101,7 @@ func NewIconCatalog(dir, unifiEnvPath string) *IconCatalog {
 		ttl:          iconCatalogCacheTTL,
 		failCooldown: iconCatalogFailCooldown,
 		now:          time.Now,
+		readFile:     os.ReadFile,
 		sources: map[string]*catalogSourceState{
 			"app":   {},
 			"ui":    {},
@@ -106,10 +110,16 @@ func NewIconCatalog(dir, unifiEnvPath string) *IconCatalog {
 	}
 }
 
+// ClearUniFi drops the cached UniFi catalog and invalidates any load still in
+// flight, so results from the previous controller are never published or saved.
 func (c *IconCatalog) ClearUniFi() {
 	c.mu.Lock()
-	c.sources["unifi"] = &catalogSourceState{}
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	st := c.sources["unifi"]
+	if st.inflight != nil {
+		close(st.inflight) // waiters retry against the new configuration
+	}
+	*st = catalogSourceState{gen: st.gen + 1}
 	_ = os.Remove(c.diskPath("unifi"))
 }
 
@@ -171,7 +181,7 @@ func (c *IconCatalog) readDisk(source string) ([]IconCatalogItem, map[string]Ico
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 2 || info.Size() > maxCatalogResponseBytes {
 		return nil, nil, time.Time{}, false
 	}
-	data, err := os.ReadFile(path)
+	data, err := c.readFile(path)
 	if err != nil {
 		return nil, nil, time.Time{}, false
 	}
@@ -186,22 +196,20 @@ func (c *IconCatalog) readDisk(source string) ([]IconCatalogItem, map[string]Ico
 	return items, byID, time.Unix(dc.FetchedAt, 0), true
 }
 
-func (c *IconCatalog) writeDisk(source string, fetchedAt time.Time, items []diskCatalogItem) error {
-	path := c.diskPath(source)
-	if path == "" || len(items) == 0 {
-		return nil
-	}
+// writeTemp writes a catalog to a temporary file that the caller renames into
+// place or removes.
+func (c *IconCatalog) writeTemp(fetchedAt time.Time, items []diskCatalogItem) (string, error) {
 	if err := os.MkdirAll(c.dir, 0700); err != nil {
-		return err
+		return "", err
 	}
 	_ = os.Chmod(c.dir, 0700)
 	payload, err := json.Marshal(diskCatalog{FetchedAt: fetchedAt.Unix(), Items: items})
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmp, err := os.CreateTemp(c.dir, ".catalog-*.tmp")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpName := tmp.Name()
 	ok := false
@@ -212,20 +220,17 @@ func (c *IconCatalog) writeDisk(source string, fetchedAt time.Time, items []disk
 	}()
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Chmod(0600); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
+		return "", err
 	}
 	ok = true
-	return nil
+	return tmpName, nil
 }
 
 func (c *IconCatalog) fetchPublicBody(ctx context.Context, target string) ([]byte, error) {
@@ -501,107 +506,129 @@ func parseUniFiFingerprintCatalog(raw []byte, u UniFi) ([]diskCatalogItem, error
 	return items, nil
 }
 
+// ensureSource returns the items of one source, loading them when the memory
+// cache is cold or expired. Disk reads, parsing and upstream fetches run outside
+// c.mu, with at most one current load per source.
 func (c *IconCatalog) ensureSource(ctx context.Context, source string) ([]IconCatalogItem, map[string]IconCatalogItem, bool) {
-	if source == "unifi" && !Load(c.unifiEnvPath).Configured() {
-		return nil, nil, false
-	}
-	now := c.now()
-	c.mu.Lock()
-	st := c.sources[source]
-	if st == nil {
-		c.mu.Unlock()
-		return nil, nil, false
-	}
-	// Fresh in-memory cache.
-	if len(st.items) > 0 && now.Sub(st.fetchedAt) < c.ttl {
-		items, byID := st.items, st.byID
-		c.mu.Unlock()
-		return items, byID, true
-	}
-	// Try disk cache on cold memory before hitting upstream.
-	if len(st.items) == 0 {
-		if diskItems, diskByID, fetchedAt, ok := c.readDisk(source); ok {
-			st.items = diskItems
-			st.byID = diskByID
-			st.fetchedAt = fetchedAt
-			if now.Sub(fetchedAt) < c.ttl {
-				c.mu.Unlock()
-				return diskItems, diskByID, true
-			}
+	for {
+		if source == "unifi" && !Load(c.unifiEnvPath).Configured() {
+			return nil, nil, false
 		}
-	}
-	// Respect short failure cooldown while serving stale disk/memory items if available.
-	if !st.failedAt.IsZero() && now.Sub(st.failedAt) < c.failCooldown {
-		items, byID := st.items, st.byID
-		c.mu.Unlock()
-		return items, byID, len(items) > 0
-	}
-	if st.inflight != nil {
+		now := c.now()
+		c.mu.Lock()
+		st := c.sources[source]
+		if st == nil {
+			c.mu.Unlock()
+			return nil, nil, false
+		}
+		fresh := len(st.items) > 0 && now.Sub(st.fetchedAt) < c.ttl
+		// Respect short failure cooldown while serving stale disk/memory items if available.
+		cooling := !st.failedAt.IsZero() && now.Sub(st.failedAt) < c.failCooldown
+		if fresh || cooling {
+			items, byID := st.items, st.byID
+			c.mu.Unlock()
+			return items, byID, len(items) > 0
+		}
+		gen := st.gen
+		if st.inflight == nil {
+			st.inflight = make(chan struct{})
+			go c.load(source, st, gen, len(st.items) == 0)
+		}
 		wait := st.inflight
 		c.mu.Unlock()
+
 		select {
 		case <-wait:
 		case <-ctx.Done():
 		}
 		c.mu.Lock()
-		items, byID := st.items, st.byID
+		items, byID, cleared := st.items, st.byID, st.gen != gen
 		c.mu.Unlock()
+		if cleared && ctx.Err() == nil {
+			continue
+		}
 		return items, byID, len(items) > 0
 	}
-	done := make(chan struct{})
-	st.inflight = done
-	c.mu.Unlock()
+}
 
-	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchBudget)
-		defer cancel()
-		var parsed []diskCatalogItem
-		var err error
-		switch source {
-		case "app":
-			var raw []byte
-			raw, err = c.fetchPublicBody(fetchCtx, c.appMetaURL)
-			if err == nil {
-				parsed, err = parseDashboardIconsCatalog(raw)
-			}
-		case "ui":
-			var raw []byte
-			raw, err = c.fetchPublicBody(fetchCtx, c.uiPublicURL)
-			if err == nil {
-				parsed, err = parseUIPublicCatalog(raw)
-			}
-		case "unifi":
-			parsed, err = c.fetchUniFiFingerprints(fetchCtx)
-		}
-		fetchedAt := c.now()
-		if err == nil && len(parsed) > 0 {
-			_ = c.writeDisk(source, fetchedAt, parsed)
-			items, byID := prepareCatalogItems(parsed)
+// load fills one source from disk when its memory cache is cold, then from
+// upstream when the disk copy is missing or expired. Every result is dropped if
+// the source was cleared after gen was read.
+func (c *IconCatalog) load(source string, st *catalogSourceState, gen uint64, cold bool) {
+	if cold {
+		if items, byID, fetchedAt, ok := c.readDisk(source); ok {
+			fresh := c.now().Sub(fetchedAt) < c.ttl
 			c.mu.Lock()
-			st.items = items
-			st.byID = byID
-			st.fetchedAt = fetchedAt
-			st.failedAt = time.Time{}
-			st.inflight = nil
-			close(done)
+			if st.gen != gen {
+				c.mu.Unlock()
+				return
+			}
+			st.items, st.byID, st.fetchedAt = items, byID, fetchedAt
+			if fresh {
+				st.finish()
+			}
 			c.mu.Unlock()
-			return
+			if fresh {
+				return
+			}
 		}
-		c.mu.Lock()
-		st.failedAt = fetchedAt
-		st.inflight = nil
-		close(done)
-		c.mu.Unlock()
-	}()
-
-	select {
-	case <-done:
-	case <-ctx.Done():
 	}
+
+	parsed, err := c.fetchSource(source)
+	fetchedAt := c.now()
+	if err != nil || len(parsed) == 0 {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if st.gen == gen {
+			st.failedAt = fetchedAt
+			st.finish()
+		}
+		return
+	}
+	items, byID := prepareCatalogItems(parsed)
+	tmpName, tmpErr := c.writeTemp(fetchedAt, parsed)
 	c.mu.Lock()
-	items, byID := st.items, st.byID
-	c.mu.Unlock()
-	return items, byID, len(items) > 0
+	defer c.mu.Unlock()
+	if st.gen != gen {
+		if tmpErr == nil {
+			_ = os.Remove(tmpName)
+		}
+		return
+	}
+	// Only the rename needs the lock: it must not land after a clear.
+	if tmpErr == nil && os.Rename(tmpName, c.diskPath(source)) != nil {
+		_ = os.Remove(tmpName)
+	}
+	st.items, st.byID, st.fetchedAt, st.failedAt = items, byID, fetchedAt, time.Time{}
+	st.finish()
+}
+
+// finish wakes the waiters of the current load. The caller holds IconCatalog.mu.
+func (st *catalogSourceState) finish() {
+	close(st.inflight)
+	st.inflight = nil
+}
+
+func (c *IconCatalog) fetchSource(source string) ([]diskCatalogItem, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchBudget)
+	defer cancel()
+	switch source {
+	case "app":
+		raw, err := c.fetchPublicBody(ctx, c.appMetaURL)
+		if err != nil {
+			return nil, err
+		}
+		return parseDashboardIconsCatalog(raw)
+	case "ui":
+		raw, err := c.fetchPublicBody(ctx, c.uiPublicURL)
+		if err != nil {
+			return nil, err
+		}
+		return parseUIPublicCatalog(raw)
+	case "unifi":
+		return c.fetchUniFiFingerprints(ctx)
+	}
+	return nil, errors.New("unknown icon catalog source")
 }
 
 var featuredAppSlugs = []string{
@@ -866,8 +893,8 @@ func (d *DeviceRegistry) handleIconCatalog(r *http.Request, _ M) (M, *api.Failur
 		limit = n
 	}
 	query := strings.TrimSpace(q.Get("q"))
-	if len(query) > 100 {
-		query = query[:100]
+	if runes := []rune(query); len(runes) > maxCatalogQueryRunes {
+		query = string(runes[:maxCatalogQueryRunes])
 	}
 	return d.catalog.Search(r.Context(), source, query, limit), nil
 }

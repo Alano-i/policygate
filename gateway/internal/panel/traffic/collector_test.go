@@ -203,6 +203,10 @@ func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
 	if _, _, fail := reg.SetIconOverride("container", "", "docker-host", "flaresolverr", "/api/devices/icon/app/flaresolverr"); fail != nil {
 		t.Fatalf("set container icon override failed: %v", fail)
 	}
+	const hostIcon = "/api/devices/icon/app/proxmox"
+	if _, _, fail := reg.SetIconOverride("device", "192.168.1.31", "", "", hostIcon); fail != nil {
+		t.Fatalf("set device icon override failed: %v", fail)
+	}
 	c.mu.Lock()
 	if c.direct == nil {
 		c.direct = map[string]container{}
@@ -240,11 +244,19 @@ func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
 	if api.S(topClient2, "container_name") != "flaresolverr" || api.S(topClient2, "device_icon_url") != "/api/devices/icon/app/flaresolverr" {
 		t.Fatalf("expected top_client container icon, got %v", topClient2)
 	}
+	plainRows := 0
 	for _, raw := range api.Arr(sumOut2["clients"]) {
 		row := api.Obj(raw)
-		if api.S(row, "container_name") == "plain-container" && api.S(row, "device_icon_url") != "" {
+		if api.S(row, "container_name") != "plain-container" {
+			continue
+		}
+		plainRows++
+		if api.S(row, "device_icon_url") != "" {
 			t.Fatalf("unconfigured container should not have icon: %v", row)
 		}
+	}
+	if plainRows != 1 {
+		t.Fatalf("expected one plain-container row, got %d", plainRows)
 	}
 
 	enriched2 := c.Enrich(context.Background(), map[string]M{
@@ -256,7 +268,10 @@ func TestTrafficEndpointsIncludeDeviceIconURL(t *testing.T) {
 		t.Fatalf("expected flaresolverr container_icon_url, got %v", enr1)
 	}
 	enr2 := api.Obj(api.Obj(enriched2["results"])["conn-container-2"])
-	if api.S(enr2, "container_icon_url") != "" {
+	if api.S(enr2, "container_name") != "plain-container" || api.S(enr2, "container_icon_url") != "" {
 		t.Fatalf("expected empty container_icon_url for plain-container, got %v", enr2)
+	}
+	if api.S(enr2, "device_icon_url") != hostIcon {
+		t.Fatalf("expected the device icon of the same IP to be set, got %v", enr2)
 	}
 }

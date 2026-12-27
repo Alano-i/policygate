@@ -40,6 +40,36 @@ func cleanContainerSegment(s string) string {
 	return strings.ToLower(s)
 }
 
+// Hosts are free-form agent labels and may be IPv6 or host:port, so the key
+// delimiter is escaped inside segments. Segments without ":" or "%" are stored
+// unchanged, which keeps existing keys valid.
+var (
+	containerSegmentEscaper   = strings.NewReplacer("%", "%25", ":", "%3a")
+	containerSegmentUnescaper = strings.NewReplacer("%25", "%", "%3a", ":")
+)
+
+func unescapeContainerSegment(s string) string {
+	if raw := containerSegmentUnescaper.Replace(s); containerSegmentEscaper.Replace(raw) == s {
+		return raw
+	}
+	return s // saved before escaping was introduced
+}
+
+// parseContainerIconKey splits the part after "container:". Keys saved before
+// escaping may contain extra ":"; those belong to the host because Docker
+// container names cannot contain one.
+func parseContainerIconKey(rest string) (host, name string) {
+	idx := strings.LastIndexByte(rest, ':')
+	if idx < 0 {
+		return "", ""
+	}
+	host, name = rest[:idx], rest[idx+1:]
+	if strings.Contains(host, ":") {
+		return host, name
+	}
+	return unescapeContainerSegment(host), unescapeContainerSegment(name)
+}
+
 // ContainerIconKey builds the canonical override key for a Docker container.
 // Normalization ensures DevicesCenter, TrafficDashboard, and Connections always agree.
 func ContainerIconKey(host, name string) string {
@@ -48,7 +78,7 @@ func ContainerIconKey(host, name string) string {
 	if h == "" || n == "" {
 		return ""
 	}
-	return "container:" + h + ":" + n
+	return "container:" + containerSegmentEscaper.Replace(h) + ":" + containerSegmentEscaper.Replace(n)
 }
 
 func resolveIconOverrideKey(kind, ip, containerHost, containerName string) (string, *api.Failure) {
@@ -99,12 +129,8 @@ func (d *DeviceRegistry) loadIconOverrides() map[string]string {
 				out[canonical] = normalizedURL
 			}
 		} else if strings.HasPrefix(key, "container:") {
-			rest := strings.TrimPrefix(key, "container:")
-			idx := strings.LastIndex(rest, ":")
-			if idx > 0 && idx < len(rest)-1 {
-				if canonical := ContainerIconKey(rest[:idx], rest[idx+1:]); canonical != "" {
-					out[canonical] = normalizedURL
-				}
+			if canonical := ContainerIconKey(parseContainerIconKey(strings.TrimPrefix(key, "container:"))); canonical != "" {
+				out[canonical] = normalizedURL
 			}
 		} else if canonical := DeviceIconKey(key); canonical != "" {
 			out[canonical] = normalizedURL
@@ -124,6 +150,11 @@ func (d *DeviceRegistry) SetIconOverride(kind, ip, containerHost, containerName,
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// Checked under the lock shared with handleDeleteCustomIcon, so a saved
+	// override never points to an icon that was just deleted.
+	if strings.HasPrefix(iconURL, customIconURLPrefix) && !d.icons.hasCustomIcon(iconURL) {
+		return "", "", &api.Failure{Status: 409, Detail: "该自定义图标已被删除，请重新选择或导入"}
+	}
 	next := maps.Clone(d.iconOverrides)
 	if next == nil {
 		next = map[string]string{}

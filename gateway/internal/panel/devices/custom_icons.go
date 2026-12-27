@@ -33,6 +33,7 @@ const (
 	maxCustomIconRedirects  = 3
 	maxCustomIconFiles      = 256
 	customIconDirName       = "custom"
+	customIconURLPrefix     = "/api/devices/icon/custom/"
 	customIconSVGCSP        = "default-src 'none'; sandbox"
 )
 
@@ -85,7 +86,7 @@ func CustomIconURL(file string) string {
 	if _, _, ok := validCustomIconFile(f); !ok {
 		return ""
 	}
-	return "/api/devices/icon/custom/" + f
+	return customIconURLPrefix + f
 }
 
 func validateSVGContent(data []byte) error {
@@ -268,7 +269,8 @@ func newCustomImportClient(proxyFunc func() string) *http.Client {
 			dial:      (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxCustomIconRedirects {
+			// via already holds the original request, so its length is this hop's number.
+			if len(via) > maxCustomIconRedirects {
 				return errCustomIconTooManyRedirs
 			}
 			if _, err := validateCustomImportURL(req.URL.String()); err != nil {
@@ -315,6 +317,12 @@ func writePrivateFileAtomic(dir, targetPath string, data []byte) error {
 	}
 	ok = true
 	return nil
+}
+
+// hasCustomIcon reports whether a custom icon URL still points to a stored file.
+func (c *IconCache) hasCustomIcon(iconURL string) bool {
+	info, err := os.Lstat(filepath.Join(c.customDir(), strings.TrimPrefix(iconURL, customIconURLPrefix)))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func countCustomIconFiles(dir string) int {
@@ -558,17 +566,14 @@ func (d *DeviceRegistry) handleDeleteCustomIcon(r *http.Request, _ M) (M, *api.F
 		return api.Bad("无效的自定义图标文件名")
 	}
 	targetURL := CustomIconURL(file)
-	d.mu.RLock()
-	inUse := false
+	// Hold the lock through the removal so SetIconOverride cannot assign this
+	// icon between the in-use check and the deletion.
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, v := range d.iconOverrides {
 		if v == targetURL {
-			inUse = true
-			break
+			return api.Fail(http.StatusConflict, "该图标正在被设备或容器使用，请先更换或恢复默认后再删除")
 		}
-	}
-	d.mu.RUnlock()
-	if inUse {
-		return api.Fail(http.StatusConflict, "该图标正在被设备或容器使用，请先更换或恢复默认后再删除")
 	}
 	path := filepath.Join(d.icons.customDir(), file)
 	if err := os.Remove(path); err != nil {

@@ -49,6 +49,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [catalog, setCatalog] = useState<DeviceIconCatalogResponse | null>(null);
+  const [catalogSource, setCatalogSource] = useState<PickerTab | null>(null);
   const [customIcons, setCustomIcons] = useState<CustomDeviceIconItem[]>([]);
   const [customLoading, setCustomLoading] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -62,6 +63,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   const [error, setError] = useState("");
   const [selectedUrl, setSelectedUrl] = useState("");
   const reqSeq = useRef(0);
+  const openSeq = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadCustomIcons = useCallback(async () => {
@@ -78,6 +80,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
 
   // Reset state whenever modal opens for a new device/container.
   useEffect(() => {
+    openSeq.current++;
     if (!device) return;
     const initialUrl = device.device_icon_url?.trim() || "";
     if (initialUrl.startsWith("/api/devices/icon/custom/")) {
@@ -109,6 +112,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
       .then((res) => {
         if (seq === reqSeq.current) {
           setCatalog(res);
+          setCatalogSource(tab);
         }
       })
       .catch((e) => {
@@ -130,10 +134,12 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   const isContainer = device.kind === "container";
   const FallbackIcon = isContainer ? Box : MonitorSmartphone;
   const unifiAvailable = Boolean(catalog?.sources?.unifi?.available);
-  const items = catalog?.items ?? [];
+  // Never offer another source's icons while this tab's request is pending.
+  const items = catalogSource === tab ? catalog?.items ?? [] : [];
+  const catalogPending = loading || (catalogSource !== tab && !error);
   const currentUrl = device.device_icon_url?.trim() || "";
   const previewUrl = selectedUrl || currentUrl;
-  const busyAction = saving || importingUrl || uploadingFile;
+  const busyAction = saving || importingUrl || uploadingFile || Boolean(deletingFile);
 
   const tabs: { key: PickerTab; label: string; count?: number }[] = [
     { key: "all", label: "全部" },
@@ -197,17 +203,21 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
   }
 
   async function handleDeleteCustom(file: string, iconUrl: string) {
-    if (deletingFile || busyAction) return;
+    if (busyAction) return;
+    const seq = openSeq.current;
     setDeletingFile(file);
     setError("");
     try {
       await api.deleteCustomDeviceIcon(file);
-      if (selectedUrl === iconUrl && currentUrl !== iconUrl) {
-        setSelectedUrl(currentUrl);
+      // The modal may show another device by now; leave its selection alone.
+      if (seq === openSeq.current) {
+        setSelectedUrl((prev) => (prev === iconUrl ? currentUrl : prev));
       }
       await loadCustomIcons();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "删除自定义图标失败");
+      if (seq === openSeq.current) {
+        setError(e instanceof Error ? e.message : "删除自定义图标失败");
+      }
     } finally {
       setDeletingFile(null);
     }
@@ -524,7 +534,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
                         </button>
                         <button
                           type="button"
-                          disabled={deleting || busyAction}
+                          disabled={busyAction}
                           onClick={(e) => {
                             e.stopPropagation();
                             void handleDeleteCustom(item.file, item.icon_url);
@@ -546,7 +556,7 @@ export function DeviceIconPickerModal({ device, onClose, onSaved }: DeviceIconPi
         ) : (
           /* Catalog icon grid */
           <div className="min-h-[260px] max-h-[380px] overflow-y-auto pr-1">
-            {loading && items.length === 0 ? (
+            {catalogPending && items.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-14 gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
                 <Loader2 size={20} className="animate-spin" />
                 <span>正在加载图标目录…</span>

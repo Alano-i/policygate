@@ -133,3 +133,24 @@ test("device icons next to a visible name are decorative for screen readers", ()
   const alts = picker.split(/<DeviceIcon\s/).slice(1).map((icon) => icon.match(/\balt=(""|\{[^}]*\})/)?.[1]);
   assert.deepEqual(alts, ['""', "{item.file}", '""']);
 });
+
+test("icon picker blocks actions while deleting and never shows another source's icons", () => {
+  const picker = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
+  assert.match(picker, /const busyAction = [^;]*Boolean\(deletingFile\)/);
+  assert.match(picker, /if \(!busyAction\) onClose\(\)/);
+  // A delete that finishes after the modal moved to another device keeps that device's selection.
+  assert.match(picker, /openSeq\.current\+\+;\s*if \(!device\) return;/);
+  const remove = picker.slice(picker.indexOf("async function handleDeleteCustom"), picker.indexOf("async function handleSave"));
+  assert.match(remove, /const seq = openSeq\.current;[\s\S]*await api\.deleteCustomDeviceIcon/);
+  assert.match(remove, /if \(seq === openSeq\.current\) \{\s*setSelectedUrl\(/);
+  assert.match(remove, /if \(seq === openSeq\.current\) \{\s*setError\(/);
+  // Displayed items belong to the tab they were requested for.
+  assert.match(picker, /setCatalog\(res\);\s*setCatalogSource\(tab\);/);
+  assert.match(picker, /const items = catalogSource === tab \? /);
+  assert.match(picker, /catalogPending && items\.length === 0/);
+});
+
+test("icon override targets require the identifying fields of their kind", () => {
+  const types = fs.readFileSync(new URL("../src/types/index.ts", import.meta.url), "utf8");
+  assert.match(types, /DeviceIconOverrideTarget =\s*\| \{ kind: "device"; ip: string \}\s*\| \{ kind: "container"; container_host: string; container_name: string \};/);
+});

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -504,6 +505,253 @@ func TestIconCatalogAndAppIconsUseSubFetchProxy(t *testing.T) {
 	} {
 		if isProxyCacheFile(name) != want {
 			t.Errorf("isProxyCacheFile(%q) = %v", name, !want)
+		}
+	}
+}
+
+func TestContainerIconKeyIsUnambiguousAndKeepsSavedKeys(t *testing.T) {
+	// Segments without a delimiter keep the original key format.
+	if got := ContainerIconKey("Docker-Host", "FlareSolverr"); got != "container:docker-host:flaresolverr" {
+		t.Fatalf("plain key = %q", got)
+	}
+	seen := map[string][2]string{}
+	for _, target := range [][2]string{
+		{"a:b", "c"}, {"a", "b:c"}, {"a%3ab", "c"}, {"a", "b%3ac"}, {"a%253ab", "c"},
+		{"192.0.2.10:9105", "app"}, {"192.0.2.10", "9105:app"}, {"2001:db8::1", "app"},
+	} {
+		key := ContainerIconKey(target[0], target[1])
+		if prev, dup := seen[key]; key == "" || dup {
+			t.Fatalf("%v and %v share key %q", prev, target, key)
+		}
+		seen[key] = target
+		host, name := parseContainerIconKey(strings.TrimPrefix(key, "container:"))
+		if host != target[0] || name != target[1] {
+			t.Fatalf("round trip of %v = %q %q", target, host, name)
+		}
+	}
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	icon := func(slug string) string { return "/api/devices/icon/app/" + slug }
+	// Keys as written before segments were escaped.
+	if err := store.WriteJSON(filepath.Join(st.DataDir, iconOverridesFile), map[string]string{
+		"container:docker-host:plain":     icon("plain"),
+		"container:192.0.2.10:9105:port":  icon("port"),
+		"container:2001:db8::1:six":       icon("six"),
+		"container:100%host:percent":      icon("percent"),
+		"container::missing-host":         icon("bad"),
+		"container:missing-name:":         icon("bad"),
+		"container:no-container-segments": icon("bad"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := &api.State{PolicyStore: st, Config: config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}}
+	reg := New(state)
+	if n := len(reg.Snapshot().iconOverrides); n != 4 {
+		t.Fatalf("loaded %d overrides, want 4: %v", n, reg.Snapshot().iconOverrides)
+	}
+	for _, target := range [][2]string{{"a:b", "c"}, {"a", "b:c"}} {
+		if _, _, fail := reg.SetIconOverride("container", "", target[0], target[1], icon("split-"+target[0][:1]+fmt.Sprint(len(target[0])))); fail != nil {
+			t.Fatal(fail)
+		}
+	}
+	// The first save rewrites the file; everything must survive a reload.
+	for _, r := range []*DeviceRegistry{reg, New(state)} {
+		snap := r.Snapshot()
+		for _, tc := range [][3]string{
+			{"docker-host", "plain", "plain"}, {"192.0.2.10:9105", "port", "port"}, {"2001:db8::1", "six", "six"},
+			{"100%host", "percent", "percent"}, {"a:b", "c", "split-a3"}, {"a", "b:c", "split-a1"},
+		} {
+			if got := snap.ContainerIconURL(tc[0], tc[1]); got != icon(tc[2]) {
+				t.Fatalf("icon of %q/%q = %q, want %q", tc[0], tc[1], got, icon(tc[2]))
+			}
+		}
+	}
+}
+
+func uniFiCatalog(t *testing.T, handler http.HandlerFunc) *IconCatalog {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	env := filepath.Join(t.TempDir(), "unifi.env")
+	if err := config.WriteEnv(env, "UNIFI_HOST="+srv.URL, "UNIFI_API_KEY=test-key"); err != nil {
+		t.Fatal(err)
+	}
+	return NewIconCatalog(filepath.Join(t.TempDir(), "catalogs"), env)
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestClearUniFiDiscardsInflightFetch(t *testing.T) {
+	for _, oldStatus := range []int{http.StatusOK, http.StatusBadGateway} {
+		var hits atomic.Int32
+		started, release := make(chan struct{}), make(chan struct{})
+		cat := uniFiCatalog(t, func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				close(started)
+				<-release
+				w.WriteHeader(oldStatus)
+				fmt.Fprint(w, `{"dev_ids":{"1":{"name":"Old Controller Device"}}}`)
+				return
+			}
+			fmt.Fprint(w, `{"dev_ids":{"2":{"name":"New Controller Device"}}}`)
+		})
+		c := make(chan M, 1)
+		go func() { c <- cat.Search(context.Background(), "unifi", "device", 10) }()
+		waitSignal(t, started, "the first fetch")
+		cat.mu.Lock()
+		st, oldGen := cat.sources["unifi"], cat.sources["unifi"].gen
+		cat.mu.Unlock()
+		cat.ClearUniFi()
+
+		// The waiting search retries at once instead of returning the old result.
+		var res M
+		select {
+		case res = <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatal("search did not retry after the clear")
+		}
+		check := func(when string, items []IconCatalogItem) {
+			t.Helper()
+			if len(items) != 1 || items[0].Name != "New Controller Device" {
+				t.Fatalf("%s: items = %+v", when, items)
+			}
+		}
+		check("during the old fetch", res["items"].([]IconCatalogItem))
+
+		// Let the old fetch finish, then replay a load of the old generation to
+		// completion so its late publish is covered without sleeping.
+		close(release)
+		cat.load("unifi", st, oldGen, false)
+		check("memory after the old load", cat.Search(context.Background(), "unifi", "device", 10)["items"].([]IconCatalogItem))
+		disk, _, _, ok := cat.readDisk("unifi")
+		if !ok {
+			t.Fatal("new catalog missing on disk")
+		}
+		check("disk after the old load", disk)
+		cat.mu.Lock()
+		cooling := !cat.sources["unifi"].failedAt.IsZero()
+		cat.mu.Unlock()
+		if cooling {
+			t.Fatal("old fetch put the new controller into cooldown")
+		}
+	}
+}
+
+func TestClearUniFiDropsStaleLoadResult(t *testing.T) {
+	var started, release chan struct{}
+	cat := uniFiCatalog(t, func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		fmt.Fprint(w, `{"dev_ids":{"1":{"name":"Old Controller Device"}}}`)
+	})
+	started, release = make(chan struct{}), make(chan struct{})
+	st := cat.sources["unifi"]
+	st.inflight = make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cat.load("unifi", st, 0, true)
+	}()
+	waitSignal(t, started, "the fetch")
+	cat.ClearUniFi()
+	close(release)
+	waitSignal(t, done, "the old load")
+	if len(st.items) != 0 || st.inflight != nil || !st.failedAt.IsZero() {
+		t.Fatalf("old load changed the cleared state: %+v", st)
+	}
+	if files, _ := filepath.Glob(filepath.Join(cat.dir, "*")); len(files) != 0 {
+		t.Fatalf("old load left files: %v", files)
+	}
+	if temps, _ := filepath.Glob(filepath.Join(cat.dir, ".catalog-*")); len(temps) != 0 {
+		t.Fatalf("old load left temporary files: %v", temps)
+	}
+}
+
+func TestIconCatalogDiskLoadDoesNotBlockOtherSearches(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	cat := NewIconCatalog(t.TempDir(), filepath.Join(t.TempDir(), "missing.env"))
+	cat.appMetaURL, cat.uiPublicURL, cat.fetcher.direct = srv.URL, srv.URL, srv.Client()
+	for source, item := range map[string]diskCatalogItem{
+		"app": {Source: "app", ID: "docker", Name: "Docker", IconURL: "/api/devices/icon/app/docker"},
+		"ui":  {Source: "ui", ID: "gw", Name: "Gateway", IconURL: "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e"},
+	} {
+		if err := store.WriteJSON(cat.diskPath(source), diskCatalog{FetchedAt: time.Now().Unix(), Items: []diskCatalogItem{item}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var appReads atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	cat.readFile = func(path string) ([]byte, error) {
+		if path == cat.diskPath("app") {
+			if appReads.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+		}
+		return os.ReadFile(path)
+	}
+	count := func(source string) int {
+		return len(cat.Search(context.Background(), source, "", 10)["items"].([]IconCatalogItem))
+	}
+	var wg sync.WaitGroup
+	var found atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			found.Add(int32(count("app")))
+		}()
+	}
+	waitSignal(t, started, "the app disk read")
+	uiDone := make(chan int, 1)
+	go func() { uiDone <- count("ui") }()
+	select {
+	case n := <-uiDone:
+		if n != 1 {
+			t.Errorf("ui items = %d, want 1", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("ui search blocked behind the app disk read")
+	}
+	close(release)
+	wg.Wait()
+	if found.Load() != 8 || appReads.Load() != 1 || hits.Load() != 0 {
+		t.Fatalf("app items = %d, disk reads = %d, upstream hits = %d; want 8, 1, 0", found.Load(), appReads.Load(), hits.Load())
+	}
+}
+
+func TestIconCatalogQueryTruncatesByRune(t *testing.T) {
+	keyword := strings.Repeat("图", maxCatalogQueryRunes)
+	cat := NewIconCatalog(t.TempDir(), filepath.Join(t.TempDir(), "missing.env"))
+	if err := store.WriteJSON(cat.diskPath("app"), diskCatalog{FetchedAt: time.Now().Unix(), Items: []diskCatalogItem{
+		{Source: "app", ID: "docker", Name: "Docker", IconURL: "/api/devices/icon/app/docker", Keywords: []string{keyword}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &DeviceRegistry{catalog: cat}
+	for query, want := range map[string]int{
+		keyword:                        1,
+		keyword + "标标":                 1, // truncated to exactly the keyword
+		strings.Repeat("图", 99) + "标图": 0, // 100 runes are kept, not fewer
+	} {
+		res, fail := reg.handleIconCatalog(httptest.NewRequest("GET", "/api/devices/icons/catalog?source=app&q="+url.QueryEscape(query), nil), nil)
+		if fail != nil || len(res["items"].([]IconCatalogItem)) != want {
+			t.Fatalf("query of %d runes: %v %v, want %d items", len([]rune(query)), res, fail, want)
 		}
 	}
 }

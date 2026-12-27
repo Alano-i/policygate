@@ -1447,16 +1447,11 @@ export interface DeviceIconCatalogResponse {
   };
 }
 
-export interface DeviceIconOverrideTarget {
-  kind: "device" | "container";
-  ip?: string;
-  container_host?: string;
-  container_name?: string;
-}
+export type DeviceIconOverrideTarget =
+  | { kind: "device"; ip: string }
+  | { kind: "container"; container_host: string; container_name: string };
 
-export interface DeviceIconOverrideRequest extends DeviceIconOverrideTarget {
-  icon_url: string;
-}
+export type DeviceIconOverrideRequest = DeviceIconOverrideTarget & { icon_url: string };
 
 export interface CustomDeviceIconItem {
   file: string;

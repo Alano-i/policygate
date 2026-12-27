@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
@@ -142,6 +143,8 @@ func TestCustomIconImportUploadServeAndSecurity(t *testing.T) {
 			http.Redirect(w, r, "http://127.0.0.1:1/secret.png", http.StatusFound)
 		case "/redir-meta":
 			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		case "/redir-chain-0":
+			http.Redirect(w, r, upURL+"/redir-chain-1", http.StatusFound)
 		case "/redir-chain-1":
 			http.Redirect(w, r, upURL+"/redir-chain-2", http.StatusFound)
 		case "/redir-chain-2":
@@ -235,7 +238,14 @@ func TestCustomIconImportUploadServeAndSecurity(t *testing.T) {
 		t.Fatalf("serve svg headers wrong: code=%d headers=%v", serveSVG.Code, serveSVG.Header())
 	}
 
-	// Malicious SVG, oversized PNG, redirect SSRF, and excessive redirects (>3) are rejected.
+	// Exactly 3 redirect hops are allowed.
+	recChain := httptest.NewRecorder()
+	mux.ServeHTTP(recChain, httptest.NewRequest("POST", "/api/devices/icons/import-url", strings.NewReader(`{"url":"`+upURL+`/redir-chain-1"}`)))
+	if recChain.Code != http.StatusOK {
+		t.Fatalf("import with 3 redirects status = %d, want 200 (body=%s)", recChain.Code, recChain.Body.String())
+	}
+
+	// Malicious SVG, oversized PNG, redirect SSRF, and a 4th redirect hop are rejected.
 	for _, tc := range []struct {
 		path string
 		want int
@@ -244,7 +254,7 @@ func TestCustomIconImportUploadServeAndSecurity(t *testing.T) {
 		{"/huge.png", http.StatusRequestEntityTooLarge},
 		{"/redir-loopback", http.StatusBadRequest},
 		{"/redir-meta", http.StatusBadRequest},
-		{"/redir-chain-1", http.StatusBadRequest},
+		{"/redir-chain-0", http.StatusBadRequest},
 	} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/devices/icons/import-url", strings.NewReader(`{"url":"`+upURL+tc.path+`"}`)))
@@ -336,7 +346,9 @@ func TestCustomIconImportUploadServeAndSecurity(t *testing.T) {
 		}
 	}
 	linkName := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
-	_ = os.Symlink(filepath.Join(customDir, api.S(pngRes, "file")), filepath.Join(customDir, linkName))
+	if err := os.Symlink(filepath.Join(customDir, api.S(pngRes, "file")), filepath.Join(customDir, linkName)); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
 	symRec := httptest.NewRecorder()
 	mux.ServeHTTP(symRec, httptest.NewRequest("GET", "/api/devices/icon/custom/"+linkName, nil))
 	if symRec.Code != http.StatusNotFound {
@@ -468,5 +480,43 @@ func TestCustomIconFileCountLimit(t *testing.T) {
 	}
 	if _, _, _, _, err := ic.SaveCustomIcon(minimalPNG()); err != nil {
 		t.Fatalf("after freeing a slot: %v", err)
+	}
+}
+
+// A saved override must never point to a deleted icon, whichever request wins.
+func TestCustomIconDeleteAndOverrideAreAtomic(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := New(&api.State{PolicyStore: st, Config: config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}})
+	for i := 0; i < 100; i++ {
+		file, iconURL, _, _, err := reg.icons.SaveCustomIcon(minimalPNG())
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("DELETE", "/api/devices/icons/custom/"+file, nil)
+		req.SetPathValue("file", file)
+		var setFail, delFail *api.Failure
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _, setFail = reg.SetIconOverride("device", "192.168.1.20", "", "", iconURL)
+		}()
+		go func() {
+			defer wg.Done()
+			_, delFail = reg.handleDeleteCustomIcon(req, nil)
+		}()
+		wg.Wait()
+		if (setFail == nil) == (delFail == nil) {
+			t.Fatalf("round %d: exactly one request must win: set=%v delete=%v", i, setFail, delFail)
+		}
+		if saved := reg.Snapshot().IconURL("192.168.1.20") == iconURL; saved != reg.icons.hasCustomIcon(iconURL) {
+			t.Fatalf("round %d: override saved=%v but icon exists=%v", i, saved, !saved)
+		}
+		if _, _, fail := reg.DeleteIconOverride("device", "192.168.1.20", "", ""); fail != nil {
+			t.Fatal(fail)
+		}
 	}
 }
