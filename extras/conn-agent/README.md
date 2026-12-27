@@ -31,3 +31,5 @@ CONN_AGENTS=192.168.1.50=http://192.168.1.50:9105
 ```
 
 > 若无需按 Docker 容器粒度归因，直接将 `CONN_AGENTS=` 留空即可，PolicyGate 会自动隐藏容器探针状态条。
+>
+> **AppArmor / SELinux 宿主机注意**：Compose 文件默认已包含 `security_opt: [apparmor:unconfined]`，用于允许容器内 `ss -tunapH` 读取 Debian / Ubuntu / TrueNAS 等 AppArmor 宿主机上 `unconfined` 进程的 `/proc/<pid>/fd`，避免触发 `docker-default` 策略拒绝并高频刷写内核 `AVC apparmor="DENIED"` 审计日志（未启用 AppArmor 的宿主机将自动忽略该选项）；若宿主机启用了 SELinux Enforcing（如 RHEL / Fedora），可按需在 `docker-compose.override.yml` 中追加 `label:disable`。

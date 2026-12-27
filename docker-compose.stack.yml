@@ -145,6 +145,8 @@ services:
     cap_add:
       - NET_ADMIN
       - SYS_PTRACE
+    security_opt:
+      - apparmor:unconfined
     environment:
       HOST_LABEL: "${CONN_AGENT_HOST_LABEL:-docker-host}"
       HOST_IP: "${CONN_AGENT_HOST_IP:-192.168.1.2}"

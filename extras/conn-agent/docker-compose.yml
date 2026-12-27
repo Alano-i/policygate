@@ -9,6 +9,8 @@ services:
     cap_add:
       - NET_ADMIN
       - SYS_PTRACE
+    security_opt:
+      - apparmor:unconfined
     environment:
       # Friendly display name shown in PolicyGate Traffic Dashboard (e.g. docker-host-1, nas)
       HOST_LABEL: "${HOST_LABEL:-docker-host}"
