@@ -33,9 +33,11 @@ profile policygate-conn-agent flags=(attach_disconnected,mediate_deleted) {
   /usr/lib/** mr,
   /etc/** r,
 
-  # 只读访问 Docker Socket 与 /proc 网络/命名空间元数据
+  # 访问 Docker Unix Socket（UDS 请求写入与响应读取均需 rw；AppArmor 路径规则不过滤 HTTP 方法，
+  # 如需 API 级只读隔离，建议前置仅开放 containers/networks 查询的只读 Docker Socket Proxy）
   /var/run/docker.sock rw,
   /run/docker.sock rw,
+  # 只读访问 /proc 网络与命名空间元数据
   @{PROC}/ r,
   @{PROC}/** r,
 
