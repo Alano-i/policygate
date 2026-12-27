@@ -2,6 +2,7 @@
 package settings
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -26,6 +27,8 @@ type Service struct {
 	Devices       *devices.DeviceRegistry
 	Reconnect     func()
 	AGHConfigured func() bool
+	// openwrtDialContext 仅用于包内单测注入本机 mock SSH 拨号器，生产路径恒为 nil。
+	openwrtDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (s *Service) Register(m *http.ServeMux) {
@@ -40,6 +43,9 @@ func (s *Service) Register(m *http.ServeMux) {
 	}
 	for _, path := range []string{"GET /api/settings/ikuai", "PUT /api/settings/ikuai", "DELETE /api/settings/ikuai", "POST /api/settings/ikuai/test"} {
 		api.Bind(m, path, s.ikuai)
+	}
+	for _, path := range []string{"GET /api/settings/openwrt", "PUT /api/settings/openwrt", "DELETE /api/settings/openwrt", "POST /api/settings/openwrt/test"} {
+		api.Bind(m, path, s.openwrt)
 	}
 	for _, path := range []string{"GET /api/settings/gateway/overlay", "PUT /api/settings/gateway/overlay"} {
 		api.Bind(m, path, s.overlay)
@@ -83,6 +89,7 @@ func (s *Service) Features() api.M {
 	f := api.Copy(s.Setup(), "setup_completed", "needs_setup", "agh_configured")
 	f["unifi_configured"] = s.Devices.View()["configured"]
 	f["ikuai_configured"] = s.Devices.IkuaiView()["configured"]
+	f["openwrt_configured"] = s.Devices.OpenWrtView()["configured"]
 	return f
 }
 

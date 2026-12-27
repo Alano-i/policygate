@@ -134,6 +134,33 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
 
 ---
 
+## OpenWrt 只读设备名称同步（纯 Go SSH，零插件）
+
+PolicyGate 原生内置纯 Go SSH 只读设备名采集能力，无需在 OpenWrt 安装任何 `opkg` 或 LuCI 插件，即可通吃 **OpenWrt 22.03 / 23.05 / 24.10、ImmortalWrt、iStoreOS** 等衍生固件，自动为「实时连接、流量大盘、DNS 查询日志、设备中心、客户端分流选择器」补充局域网设备名称、MAC、接口与在线状态：
+
+- **两种认证方式**：
+  - **SSH 私钥（推荐）**：支持三种私钥来源——直接粘贴无口令 OpenSSH / PEM 私钥、一键复用面板托管 SSH 密钥（`SECRETS_DIR/ssh/id_ed25519`），或指定容器内绝对路径（禁止符号链接）。若使用面板托管公钥，在 OpenWrt 上写入 `/etc/dropbear/authorized_keys`（或 OpenSSH 的 `~/.ssh/authorized_keys`）并设置权限：
+    ```sh
+    mkdir -p /etc/dropbear && echo '<面板公钥>' >> /etc/dropbear/authorized_keys && chmod 600 /etc/dropbear/authorized_keys
+    ```
+  - **SSH 密码（通用）**：填写 OpenWrt SSH 地址、端口（默认 `22`）、用户名（默认 `root`）与密码，兼容 Dropbear 密码与 `keyboard-interactive` 认证。
+- **网页热配入口**：登录面板后进入 `系统设置 → 外部订阅代理与可选集成 → OpenWrt 设备名称同步（openwrt.env）`（亦可在初始化引导第 3 步折叠区配置），填写参数后点击 **「测试 OpenWrt」** 可实时预览最多 5 台示例设备与三源命中情况，点击 **「保存 OpenWrt」** 即刻触发首次同步并热生效，之后每 10 分钟后台自动刷新，也可在 **「流量大盘」** 页面点击手动刷新按钮。
+- **远端只读采集路径与名称合并优先级**：
+  - **远端单次会话采集路径**：每次同步仅在单次只读 SSH 会话内执行编译期固定命令（零参数拼接），按序读取 `/tmp/dhcp.leases`（dnsmasq / odhcpd 动态租约，支持 IPv4 与 IPv6）、`/proc/net/arp`（内核 ARP 表，补齐静态 IP、接口与在线状态）以及 `/etc/config/dhcp`（UCI `config host` 静态主机名，支持空格或逗号分隔多 MAC）。
+  - **设备名称合并优先级**：OpenWrt 内部合并按 **`/etc/config/dhcp` 静态主机名 > `/tmp/dhcp.leases` DHCP 租约主机名 > `/proc/net/arp` 兜底**（仅 ARP 且无静态名时不抢占其他来源名称）；全局多源解析优先级固定为：`手动别名 > UniFi > 爱快 > OpenWrt > WireGuard > 原始 IP`。
+  - 任意单个文件不存在或不可读时自动静默降级（例如旁路由场景无 `/tmp/dhcp.leases` 仍可正常同步 ARP 与静态主机名）；同步失败时保留旧内存缓存，绝不阻塞网关与面板主链路。
+- **安全边界与配置快照迁移范围**：
+  - 凭据独立隔离存储于 `SECRETS_DIR/openwrt.env` 与 `SECRETS_DIR/openwrt_id`（权限均为 `0600`），并纳入全局日志脱敏；出站 SSH 目标自动拦截回环、未指定、组播、链路本地与云元数据地址。
+  - **完整配置快照（含凭据）迁移边界**：仅导出与恢复默认相对路径下的 `secrets/openwrt.env` 与粘贴私钥 `secrets/openwrt_id`（公开快照默认不导出，且始终不导出本机主机指纹信任库 `openwrt_known_hosts`）。若选用面板托管 SSH 密钥（`SECRETS_DIR/ssh/id_ed25519`）或外部绝对路径私钥，恢复至新宿主机后需重新在面板一键生成托管密钥并将公钥写入路由器，或重新挂载外部私钥文件；若部署时通过 `OPENWRT_ENV_PATH` 覆盖了自定义配置文件路径，或仅依赖进程环境变量 `OPENWRT_*` 回退（仅在 `openwrt.env` 文件不存在时生效），需自行随部署环境同步。
+  - 首次连接采用 TOFU 登记 SSH 主机指纹至 `SECRETS_DIR/openwrt_known_hosts`（`0600`），后续指纹变更将严格拦截；建议在 OpenWrt 的 `系统 → 管理权 → SSH 访问` 中将 Dropbear 接口限制为仅监听 `lan`，切勿向 WAN 公网暴露 SSH 端口。
+- **常见排障**：
+  - **自定义 SSH 端口**：直接填写实际端口（亦支持 `192.168.1.1:2222` 或 `[fd00::1]:2222` 格式）。
+  - **路由器重刷固件后提示主机指纹已变更**：确认非中间人风险后，在测试区勾选渐进显示的 **「确认路由器已重刷，重新信任新的 SSH 主机指纹」** 后重新测试并保存。
+  - **Dropbear 公钥认证失败**：确认 `/etc/dropbear/authorized_keys` 权限为 `600`（`chmod 600 /etc/dropbear/authorized_keys`）且私钥为无口令格式。
+  - **旁路由场景无 DHCP 租约文件**：只要 `/proc/net/arp` 或 `/etc/config/dhcp` 至少有一项可读即可正常采集，可在 OpenWrt 的 `网络 → DHCP/DNS → 静态地址分配` 中为常用设备补充主机名。
+
+---
+
 ## 3 命令验收清单
 
 ```sh

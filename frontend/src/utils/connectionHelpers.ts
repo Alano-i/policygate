@@ -602,6 +602,8 @@ export function formatDeviceSourceLabel(source: string | null | undefined): stri
   const norm = (source || "").trim().toLowerCase();
   if (norm === "manual") return "手动别名";
   if (norm === "unifi") return "UniFi";
+  if (norm === "ikuai") return "爱快";
+  if (norm === "openwrt") return "OpenWrt";
   if (norm === "wireguard") return "WireGuard";
   if (norm === "container") return "容器归因";
   return "";

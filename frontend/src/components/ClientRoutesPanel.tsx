@@ -176,7 +176,9 @@ export function ClientRoutesPanel({
           (d.mac || "").toLowerCase().includes(q) ||
           (d.unifi_hostname || "").toLowerCase().includes(q) ||
           (d.ikuai_name || "").toLowerCase().includes(q) ||
-          (d.ikuai_hostname || "").toLowerCase().includes(q)
+          (d.ikuai_hostname || "").toLowerCase().includes(q) ||
+          (d.openwrt_name || "").toLowerCase().includes(q) ||
+          (d.openwrt_hostname || "").toLowerCase().includes(q)
       )
       .slice(0, 20);
   }, [devices, deviceFilter]);
@@ -734,7 +736,7 @@ export function ClientRoutesPanel({
               </>
             ) : (
               <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                暂无已同步设备记录（配置 UniFi 集成或产生局域网流量后会自动出现在此列表中），可直接手动填写下方匹配条件。
+                暂无已同步设备记录（配置 UniFi / 爱快 / OpenWrt 设备名同步或产生局域网流量后会自动出现在此列表中），可直接手动填写下方匹配条件。
               </div>
             )}
           </div>

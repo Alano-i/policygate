@@ -2,9 +2,10 @@ package settings
 
 import (
 	"context"
-
+	"io/fs"
+	"maps"
+	"math"
 	"net/http"
-
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/store"
 )
 
 func (s *Service) ssh(r *http.Request, b api.M) (api.M, *api.Failure) {
@@ -484,4 +486,488 @@ func (s *Service) ikuai(r *http.Request, b api.M) (api.M, *api.Failure) {
 		out["error"] = err.Error()
 	}
 	return out, nil
+}
+
+func parseOpenWrtPort(raw any) (int, bool) {
+	if raw == nil {
+		return 0, true
+	}
+	switch v := raw.(type) {
+	case float64:
+		if math.Trunc(v) != v || v < 1 || v > 65535 {
+			return 0, false
+		}
+		return int(v), true
+	case int:
+		if v < 1 || v > 65535 {
+			return 0, false
+		}
+		return v, true
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, true
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > 65535 {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func buildOpenWrtTestResponse(authMode string, start time.Time, probeRes devices.OpenWrtProbeResult, probeErr error) api.M {
+	out := api.M{
+		"ok":                       probeErr == nil,
+		"auth_mode":                authMode,
+		"device_count":             len(probeRes.Clients),
+		"named_count":              probeRes.NamedCount,
+		"latency_ms":               time.Since(start).Milliseconds(),
+		"host_key_saved":           probeRes.HostKeySaved,
+		"host_key_mismatch":        probeRes.HostKeyMismatch,
+		"host_key_fingerprint":     probeRes.HostKeyFingerprint,
+		"old_host_key_fingerprint": probeRes.OldHostKeyFingerprint,
+		"sources_present":          probeRes.SourcesPresent,
+		"sample_devices":           probeRes.SampleDevices,
+		"error":                    nil,
+	}
+	if probeErr != nil {
+		out["error"] = probeErr.Error()
+	}
+	return out
+}
+
+func saveOpenWrtFiles(envPath, keyFile string, envLines []string, pastedKey string, writePastedKey bool) *api.Failure {
+	var prevKey []byte
+	prevKeyExisted := false
+	if keyFile != "" {
+		if st, err := os.Lstat(keyFile); err == nil {
+			if !st.Mode().IsRegular() {
+				return &api.Failure{Status: 500, Detail: "现有 SSH 私钥路径非常规文件"}
+			}
+			raw, rerr := store.ReadFile(filepath.Dir(keyFile), filepath.Base(keyFile))
+			if rerr != nil {
+				return &api.Failure{Status: 500, Detail: "读取原 SSH 私钥失败"}
+			}
+			prevKey = raw
+			prevKeyExisted = true
+		} else if !os.IsNotExist(err) {
+			return &api.Failure{Status: 500, Detail: "检查原 SSH 私钥失败"}
+		}
+	}
+
+	rollbackKey := func() {
+		if keyFile == "" {
+			return
+		}
+		if prevKeyExisted {
+			_ = store.AtomicWriteMode(keyFile, prevKey, 0600)
+		} else {
+			_ = os.Remove(keyFile)
+		}
+	}
+
+	if writePastedKey {
+		if keyFile != "" {
+			if err := os.MkdirAll(filepath.Dir(keyFile), 0700); err != nil {
+				return &api.Failure{Status: 500, Detail: "创建密钥目录失败"}
+			}
+			if err := store.AtomicWriteMode(keyFile, []byte(strings.TrimSpace(pastedKey)+"\n"), 0600); err != nil {
+				return &api.Failure{Status: 500, Detail: "写入 SSH 私钥失败"}
+			}
+		}
+		if config.WriteEnv(envPath, envLines...) != nil {
+			rollbackKey()
+			return &api.Failure{Status: 500, Detail: "写入失败"}
+		}
+		return nil
+	}
+
+	var prevEnv []byte
+	var prevEnvMode fs.FileMode = 0600
+	prevEnvExisted := false
+	if envPath != "" {
+		if st, err := os.Lstat(envPath); err == nil && st.Mode().IsRegular() {
+			if raw, rerr := os.ReadFile(envPath); rerr == nil {
+				prevEnv = raw
+				prevEnvExisted = true
+				if m := st.Mode().Perm(); m != 0 {
+					prevEnvMode = m
+				}
+			}
+		}
+	}
+	// 先确保 openwrt.env 写入成功，再清理旧 openwrt_id，避免写失败丢失原密钥。
+	if config.WriteEnv(envPath, envLines...) != nil {
+		return &api.Failure{Status: 500, Detail: "写入失败"}
+	}
+	if keyFile != "" && prevKeyExisted {
+		if err := os.Remove(keyFile); err != nil && !os.IsNotExist(err) {
+			if prevEnvExisted {
+				_ = store.AtomicWriteMode(envPath, prevEnv, prevEnvMode)
+			} else {
+				_ = os.Remove(envPath)
+			}
+			return &api.Failure{Status: 500, Detail: "清理旧 SSH 私钥失败"}
+		}
+	}
+	return nil
+}
+
+func (s *Service) openwrt(r *http.Request, b api.M) (api.M, *api.Failure) {
+	envPath := s.Config.OpenWrtEnvPath
+	if envPath == "" && s.SecretsDir != "" {
+		envPath = filepath.Join(s.SecretsDir, "openwrt.env")
+	}
+	keyDir := s.SecretsDir
+	if keyDir == "" && envPath != "" {
+		keyDir = filepath.Dir(envPath)
+	}
+	keyFile := ""
+	knownHostsPath := ""
+	if keyDir != "" {
+		keyFile = filepath.Join(keyDir, "openwrt_id")
+		knownHostsPath = filepath.Join(keyDir, "openwrt_known_hosts")
+	}
+
+	if r.Method != "POST" {
+		s.ConfigWrite.Lock()
+		defer s.ConfigWrite.Unlock()
+	}
+	if r.Method == "GET" {
+		return s.Devices.OpenWrtView(), nil
+	}
+	if r.Method == "DELETE" {
+		existed := false
+		if envPath != "" {
+			if _, stErr := os.Lstat(envPath); stErr == nil {
+				existed = true
+			}
+			if e := os.Remove(envPath); e != nil && !os.IsNotExist(e) {
+				return api.Fail(500, "删除失败")
+			}
+		}
+		if keyFile != "" {
+			if _, stErr := os.Lstat(keyFile); stErr == nil {
+				existed = true
+			}
+			if e := os.Remove(keyFile); e != nil && !os.IsNotExist(e) {
+				return api.Fail(500, "删除 SSH 私钥文件失败")
+			}
+		}
+		// 若删除文件后环境变量 OPENWRT_* 仍会触发自动生效，写入 0600 空屏蔽文件防止复活。
+		if envPath != "" && devices.LoadOpenWrt(envPath, s.SecretsDir).Configured() {
+			if config.WriteEnv(envPath,
+				"OPENWRT_AUTH_MODE=",
+				"OPENWRT_HOST=",
+				"OPENWRT_PORT=",
+				"OPENWRT_USERNAME=",
+				"OPENWRT_PASSWORD=",
+				"OPENWRT_KEY_SOURCE=",
+				"OPENWRT_KEY_PATH=",
+			) != nil {
+				return api.Fail(500, "清除环境变量回退失败")
+			}
+			existed = true
+		}
+		s.Devices.ClearOpenWrt()
+		out := s.Devices.OpenWrtView()
+		out["ok"] = true
+		out["deleted"] = existed
+		return out, nil
+	}
+
+	// private_key 为合法多行 PEM/OpenSSH，单独校验；其余字段严格走 config.Unsafe。
+	checked := maps.Clone(b)
+	delete(checked, "private_key")
+	if config.Unsafe(checked) {
+		return api.Bad("参数包含非法控制字符")
+	}
+	rawPrivateKey := ""
+	if v, ok := b["private_key"]; ok && v != nil {
+		str, ok := v.(string)
+		if !ok {
+			return api.Bad("SSH 私钥格式无效")
+		}
+		rawPrivateKey = str
+	}
+
+	resetHostKey := b["reset_host_key"] == true
+	expectedHostKeyFP := strings.TrimSpace(api.S(b, "expected_host_key_fingerprint"))
+	if resetHostKey && expectedHostKeyFP == "" {
+		return api.Bad("重新信任主机指纹前，请先执行「测试 OpenWrt」确认新的 SSH 主机指纹")
+	}
+
+	saved := devices.LoadOpenWrt(envPath, s.SecretsDir)
+	oldMode := saved.EffectiveAuthMode()
+
+	rawMode := strings.TrimSpace(api.S(b, "auth_mode"))
+	mode := devices.NormalizeOpenWrtAuthMode(rawMode)
+	if rawMode != "" && mode == "" {
+		return api.Bad("不支持的 OpenWrt SSH 认证模式")
+	}
+	if mode == "" {
+		switch {
+		case api.S(b, "password") != "" || b["use_saved_password"] == true || b["clear_password"] == true:
+			mode = devices.OpenWrtAuthModePassword
+		case strings.TrimSpace(rawPrivateKey) != "" || api.S(b, "key_source") != "" || api.S(b, "key_path") != "" || b["use_saved_private_key"] == true || b["clear_private_key"] == true:
+			mode = devices.OpenWrtAuthModeKey
+		case saved.Configured():
+			mode = oldMode
+		default:
+			mode = devices.OpenWrtAuthModeKey
+		}
+	}
+
+	rawPort, portOK := parseOpenWrtPort(b["port"])
+	if !portOK {
+		return api.Bad("SSH 端口必须在 1 到 65535 之间")
+	}
+	rawHost := strings.TrimSpace(api.S(b, "host"))
+	rawUser := strings.TrimSpace(api.S(b, "username"))
+	if r.Method == "POST" {
+		if rawHost == "" {
+			rawHost = saved.Host
+		}
+		if rawPort == 0 && rawHost == saved.Host && saved.Port > 0 {
+			rawPort = saved.Port
+		}
+		if rawUser == "" {
+			rawUser = saved.Username
+		}
+	} else if rawHost == "" {
+		return api.Fail(422, "请填写 OpenWrt 路由器地址")
+	}
+	if rawHost == "" {
+		return api.Fail(422, "请填写 OpenWrt 路由器地址")
+	}
+
+	host, port, username, err := devices.ParseOpenWrtEndpoint(rawHost, rawPort, rawUser)
+	if err != nil {
+		return api.Bad(err.Error())
+	}
+
+	sameTarget := saved.Host != "" &&
+		host == saved.Host &&
+		port == saved.EffectivePort() &&
+		username == saved.EffectiveUsername() &&
+		mode == oldMode
+
+	verifyRetrust := func(candidate devices.OpenWrt) *api.Failure {
+		probeRes, probeErr := candidate.Probe(r.Context(), devices.OpenWrtProbeOptions{
+			TrustUnknown:               true,
+			ResetHostKey:               true,
+			ExpectedHostKeyFingerprint: expectedHostKeyFP,
+		})
+		if probeErr != nil {
+			if probeRes.HostKeyMismatch {
+				return &api.Failure{Status: 409, Detail: probeErr.Error()}
+			}
+			return &api.Failure{Status: 400, Detail: probeErr.Error()}
+		}
+		return nil
+	}
+
+	if mode == devices.OpenWrtAuthModeKey {
+		rawKS := strings.TrimSpace(api.S(b, "key_source"))
+		keySource := devices.NormalizeOpenWrtKeySource(rawKS)
+		if rawKS != "" && keySource == "" {
+			return api.Bad("不支持的 SSH 私钥来源")
+		}
+		if keySource == "" {
+			switch {
+			case api.S(b, "key_path") != "":
+				keySource = devices.OpenWrtKeySourcePath
+			case strings.TrimSpace(rawPrivateKey) != "":
+				keySource = devices.OpenWrtKeySourcePasted
+			case oldMode == devices.OpenWrtAuthModeKey && saved.EffectiveKeySource() != "":
+				keySource = saved.EffectiveKeySource()
+			default:
+				keySource = devices.OpenWrtKeySourcePasted
+			}
+		}
+
+		privKey := ""
+		keyPath := ""
+		clearKey := b["clear_private_key"] == true
+
+		switch keySource {
+		case devices.OpenWrtKeySourcePasted:
+			savedPastedKey := ""
+			if oldMode == devices.OpenWrtAuthModeKey && saved.EffectiveKeySource() == devices.OpenWrtKeySourcePasted {
+				savedPastedKey = saved.PrivateKey
+			}
+			privKey = rawPrivateKey
+			if clearKey {
+				privKey = ""
+			} else if strings.TrimSpace(privKey) == "" && b["use_saved_private_key"] != false && (savedPastedKey != "" || b["use_saved_private_key"] == true) {
+				if !sameTarget {
+					return api.Bad("更换 OpenWrt 主机、端口、用户名或认证模式时需重新输入 SSH 私钥")
+				}
+				if savedPastedKey == "" {
+					if r.Method == "PUT" {
+						return api.Fail(422, "请粘贴 OpenWrt SSH 私钥")
+					}
+					return api.Bad("请先粘贴 OpenWrt SSH 私钥")
+				}
+				privKey = savedPastedKey
+			}
+			if strings.TrimSpace(privKey) != "" {
+				if _, _, err := devices.ValidatePrivateKey(privKey); err != nil {
+					return api.Bad(err.Error())
+				}
+			}
+		case devices.OpenWrtKeySourceManaged:
+			k, err := devices.LoadManagedOpenWrtKey(keyDir)
+			if err != nil {
+				return api.Fail(422, err.Error())
+			}
+			if _, _, err := devices.ValidatePrivateKey(k); err != nil {
+				return api.Bad(err.Error())
+			}
+			privKey = k
+		case devices.OpenWrtKeySourcePath:
+			keyPath = strings.TrimSpace(api.S(b, "key_path"))
+			if keyPath == "" && r.Method == "POST" && sameTarget && saved.EffectiveKeySource() == devices.OpenWrtKeySourcePath {
+				keyPath = saved.KeyPath
+			}
+			if keyPath == "" {
+				return api.Fail(422, "请填写 OpenWrt SSH 私钥文件路径")
+			}
+			if devices.IsReservedOpenWrtKeyPath(keyPath, keyDir) {
+				return api.Bad("该路径为系统托管粘贴密钥路径，请直接使用「粘贴私钥」模式，或选择其他独立私钥文件路径")
+			}
+			k, _, _, err := devices.ReadAndValidateOpenWrtKeyPath(keyPath)
+			if err != nil {
+				return api.Bad(err.Error())
+			}
+			privKey = k
+		}
+
+		candidate := devices.OpenWrt{
+			Host:           host,
+			Port:           port,
+			Username:       username,
+			AuthMode:       devices.OpenWrtAuthModeKey,
+			KeySource:      keySource,
+			KeyPath:        keyPath,
+			PrivateKey:     privKey,
+			SecretsDir:     keyDir,
+			KnownHostsPath: knownHostsPath,
+			DialContext:    s.openwrtDialContext,
+		}
+
+		if r.Method == "PUT" {
+			if keySource == devices.OpenWrtKeySourcePasted && strings.TrimSpace(privKey) == "" && !clearKey {
+				return api.Fail(422, "请粘贴 OpenWrt SSH 私钥")
+			}
+			if resetHostKey {
+				if clearKey || strings.TrimSpace(privKey) == "" {
+					return api.Bad("清空凭据时无法同时重新信任主机指纹")
+				}
+				if fail := verifyRetrust(candidate); fail != nil {
+					return nil, fail
+				}
+			}
+			envLines := []string{
+				"OPENWRT_AUTH_MODE=" + devices.OpenWrtAuthModeKey,
+				"OPENWRT_HOST=" + host,
+				"OPENWRT_PORT=" + strconv.Itoa(port),
+				"OPENWRT_USERNAME=" + username,
+				"OPENWRT_KEY_SOURCE=" + keySource,
+			}
+			if keySource == devices.OpenWrtKeySourcePath {
+				envLines = append(envLines, "OPENWRT_KEY_PATH="+keyPath)
+			}
+			writePasted := keySource == devices.OpenWrtKeySourcePasted && !clearKey
+			if fail := saveOpenWrtFiles(envPath, keyFile, envLines, privKey, writePasted); fail != nil {
+				return nil, fail
+			}
+			if !sameTarget || clearKey || saved.EffectiveKeySource() != keySource || saved.KeyPath != keyPath || saved.PrivateKey != privKey {
+				s.Devices.ClearOpenWrt()
+			}
+			return s.Devices.OpenWrtView(), nil
+		}
+
+		if strings.TrimSpace(privKey) == "" {
+			return api.Bad("请先提供有效的 SSH 私钥")
+		}
+		start := time.Now()
+		probeRes, probeErr := candidate.Probe(r.Context(), devices.OpenWrtProbeOptions{
+			TrustUnknown:               b["trust_host_key"] != false,
+			ResetHostKey:               resetHostKey,
+			ExpectedHostKeyFingerprint: expectedHostKeyFP,
+		})
+		return buildOpenWrtTestResponse(devices.OpenWrtAuthModeKey, start, probeRes, probeErr), nil
+	}
+
+	// password 模式
+	password := api.S(b, "password")
+	clearPassword := b["clear_password"] == true
+	if clearPassword {
+		password = ""
+	} else if password == "" && b["use_saved_password"] != false && (saved.Password != "" || b["use_saved_password"] == true) {
+		if !sameTarget {
+			return api.Bad("更换 OpenWrt 主机、端口、用户名或认证模式时需显式输入 SSH 密码")
+		}
+		if saved.Password == "" {
+			if r.Method == "PUT" {
+				return api.Fail(422, "请填写 OpenWrt SSH 密码")
+			}
+			return api.Bad("请先填写 OpenWrt SSH 密码")
+		}
+		password = saved.Password
+	}
+
+	candidate := devices.OpenWrt{
+		Host:           host,
+		Port:           port,
+		Username:       username,
+		AuthMode:       devices.OpenWrtAuthModePassword,
+		Password:       password,
+		SecretsDir:     keyDir,
+		KnownHostsPath: knownHostsPath,
+		DialContext:    s.openwrtDialContext,
+	}
+
+	if r.Method == "PUT" {
+		if password == "" && !clearPassword {
+			return api.Fail(422, "请填写 OpenWrt SSH 密码")
+		}
+		if resetHostKey {
+			if clearPassword || password == "" {
+				return api.Bad("清空凭据时无法同时重新信任主机指纹")
+			}
+			if fail := verifyRetrust(candidate); fail != nil {
+				return nil, fail
+			}
+		}
+		envLines := []string{
+			"OPENWRT_AUTH_MODE=" + devices.OpenWrtAuthModePassword,
+			"OPENWRT_HOST=" + host,
+			"OPENWRT_PORT=" + strconv.Itoa(port),
+			"OPENWRT_USERNAME=" + username,
+			"OPENWRT_PASSWORD=" + password,
+		}
+		if fail := saveOpenWrtFiles(envPath, keyFile, envLines, "", false); fail != nil {
+			return nil, fail
+		}
+		if !sameTarget || clearPassword || password == "" || saved.Password != password {
+			s.Devices.ClearOpenWrt()
+		}
+		return s.Devices.OpenWrtView(), nil
+	}
+
+	if password == "" {
+		return api.Bad("请先填写 OpenWrt SSH 密码")
+	}
+	start := time.Now()
+	probeRes, probeErr := candidate.Probe(r.Context(), devices.OpenWrtProbeOptions{
+		TrustUnknown:               b["trust_host_key"] != false,
+		ResetHostKey:               resetHostKey,
+		ExpectedHostKeyFingerprint: expectedHostKeyFP,
+	})
+	return buildOpenWrtTestResponse(devices.OpenWrtAuthModePassword, start, probeRes, probeErr), nil
 }

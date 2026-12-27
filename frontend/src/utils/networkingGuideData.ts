@@ -464,7 +464,7 @@ export const TOPOLOGY_MODES: TopologyModeSpec[] = [
 ];
 
 export const ROUTER_CAPABILITY_BANNER =
-  "数据面组网（旁路由 / PBR）完整支持全部 6 类路由器；控制面 API 联动已原生支持 UniFi（设备同步 + DDNS 读取 WAN IP）与爱快 iKuai（3.x/4.x 只读设备名同步），OpenWrt 设备同步规划中，所有路由均可用手动设备别名 + conn-agent 容器归因。";
+  "数据面组网（旁路由 / PBR）完整支持全部 6 类路由器；控制面设备同步已原生支持 UniFi（设备同步 + DDNS 读取 WAN IP）、爱快 iKuai（3.x/4.x 只读设备名同步）与 OpenWrt（纯 Go SSH 只读设备名同步，零插件通吃衍生固件），所有路由均可用手动设备别名 + conn-agent 容器归因。";
 
 export const ROUTER_GUIDES: RouterGuideSpec[] = [
   {
@@ -630,7 +630,7 @@ curl -I --max-time 5 https://www.google.com`,
     id: "openwrt",
     name: "OpenWrt",
     shortName: "OpenWrt",
-    tagline: "支持增量 UCI DHCP 选项 3 & 6 旁路由，以及 pbr / ip rule 策略分流。",
+    tagline: "支持增量 UCI DHCP 选项 3 & 6 旁路由、pbr / ip rule 策略分流，并原生支持纯 Go SSH 只读设备名自动同步（零插件）。",
     variants: [
       {
         id: "side_router",

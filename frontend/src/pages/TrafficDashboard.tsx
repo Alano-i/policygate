@@ -351,6 +351,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   const [refreshing, setRefreshing] = useState(false);
   const [syncingUnifi, setSyncingUnifi] = useState(false);
   const [syncingIkuai, setSyncingIkuai] = useState(false);
+  const [syncingOpenwrt, setSyncingOpenwrt] = useState(false);
   const { flash } = useToast();
 
   // Alias modal state
@@ -490,6 +491,23 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSyncingIkuai(false);
+    }
+  };
+
+  const handleSyncOpenwrt = async () => {
+    setSyncingOpenwrt(true);
+    try {
+      const res = await api.syncOpenwrtDevices();
+      if (res.ok) {
+        flash("ok", `OpenWrt 设备名同步完成（共同步 ${res.synced_count} 条 IP 映射）`);
+        await refreshAll(true);
+      } else {
+        flash("error", res.error || "OpenWrt 同步失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSyncingOpenwrt(false);
     }
   };
 
@@ -1471,12 +1489,13 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </div>
       </div>
 
-      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai configuration */}
+      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai / OpenWrt configuration */}
       {(() => {
         const showAgents = Boolean(features?.conn_agents_configured || agents.length > 0);
         const showUnifi = Boolean(features?.unifi_configured || devicesInfo?.unifi_configured);
         const showIkuai = Boolean(features?.ikuai_configured || devicesInfo?.ikuai_configured);
-        if (!showAgents && !showUnifi && !showIkuai) return null;
+        const showOpenwrt = Boolean(features?.openwrt_configured || devicesInfo?.openwrt_configured);
+        if (!showAgents && !showUnifi && !showIkuai && !showOpenwrt) return null;
         return (
           <div className="pp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
             {showAgents && (
@@ -1513,7 +1532,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               </div>
             )}
 
-            {(showUnifi || showIkuai) && (
+            {(showUnifi || showIkuai || showOpenwrt) && (
               <div className="flex items-center gap-3 ml-auto flex-wrap">
                 {showUnifi && (
                   <div className="flex items-center gap-2">
@@ -1551,6 +1570,24 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     </button>
                   </div>
                 )}
+                {showOpenwrt && (
+                  <div className="flex items-center gap-2">
+                    {devicesInfo && (
+                      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        OpenWrt: 已缓存 {devicesInfo.openwrt_count ?? 0} 台
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pp-btn !py-1 !px-2.5 text-[11px]"
+                      disabled={syncingOpenwrt}
+                      onClick={() => void handleSyncOpenwrt()}
+                    >
+                      <RefreshCw size={11} className={syncingOpenwrt ? "animate-spin" : ""} />
+                      {syncingOpenwrt ? "同步中..." : "同步 OpenWrt 设备名"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1566,7 +1603,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       >
         <form onSubmit={handleSaveAlias} className="space-y-3 text-xs">
           <div>
-            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / WireGuard）</label>
+            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / OpenWrt / WireGuard）</label>
             <input
               className="pp-input w-full"
               placeholder="例如：客厅 Apple TV / 主控 Mac mini"

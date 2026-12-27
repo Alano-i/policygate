@@ -56,6 +56,18 @@ import type {
   IkuaiTestResponse,
 } from "../types";
 import {
+  type OpenWrtFormState,
+  applyOpenWrtTestResponse,
+  buildOpenWrtSavePayload,
+  buildOpenWrtTestPayload,
+  canSaveOpenWrtForm,
+  createEmptyOpenWrtFormState,
+  hydrateOpenWrtFormFromResponse,
+  parseOpenWrtFormPort,
+  resetOpenWrtFormAfterDelete,
+  updateOpenWrtFormField,
+} from "../utils/openwrtForm";
+import {
   BUILTIN_DNS_ENABLE_ENV,
   DNS_PROVIDER_OPTIONS,
   buildDnsConfigSavePayload,
@@ -233,6 +245,11 @@ export function SystemSettings({
   const [deletingIkuai, setDeletingIkuai] = useState(false);
   const [ikuaiTestRes, setIkuaiTestRes] = useState<IkuaiTestResponse | null>(null);
 
+  const [owForm, setOwForm] = useState<OpenWrtFormState>(() => createEmptyOpenWrtFormState());
+  const [testingOpenwrt, setTestingOpenwrt] = useState(false);
+  const [savingOpenwrt, setSavingOpenwrt] = useState(false);
+  const [deletingOpenwrt, setDeletingOpenwrt] = useState(false);
+
   // Section 6: Diagnostics Parameters
   const [delayTestUrl, setDelayTestUrl] = useState("");
   const [savedDelayTestUrl, setSavedDelayTestUrl] = useState("");
@@ -337,13 +354,14 @@ export function SystemSettings({
   const loadAll = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [settings, overlay, ssh, dnsCfg, unifiCfg, ikuaiCfg] = await Promise.all([
+      const [settings, overlay, ssh, dnsCfg, unifiCfg, ikuaiCfg, owCfg] = await Promise.all([
         api.getRuntimeSettings(),
         api.getGatewayOverlay(),
         api.getSshSettings(),
         api.getDnsConfig(),
         api.getUnifiSettings(),
         api.getIkuaiSettings(),
+        api.getOpenwrtSettings(),
       ]);
 
       applyRuntimeSettings(settings, overlay.preset);
@@ -381,6 +399,8 @@ export function SystemSettings({
       setIkuaiConfigured(ikuaiCfg.configured);
       setIkuaiVerifySsl(Boolean(ikuaiCfg.verify_ssl));
       setIkuaiSyncedCount(ikuaiCfg.synced_count || 0);
+
+      setOwForm(hydrateOpenWrtFormFromResponse(owCfg));
     } catch (ex) {
       flash("error", `加载系统设置失败：${ex instanceof Error ? ex.message : String(ex)}`);
     } finally {
@@ -1108,6 +1128,92 @@ export function SystemSettings({
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setDeletingIkuai(false);
+    }
+  };
+
+  const handleTestOpenwrt = async () => {
+    const built = buildOpenWrtTestPayload(owForm);
+    if (!built.payload) {
+      flash("warn", built.error || "请检查 OpenWrt 配置参数");
+      return;
+    }
+    setTestingOpenwrt(true);
+    setOwForm((prev) => ({ ...prev, testRes: null }));
+    try {
+      const res = await api.testOpenwrtSettings(built.payload);
+      setOwForm((prev) => applyOpenWrtTestResponse(prev, res));
+      if (res.ok) {
+        flash("ok", `OpenWrt SSH 连接正常，获取到 ${res.device_count} 台设备（具名 ${res.named_count} 台）`);
+      } else {
+        flash("error", res.error || "OpenWrt SSH 连接测试失败");
+      }
+    } catch (ex) {
+      setOwForm((prev) => ({ ...prev, resetHostKey: false }));
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setTestingOpenwrt(false);
+    }
+  };
+
+  const handleSaveOpenwrt = async () => {
+    const built = buildOpenWrtSavePayload(owForm, {
+      hasManagedKey: Boolean(sshInfo?.has_managed_key),
+    });
+    if (!built.payload) {
+      flash("warn", built.error || "请检查 OpenWrt 配置参数");
+      return;
+    }
+
+    setSavingOpenwrt(true);
+    try {
+      const res = await api.saveOpenwrtSettings(built.payload);
+      setOwForm(
+        hydrateOpenWrtFormFromResponse(res, {
+          host: built.payload.host,
+          username: built.payload.username,
+        })
+      );
+      await onSettingsChanged();
+      if (res.configured) {
+        try {
+          const syncRes = await api.syncOpenwrtDevices();
+          if (syncRes.ok) {
+            const refreshed = await api.getOpenwrtSettings().catch(() => null);
+            setOwForm((prev) => ({
+              ...prev,
+              syncedCount: syncRes.synced_count || 0,
+              hostKeyTrusted: refreshed ? Boolean(refreshed.host_key_trusted) : prev.hostKeyTrusted,
+              hostKeyFingerprint: refreshed ? refreshed.host_key_fingerprint || "" : prev.hostKeyFingerprint,
+            }));
+            flash("ok", `OpenWrt 配置已保存并立即同步了 ${syncRes.synced_count} 台终端设备`);
+          } else {
+            flash("warn", `OpenWrt 配置已保存，首次同步失败：${syncRes.error || "请检查 SSH 连通性或凭据"}`);
+          }
+        } catch (syncEx) {
+          flash("warn", `OpenWrt 配置已保存，首次同步失败：${syncEx instanceof Error ? syncEx.message : String(syncEx)}`);
+        }
+      } else {
+        flash("ok", "OpenWrt 配置已保存");
+      }
+    } catch (ex) {
+      setOwForm((prev) => ({ ...prev, resetHostKey: false }));
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSavingOpenwrt(false);
+    }
+  };
+
+  const handleDeleteOpenwrt = async () => {
+    setDeletingOpenwrt(true);
+    try {
+      const res = await api.deleteOpenwrtSettings();
+      setOwForm(resetOpenWrtFormAfterDelete(res));
+      await onSettingsChanged();
+      flash("ok", "已移除 OpenWrt 设备同步配置");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setDeletingOpenwrt(false);
     }
   };
 
@@ -2580,6 +2686,461 @@ export function SystemSettings({
                   {ikuaiTestRes.ok
                     ? `连接正常（${ikuaiTestRes.auth_mode === "token" ? "v4.0 API 令牌" : "账号密码"}）：获取到 ${ikuaiTestRes.device_count} 台终端记录（${ikuaiTestRes.latency_ms} ms）`
                     : ikuaiTestRes.error}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* OpenWrt */}
+        {(() => {
+          const trimmedHost = owForm.host.trim();
+          const validPort = parseOpenWrtFormPort(owForm.port) !== null;
+          const isKeyMode = owForm.authMode === "key";
+          const canSaveOpenwrt = canSaveOpenWrtForm(owForm, {
+            hasManagedKey: Boolean(sshInfo?.has_managed_key),
+          });
+          const switchingOwMode = owForm.configured && owForm.savedAuthMode !== owForm.authMode;
+          const owTestRes = owForm.testRes;
+
+          return (
+            <div
+              className="rounded-xl p-4 space-y-3"
+              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold">OpenWrt 设备名称同步（openwrt.env）</span>
+                  <span
+                    className="pp-chip text-[11px]"
+                    style={{
+                      background: owForm.configured ? "var(--good-soft)" : "var(--chip)",
+                      color: owForm.configured ? "var(--good-ink)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {owForm.configured
+                      ? `已配置 · ${owForm.savedAuthMode === "key" ? "SSH 私钥" : "SSH 密码"} · 已同步 ${owForm.syncedCount} 台`
+                      : "未配置"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {owForm.configured && (
+                    <button
+                      type="button"
+                      className="pp-btn pp-btn-danger text-xs"
+                      disabled={deletingOpenwrt}
+                      onClick={() => void handleDeleteOpenwrt()}
+                    >
+                      <Trash2 size={13} /> 移除
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pp-btn text-xs"
+                    disabled={testingOpenwrt || !trimmedHost || !validPort}
+                    onClick={() => void handleTestOpenwrt()}
+                  >
+                    {testingOpenwrt ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                    测试 OpenWrt
+                  </button>
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-primary text-xs"
+                    disabled={savingOpenwrt || !canSaveOpenwrt}
+                    onClick={() => void handleSaveOpenwrt()}
+                  >
+                    {savingOpenwrt ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                    保存 OpenWrt
+                  </button>
+                </div>
+              </div>
+
+              {/* 认证方式分段切换 */}
+              <div className="flex items-center gap-3 flex-wrap">
+                <div
+                  className="inline-flex items-center p-[3px] rounded-[9px] gap-0.5"
+                  role="tablist"
+                  aria-label="OpenWrt SSH 认证方式"
+                  style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isKeyMode}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
+                    style={{
+                      background: isKeyMode ? "var(--surface-1)" : "transparent",
+                      color: isKeyMode ? "var(--text-primary)" : "var(--text-secondary)",
+                      fontWeight: isKeyMode ? 600 : 500,
+                      boxShadow: isKeyMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
+                      border: "none",
+                    }}
+                    onClick={() => setOwForm((prev) => updateOpenWrtFormField(prev, { authMode: "key" }))}
+                  >
+                    <KeyRound size={13} />
+                    <span>SSH 私钥</span>
+                    <span
+                      className="text-[10px] font-semibold px-1.5 py-[1px] rounded"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      推荐
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!isKeyMode}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
+                    style={{
+                      background: !isKeyMode ? "var(--surface-1)" : "transparent",
+                      color: !isKeyMode ? "var(--text-primary)" : "var(--text-secondary)",
+                      fontWeight: !isKeyMode ? 600 : 500,
+                      boxShadow: !isKeyMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
+                      border: "none",
+                    }}
+                    onClick={() => setOwForm((prev) => updateOpenWrtFormField(prev, { authMode: "password" }))}
+                  >
+                    <Lock size={13} />
+                    <span>SSH 密码</span>
+                    <span
+                      className="text-[10px] font-medium px-1.5 py-[1px] rounded"
+                      style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                    >
+                      通用
+                    </span>
+                  </button>
+                </div>
+
+                {isKeyMode && (
+                  <div className="inline-flex items-center gap-1.5 flex-wrap">
+                    {(
+                      [
+                        { id: "pasted", label: "粘贴私钥" },
+                        { id: "managed", label: "复用面板 SSH 密钥" },
+                        { id: "path", label: "私钥文件路径" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = owForm.keySource === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className="px-2.5 py-1 rounded-md text-[11px] transition-all cursor-pointer"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "var(--surface-1)",
+                            color: active ? "var(--accent)" : "var(--text-secondary)",
+                            border: active
+                              ? "1px solid color-mix(in srgb, var(--accent) 45%, transparent)"
+                              : "1px solid var(--border)",
+                            fontWeight: active ? 600 : 500,
+                          }}
+                          onClick={() => setOwForm((prev) => updateOpenWrtFormField(prev, { keySource: opt.id }))}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {switchingOwMode && (
+                <div
+                  className="rounded-lg px-3 py-2 text-xs"
+                  style={{
+                    background: "var(--warning-soft)",
+                    border: "1px solid color-mix(in srgb, var(--warning) 35%, transparent)",
+                    color: "var(--warning-ink)",
+                  }}
+                >
+                  {isKeyMode
+                    ? `当前仍在使用「SSH 密码」模式同步（已同步 ${owForm.syncedCount} 台）；配置 SSH 私钥并保存后将切换至私钥模式并清理旧密码。`
+                    : `当前正在使用「SSH 私钥」模式同步（已同步 ${owForm.syncedCount} 台）；填写 SSH 密码并保存后将切换至密码模式并移除旧私钥文件。`}
+                </div>
+              )}
+
+              {/* 通用主机 / 端口 / 用户名首行 */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <input
+                  type="text"
+                  className="pp-input mono sm:col-span-6"
+                  placeholder="192.168.1.1 或 router.lan（支持 IPv6）"
+                  value={owForm.host}
+                  onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { host: e.target.value }))}
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="pp-input mono sm:col-span-3"
+                  placeholder="端口（默认 22）"
+                  value={owForm.port}
+                  onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { port: e.target.value }))}
+                />
+                <input
+                  type="text"
+                  className="pp-input mono sm:col-span-3"
+                  placeholder="用户名（默认 root）"
+                  value={owForm.username}
+                  onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { username: e.target.value }))}
+                />
+              </div>
+
+              {/* 认证凭据输入区 */}
+              {isKeyMode ? (
+                owForm.keySource === "pasted" ? (
+                  <div className="space-y-1.5">
+                    <textarea
+                      rows={3}
+                      className="pp-input mono w-full text-xs leading-relaxed"
+                      placeholder={
+                        owForm.hasPrivateKey &&
+                        owForm.savedAuthMode === "key" &&
+                        owForm.savedKeySource === "pasted" &&
+                        !owForm.clearPrivateKey
+                          ? "已保存 SSH 私钥（留空保留）；如需更换请粘贴新的无口令 OpenSSH / PEM 私钥"
+                          : "粘贴无口令 OpenSSH / PEM 私钥（-----BEGIN OPENSSH PRIVATE KEY----- ...）"
+                      }
+                      value={owForm.privateKey}
+                      onChange={(e) =>
+                        setOwForm((prev) => updateOpenWrtFormField(prev, { privateKey: e.target.value }))
+                      }
+                    />
+                    {owForm.hasPrivateKey && owForm.savedAuthMode === "key" && owForm.savedKeySource === "pasted" && (
+                      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                        <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                          {owForm.clearPrivateKey
+                            ? "保存后将清空已保存的 SSH 私钥"
+                            : owForm.keyFingerprint
+                            ? `已保存私钥指纹：${owForm.keyFingerprint}`
+                            : "已保存 SSH 私钥（留空保留）"}
+                        </span>
+                        <button
+                          type="button"
+                          className="cursor-pointer underline"
+                          style={{
+                            color: owForm.clearPrivateKey ? "var(--accent)" : "var(--text-secondary)",
+                            background: "transparent",
+                            border: "none",
+                          }}
+                          onClick={() =>
+                            setOwForm((prev) =>
+                              updateOpenWrtFormField(prev, {
+                                clearPrivateKey: !prev.clearPrivateKey,
+                                privateKey: !prev.clearPrivateKey ? "" : prev.privateKey,
+                              })
+                            )
+                          }
+                        >
+                          {owForm.clearPrivateKey ? "撤销清空" : "清空已保存私钥"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : owForm.keySource === "managed" ? (
+                  sshInfo?.has_managed_key ? (
+                    <div
+                      className="rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap"
+                      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                    >
+                      <span style={{ color: "var(--text-primary)" }}>
+                        复用面板托管 SSH 密钥
+                        {sshInfo.fingerprint ? (
+                          <span className="mono ml-1.5" style={{ color: "var(--text-secondary)" }}>
+                            ({sshInfo.fingerprint})
+                          </span>
+                        ) : null}
+                      </span>
+                      {sshInfo.install_cmd_dropbear && (
+                        <button
+                          type="button"
+                          className="pp-btn !py-1 !px-2 text-[11px]"
+                          onClick={() => {
+                            void copyToClipboard(sshInfo.install_cmd_dropbear);
+                            flash("ok", "已复制 Dropbear 公钥安装命令");
+                          }}
+                        >
+                          <Copy size={12} /> 复制 Dropbear 公钥命令
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      className="rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap"
+                      style={{
+                        background: "var(--warning-soft)",
+                        border: "1px solid color-mix(in srgb, var(--warning) 35%, transparent)",
+                        color: "var(--warning-ink)",
+                      }}
+                    >
+                      <span>尚未生成面板托管 SSH 密钥，可在此直接生成（0600 隔离存储）或改用「粘贴私钥」。</span>
+                      <button
+                        type="button"
+                        className="pp-btn !py-1 !px-2.5 text-[11px] shrink-0"
+                        disabled={generatingKey}
+                        onClick={() => void handleGenerateSshKey(false)}
+                      >
+                        {generatingKey ? <Loader2 size={12} className="animate-spin" /> : <KeyRound size={12} />}
+                        立即生成托管密钥
+                      </button>
+                    </div>
+                  )
+                ) : (
+                  <input
+                    type="text"
+                    className="pp-input mono w-full"
+                    placeholder="/secrets/openwrt_ro_key（容器内普通文件绝对路径，禁止符号链接）"
+                    value={owForm.keyPath}
+                    onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { keyPath: e.target.value }))}
+                  />
+                )
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="relative flex items-center">
+                    <input
+                      type={owForm.showPassword ? "text" : "password"}
+                      className="pp-input mono w-full pr-9"
+                      placeholder={
+                        owForm.hasPassword && owForm.savedAuthMode === "password" && !owForm.clearPassword
+                          ? "已保存密码（留空保留）"
+                          : "OpenWrt SSH 登录密码"
+                      }
+                      value={owForm.password}
+                      onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { password: e.target.value }))}
+                    />
+                    <button
+                      type="button"
+                      className="absolute right-2 p-1 rounded cursor-pointer"
+                      style={{ color: "var(--text-secondary)", background: "transparent", border: "none" }}
+                      title={owForm.showPassword ? "隐藏密码" : "显示密码"}
+                      aria-label={owForm.showPassword ? "隐藏密码" : "显示密码"}
+                      onClick={() =>
+                        setOwForm((prev) => updateOpenWrtFormField(prev, { showPassword: !prev.showPassword }))
+                      }
+                    >
+                      {owForm.showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                  {owForm.hasPassword && owForm.savedAuthMode === "password" && (
+                    <div className="flex items-center justify-end text-[11px]">
+                      <button
+                        type="button"
+                        className="cursor-pointer underline"
+                        style={{
+                          color: owForm.clearPassword ? "var(--accent)" : "var(--text-secondary)",
+                          background: "transparent",
+                          border: "none",
+                        }}
+                        onClick={() =>
+                          setOwForm((prev) =>
+                            updateOpenWrtFormField(prev, {
+                              clearPassword: !prev.clearPassword,
+                              password: !prev.clearPassword ? "" : prev.password,
+                            })
+                          )
+                        }
+                      >
+                        {owForm.clearPassword ? "撤销清空密码" : "清空已保存密码"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 底部说明与主机指纹提示 */}
+              <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                <span className="inline-flex items-center gap-1">
+                  <Shield size={12} />
+                  {owForm.hostKeyTrusted && owForm.hostKeyFingerprint ? (
+                    <span className="mono">已信任主机指纹：{owForm.hostKeyFingerprint}</span>
+                  ) : (
+                    <span>首次连接自动登记 SSH 主机指纹（TOFU），后续变更将严格拦截</span>
+                  )}
+                </span>
+                <span>纯 Go 只读采集 DHCP 租约 / ARP / UCI 静态名，零插件每 10 分钟自动刷新</span>
+              </div>
+
+              {/* 仅在主机指纹冲突时渐进披露重新信任勾选，并严格绑定本次冲突返回的新指纹 */}
+              {owTestRes?.host_key_mismatch && owForm.mismatchFingerprint && (
+                <div
+                  className="rounded-lg px-3 py-2 text-xs space-y-1"
+                  style={{
+                    background: "var(--warning-soft)",
+                    border: "1px solid color-mix(in srgb, var(--warning) 40%, transparent)",
+                    color: "var(--warning-ink)",
+                  }}
+                >
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={owForm.resetHostKey}
+                      onChange={(e) =>
+                        setOwForm((prev) => updateOpenWrtFormField(prev, { resetHostKey: e.target.checked }))
+                      }
+                    />
+                    <span>
+                      确认路由器已重刷，重新信任新的 SSH 主机指纹
+                      <span className="mono ml-1">({owForm.mismatchFingerprint})</span>
+                    </span>
+                  </label>
+                  {owForm.mismatchOldFingerprint && (
+                    <div className="text-[11px] mono pl-5 opacity-90">
+                      原登记指纹：{owForm.mismatchOldFingerprint}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 测试结果与最多 5 台示例设备预览 */}
+              {owTestRes && (
+                <div
+                  className="rounded-lg px-3 py-2.5 text-xs space-y-2"
+                  style={{
+                    background: owTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                    color: owTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span>
+                      {owTestRes.ok
+                        ? `连接正常（${owTestRes.auth_mode === "key" ? "SSH 私钥" : "SSH 密码"}）：获取到 ${owTestRes.device_count} 台终端（具名 ${owTestRes.named_count} 台 · ${owTestRes.latency_ms} ms）`
+                        : owTestRes.error}
+                    </span>
+                    {owTestRes.ok && owTestRes.sources_present && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] flex-wrap">
+                        {owTestRes.sources_present.uci_dhcp && <span className="px-1.5 py-0.5 rounded bg-black/10">UCI 静态名</span>}
+                        {owTestRes.sources_present.dhcp_leases && <span className="px-1.5 py-0.5 rounded bg-black/10">DHCP 租约</span>}
+                        {owTestRes.sources_present.arp && <span className="px-1.5 py-0.5 rounded bg-black/10">ARP 表</span>}
+                        {owTestRes.host_key_saved && <span className="px-1.5 py-0.5 rounded bg-black/10">已登记指纹</span>}
+                      </span>
+                    )}
+                  </div>
+                  {owTestRes.ok && owTestRes.sample_devices && owTestRes.sample_devices.length > 0 && (
+                    <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                      {owTestRes.sample_devices.map((dev) => (
+                        <span
+                          key={dev.ip}
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px]"
+                          style={{
+                            background: "var(--surface-1)",
+                            border: "1px solid var(--border)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ background: dev.online ? "var(--good)" : "var(--text-secondary)" }}
+                          />
+                          <span className="font-medium">{dev.name || dev.ip}</span>
+                          {dev.name && (
+                            <span className="mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                              {dev.ip}
+                            </span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

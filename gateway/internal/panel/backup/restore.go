@@ -20,6 +20,7 @@ type Service struct {
 	PauseFuses          func() (release func(), ok bool)
 	ReloadNotifications func() error
 	Reconnect           func()
+	ClearDevices        func()
 	write               func(string, []byte, fs.FileMode) error
 }
 
@@ -29,6 +30,7 @@ type change struct {
 	mode     fs.FileMode
 	existed  bool
 	next     []byte
+	remove   bool
 	secret   bool
 }
 
@@ -47,6 +49,9 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	// Freeze all destinations and original modes before the first rename.
 	var changes []change
 	notifications := false
+	routerCreds := false
+	written := 0
+	_, hasOpenWrtKey := b.Files["secrets/openwrt_id"]
 	for _, name := range slices.Sorted(maps.Keys(b.Files)) {
 		if secret(name) && !withSecrets || preserveAuth && name == tokens {
 			continue
@@ -56,8 +61,34 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 			return 0, err
 		}
 		root, rel := s.location(name)
-		changes = append(changes, change{filepath.Join(root, rel), raw, mode, err == nil, []byte(b.Files[name]), secret(name)})
+		changes = append(changes, change{path: filepath.Join(root, rel), original: raw, mode: mode, existed: err == nil, next: []byte(b.Files[name]), secret: secret(name)})
+		written++
 		notifications = notifications || name == "secrets/notifications.json"
+		if name == "secrets/unifi.env" || name == "secrets/ikuai.env" || name == "secrets/openwrt.env" || name == "secrets/openwrt_id" {
+			routerCreds = true
+		}
+		// 恢复含 secrets/openwrt.env 但未携带 secrets/openwrt_id 的凭据快照时，
+		// 将清理目标机遗留 openwrt_id 纳入同一事务变更与回滚列表。
+		if withSecrets && name == "secrets/openwrt.env" && !hasOpenWrtKey {
+			keyRaw, keyMode, keyErr := s.read("secrets/openwrt_id")
+			if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
+				return 0, keyErr
+			}
+			if keyErr == nil {
+				keyRoot, keyRel := s.location("secrets/openwrt_id")
+				if keyMode == 0 {
+					keyMode = 0600
+				}
+				changes = append(changes, change{
+					path:     filepath.Join(keyRoot, keyRel),
+					original: keyRaw,
+					mode:     keyMode,
+					existed:  true,
+					remove:   true,
+					secret:   true,
+				})
+			}
+		}
 	}
 	rollback := func(n int, cause error) error {
 		for i := n - 1; i >= 0; i-- {
@@ -72,6 +103,12 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	}
 	err := s.Settings.Restore(func() error {
 		for i, c := range changes {
+			if c.remove {
+				if e := os.Remove(c.path); e != nil && !errors.Is(e, os.ErrNotExist) {
+					return rollback(i+1, e)
+				}
+				continue
+			}
 			mode := fs.FileMode(0644)
 			if c.secret {
 				mode = 0600
@@ -94,5 +131,8 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	if withSecrets && s.Reconnect != nil {
 		s.Reconnect()
 	}
-	return len(changes), nil
+	if withSecrets && routerCreds && s.ClearDevices != nil {
+		s.ClearDevices()
+	}
+	return written, nil
 }

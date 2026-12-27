@@ -282,6 +282,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		"iptv_enabled":           s.Config.IPTVSourceURL != "" && s.Config.IPTVMSD != "",
 		"unifi_configured":       exists(s.Config.UnifiEnvPath),
 		"ikuai_configured":       exists(s.Config.IkuaiEnvPath),
+		"openwrt_configured":     exists(s.Config.OpenWrtEnvPath),
 		"conn_agents_configured": len(rt.ConnAgents) > 0,
 		"conn_agents_count":      len(rt.ConnAgents),
 		"agh_configured":         exists(s.Config.AGHEnvPath),

@@ -16,9 +16,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/crypto/ssh"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
@@ -38,6 +40,115 @@ var paths = []string{
 	"secrets/notifications.json", "secrets/vps_monitors.json", "secrets/home-wg.json",
 	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
 	draft, "secrets/remote-access/dns_credentials.json", "secrets/remote-access/tailscale.json",
+	"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id",
+}
+
+var routerEnvAllowlist = map[string]map[string]bool{
+	"secrets/unifi.env": {
+		"UNIFI_HOST": true, "UNIFI_URL": true, "UNIFI_API_KEY": true, "UNIFI_SITE": true, "UNIFI_VERIFY_SSL": true,
+	},
+	"secrets/ikuai.env": {
+		"IKUAI_AUTH_MODE": true, "IKUAI_HOST": true, "IKUAI_URL": true,
+		"IKUAI_API_TOKEN": true, "IKUAI_TOKEN": true,
+		"IKUAI_USERNAME": true, "IKUAI_PASSWORD": true, "IKUAI_VERIFY_SSL": true,
+	},
+	"secrets/openwrt.env": {
+		"OPENWRT_AUTH_MODE": true, "OPENWRT_HOST": true, "OPENWRT_PORT": true,
+		"OPENWRT_USERNAME": true, "OPENWRT_PASSWORD": true,
+		"OPENWRT_KEY_SOURCE": true, "OPENWRT_KEY_PATH": true,
+	},
+}
+
+func validateRouterEnv(name string, raw []byte) error {
+	allow := routerEnvAllowlist[name]
+	if allow == nil || !utf8.Valid(raw) {
+		return invalid
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			return invalid
+		}
+		k = strings.TrimSpace(k)
+		if !allow[k] {
+			return invalid
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && v[0] == v[len(v)-1] && (v[0] == '"' || v[0] == '\'') {
+			v = v[1 : len(v)-1]
+		}
+		if strings.IndexFunc(v, unicode.IsControl) >= 0 {
+			return invalid
+		}
+	}
+	return nil
+}
+
+func parseRouterEnvMap(raw []byte) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && v[0] == v[len(v)-1] && (v[0] == '"' || v[0] == '\'') {
+			v = v[1 : len(v)-1]
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func openWrtEnvAllowsPastedKey(raw []byte) bool {
+	kv := parseRouterEnvMap(raw)
+	if strings.TrimSpace(kv["OPENWRT_HOST"]) == "" {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(kv["OPENWRT_AUTH_MODE"]))
+	if mode == "" {
+		if kv["OPENWRT_PASSWORD"] != "" && strings.TrimSpace(kv["OPENWRT_KEY_SOURCE"]) == "" && strings.TrimSpace(kv["OPENWRT_KEY_PATH"]) == "" {
+			return false
+		}
+		mode = "key"
+	}
+	if mode != "key" {
+		return false
+	}
+	ks := strings.ToLower(strings.TrimSpace(kv["OPENWRT_KEY_SOURCE"]))
+	if ks == "" {
+		if strings.TrimSpace(kv["OPENWRT_KEY_PATH"]) != "" {
+			return false
+		}
+		ks = "pasted"
+	}
+	return ks == "pasted" && strings.TrimSpace(kv["OPENWRT_KEY_PATH"]) == ""
+}
+
+func validateOpenWrtPrivateKey(raw []byte) error {
+	if len(raw) == 0 || len(raw) > 64<<10 || !utf8.Valid(raw) {
+		return invalid
+	}
+	for _, r := range string(raw) {
+		if r == 0 || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			return invalid
+		}
+	}
+	if _, err := ssh.ParsePrivateKey(raw); err != nil {
+		return invalid
+	}
+	return nil
 }
 var ref = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 var invalid = errors.New("invalid snapshot")
@@ -142,6 +253,12 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 		if !withSecrets && secret(name) {
 			continue
 		}
+		if name == "secrets/openwrt_id" {
+			envRaw, hasEnv := b.Files["secrets/openwrt.env"]
+			if !hasEnv || !openWrtEnvAllowsPastedKey([]byte(envRaw)) {
+				continue
+			}
+		}
 		if e := read(name); e != nil && !errors.Is(e, os.ErrNotExist) {
 			return b, e
 		}
@@ -200,6 +317,15 @@ func (s *Service) validate(b Bundle) (api.M, error) {
 			}
 			summary["rules"] = len(api.Arr(api.Default(p["routes"], p["rules"])))
 			summary["groups"] = len(api.Arr(api.Default(p["scenes"], p["groups"])))
+		} else if _, isRouterEnv := routerEnvAllowlist[name]; isRouterEnv {
+			if validateRouterEnv(name, raw) != nil {
+				return nil, invalid
+			}
+		} else if name == "secrets/openwrt_id" {
+			envRaw, hasEnv := b.Files["secrets/openwrt.env"]
+			if !hasEnv || !openWrtEnvAllowsPastedKey([]byte(envRaw)) || validateOpenWrtPrivateKey(raw) != nil {
+				return nil, invalid
+			}
 		} else {
 			var doc any
 			if json.Unmarshal(raw, &doc) != nil || doc == nil {

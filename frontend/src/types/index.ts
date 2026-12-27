@@ -745,6 +745,7 @@ export interface FeatureFlags {
   iptv_enabled: boolean;
   unifi_configured: boolean;
   ikuai_configured?: boolean;
+  openwrt_configured?: boolean;
   conn_agents_configured: boolean;
   conn_agents_count?: number;
   agh_configured: boolean;
@@ -1167,7 +1168,7 @@ export interface TrafficClientRow {
   container_name: string;
   display_name: string;
   device_name: string;
-  device_source: "container" | "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
+  device_source: "container" | "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
   upload_bytes: number;
   download_bytes: number;
   total_bytes: number;
@@ -1329,13 +1330,15 @@ export interface QuotaForecastResponse {
 export interface TrafficDeviceItem {
   ip: string;
   display_name: string;
-  source: "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
+  source: "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
   manual_alias: string;
   manual_note: string;
   unifi_name: string;
   unifi_hostname: string;
   ikuai_name?: string;
   ikuai_hostname?: string;
+  openwrt_name?: string;
+  openwrt_hostname?: string;
   mac: string;
   wg_name: string;
 }
@@ -1350,6 +1353,10 @@ export interface TrafficDevicesResponse {
   ikuai_synced_at?: string | null;
   ikuai_count?: number;
   ikuai_last_error?: string | null;
+  openwrt_configured?: boolean;
+  openwrt_synced_at?: string | null;
+  openwrt_count?: number;
+  openwrt_last_error?: string | null;
 }
 
 export interface UniFiSyncResponse {
@@ -1362,6 +1369,15 @@ export interface UniFiSyncResponse {
 }
 
 export interface IkuaiSyncResponse {
+  ok: boolean;
+  configured: boolean;
+  cached?: boolean;
+  synced_count: number;
+  updated_at: string | null;
+  error: string | null;
+}
+
+export interface OpenWrtSyncResponse {
   ok: boolean;
   configured: boolean;
   cached?: boolean;
@@ -1844,6 +1860,54 @@ export interface IkuaiTestResponse {
   auth_mode?: IkuaiAuthMode;
   device_count: number;
   latency_ms: number;
+  error: string | null;
+}
+
+export type OpenWrtAuthMode = "key" | "password";
+export type OpenWrtKeySource = "pasted" | "managed" | "path";
+
+export interface OpenWrtSampleDevice {
+  ip: string;
+  name: string;
+  mac: string;
+  online: boolean;
+  source: string;
+}
+
+export interface OpenWrtSettingsResponse {
+  configured: boolean;
+  auth_mode: OpenWrtAuthMode;
+  host: string;
+  port: number;
+  username: string;
+  key_source: OpenWrtKeySource;
+  key_path: string;
+  has_private_key: boolean;
+  key_fingerprint: string;
+  has_password: boolean;
+  host_key_trusted: boolean;
+  host_key_fingerprint: string;
+  synced_count: number;
+  synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface OpenWrtTestResponse {
+  ok: boolean;
+  auth_mode?: OpenWrtAuthMode;
+  device_count: number;
+  named_count: number;
+  latency_ms: number;
+  host_key_saved: boolean;
+  host_key_mismatch: boolean;
+  host_key_fingerprint: string;
+  old_host_key_fingerprint?: string;
+  sources_present: {
+    dhcp_leases: boolean;
+    arp: boolean;
+    uci_dhcp: boolean;
+  };
+  sample_devices: OpenWrtSampleDevice[];
   error: string | null;
 }
 

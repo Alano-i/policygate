@@ -9,7 +9,7 @@ Use this skill when operating a user's self-hosted PolicyGate deployment: initia
 
 ## Hard Safety Rules (Non-Negotiable)
 
-1. **Never collect or print secrets**: Never ask the user to paste subscription URLs, `ADMIN_TOKEN`, `clash_api.secret`, AdGuard Home credentials, UniFi API keys, iKuai credentials, or SSH private keys in chat. Never print `./secrets/*`, `.env`, `.env.aio`, or `.env.stack`.
+1. **Never collect or print secrets**: Never ask the user to paste subscription URLs, `ADMIN_TOKEN`, `clash_api.secret`, AdGuard Home credentials, UniFi API keys, iKuai credentials, OpenWrt SSH credentials, or SSH private keys in chat. Never print `./secrets/*`, `.env`, `.env.aio`, or `.env.stack`.
 2. **Never edit tracked Compose files**: Keep `docker-compose.yml`, `docker-compose.aio.yml`, and `docker-compose.stack.yml` untouched. Customize only via untracked `.env*` or `docker-compose.override.yml`.
 3. **Always gate traffic-disrupting changes behind `[NEED_HUMAN]`**: Before modifying router DHCP/PBR/WAN/NAT settings, writing host `sysctl` / firewall rules, stopping/restarting the data-plane `gateway` container, or applying `extras/pbr-return`, present the exact change plan and complete rollback procedure (including DNS restoration if DHCP Option 6 changes), and wait for explicit human confirmation.
 4. **Never guess network parameters**: Discover interfaces, IPs, and listening ports via read-only inspection or ask the user first.
@@ -182,7 +182,7 @@ Consult the matching detailed guide before proposing any router change:
 - Master illustrated overview: `docs/NETWORKING-GUIDE.md`
 - UniFi (UCG / UDM / Gateway): `docs/routers/unifi.md`
 - iKuai: `docs/routers/ikuai.md`
-- OpenWrt: `docs/routers/openwrt.md`
+- OpenWrt (including built-in pure-Go SSH read-only device name sync): `docs/routers/openwrt.md`
 - MikroTik RouterOS (v7): `docs/routers/routeros.md`
 - OPNsense / pfSense: `docs/routers/opnsense.md`
 - Consumer Routers (ASUS / TP-Link / Xiaomi / Huawei): `docs/routers/consumer-router.md`

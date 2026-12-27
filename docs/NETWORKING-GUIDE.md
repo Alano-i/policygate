@@ -49,7 +49,7 @@
 | :--- | :--- | :--- | :--- |
 | **UniFi（UCG / UDM / Gateway）** | ✅ 完整支持（单网口旁路由 · 中转 VLAN 多线 PBR，含 Exclude NAT 与探针对齐） | ✅ **原生内置 API 联动**（设备名/MAC/在线状态自动同步 + DDNS 读取 WAN 口 IP，网页「系统设置」热配） | [docs/routers/unifi.md](routers/unifi.md) |
 | **爱快（iKuai）** | ✅ 完整支持（DHCP 旁路由 · 下一跳/端口策略分流 PBR） | ✅ **原生内置只读设备同步**（兼容 3.x / 4.x，合并备注名/在线监控/DHCP 租约，网页「系统设置」热配生效） | [docs/routers/ikuai.md](routers/ikuai.md) |
-| **OpenWrt** | ✅ 完整支持（LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单） | 🗓️ 只读设备表自动同步近期规划中（当前可用网页手动设备别名 + `conn-agent` 容器归因） | [docs/routers/openwrt.md](routers/openwrt.md) |
+| **OpenWrt** | ✅ 完整支持（LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单） | ✅ **原生内置纯 Go SSH 只读设备同步**（零插件通吃 OpenWrt / ImmortalWrt / iStoreOS，采集 DHCP 租约/ARP/UCI 静态主机名，网页「系统设置」热配生效） | [docs/routers/openwrt.md](routers/openwrt.md) |
 | **MikroTik RouterOS（v7）** | ✅ 完整支持（DHCP 旁路由 · `/routing table` + LAN 入向 mangle PBR，含 FastTrack 排除） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/routeros.md](routers/routeros.md) |
 | **OPNsense / pfSense** | ✅ 完整支持（ISC/Kea DHCP 旁路由 · Gateways + 保隔离 LAN Policy Routing + Outbound NAT） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/opnsense.md](routers/opnsense.md) |
 | **普通家用硬路由（华硕 / TP-Link / 小米 / 华为等）** | ✅ 完整支持（单设备零影响灰度 · 华硕/梅林全屋旁路由 · 原厂锁机替代方案） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/consumer-router.md](routers/consumer-router.md) |

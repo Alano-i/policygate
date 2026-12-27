@@ -103,6 +103,11 @@ import type {
   IkuaiSettingsResponse,
   IkuaiSyncResponse,
   IkuaiTestResponse,
+  OpenWrtAuthMode,
+  OpenWrtKeySource,
+  OpenWrtSettingsResponse,
+  OpenWrtSyncResponse,
+  OpenWrtTestResponse,
   VPSMonitor,
   VPSMonitorsResponse,
   VPSTestResponse,
@@ -658,6 +663,7 @@ export const api = {
     }),
   syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
   syncIkuaiDevices: () => req<IkuaiSyncResponse>("/api/traffic/devices/sync-ikuai", { method: "POST" }),
+  syncOpenwrtDevices: () => req<OpenWrtSyncResponse>("/api/traffic/devices/sync-openwrt", { method: "POST" }),
   getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
   enrichConnections: (
     connections: {
@@ -946,6 +952,48 @@ export const api = {
     verify_ssl?: boolean;
   }) =>
     req<IkuaiTestResponse>("/api/settings/ikuai/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getOpenwrtSettings: () => req<OpenWrtSettingsResponse>("/api/settings/openwrt"),
+  saveOpenwrtSettings: (payload: {
+    auth_mode?: OpenWrtAuthMode;
+    host: string;
+    port?: number;
+    username?: string;
+    key_source?: OpenWrtKeySource;
+    private_key?: string;
+    key_path?: string;
+    clear_private_key?: boolean;
+    password?: string;
+    clear_password?: boolean;
+    reset_host_key?: boolean;
+    expected_host_key_fingerprint?: string;
+  }) =>
+    req<OpenWrtSettingsResponse>("/api/settings/openwrt", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteOpenwrtSettings: () =>
+    req<OpenWrtSettingsResponse & { ok: boolean; deleted: boolean }>("/api/settings/openwrt", {
+      method: "DELETE",
+    }),
+  testOpenwrtSettings: (payload: {
+    auth_mode?: OpenWrtAuthMode;
+    host?: string;
+    port?: number;
+    username?: string;
+    key_source?: OpenWrtKeySource;
+    private_key?: string;
+    key_path?: string;
+    use_saved_private_key?: boolean;
+    password?: string;
+    use_saved_password?: boolean;
+    trust_host_key?: boolean;
+    reset_host_key?: boolean;
+    expected_host_key_fingerprint?: string;
+  }) =>
+    req<OpenWrtTestResponse>("/api/settings/openwrt/test", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

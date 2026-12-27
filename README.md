@@ -33,7 +33,7 @@
 
 - **单一配置编译三端，支持预演与回滚**：通过同一份声明式 `policy.yaml` 同时生成 `sing-box`、Mihomo 与 Surge 配置，支持 106 项跨端策略组图标、Surge 6 VLESS 与策略组原子级联重命名。发布前提供结构化 Diff 预演，变更后可随时回滚至任意历史版本。
 - **控制面与数据面分离**：默认仅运行 `gateway` 与 `panel` 两个容器（亦提供 Linux 原生双 systemd 服务，并在「系统设置」支持 Web 端在线原子更新、凌晨自动更新与上一版本回退），采用单 Go 二进制部署，无需 Python 或 Node.js 运行环境，独立面板镜像约 24 MB。升级或重建 `panel` 期间，底层透明代理与内置 `:53` DNS 保持在线。
-- **网关、DNS 与运维能力集成**：集成 TProxy / TUN 透明代理与内置 `:53` DNS（也可按需外接 AdGuard Home），同时提供外部订阅正则过滤去重、UniFi / 爱快设备名同步、按设备 IP 临时切换出口、VPS 流量配额与熔断、NextTrace 出口体检及去程路由追踪。
+- **网关、DNS 与运维能力集成**：集成 TProxy / TUN 透明代理与内置 `:53` DNS（也可按需外接 AdGuard Home），同时提供外部订阅正则过滤去重、UniFi / 爱快 / OpenWrt 设备名同步、按设备 IP 临时切换出口、VPS 流量配额与熔断、NextTrace 出口体检及去程路由追踪。
 - **态势大屏与双主题控制台**：提供适合常驻展示的暗夜 3D 态势大屏，以及支持浅色 / 暗色切换的日常管理控制台；面板支持以 PWA 形式安装到移动设备，并内置可离线查阅的组网排障手册。
 - **面向 AI 助手的标准化部署与运维文档**：仓库内置分阶段部署 Runbook 与 `policygate-ops` 运维 Skill，通过 `[AUTO]` / `[NEED_HUMAN]` 划分自动执行与人工确认边界，使 AI 助手能够规范地协助环境预检、部署联调与只读排障。
 
@@ -85,7 +85,7 @@
 
 ### 设备中心
 
-自动汇总 UniFi / 爱快局域网设备、Docker 容器、实时连接数与固定分流策略。管理员可按设备 IP 或网段设置 5 分钟至 24 小时的临时出口切换，支持随时续期或手动恢复，到期自动切回原策略且不改动 `policy.yaml` 与客户端订阅。
+自动汇总 UniFi / 爱快 / OpenWrt 局域网设备、Docker 容器、实时连接数与固定分流策略。管理员可按设备 IP 或网段设置 5 分钟至 24 小时的临时出口切换，支持随时续期或手动恢复，到期自动切回原策略且不改动 `policy.yaml` 与客户端订阅。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-devices-dark.png" />
@@ -225,7 +225,7 @@ CT10_DOCKER=1 go test -v -count=1 -run TestCT10 ./test/contract/...
 
 ## 路由器配置与文档
 
-常见路由器均支持数据面组网；其中 **UniFi** 内置只读 API 联动（实时连接、流量统计、DNS 日志与设备中心同步设备名，并支持 DDNS 读取主路由 WAN IP），**爱快（iKuai）** 支持 3.x / 4.x 只读设备名同步。
+常见路由器均支持数据面组网；其中 **UniFi** 内置只读 API 联动（实时连接、流量统计、DNS 日志与设备中心同步设备名，并支持 DDNS 读取主路由 WAN IP），**爱快（iKuai）** 支持 3.x / 4.x 只读设备名同步，**OpenWrt** 支持纯 Go SSH 只读设备名自动同步（零插件通吃 OpenWrt / ImmortalWrt / iStoreOS）。
 
 | 分类 | 文档与组件 |
 | :--- | :--- |

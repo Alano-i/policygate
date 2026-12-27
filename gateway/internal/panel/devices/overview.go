@@ -127,6 +127,7 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 		}
 		v := s.clients[ip]
 		ik := s.ikuaiClients[ip]
+		ow := s.openwrtClients[ip]
 		name, _ := s.Resolve(ip)
 		vlan := api.Int(v["vlan"])
 		if vlan == 0 {
@@ -138,14 +139,14 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 		}
 		d := &row{
 			Kind: "device", IP: ip, Name: name,
-			MAC:      strings.ToLower(api.Or(api.S(v, "mac"), api.S(ik, "mac"))),
-			Alias:    api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name")),
-			Hostname: api.Or(api.S(v, "hostname"), api.S(ik, "hostname")),
+			MAC:      strings.ToLower(api.Or(api.S(v, "mac"), api.S(ik, "mac"), api.S(ow, "mac"))),
+			Alias:    api.Or(api.S(s.aliases[ip], "alias"), api.S(v, "name"), api.S(ik, "name"), api.S(ow, "name")),
+			Hostname: api.Or(api.S(v, "hostname"), api.S(ik, "hostname"), api.S(ow, "hostname")),
 			Vendor:   api.Or(api.S(v, "vendor"), api.S(v, "oui"), api.S(ik, "vendor")),
-			Network:  api.Or(api.S(v, "network"), api.S(ik, "network")),
+			Network:  api.Or(api.S(v, "network"), api.S(ik, "network"), api.S(ow, "network")),
 			VLAN:     vlan,
 			Wired:    wired,
-			Online:   v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)),
+			Online:   v["online"] == true || (ik["online"] == true && s.ikuaiOnlineFresh(now)) || (ow["online"] == true && s.openwrtOnlineFresh(now)),
 		}
 		byIP[ip] = d
 		return d
@@ -156,7 +157,7 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 			get(displayIP(p))
 		}
 	}
-	for _, source := range []map[string]M{s.clients, s.ikuaiClients, s.aliases} {
+	for _, source := range []map[string]M{s.clients, s.ikuaiClients, s.openwrtClients, s.aliases} {
 		for ip := range source {
 			if p := prefix(ip); p.IsSingleIP() {
 				get(displayIP(p))

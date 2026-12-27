@@ -87,6 +87,7 @@ function sourceLabel(src: string): string {
   if (src === "manual") return "别名";
   if (src === "unifi") return "UniFi";
   if (src === "ikuai") return "爱快";
+  if (src === "openwrt") return "OpenWrt";
   if (src === "wireguard") return "WG";
   return "";
 }
