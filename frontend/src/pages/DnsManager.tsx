@@ -1798,7 +1798,7 @@ export function DnsManager({
                             </span>
                           </span>
                           {row.answers.length > 0 && (
-                            <span className="mono truncate max-w-[200px]">{row.answers.slice(0, 2).join(", ")}</span>
+                            <span className="mono truncate max-w-[200px] xl:max-w-[320px] 2xl:max-w-[460px]">{row.answers.slice(0, 2).join(", ")}</span>
                           )}
                         </div>
 
@@ -1830,7 +1830,7 @@ export function DnsManager({
           {activeTab === "rewrites" && (
             <div className="pp-card p-3.5 sm:p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="relative flex-1 min-w-[200px] max-w-sm">
+                <div className="relative flex-1 min-w-[200px] max-w-sm xl:max-w-md 2xl:max-w-lg">
                   <Search
                     size={13}
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"

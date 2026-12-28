@@ -1450,7 +1450,7 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                   ) : (
                     <DeviceIcon iconUrl={p.iconUrl} alt="" size={16} />
                   )}
-                  <span className="truncate max-w-[168px]">{p.label}</span>
+                  <span className="truncate max-w-[168px] 2xl:max-w-[240px]">{p.label}</span>
                   <span className="mono tabular-nums text-[10px] opacity-75">{p.count}</span>
                 </button>
               );
@@ -1464,7 +1464,7 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
                 onClick={() => setSourceFilter("ALL")}
                 title="该设备当前无活跃连接，点击取消筛选"
               >
-                <span className="truncate max-w-[168px]">
+                <span className="truncate max-w-[168px] 2xl:max-w-[240px]">
                   {sourceFilter.startsWith("container:")
                     ? sourceFilter.replace(/^container:/, "").replace(":", " · ")
                     : ipDeviceMap[sourceFilter]?.displayName || sourceFilter}

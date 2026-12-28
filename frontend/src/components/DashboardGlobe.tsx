@@ -21,6 +21,7 @@ import {
 import {
   cameraFor,
   computeBearingTether,
+  computeGlobeProjectionFrame,
   flagSrc,
   placeBearings,
   isPinVisible,
@@ -150,15 +151,7 @@ function sameLayout(a: Layout | null, b: Layout | null) {
   );
 }
 function projectionFrame(layout: Layout, zoom: number): Frame {
-  const { w, h, cx, inset } = layout;
-  const space = cx - inset,
-    side = Math.min(w, h);
-  const railPad = w < 580 ? 0 : clamp((space - 440) * 0.25, 0, 56);
-  const globalR = Math.min((w < 580 ? 0.66 : 0.79) * side, space * 0.98 - railPad, 660);
-  const focusR = Math.min(0.89 * side, space - railPad * 0.5, 720);
-  const r = globalR + (focusR - globalR) * zoom;
-  const globalY = w < 580 ? globalR + 32 : Math.max(globalR + 42, 0.51 * h + 0.43 * globalR);
-  const cy = globalY * (1 - zoom) + 0.58 * h * zoom;
+  const { r, cy } = computeGlobeProjectionFrame(layout, zoom);
   return { ...layout, r, cy };
 }
 function cameraBasis({ lat, lng }: LatLng) {

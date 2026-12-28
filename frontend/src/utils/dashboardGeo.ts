@@ -610,3 +610,39 @@ export function computeBearingTether(
 
   return { ax, ay, ex: ax, ey: ay, d: null };
 }
+
+export interface GlobeLayoutMetrics {
+  w: number;
+  h: number;
+  cx: number;
+  inset: number;
+}
+
+export interface GlobeProjectionMetrics {
+  r: number;
+  cy: number;
+  globalR: number;
+  focusR: number;
+}
+
+export function computeGlobeProjectionFrame(
+  layout: GlobeLayoutMetrics,
+  zoom: number,
+): GlobeProjectionMetrics {
+  const safeW = Number.isFinite(layout.w) ? Math.max(0, layout.w) : 0;
+  const safeH = Number.isFinite(layout.h) ? Math.max(0, layout.h) : 0;
+  const safeCx = Number.isFinite(layout.cx) ? Math.max(0, layout.cx) : 0;
+  const safeInset = Number.isFinite(layout.inset) ? Math.max(0, layout.inset) : 0;
+  const space = Math.max(0, safeCx - safeInset);
+  const side = Math.max(0, Math.min(safeW, safeH));
+  const railPad = safeW < 580 ? 0 : clamp((space - 440) * 0.25, 0, 56);
+  const globalR = Math.max(0, Math.min((safeW < 580 ? 0.66 : 0.79) * side, space * 0.98 - railPad, 980));
+  const focusR = Math.max(0, Math.min(0.89 * side, space - railPad * 0.5, 1100));
+  const r = globalR + (focusR - globalR) * zoom;
+  const topClearance = Math.max(42, Math.round(globalR * 0.075));
+  const globalY = safeW < 580 ? globalR + 32 : Math.max(globalR + topClearance, 0.51 * safeH + 0.43 * globalR);
+  const focusTopClearance = focusR > 0 ? Math.max(36, Math.ceil((27 * focusR) / 418) + 8) : 0;
+  const focusY = safeW < 580 ? focusR + 28 : Math.max(focusR + focusTopClearance, 0.58 * safeH);
+  const cy = globalY * (1 - zoom) + focusY * zoom;
+  return { r, cy, globalR, focusR };
+}

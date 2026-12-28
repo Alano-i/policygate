@@ -202,7 +202,7 @@ export function Topbar({
         {!hideQuickSearch && (
           <div
             ref={searchBoxRef}
-            className="hidden md:flex min-w-0 relative flex-1 max-w-md mx-auto"
+            className="hidden md:flex min-w-0 relative flex-1 max-w-md xl:max-w-lg 2xl:max-w-2xl mx-auto"
           >
             <form
               onSubmit={handleSubmit}

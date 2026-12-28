@@ -628,7 +628,7 @@ export function ScenesRegions({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-stretch">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 gap-3.5 items-stretch">
           {policy.scenes.map((scene, sIdx) => {
             const sq = sceneQuery.trim().toLowerCase();
             if (
@@ -1203,7 +1203,7 @@ export function ScenesRegions({
           );
         })()}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-stretch">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 gap-3.5 items-stretch">
           {policy.regions.list.map((reg, idx) => {
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
             const result = searchRegion(reg, preview.matched_all, regionQuery);
@@ -1232,7 +1232,7 @@ export function ScenesRegions({
                   key={node}
                   title={isPrimary ? `主节点：${node}` : node}
                   className={`inline-flex items-center gap-1.5 rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none select-none ${
-                    inTray ? "max-w-full" : "min-w-0 max-w-[164px]"
+                    inTray ? "max-w-full" : "min-w-0 max-w-[164px] 2xl:max-w-[220px]"
                   } ${
                     isPrimary
                       ? "bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"

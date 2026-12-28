@@ -3468,7 +3468,7 @@ export function RulesWorkbench({
             style={{ borderBottom: "1px solid var(--border)" }}
           >
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
-              <div className="relative flex-1 min-w-[180px] max-w-sm">
+              <div className="relative flex-1 min-w-[180px] max-w-sm xl:max-w-md 2xl:max-w-lg">
                 <Search size={14} className="absolute left-2.5 top-2.5" style={{ color: "var(--text-muted)" }} />
                 <input
                   className="pp-input w-full !pl-8 text-xs"
@@ -3698,7 +3698,7 @@ export function RulesWorkbench({
                           )}
                         </div>
                         {getRuleDetail(rule) && (
-                          <div className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md" title={getRuleDetail(rule)} style={{ color: "var(--text-secondary)" }}>
+                          <div className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md xl:max-w-xl 2xl:max-w-xl" title={getRuleDetail(rule)} style={{ color: "var(--text-secondary)" }}>
                             {getRuleDetail(rule)}
                           </div>
                         )}

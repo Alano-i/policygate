@@ -242,7 +242,7 @@ function Plot({ series, hours, end }: { series: History["series"]; hours: number
     y = (v: number) => h - 23 - (v * (h - 33)) / top;
   const minY = y(top),
     maxY = y(0);
-  const ticks = w < 400 ? 3 : 6;
+  const ticks = w < 400 ? 3 : w >= 1100 ? 8 : 6;
   function sample(index: number) {
     if (stamps.length === 0) return;
     setCursor(stamps[Math.max(0, Math.min(stamps.length - 1, index))]);

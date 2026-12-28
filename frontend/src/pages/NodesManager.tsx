@@ -1182,7 +1182,7 @@ export function NodesManager({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4 gap-3.5">
               {subscriptions.map((sub) => {
                 const isSyncing = syncingSubId === sub.id;
                 const ui = sub.userinfo;
@@ -1556,7 +1556,7 @@ export function NodesManager({
                           {exitAction(n)}
                           {badge && (
                             <span
-                              className="max-w-[13rem] truncate rounded-md px-1.5 py-0.5 text-[11px]"
+                              className="max-w-[13rem] 2xl:max-w-[18rem] truncate rounded-md px-1.5 py-0.5 text-[11px]"
                               title={badge.title}
                               style={badge.invalid
                                 ? { color: "var(--warning-ink)", background: "var(--warning-soft)" }
@@ -1598,7 +1598,7 @@ export function NodesManager({
                           const u = mon.usage;
                           const bar = quotaColor(u.used_pct, mon.warn_threshold_pct, u.suspended);
                           return (
-                            <div className="mt-1.5 max-w-[230px] space-y-0.5">
+                            <div className="mt-1.5 max-w-[230px] 2xl:max-w-[320px] space-y-0.5">
                               <div className="flex items-center justify-between gap-2 text-[10px] mono">
                                 <span style={{ color: "var(--text-secondary)" }}>
                                   {formatGB(u.used_bytes)} / {formatGB(u.plan_bytes)}
@@ -1761,7 +1761,7 @@ export function NodesManager({
               </div>
             ) : (
               <div
-                className="grid grid-cols-1 md:grid-cols-2 gap-3"
+                className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4 gap-3"
                 onDragOver={(e) => {
                   if (!vpsDragRef.current) return;
                   e.preventDefault();

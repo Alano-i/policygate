@@ -919,7 +919,7 @@ export function Overview({
           }}
           title={g.selectable ? `临时切换至 ${memberLabel}` : `${groupTypeText} 自动选择`}
         >
-          <span className="inline-block truncate max-w-[140px] leading-none">{memberLabel}</span>
+          <span className="inline-block truncate max-w-[140px] 2xl:max-w-[200px] leading-none">{memberLabel}</span>
           {isTesting && testable ? (
             <span
               className="inline-flex items-center justify-center min-w-[28px]"
@@ -1782,7 +1782,7 @@ export function Overview({
               <span>场景策略组 ({visibleScenes.length})</span>
             </button>
             <SmoothCollapse open={sceneSectionOpen}>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 items-start gap-2.5 pt-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 items-start gap-2.5 pt-2">
                 {visibleScenes.map(renderGroupCard)}
               </div>
             </SmoothCollapse>
@@ -1805,7 +1805,7 @@ export function Overview({
               <span>地区节点组 ({visibleRegions.length})</span>
             </button>
             <SmoothCollapse open={regionSectionOpen}>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 items-start gap-2.5 pt-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 items-start gap-2.5 pt-2">
                 {visibleRegions.map(renderGroupCard)}
               </div>
             </SmoothCollapse>
@@ -1818,7 +1818,7 @@ export function Overview({
               <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
                 手动与自动选择组 ({visibleUtilities.length})
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 items-start gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 items-start gap-2.5">
                 {visibleUtilities.map(renderGroupCard)}
               </div>
             </div>

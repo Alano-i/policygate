@@ -656,11 +656,11 @@ function Panel({
 
         {/* Main View */}
         <main
-          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-7 overflow-y-auto ${
+          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-6 xl:px-8 2xl:px-10 overflow-y-auto ${
             showDirtyBanner ? "pb-36 md:pb-20" : "pb-24 md:pb-12"
           }`}
         >
-          <div className="max-w-6xl mx-auto">
+          <div className="w-full max-w-[2400px] mx-auto">
             {loadErr ? (
               <div
                 className="pp-card p-6 space-y-3"
