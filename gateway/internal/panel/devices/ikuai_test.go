@@ -513,9 +513,10 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 		"aa:bb:cc:00:00:02": "历史离线手机",
 		"aa:bb:cc:00:00:04": "Aqara P100门锁",
 	}
-	// 在线设备占领 198.51.100.118（首候选 client_vendor/client_model 为 Unknown 时不遮蔽后续有效 manufacturer/model_name）
+	// 在线设备占领 198.51.100.118（直接提取 client_model）；198.51.100.119 单独验证首候选 Unknown 时回退至 model_name / manufacturer
 	ikUnit.mergeClientRows(merged, comments, []any{
-		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:01", "client_vendor": "Unknown", "manufacturer": "OPPO", "client_model": "Unknown", "model_name": "OPPO%20Watch%20A58"},
+		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:01", "client_vendor": "Unknown", "client_model": "OPPO%20Watch%20A58"},
+		M{"ip_addr": "198.51.100.119", "mac": "aa:bb:cc:00:00:09", "client_vendor": "Unknown", "manufacturer": "Apple", "client_model": "Unknown", "model_name": "HomePod%20mini"},
 	}, "ikuai-lanip", true)
 	// 同一 MAC 的 DHCP 租约应能正常补齐 dhcp_hostname 与真实 vendor
 	ikUnit.mergeClientRows(merged, comments, []any{
@@ -532,6 +533,10 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 	c118 := merged["198.51.100.118"]
 	if api.S(c118, "mac") != "aa:bb:cc:00:00:01" || api.S(c118, "model") != "OPPO Watch A58" || api.S(c118, "dhcp_hostname") != "oppo-watch" || api.S(c118, "vendor") != "OPPO" || api.S(c118, "name") == "历史离线手机" {
 		t.Fatalf("unexpected merged online client 198.51.100.118: %+v", c118)
+	}
+	c119 := merged["198.51.100.119"]
+	if api.S(c119, "model") != "HomePod mini" || api.S(c119, "vendor") != "Apple" {
+		t.Fatalf("expected Unknown candidates on 198.51.100.119 to fall back to model_name/manufacturer: %+v", c119)
 	}
 	c122 := merged["198.51.100.122"]
 	if api.S(c122, "mac") != "aa:bb:cc:00:00:04" || api.S(c122, "name") != "Aqara P100门锁" || api.S(c122, "vendor") != "AzureWave" || api.S(c122, "model") != "" {

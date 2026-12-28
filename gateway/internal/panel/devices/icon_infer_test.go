@@ -408,16 +408,23 @@ func TestLayeredFingerprintCatalogAndContainerInference(t *testing.T) {
 		t.Fatalf("cross-collector mismatched MAC must not synthesize specific model icon, got %q", got)
 	}
 
-	// 验证 IconCatalog.Close 可立即取消在途请求并干净汇合后台加载协程
+	// 验证 IconCatalog.Close 在请求确已进入服务端后可立即取消在途请求，且在超时保护内干净汇合后台加载协程
 	hang := make(chan struct{})
+	reqStarted := make(chan struct{}, 2)
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 		case <-hang:
 		}
 	}))
-	defer close(hang)
-	defer slowSrv.Close()
+	defer func() {
+		close(hang)
+		slowSrv.Close()
+	}()
 	closingCat := NewIconCatalog(filepath.Join(t.TempDir(), "closing"), filepath.Join(t.TempDir(), "missing.env"))
 	closingCat.appMetaURL = slowSrv.URL + "/metadata.json"
 	closingCat.unifiPublicURL = slowSrv.URL + "/devicelist.json"
@@ -427,8 +434,21 @@ func TestLayeredFingerprintCatalogAndContainerInference(t *testing.T) {
 		defer close(warmDone)
 		closingCat.Warmup(context.Background())
 	}()
-	time.Sleep(30 * time.Millisecond)
-	closingCat.Close()
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Warmup did not reach catalog server in time")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		closingCat.Close()
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IconCatalog.Close timed out waiting for in-flight load")
+	}
 	select {
 	case <-warmDone:
 	case <-time.After(2 * time.Second):
