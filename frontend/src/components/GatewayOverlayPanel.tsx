@@ -235,6 +235,15 @@ export function GatewayOverlayPanel({
             修改端口
             {showAdvanced ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
+          <button
+            type="button"
+            className="pp-btn pp-btn-primary !h-[26px] !px-2.5 !text-[11.5px]"
+            disabled={savingOverlay}
+            onClick={() => void onSaveOverlay()}
+          >
+            {savingOverlay ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+            保存网关模板
+          </button>
         </div>
       </div>
 
@@ -286,7 +295,7 @@ export function GatewayOverlayPanel({
                 </span>
                 <button
                   type="button"
-                  className="border-0 bg-transparent p-0 text-[11px] font-semibold cursor-pointer hover:underline shrink-0"
+                  className="pg-inline-action border-0 bg-transparent text-[11px] font-semibold cursor-pointer shrink-0"
                   style={{ color: "var(--accent)" }}
                   onClick={() => onResetMixed(!resetMixed)}
                 >
@@ -440,18 +449,6 @@ export function GatewayOverlayPanel({
                 }}
               />
             </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              className="pp-btn pp-btn-primary text-xs"
-              disabled={savingOverlay}
-              onClick={() => void onSaveOverlay()}
-            >
-              {savingOverlay ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-              保存网关模板
-            </button>
           </div>
         </div>
       )}

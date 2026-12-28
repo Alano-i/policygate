@@ -1571,7 +1571,7 @@ export function SystemSettings({
                   <SourceBadge source={sources.gateway_driver} />
                   {capVersion && (
                     <>
-                      <span className="w-px h-3 shrink-0" style={{ background: "var(--border)" }} aria-hidden="true" />
+                      <span className="hidden sm:inline-block w-px h-3 shrink-0" style={{ background: "var(--border)" }} aria-hidden="true" />
                       <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
                         <span
                           className={`pg-status-dot ${

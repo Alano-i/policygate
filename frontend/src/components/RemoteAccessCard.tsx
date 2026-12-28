@@ -2754,15 +2754,17 @@ export function RemoteAccessCard({
                               >
                                 {issuingAcmeEnv === "staging" ? <Loader2 size={11} className="animate-spin" /> : "测试签发"}
                               </button>
-                              <button
-                                type="button"
-                                className={`pg-text-btn${stagingExpanded ? " active" : ""}`}
-                                aria-expanded={stagingExpanded}
-                                onClick={() => setShowStagingDetails((v) => !v)}
-                              >
-                                日志
-                                {stagingExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                              </button>
+                              {!stagingNeedsAttention && (
+                                <button
+                                  type="button"
+                                  className={`pg-text-btn${showStagingDetails ? " active" : ""}`}
+                                  aria-expanded={showStagingDetails}
+                                  onClick={() => setShowStagingDetails((v) => !v)}
+                                >
+                                  日志
+                                  {showStagingDetails ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                </button>
+                              )}
                             </div>
                           </div>
 
