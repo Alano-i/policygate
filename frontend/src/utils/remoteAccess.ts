@@ -1912,7 +1912,9 @@ export function evaluateAcmeEnvStatus(
   }
 
   const nextAllowedTs = env.next_allowed_at ? Date.parse(env.next_allowed_at) : Number.NaN;
-  const backoffActive = Boolean(env.next_allowed_at && !Number.isNaN(nextAllowedTs) && nextAllowedTs > nowMs);
+  const hasParsedNextAllowed = Boolean(env.next_allowed_at && !Number.isNaN(nextAllowedTs));
+  const backoffActive = hasParsedNextAllowed && nextAllowedTs > nowMs;
+  const backoffExpired = env.status === "backoff" && hasParsedNextAllowed && nextAllowedTs <= nowMs;
   const circuitOpen = Boolean(env.circuit_open);
   const circuitReasonLabel = env.circuit_reason
     ? REMOTE_ACCESS_ERROR_LABELS[env.circuit_reason] || env.circuit_reason
@@ -1921,12 +1923,14 @@ export function evaluateAcmeEnvStatus(
   let statusBadge: { tone: BadgeTone; label: string };
   if (circuitOpen) {
     statusBadge = { tone: "error", label: "已熔断" };
-  } else if (backoffActive || env.status === "backoff") {
+  } else if (backoffActive || (env.status === "backoff" && !hasParsedNextAllowed)) {
     statusBadge = { tone: "warn", label: "退避等待中" };
   } else if (env.status === "delivery_pending" || Boolean(env.pending_delivery_generation)) {
     statusBadge = { tone: "warn", label: "待交付到网关" };
   } else if (env.status === "valid" || env.cert_valid) {
     statusBadge = { tone: "ok", label: env.environment === "staging" ? "测试签发通过" : "证书有效" };
+  } else if (backoffExpired) {
+    statusBadge = { tone: "neutral", label: "退避已结束" };
   } else if (env.status === "expired") {
     statusBadge = { tone: "error", label: "证书已过期" };
   } else if (env.status === "idle") {

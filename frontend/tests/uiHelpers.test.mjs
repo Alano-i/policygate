@@ -5,6 +5,8 @@ import {
   classifyLatencyBucket,
   computeDragPreviewOrder,
   computeSpotlightCoords,
+  deriveControlChannelBridge,
+  deriveMonitorChannelBridge,
   FINE_HOVER_MEDIA_QUERY,
   formatArtifactBytes,
   formatArtifactDeltaBytes,
@@ -17,6 +19,8 @@ import {
   hasTrendPointTraffic,
   isGatewayWarnOrError,
   moveItemByStep,
+  parseEffectiveUrlPort,
+  parseListenPort,
   REDUCED_MOTION_MEDIA_QUERY,
   reorderItemsByKeyOrder,
   reorderList,
@@ -259,4 +263,95 @@ test("formatRuntimeGroupTypeLabel maps smart groups consistently across runtime 
   assert.equal(formatRuntimeGroupTypeLabel("selector", "fallback"), "故障转移");
   assert.equal(formatRuntimeGroupTypeLabel("selector", "urltest"), "自动测速");
   assert.equal(formatRuntimeGroupTypeLabel("selector"), "手动选择");
+});
+
+test("gateway connection bridge derivation stays deterministic across UDS/HTTP/HTTPS/SSH and port forwarding", () => {
+  // Port parsing helpers
+  assert.deepEqual(parseEffectiveUrlPort("http://127.0.0.1:19095"), { protocol: "http", port: 19095 });
+  assert.deepEqual(parseEffectiveUrlPort("https://gw.example.test"), { protocol: "https", port: 443 });
+  assert.deepEqual(parseEffectiveUrlPort("http://gw.example.test"), { protocol: "http", port: 80 });
+  assert.deepEqual(parseEffectiveUrlPort(""), { protocol: null, port: null });
+  assert.deepEqual(parseEffectiveUrlPort("ftp://gw.example.test:21"), { protocol: null, port: null });
+  assert.deepEqual(parseEffectiveUrlPort("https://gw.example.test:99999"), { protocol: "https", port: null });
+
+  assert.equal(parseListenPort("127.0.0.1:9095"), 9095);
+  assert.equal(parseListenPort("0.0.0.0:9095"), 9095);
+  assert.equal(parseListenPort("[::1]:9095"), 9095);
+  assert.equal(parseListenPort(":9095"), 9095);
+  assert.equal(parseListenPort("::1"), null);
+  assert.equal(parseListenPort("127.0.0.1:0"), null);
+  assert.equal(parseListenPort("127.0.0.1:70000"), null);
+  assert.equal(parseListenPort("no-port"), null);
+
+  // Row 1: Control / publish channel
+  assert.deepEqual(
+    deriveControlChannelBridge({ gatewayDriver: "native_agent", httpControl: false, gatewayCtlUrl: "" }),
+    { label: "Unix Socket", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "https://gw.example.test:9096",
+    }),
+    { label: "HTTPS", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "http://127.0.0.1:9096",
+    }),
+    { label: "HTTP", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "",
+    }),
+    { label: "未配置", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "not-a-valid-url",
+    }),
+    { label: "未配置", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "legacy_ssh",
+      httpControl: false,
+      gatewayCtlUrl: "https://gw.example.test",
+    }),
+    { label: "SSH", forwarded: false }
+  );
+
+  // Row 2: Real-time monitor channel
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "http://127.0.0.1:19095", clashApiListen: "127.0.0.1:9095" }),
+    { label: "端口转发", forwarded: true }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "https://gw.example.test", clashApiListen: "127.0.0.1:9095" }),
+    { label: "端口转发", forwarded: true }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "http://host.docker.internal:9095", clashApiListen: "127.0.0.1:9095" }),
+    { label: "HTTP", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "https://gw.example.test:9095", clashApiListen: "[::]:9095" }),
+    { label: "HTTPS", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "http://127.0.0.1:19095", clashApiListen: "" }),
+    { label: "HTTP", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "   ", clashApiListen: "127.0.0.1:9095" }),
+    { label: "未配置", forwarded: false }
+  );
 });

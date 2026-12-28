@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
+  ArrowDownToLine,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Compass,
   Copy,
   Eye,
@@ -92,6 +95,7 @@ import {
   isLoopbackUrl,
   sourceBadgeMeta,
 } from "../utils/settingsMeta";
+import { deriveControlChannelBridge, deriveMonitorChannelBridge } from "../utils/uiHelpers";
 import { displayVer } from "../utils/systemUpdate";
 
 interface SystemSettingsProps {
@@ -166,9 +170,19 @@ export function SystemSettings({
   const [gatewaySecret, setGatewaySecret] = useState("");
   const [gatewaySecretSet, setGatewaySecretSet] = useState(false);
   const [clearGatewaySecret, setClearGatewaySecret] = useState(false);
+  const [showMonitorTray, setShowMonitorTray] = useState(false);
+  const [monitorLinkHover, setMonitorLinkHover] = useState(false);
+  const monitorTrayInitRef = useRef(false);
   const [savingGateway, setSavingGateway] = useState(false);
   const [testingGateway, setTestingGateway] = useState(false);
   const [gatewayTestRes, setGatewayTestRes] = useState<GatewayTestResponse | null>(null);
+  const [savedGatewayEndpoints, setSavedGatewayEndpoints] = useState<{
+    httpControl: boolean;
+    ctlSocket: string;
+    ctlUrl: string;
+    apiUrl: string;
+    routerSsh: string;
+  } | null>(null);
 
   const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>("native_gateway");
   const [tproxyPort, setTproxyPort] = useState(7895);
@@ -290,7 +304,18 @@ export function SystemSettings({
 
     setGatewayApiUrl(data.gateway_api_url || "");
     setGatewaySecretSet(data.gateway_api_secret_set);
+    if (!monitorTrayInitRef.current) {
+      monitorTrayInitRef.current = true;
+      setShowMonitorTray(nextDriver !== "native_agent" || !(data.gateway_api_url || "").trim());
+    }
     setRouterSsh(data.router_ssh || "");
+    setSavedGatewayEndpoints({
+      httpControl: data.gateway_ctl_socket === "",
+      ctlSocket: data.gateway_ctl_socket ?? DEFAULT_GATEWAY_CTL_SOCKET,
+      ctlUrl: data.gateway_ctl_url || "",
+      apiUrl: data.gateway_api_url || "",
+      routerSsh: data.router_ssh || "",
+    });
     setReloadCmd(nextReloadCmd);
     setCustomReloadMode(!RELOAD_CMD_PRESETS.some((p) => p.value === nextReloadCmd));
     setLocalCheckUrl(data.gateway_local_check_url || "http://127.0.0.1:9095/version");
@@ -468,6 +493,11 @@ export function SystemSettings({
     setGatewayDriver(nextDriver);
     setGatewayTestRes(null);
     setNativeProbe(null);
+    if (nextDriver !== "native_agent" || !gatewayApiUrl.trim()) {
+      setShowMonitorTray(true);
+    } else {
+      setShowMonitorTray(false);
+    }
     const def = OVERLAY_PRESET_DEFAULTS[nextAccess];
     setOverlayPreset(nextAccess);
     setTproxyPort(def.tproxy_port);
@@ -567,6 +597,7 @@ export function SystemSettings({
         mixedPort: res.mixed_port,
         latencyMs: elapsed,
       });
+      setShowNativeAdvanced(true);
       flash(
         "ok",
         `原生网关探测成功：sing-box ${res.singbox_version || "在线"}（TProxy ${res.tproxy_port ?? 7895} / DNS ${
@@ -1413,362 +1444,673 @@ export function SystemSettings({
         </div>
       </section>
 
-      {/* ==================== Card 2: Gateway & sing-box Overlay ==================== */}
-      <section className="pp-card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap">
-            <Server size={16} style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-semibold m-0">2. 代理网关与模板</h3>
-            {embeddedGateway !== null && (
-              <span
-                data-testid="deployment-arch-pill"
-                className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
-                style={{
-                  background: embeddedGateway ? "var(--chip)" : "var(--accent-soft)",
-                  color: embeddedGateway ? "var(--text-secondary)" : "var(--accent)",
-                  border: `1px solid ${
-                    embeddedGateway
-                      ? "var(--border)"
-                      : "color-mix(in srgb, var(--accent) 32%, transparent)"
-                  }`,
-                }}
-              >
-                {embeddedGateway ? "AIO" : "分离部署"}
-              </span>
-            )}
-            <SourceBadge source={sources.gateway_driver} />
-            {onOpenGuide && (
-              <button
-                type="button"
-                className="text-[11px] underline bg-transparent border-0 p-0 cursor-pointer"
-                style={{ color: "var(--text-muted)" }}
-                onClick={() => onOpenGuide("rescue")}
-              >
-                查看组网与升级手册
-              </button>
-            )}
-            {deploymentMode === "client_only" && (
-              <span className="pp-chip text-[11px]" style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
-                当前为纯客户端模式（网关暂未激活）
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {gatewayDriver === "native_agent" && (
-              <button
-                type="button"
-                className="pp-btn text-xs"
-                disabled={probingNative}
-                onClick={() => void handleNativeProbe()}
-              >
-                {probingNative ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
-                探测原生网关
-              </button>
-            )}
-            <button
-              type="button"
-              className="pp-btn text-xs"
-              disabled={testingGateway || (!gatewayApiUrl.trim() && gatewayDriver !== "native_agent")}
-              onClick={() => void handleTestGateway()}
-            >
-              {testingGateway ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-              测试 Clash API
-            </button>
-            <button
-              type="button"
-              className="pp-btn pp-btn-primary text-xs"
-              disabled={savingGateway}
-              onClick={() => void handleSaveGateway()}
-            >
-              {savingGateway ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-              保存网关设置
-            </button>
-          </div>
-        </div>
+      {/* ==================== Card 2: Gateway & sing-box Overlay (V3 Precision Layout) ==================== */}
+      <section className="pp-card p-4 sm:p-5 space-y-5">
+        {(() => {
+          const ctlBridge = deriveControlChannelBridge({
+            gatewayDriver,
+            httpControl,
+            gatewayCtlUrl,
+          });
+          const monBridge = deriveMonitorChannelBridge({
+            gatewayApiUrl,
+            clashApiListen,
+          });
+          const ctlPanelAddr =
+            gatewayDriver === "native_agent"
+              ? httpControl
+                ? gatewayCtlUrl.trim() || "未配置跨机地址"
+                : gatewayCtlSocket || DEFAULT_GATEWAY_CTL_SOCKET
+              : routerSsh.trim() || "未配置 SSH 目标";
+          const ctlPanelSub =
+            gatewayDriver === "native_agent"
+              ? httpControl
+                ? gatewayCtlTokenSet && !clearGatewayCtlToken
+                  ? "跨机 HTTP · 已保存面板密钥"
+                  : "跨机 HTTP 控制口"
+                : gatewayCtlTokenFileAvail && !gatewayCtlTokenSet
+                ? "同机 Unix Domain Socket · 已挂载密钥文件"
+                : gatewayCtlTokenSet && !clearGatewayCtlToken
+                ? "同机 Unix Domain Socket · 已保存面板密钥"
+                : "同机 Unix Domain Socket"
+              : sshInfo?.active_key_source === "managed"
+              ? "面板托管 Ed25519 密钥"
+              : sshInfo?.active_key_source === "legacy"
+              ? "外部挂载 SSH 密钥"
+              : "待在下方第 3 卡片配置 SSH";
+          const ctlGwAddr =
+            gatewayDriver === "native_agent"
+              ? httpControl
+                ? extractHostFromUrl(gatewayCtlUrl) || "gateway-ctl"
+                : (gatewayCtlSocket || DEFAULT_GATEWAY_CTL_SOCKET).split("/").pop() || "gateway-ctl.sock"
+              : gatewayAccessType === "openwrt_momo"
+              ? "OpenWrt momo"
+              : "通用 Linux sing-box";
+          const ctlGwSub = gatewayDriver === "native_agent" ? "原生控制守护进程" : "远程重载服务";
+          const ctlMatchesSaved = Boolean(
+            savedGatewayEndpoints &&
+              savedGatewayEndpoints.httpControl === httpControl &&
+              (httpControl
+                ? savedGatewayEndpoints.ctlUrl.trim() === gatewayCtlUrl.trim()
+                : savedGatewayEndpoints.ctlSocket.trim() === gatewayCtlSocket.trim()) &&
+              !gatewayCtlToken &&
+              !clearGatewayCtlToken
+          );
+          const sshMatchesSaved = Boolean(
+            savedGatewayEndpoints && savedGatewayEndpoints.routerSsh.trim() === routerSsh.trim()
+          );
+          const ctlHealthy =
+            gatewayDriver === "native_agent"
+              ? Boolean(nativeProbe?.ok || (!nativeProbe && ctlMatchesSaved && kernelCaps?.source === "native_agent_live"))
+              : Boolean(sshTestRes?.ok || (!sshTestRes && sshMatchesSaved && kernelCaps?.source === "legacy_ssh_live"));
+          const ctlFailed = gatewayDriver === "native_agent" ? nativeProbe?.ok === false : sshTestRes?.ok === false;
 
-        {/* Unified Dual-Driver & Client-Only Kernel Capability Matrix Card */}
-        <GatewayKernelCapabilitiesCard
-          snapshot={kernelCaps}
-          loading={loadingKernelCaps}
-          refreshing={refreshingKernelCaps}
-          savingOverride={savingTargetVersion}
-          savingToggleId={savingToggleId}
-          targetVersion={targetSingboxVersion}
-          featureToggles={kernelFeatureToggles}
-          onRefresh={handleRefreshKernelCapabilities}
-          onChangeTargetVersion={handleChangeTargetVersion}
-          onToggleFeature={handleToggleKernelFeature}
-        />
+          const monPanelAddr = gatewayApiUrl.trim() || "未配置监控地址";
+          const monMatchesSaved = Boolean(
+            savedGatewayEndpoints &&
+              savedGatewayEndpoints.apiUrl.trim() === gatewayApiUrl.trim() &&
+              !gatewaySecret &&
+              !clearGatewaySecret
+          );
+          const monHealthy =
+            gatewayTestRes?.ok === true ||
+            (!gatewayTestRes &&
+              monMatchesSaved &&
+              Boolean(gatewayApiUrl.trim() && kernelCaps?.source === "clash_api_version"));
+          const monFailed = gatewayTestRes?.ok === false;
 
-        {/* 3-in-1 Gateway Access Mode Cards (1:1 parity with Setup Wizard Step 2) */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {GATEWAY_ACCESS_OPTIONS.map((opt) => {
-            const active = gatewayAccessType === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => handleSelectGatewayAccess(opt.id)}
-                className="rounded-xl p-3.5 text-left cursor-pointer transition space-y-1.5"
-                style={{
-                  background: active ? "var(--accent-soft)" : "var(--surface-2)",
-                  border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className="text-xs font-semibold"
-                    style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
-                  >
-                    {opt.title}
-                  </span>
-                  <span
-                    className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
-                    style={{
-                      background: active ? "var(--accent)" : "var(--chip)",
-                      color: active ? "#ffffff" : "var(--text-secondary)",
-                    }}
-                  >
-                    {opt.badge}
-                  </span>
-                </div>
-                <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {opt.summary}
-                </p>
-              </button>
+          const driverShortCopy: Record<GatewayAccessType, { title: string; sub: string }> = {
+            native_gateway: { title: "内置原生 sing-box", sub: "免 SSH · 原子重载与回滚" },
+            openwrt_momo: { title: "外部 OpenWrt momo", sub: "SSH 接入 · Dropbear" },
+            linux_singbox: { title: "外部通用 Linux", sub: "SSH 接入 · systemd / Docker" },
+          };
+
+          const capUnlocked =
+            kernelCaps?.capabilities && kernelCaps.capabilities.length > 0
+              ? `${kernelCaps.capabilities.filter((c) => c.supported).length}/${kernelCaps.capabilities.length}`
+              : null;
+          const capVersion = kernelCaps?.effective_version || null;
+
+          const renderBridgeArrow = (forwarded: boolean) =>
+            forwarded ? (
+              <svg className="pg-bridge-svg forwarded" viewBox="0 0 78 10" fill="none" aria-hidden="true">
+                <line x1="2" y1="5" x2="71" y2="5" stroke="currentColor" strokeWidth="1.4" strokeDasharray="3.5 3" />
+                <path d="M68 1.8 73.5 5 68 8.2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              <svg className="pg-bridge-svg" viewBox="0 0 78 10" fill="none" aria-hidden="true">
+                <line x1="2" y1="5" x2="71" y2="5" stroke="currentColor" strokeWidth="1.4" />
+                <path d="M68 1.8 73.5 5 68 8.2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
             );
-          })}
-        </div>
 
-        {gatewayDriver === "native_agent" && (
-          <div
-            className="rounded-xl p-3.5 space-y-3"
-            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-          >
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="text-xs font-semibold flex items-center gap-1.5">
-                <Radar size={14} style={{ color: "var(--accent)" }} />
-                内置原生控制口（免 SSH · 默认使用同机 Unix Socket）
+          return (
+            <>
+              {/* Top Header */}
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Server size={16} style={{ color: "var(--accent)" }} />
+                    <h3 className="text-[15px] font-semibold m-0" style={{ letterSpacing: "-0.015em" }}>
+                      2. 代理网关与模板
+                    </h3>
+                  </div>
+                  {embeddedGateway !== null && (
+                    <span
+                      data-testid="deployment-arch-pill"
+                      className="inline-flex items-center h-5 px-2 rounded-md text-[11px] font-semibold shrink-0"
+                      style={{
+                        background: "var(--surface-2)",
+                        color: "var(--text-secondary)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      {embeddedGateway ? "AIO" : "分离部署"}
+                    </span>
+                  )}
+                  <SourceBadge source={sources.gateway_driver} />
+                  {capVersion && (
+                    <>
+                      <span className="w-px h-3 shrink-0" style={{ background: "var(--border)" }} aria-hidden="true" />
+                      <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                        <span
+                          className={`pg-status-dot ${
+                            kernelCaps?.stale ? "pg-status-dot-warn" : ctlHealthy || monHealthy ? "pg-status-dot-good" : "pg-status-dot-muted"
+                          }`}
+                        />
+                        <span className="mono font-medium">sing-box {capVersion}</span>
+                        {capUnlocked && (
+                          <span style={{ color: "var(--text-muted)" }}>· {capUnlocked} 特性</span>
+                        )}
+                      </span>
+                    </>
+                  )}
+                  {deploymentMode === "client_only" && (
+                    <span className="pp-chip text-[11px]" style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
+                      纯客户端模式 · 网关未激活
+                    </span>
+                  )}
+                  {onOpenGuide && (
+                    <button
+                      type="button"
+                      className="text-[11px] underline bg-transparent border-0 p-0 cursor-pointer"
+                      style={{ color: "var(--text-muted)" }}
+                      onClick={() => onOpenGuide("rescue")}
+                    >
+                      查看组网与升级手册
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  {gatewayDriver === "native_agent" && (
+                    <button
+                      type="button"
+                      className="pp-btn text-xs"
+                      disabled={probingNative}
+                      onClick={() => void handleNativeProbe()}
+                    >
+                      {probingNative ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
+                      探测原生网关
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pp-btn pp-btn-primary text-xs"
+                    disabled={savingGateway}
+                    onClick={() => void handleSaveGateway()}
+                  >
+                    {savingGateway ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                    保存网关设置
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-2 text-[11px] mono" style={{ color: "var(--text-muted)" }}>
-                <span>
-                  {httpControl
-                    ? `跨机 HTTP：${gatewayCtlUrl.trim()}`
-                    : `同机 UDS：${gatewayCtlSocket || DEFAULT_GATEWAY_CTL_SOCKET}`}
-                </span>
-                {!httpControl && gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
-                  <span className="pp-chip text-[10px]" style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}>
-                    已挂载密钥文件
-                  </span>
-                )}
+
+              {/* Band 1: Concentric 3-in-1 Gateway Driver Selector */}
+              <div className="pg-driver-strip" role="radiogroup" aria-label="网关类型">
+                {GATEWAY_ACCESS_OPTIONS.map((opt) => {
+                  const active = gatewayAccessType === opt.id;
+                  const meta = driverShortCopy[opt.id];
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => handleSelectGatewayAccess(opt.id)}
+                      className={`pg-driver-option${active ? " active" : ""}`}
+                    >
+                      <div className="min-w-0 flex flex-col gap-0.5">
+                        <span className="text-[12.5px] font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+                          {meta.title}
+                        </span>
+                        <span className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                          {meta.sub}
+                        </span>
+                      </div>
+                      <span className="pg-radio-dot" aria-hidden="true" />
+                    </button>
+                  );
+                })}
               </div>
-            </div>
 
-            <label className="flex items-center gap-2 text-xs">
-              控制口连接方式
-              <select className="pp-input" value={httpControl ? "http" : "uds"}
-                onChange={(event) => {
-                  const http = event.target.value === "http";
-                  setHttpControl(http);
-                  setNativeProbe(null);
-                  setGatewayCtlToken("");
-                  if (!http && !gatewayCtlSocket) setGatewayCtlSocket(DEFAULT_GATEWAY_CTL_SOCKET);
-                  setShowNativeAdvanced(true);
-                }}>
-                <option value="uds">同机 UDS</option>
-                <option value="http">跨机 HTTP</option>
-              </select>
-            </label>
-            {nativeProbe && <NativeGatewayStatusCard snapshot={nativeProbe} />}
+              {/* Band 2: 5-Track Aligned Spatial Connection Matrix */}
+              <div className="space-y-2">
+                <div className="pg-v3-eyebrow">
+                  <span>面板至网关连接通道</span>
+                  <span>均指向同一 sing-box 实例</span>
+                </div>
 
-            <div>
-              <button
-                type="button"
-                className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer py-1 px-0 bg-transparent border-0"
-                style={{ color: "var(--text-secondary)" }}
-                aria-expanded={showNativeAdvanced}
-                onClick={() => setShowNativeAdvanced((v) => !v)}
-              >
-                {showNativeAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                高级控制口参数（自定义 Socket / 跨机 URL 与 Bearer Token）
-              </button>
-
-              {showNativeAdvanced && (
-                <div className="mt-2.5 pt-2.5 space-y-3" style={{ borderTop: "1px solid var(--grid)" }}>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <label className="text-xs font-medium">Unix Socket 路径（GATEWAY_CTL_SOCKET）</label>
-                        <SourceBadge source={sources.gateway_ctl_socket} />
-                      </div>
-                      <input
-                        type="text"
-                        className="pp-input w-full mono"
-                        placeholder={DEFAULT_GATEWAY_CTL_SOCKET}
-                        disabled={httpControl} value={gatewayCtlSocket}
-                        onChange={(e) => setGatewayCtlSocket(e.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <label className="text-xs font-medium">跨机控制口地址（GATEWAY_CTL_URL）</label>
-                        <SourceBadge source={sources.gateway_ctl_url} />
-                      </div>
-                      <input
-                        type="text"
-                        className="pp-input w-full mono"
-                        placeholder="https://gateway.example.test"
-                        disabled={!httpControl} value={gatewayCtlUrl}
-                        onChange={(e) => setGatewayCtlUrl(e.target.value)}
-                      />
-                    </div>
+                <div className="pg-matrix-box">
+                  <div className="pg-matrix-grid pg-matrix-header">
+                    <div>通道职责</div>
+                    <div>面板侧访问入口</div>
+                    <div className="text-center">连接方式</div>
+                    <div>网关侧 sing-box 监听</div>
+                    <div className="text-right">操作</div>
                   </div>
 
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <label className="text-xs font-medium">控制口 Bearer Token（GATEWAY_CTL_TOKEN）</label>
-                      <SourceBadge source={sources.gateway_ctl_token} />
-                      {gatewayCtlTokenSet && !clearGatewayCtlToken && (
-                        <span className="text-[11px]" style={{ color: "var(--good-ink)" }}>
-                          已保存面板密钥
+                  {/* Row 1: Control / Publish Channel */}
+                  <div className="pg-matrix-row-wrap">
+                    <div className="pg-matrix-grid pg-matrix-row">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="pg-role-icon">
+                          <ArrowDownToLine size={15} />
                         </span>
-                      )}
+                        <div className="flex flex-col gap-0.5 min-w-0">
+                          <span className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                            配置下发
+                          </span>
+                          <span className="text-[11px] whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                            发布 · 重载 · 证书
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <div className="text-[12.5px] font-medium mono truncate" style={{ color: "var(--text-primary)" }} title={ctlPanelAddr}>
+                          {ctlPanelAddr}
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                          {ctlPanelSub}
+                        </div>
+                      </div>
+
+                      <div className="pg-bridge-cell">
+                        <span className={`pg-bridge-label${ctlBridge.forwarded ? " forwarded" : ""}`}>
+                          {ctlBridge.label}
+                        </span>
+                        {renderBridgeArrow(ctlBridge.forwarded)}
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <div className="flex items-center gap-1.5 text-[12.5px] font-medium mono min-w-0" style={{ color: "var(--text-primary)" }}>
+                          <span
+                            className={`pg-status-dot ${
+                              ctlFailed ? "pg-status-dot-error" : ctlHealthy ? "pg-status-dot-good" : "pg-status-dot-muted"
+                            }`}
+                          />
+                          <span className="truncate" title={ctlGwAddr}>{ctlGwAddr}</span>
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                          {ctlGwSub}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1">
+                        {gatewayDriver === "native_agent" ? (
+                          <>
+                            <button
+                              type="button"
+                              className="pp-btn !h-[26px] !px-2.5 !text-[11.5px]"
+                              disabled={probingNative}
+                              onClick={() => void handleNativeProbe()}
+                            >
+                              {probingNative ? <Loader2 size={12} className="animate-spin" /> : "探测"}
+                            </button>
+                            <button
+                              type="button"
+                              className={`pg-text-btn${showNativeAdvanced ? " active" : ""}`}
+                              aria-expanded={showNativeAdvanced}
+                              onClick={() => setShowNativeAdvanced((v) => !v)}
+                            >
+                              编辑
+                              {showNativeAdvanced ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="pg-text-btn"
+                            onClick={() => {
+                              document.getElementById("gateway-ssh-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                            }}
+                          >
+                            配置 SSH
+                            <ChevronRight size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <input
-                      type="password"
-                      className="pp-input w-full mono"
-                      placeholder={
-                        gatewayCtlTokenSet
-                          ? "已保存（输入新密钥可覆盖）"
-                          : gatewayCtlTokenFileAvail
-                          ? "留空自动回退读取同机 /run/secrets/gateway-ctl/token"
-                          : "跨机独立网关必填；同机部署挂载 token 文件时可留空"
-                      }
-                      value={gatewayCtlToken}
-                      onChange={(e) => {
-                        setGatewayCtlToken(e.target.value);
-                        if (e.target.value) setClearGatewayCtlToken(false);
-                      }}
-                    />
-                    {gatewayCtlTokenSet && (
-                      <label
-                        className="inline-flex items-center gap-1.5 text-xs cursor-pointer pt-1"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={clearGatewayCtlToken}
-                          onChange={(e) => {
-                            setClearGatewayCtlToken(e.target.checked);
-                            if (e.target.checked) setGatewayCtlToken("");
-                          }}
-                        />
-                        清空控制口密钥（清空后同机部署将自动回退读取密钥文件）
-                      </label>
+
+                    {gatewayDriver === "native_agent" && showNativeAdvanced && (
+                      <div className="pg-disclosure-tray space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                          <div className="space-y-1">
+                            <label className="block text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                              控制口连接方式
+                            </label>
+                            <select
+                              className="pp-input w-full"
+                              value={httpControl ? "http" : "uds"}
+                              onChange={(event) => {
+                                const http = event.target.value === "http";
+                                setHttpControl(http);
+                                setNativeProbe(null);
+                                setGatewayCtlToken("");
+                                if (!http && !gatewayCtlSocket) setGatewayCtlSocket(DEFAULT_GATEWAY_CTL_SOCKET);
+                              }}
+                            >
+                              <option value="uds">同机 Unix Domain Socket</option>
+                              <option value="http">跨机 HTTP</option>
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                              <label>Unix Domain Socket 路径</label>
+                              <SourceBadge source={sources.gateway_ctl_socket} />
+                            </div>
+                            <input
+                              type="text"
+                              className="pp-input w-full mono"
+                              placeholder={DEFAULT_GATEWAY_CTL_SOCKET}
+                              disabled={httpControl}
+                              value={gatewayCtlSocket}
+                              onChange={(e) => {
+                                setGatewayCtlSocket(e.target.value);
+                                setNativeProbe(null);
+                              }}
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                              <label>跨机控制口地址</label>
+                              <SourceBadge source={sources.gateway_ctl_url} />
+                            </div>
+                            <input
+                              type="text"
+                              className="pp-input w-full mono"
+                              placeholder="https://gateway.example.test"
+                              disabled={!httpControl}
+                              value={gatewayCtlUrl}
+                              onChange={(e) => {
+                                setGatewayCtlUrl(e.target.value);
+                                setNativeProbe(null);
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                            <div className="flex items-center gap-1.5">
+                              <label>控制口 Bearer Token</label>
+                              <SourceBadge source={sources.gateway_ctl_token} />
+                            </div>
+                            {gatewayCtlTokenSet && !clearGatewayCtlToken && (
+                              <span className="font-medium" style={{ color: "var(--good-ink)" }}>已保存面板密钥</span>
+                            )}
+                          </div>
+                          <input
+                            type="password"
+                            className="pp-input w-full mono"
+                            placeholder={
+                              gatewayCtlTokenSet
+                                ? "输入新密钥可覆盖"
+                                : gatewayCtlTokenFileAvail
+                                ? "留空回退读取 /run/secrets/gateway-ctl/token"
+                                : "跨机网关必填，同机挂载密钥文件可留空"
+                            }
+                            value={gatewayCtlToken}
+                            onChange={(e) => {
+                              setGatewayCtlToken(e.target.value);
+                              setNativeProbe(null);
+                              if (e.target.value) setClearGatewayCtlToken(false);
+                            }}
+                          />
+                          {gatewayCtlTokenSet && (
+                            <label
+                              className="inline-flex items-center gap-1.5 text-xs cursor-pointer pt-0.5"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={clearGatewayCtlToken}
+                                onChange={(e) => {
+                                  setClearGatewayCtlToken(e.target.checked);
+                                  setNativeProbe(null);
+                                  if (e.target.checked) setGatewayCtlToken("");
+                                }}
+                              />
+                              清空控制口密钥，同机部署将回退读取密钥文件
+                            </label>
+                          )}
+                        </div>
+
+                        {nativeProbe && <NativeGatewayStatusCard snapshot={nativeProbe} />}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Row 2: Real-Time Monitor / Clash-Compatible API */}
+                  <div
+                    className={`pg-matrix-row-wrap${monitorLinkHover ? " linked-glow" : ""}`}
+                    onMouseEnter={() => setMonitorLinkHover(true)}
+                    onMouseLeave={() => setMonitorLinkHover(false)}
+                  >
+                    <div className="pg-matrix-grid pg-matrix-row">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="pg-role-icon">
+                          <Activity size={15} />
+                        </span>
+                        <div className="flex flex-col gap-0.5 min-w-0">
+                          <span className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                            实时监控
+                          </span>
+                          <span className="text-[11px] whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                            大屏 · 测速 · 切节点
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <div className="text-[12.5px] font-medium mono truncate" style={{ color: "var(--text-primary)" }} title={monPanelAddr}>
+                          {monPanelAddr}
+                        </div>
+                        <div className="text-[11px] truncate">
+                          {gatewaySecretSet && !clearGatewaySecret ? (
+                            <span className="font-medium" style={{ color: "var(--good-ink)" }}>已保存鉴权密钥</span>
+                          ) : clearGatewaySecret ? (
+                            <span className="font-medium" style={{ color: "var(--warning-ink)" }}>保存后将清空密钥</span>
+                          ) : (
+                            <span style={{ color: "var(--text-muted)" }}>未设置鉴权密钥</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="pg-bridge-cell">
+                        <span className={`pg-bridge-label${monBridge.forwarded ? " forwarded" : ""}`}>
+                          {monBridge.label}
+                        </span>
+                        {renderBridgeArrow(monBridge.forwarded)}
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <div className="flex items-center gap-1.5 text-[12.5px] font-medium mono min-w-0" style={{ color: "var(--text-primary)" }}>
+                          <span
+                            className={`pg-status-dot ${
+                              monFailed ? "pg-status-dot-error" : monHealthy ? "pg-status-dot-good" : "pg-status-dot-muted"
+                            }`}
+                          />
+                          <span className="truncate" title={clashApiListen}>{clashApiListen || "未配置"}</span>
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                          Clash 兼容接口
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          className="pp-btn !h-[26px] !px-2.5 !text-[11.5px]"
+                          disabled={testingGateway || (!gatewayApiUrl.trim() && gatewayDriver !== "native_agent")}
+                          onClick={() => void handleTestGateway()}
+                        >
+                          {testingGateway ? <Loader2 size={12} className="animate-spin" /> : "测试"}
+                        </button>
+                        <button
+                          type="button"
+                          className={`pg-text-btn${showMonitorTray ? " active" : ""}`}
+                          aria-expanded={showMonitorTray}
+                          onClick={() => setShowMonitorTray((v) => !v)}
+                        >
+                          编辑
+                          {showMonitorTray ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {showMonitorTray && (
+                      <div className="pg-disclosure-tray space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                              <div className="flex items-center gap-1.5">
+                                <label>面板访问地址</label>
+                                <SourceBadge source={sources.gateway_api_url} />
+                              </div>
+                              <span className="font-normal" style={{ color: "var(--text-muted)" }}>面板发起请求的目标</span>
+                            </div>
+                            <input
+                              type="text"
+                              className="pp-input w-full mono"
+                              placeholder={gatewayDriver === "native_agent" ? "http://host.docker.internal:9095" : "http://192.168.1.2:9095"}
+                              value={gatewayApiUrl}
+                              onChange={(e) => {
+                                setGatewayApiUrl(e.target.value);
+                                setGatewayTestRes(null);
+                              }}
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                              <div className="flex items-center gap-1.5">
+                                <label>接口鉴权密钥</label>
+                                <SourceBadge source={sources.gateway_api_secret} />
+                              </div>
+                              {gatewaySecretSet && !clearGatewaySecret && (
+                                <span className="font-medium" style={{ color: "var(--good-ink)" }}>已保存</span>
+                              )}
+                            </div>
+                            <input
+                              type="password"
+                              className="pp-input w-full mono"
+                              placeholder={gatewaySecretSet ? "输入新密钥可覆盖" : "留空表示无鉴权"}
+                              value={gatewaySecret}
+                              onChange={(e) => {
+                                setGatewaySecret(e.target.value);
+                                setGatewayTestRes(null);
+                                if (e.target.value) setClearGatewaySecret(false);
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3 flex-wrap">
+                          {gatewaySecretSet ? (
+                            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+                              <input
+                                type="checkbox"
+                                checked={clearGatewaySecret}
+                                onChange={(e) => {
+                                  setClearGatewaySecret(e.target.checked);
+                                  setGatewayTestRes(null);
+                                  if (e.target.checked) setGatewaySecret("");
+                                }}
+                              />
+                              保存时清空已保存密钥
+                            </label>
+                          ) : (
+                            <span />
+                          )}
+                          <button
+                            type="button"
+                            className="pp-btn !h-[26px] !px-2.5 !text-[11.5px]"
+                            disabled={testingGateway || (!gatewayApiUrl.trim() && gatewayDriver !== "native_agent")}
+                            onClick={() => void handleTestGateway()}
+                          >
+                            {testingGateway ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                            验证连通性
+                          </button>
+                        </div>
+
+                        {gatewayTestRes && (
+                          <div
+                            className="rounded-lg px-3 py-2 text-xs"
+                            style={{
+                              background: gatewayTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                              color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                              border: `1px solid ${gatewayTestRes.ok ? "var(--good)" : "var(--critical)"}`,
+                            }}
+                          >
+                            {gatewayTestRes.ok
+                              ? `连通正常 · ${gatewayTestRes.version} · 往返延迟 ${gatewayTestRes.latency_ms} ms`
+                              : gatewayTestRes.error}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* Compact Feedback Strip When Monitor Tray Is Collapsed */}
+              {!showMonitorTray && gatewayTestRes && (
+                <div
+                  className="rounded-lg px-3.5 py-2 text-xs flex items-center justify-between gap-2"
+                  style={{
+                    background: gatewayTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
+                    color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                  }}
+                >
+                  <span>
+                    {gatewayTestRes.ok
+                      ? `实时监控通道正常 · ${gatewayTestRes.version} · 往返延迟 ${gatewayTestRes.latency_ms} ms`
+                      : gatewayTestRes.error}
+                  </span>
+                  <button
+                    type="button"
+                    className="pg-text-btn"
+                    style={{ color: "inherit" }}
+                    onClick={() => setGatewayTestRes(null)}
+                  >
+                    关闭
+                  </button>
+                </div>
               )}
-            </div>
-          </div>
-        )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <label className="text-xs font-medium">网关 Clash API 地址</label>
-              <SourceBadge source={sources.gateway_api_url} />
-            </div>
-            <input
-              type="text"
-              className="pp-input w-full mono"
-              placeholder={gatewayDriver === "native_agent" ? "http://host.docker.internal:9095" : "http://192.168.1.2:9095"}
-              value={gatewayApiUrl}
-              onChange={(e) => setGatewayApiUrl(e.target.value)}
-            />
-          </div>
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <label className="text-xs font-medium">Clash API 密钥</label>
-              <SourceBadge source={sources.gateway_api_secret} />
-              {gatewaySecretSet && !clearGatewaySecret && (
-                <span className="text-[11px]" style={{ color: "var(--good-ink)" }}>
-                  已设置
-                </span>
-              )}
-            </div>
-            <input
-              type="password"
-              className="pp-input w-full mono"
-              placeholder={gatewaySecretSet ? "已保存（输入新密钥可覆盖）" : "留空表示无鉴权"}
-              value={gatewaySecret}
-              onChange={(e) => {
-                setGatewaySecret(e.target.value);
-                if (e.target.value) setClearGatewaySecret(false);
-              }}
-            />
-          </div>
-        </div>
+              {/* Band 3: Hairline-Divided 4-Cell Port Template Strip */}
+              <GatewayOverlayPanel
+                title="网关本地端口模板"
+                gatewayDriver={gatewayDriver}
+                gatewayCtlSocket={httpControl ? "" : gatewayCtlSocket}
+                gatewayCtlUrl={httpControl ? gatewayCtlUrl : ""}
+                gatewayCtlToken={gatewayCtlToken}
+                clearGatewayCtlToken={clearGatewayCtlToken}
+                overlayPreset={overlayPreset}
+                tproxyPort={tproxyPort}
+                dnsPort={dnsPort}
+                mixedPort={mixedPort}
+                resetMixed={resetMixed}
+                onResetMixed={setResetMixed}
+                clashApiListen={clashApiListen}
+                cacheFilePath={cacheFilePath}
+                routerSsh={routerSsh}
+                savingOverlay={savingOverlay}
+                overlaySecretSet={overlaySecretSet}
+                showSecretBadge={true}
+                monitorLinkActive={monitorLinkHover}
+                onMonitorLinkHover={setMonitorLinkHover}
+                onSelectPreset={handleSelectOverlayPreset}
+                onFieldsChange={handleOverlayFieldsChange}
+                onNativeDetected={handleNativeOverlayDetected}
+                onSaveOverlay={handleSaveOverlay}
+              />
 
-        {gatewaySecretSet && (
-          <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
-            <input
-              type="checkbox"
-              checked={clearGatewaySecret}
-              onChange={(e) => {
-                setClearGatewaySecret(e.target.checked);
-                if (e.target.checked) setGatewaySecret("");
-              }}
-            />
-            显式清空 Clash API 密钥（用于局域网无鉴权网关，保存时同步清空）
-          </label>
-        )}
-
-        {gatewayTestRes && (
-          <div
-            className="rounded-lg px-3 py-2 text-xs"
-            style={{
-              background: gatewayTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-              color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-              border: `1px solid ${gatewayTestRes.ok ? "var(--good)" : "var(--critical)"}`,
-            }}
-          >
-            {gatewayTestRes.ok
-              ? `连通正常：${gatewayTestRes.version}（耗时 ${gatewayTestRes.latency_ms} ms）`
-              : gatewayTestRes.error}
-          </div>
-        )}
-
-        {/* sing-box Overlay sub-panel */}
-        <GatewayOverlayPanel
-          title="sing-box 网关模板参数"
-          gatewayDriver={gatewayDriver}
-          gatewayCtlSocket={httpControl ? "" : gatewayCtlSocket}
-          gatewayCtlUrl={httpControl ? gatewayCtlUrl : ""}
-          gatewayCtlToken={gatewayCtlToken}
-          clearGatewayCtlToken={clearGatewayCtlToken}
-          overlayPreset={overlayPreset}
-          tproxyPort={tproxyPort}
-          dnsPort={dnsPort}
-          mixedPort={mixedPort}
-          resetMixed={resetMixed}
-          onResetMixed={setResetMixed}
-          clashApiListen={clashApiListen}
-          cacheFilePath={cacheFilePath}
-          routerSsh={routerSsh}
-          savingOverlay={savingOverlay}
-          overlaySecretSet={overlaySecretSet}
-          showSecretBadge={true}
-          onSelectPreset={handleSelectOverlayPreset}
-          onFieldsChange={handleOverlayFieldsChange}
-          onNativeDetected={handleNativeOverlayDetected}
-          onSaveOverlay={handleSaveOverlay}
-        />
+              {/* Unified Kernel Capability Matrix Card */}
+              <GatewayKernelCapabilitiesCard
+                snapshot={kernelCaps}
+                loading={loadingKernelCaps}
+                refreshing={refreshingKernelCaps}
+                savingOverride={savingTargetVersion}
+                savingToggleId={savingToggleId}
+                targetVersion={targetSingboxVersion}
+                featureToggles={kernelFeatureToggles}
+                onRefresh={handleRefreshKernelCapabilities}
+                onChangeTargetVersion={handleChangeTargetVersion}
+                onToggleFeature={handleToggleKernelFeature}
+              />
+            </>
+          );
+        })()}
       </section>
 
       {/* ==================== Card 3: Gateway SSH & Key Management (Hidden in Native Gateway Mode) ==================== */}
       {gatewayDriver === "legacy_ssh" && (
-      <section className="pp-card p-4 sm:p-5 space-y-4">
+      <section id="gateway-ssh-card" className="pp-card p-4 sm:p-5 space-y-4">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Terminal size={16} style={{ color: "var(--accent)" }} />
@@ -1822,7 +2164,10 @@ export function SystemSettings({
               className="pp-input w-full mono"
               placeholder={gatewayHost ? `root@${gatewayHost}` : "root@192.168.1.2"}
               value={routerSsh}
-              onChange={(e) => setRouterSsh(e.target.value)}
+              onChange={(e) => {
+                setRouterSsh(e.target.value);
+                setSshTestRes(null);
+              }}
             />
           </div>
           <div className="space-y-1">

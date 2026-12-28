@@ -356,3 +356,106 @@ export function formatRuntimeGroupTypeLabel(runtimeType: string, configuredType?
   if (rt === "pass") return "跳过";
   return runtimeType;
 }
+
+export interface GatewayBridgeInfo {
+  label: string;
+  forwarded: boolean;
+}
+
+function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Extracts protocol and effective port (defaulting to 80/443) from an HTTP(S) URL.
+ */
+export function parseEffectiveUrlPort(rawUrl?: string | null): {
+  protocol: "http" | "https" | null;
+  port: number | null;
+} {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return { protocol: null, port: null };
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:") {
+      return { protocol: null, port: null };
+    }
+    const protocol = proto === "https:" ? "https" : "http";
+    if (parsed.port) {
+      const n = Number(parsed.port);
+      return { protocol, port: isValidPort(n) ? n : null };
+    }
+    return { protocol, port: protocol === "https" ? 443 : 80 };
+  } catch {
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("https://")) return { protocol: "https", port: null };
+    if (lower.startsWith("http://")) return { protocol: "http", port: null };
+    return { protocol: null, port: null };
+  }
+}
+
+/**
+ * Extracts a valid port from a host:port listen address (supports IPv4, hostname, IPv6 [::1]:9095, and :9095).
+ */
+export function parseListenPort(listenAddr?: string | null): number | null {
+  const trimmed = (listenAddr || "").trim();
+  if (!trimmed) return null;
+  let portStr = "";
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx === -1 || trimmed[closeIdx + 1] !== ":") return null;
+    portStr = trimmed.slice(closeIdx + 2);
+  } else {
+    const colonIdx = trimmed.lastIndexOf(":");
+    if (colonIdx === -1) return null;
+    // Reject bare IPv6 literals without brackets
+    if (trimmed.indexOf(":") !== colonIdx) return null;
+    portStr = trimmed.slice(colonIdx + 1);
+  }
+  if (!/^\d+$/.test(portStr)) return null;
+  const n = Number(portStr);
+  return isValidPort(n) ? n : null;
+}
+
+/**
+ * Deterministic transport bridge label for Row 1 (control / publish channel).
+ * Never fabricates speculative tunnel labels.
+ */
+export function deriveControlChannelBridge(opts: {
+  gatewayDriver: string;
+  httpControl: boolean;
+  gatewayCtlUrl?: string | null;
+}): GatewayBridgeInfo {
+  if (opts.gatewayDriver !== "native_agent") {
+    return { label: "SSH", forwarded: false };
+  }
+  if (!opts.httpControl) {
+    return { label: "Unix Socket", forwarded: false };
+  }
+  const { protocol } = parseEffectiveUrlPort(opts.gatewayCtlUrl);
+  if (!protocol) {
+    return { label: "未配置", forwarded: false };
+  }
+  return { label: protocol === "https" ? "HTTPS" : "HTTP", forwarded: false };
+}
+
+/**
+ * Deterministic transport bridge label for Row 2 (real-time monitor / Clash-compatible API).
+ * Marks "端口转发" only when both effective ports parse cleanly and differ.
+ */
+export function deriveMonitorChannelBridge(opts: {
+  gatewayApiUrl?: string | null;
+  clashApiListen?: string | null;
+}): GatewayBridgeInfo {
+  const rawApiUrl = (opts.gatewayApiUrl || "").trim();
+  if (!rawApiUrl) {
+    return { label: "未配置", forwarded: false };
+  }
+  const { protocol, port: apiPort } = parseEffectiveUrlPort(rawApiUrl);
+  const listenPort = parseListenPort(opts.clashApiListen);
+  if (apiPort !== null && listenPort !== null && apiPort !== listenPort) {
+    return { label: "端口转发", forwarded: true };
+  }
+  return { label: protocol === "https" ? "HTTPS" : "HTTP", forwarded: false };
+}

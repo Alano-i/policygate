@@ -2,10 +2,9 @@ import { useState } from "react";
 import {
   Check,
   ChevronDown,
-  ChevronRight,
+  ChevronUp,
   Loader2,
   Radar,
-  SlidersHorizontal,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useToast } from "./ToastProvider";
@@ -39,31 +38,33 @@ interface GatewayOverlayPanelProps {
   savingOverlay: boolean;
   overlaySecretSet?: boolean;
   showSecretBadge?: boolean;
+  monitorLinkActive?: boolean;
+  onMonitorLinkHover?: (hovering: boolean) => void;
   onSelectPreset: (preset: Exclude<OverlayPreset, "custom">) => void;
   onFieldsChange: (patch: GatewayOverlayFieldsPatch) => void;
   onNativeDetected?: (res: GatewayOverlayDetectResponse) => void;
   onSaveOverlay: () => void | Promise<void>;
 }
 
-const PRESET_CARDS: {
+const PRESET_OPTIONS: {
   id: Exclude<OverlayPreset, "custom">;
   title: string;
   subtitle: string;
 }[] = [
   {
     id: "native_gateway",
-    title: "内置原生 sing-box 网关",
-    subtitle: "推荐 · 免 SSH · default_mark 512",
+    title: "内置原生 sing-box",
+    subtitle: "default_mark 512",
   },
   {
     id: "openwrt_momo",
     title: "OpenWrt momo",
-    subtitle: "适配外部 OpenWrt momo 透明网关",
+    subtitle: "外部 OpenWrt 网关",
   },
   {
     id: "linux_singbox",
     title: "通用 Linux sing-box",
-    subtitle: "适配外部标准 Linux / Docker 网关",
+    subtitle: "systemd 或 Docker",
   },
 ];
 
@@ -82,7 +83,7 @@ export function MixedLoopbackReset({ checked, onChange }: {
 }
 
 export function GatewayOverlayPanel({
-  title = "sing-box 网关模板",
+  title = "网关本地端口模板",
   gatewayDriver = "legacy_ssh",
   gatewayCtlSocket = "",
   gatewayCtlUrl = "",
@@ -100,6 +101,8 @@ export function GatewayOverlayPanel({
   savingOverlay,
   overlaySecretSet,
   showSecretBadge = false,
+  monitorLinkActive = false,
+  onMonitorLinkHover,
   onSelectPreset,
   onFieldsChange,
   onNativeDetected,
@@ -168,8 +171,8 @@ export function GatewayOverlayPanel({
       flash(
         "ok",
         portSummary
-          ? `已从 ${pathText} 自动探测（${verHint}${portSummary}），请点击「保存网关模板」生效`
-          : `已从 ${pathText} 读取网关参数，请点击「保存网关模板」生效`
+          ? `已从 ${pathText} 自动探测，${verHint}${portSummary}，请保存网关模板生效`
+          : `已从 ${pathText} 读取网关参数，请保存网关模板生效`
       );
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -178,207 +181,280 @@ export function GatewayOverlayPanel({
     }
   };
 
+  const mixedDisplay = resetMixed === true ? `127.0.0.1:${mixedPort}` : `${mixedPort}`;
+
   return (
-    <div
-      className="rounded-xl p-4 space-y-3"
-      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-    >
-      {/* Header + Actions */}
-      <div className="flex items-start justify-between gap-2 flex-wrap">
-        <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <SlidersHorizontal size={14} style={{ color: "var(--accent)" }} />
-            <span className="text-sm font-semibold">{title}</span>
-            {showSecretBadge && (
-              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                {overlaySecretSet ? "模板含鉴权密钥" : "模板无鉴权密钥"}
-              </span>
-            )}
-          </div>
-          <p className="text-xs m-0" style={{ color: "var(--text-secondary)" }}>
-            用于让生成的订阅匹配网关当前的代理端口与缓存路径；选择网关类型或点击自动探测即可，一般无需手动修改。
-          </p>
+    <div className="space-y-2">
+      {/* Eyebrow Row */}
+      <div className="pg-v3-eyebrow">
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <span>{title} · 随订阅与配置下发</span>
+          {showSecretBadge && (
+            <span className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+              {overlaySecretSet ? "模板含鉴权密钥" : "模板无鉴权密钥"}
+            </span>
+          )}
+          {(detectedPath || overlayPreset === "custom") && (
+            <span
+              className="pp-chip text-[10px] shrink-0"
+              style={
+                detectedPath
+                  ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                  : { background: "var(--accent-soft)", color: "var(--accent)" }
+              }
+            >
+              {detectedPath ? "已自动探测" : "已自定义"}
+            </span>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
           <button
             type="button"
-            className="pp-btn text-xs"
+            className="pg-text-btn"
             disabled={detecting}
             title={
               isNative
-                ? "通过内置原生控制口（/v1/info）免 SSH 自动读取运行中的端口、内核版本与能力标签"
+                ? "通过内置原生控制口自动读取运行中端口、内核版本与能力标签"
                 : hasSshTarget
                 ? "通过 SSH 只读探测网关当前运行的 sing-box 端口与缓存路径"
-                : "请先配置网关 SSH 地址，即可自动读取真实端口"
+                : "请先配置网关 SSH 地址以自动读取端口"
             }
             style={!canDetect ? { opacity: 0.65 } : undefined}
             onClick={() => void handleDetect()}
           >
-            {detecting ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
-            {isNative ? "从原生网关自动探测" : "从网关自动探测"}
+            {detecting ? <Loader2 size={12} className="animate-spin" /> : <Radar size={12} />}
+            从网关自动读取
           </button>
           <button
             type="button"
-            className="pp-btn pp-btn-primary text-xs"
-            disabled={savingOverlay}
-            onClick={() => void onSaveOverlay()}
+            className={`pg-text-btn${showAdvanced ? " active" : ""}`}
+            aria-expanded={showAdvanced}
+            onClick={() => setShowAdvanced((v) => !v)}
           >
-            {savingOverlay ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-            保存网关模板
+            修改端口
+            {showAdvanced ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
         </div>
       </div>
 
-      {/* 3 Clean Gateway Type Preset Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        {PRESET_CARDS.map((card) => {
-          const active = overlayPreset === card.id;
-          return (
-            <button
-              key={card.id}
-              type="button"
-              onClick={() => handlePresetClick(card.id)}
-              className="rounded-lg px-3.5 py-2.5 text-left cursor-pointer transition flex items-center justify-between gap-2"
-              style={{
-                background: active ? "var(--accent-soft)" : "var(--surface-1)",
-                border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
-              }}
-            >
-              <div className="min-w-0">
-                <div
-                  className="text-xs font-semibold truncate"
-                  style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
-                >
-                  {card.title}
-                </div>
-                <div className="text-[11px] truncate mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                  {card.subtitle}
-                </div>
-              </div>
-              {active && (
-                <span
-                  className="w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0"
-                  style={{ background: "var(--accent)", color: "#ffffff" }}
-                >
-                  <Check size={12} />
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-
-      <MixedLoopbackReset checked={resetMixed} onChange={onResetMixed} />
-
-      {/* Compact Read-Only Parameter Summary Strip */}
-      <div
-        className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap"
-        style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
-      >
-        <div className="text-[11px] mono truncate" style={{ color: "var(--text-secondary)" }}>
-          TProxy {tproxyPort} · DNS {dnsPort} · Mixed {mixedPort} · API {clashApiListen} · {cacheFilePath}
+      {/* Hairline-Divided 4-Cell Port Strip */}
+      <div className="pg-ports-strip">
+        <div className="pg-port-cell">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+            <span>透明代理</span>
+            <span className="mono">TProxy</span>
+          </div>
+          <div className="mono text-[15px] font-semibold leading-tight" style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}>
+            {tproxyPort}
+          </div>
+          <div className="text-[11px] min-h-[18px] flex items-center" style={{ color: "var(--text-secondary)" }}>
+            {overlayPreset === "native_gateway" ? "fwmark 512" : "透明转发"}
+          </div>
         </div>
-        {(detectedPath || overlayPreset === "custom") && (
-          <span
-            className="pp-chip text-[10px] shrink-0"
-            style={
-              detectedPath
-                ? { background: "var(--good-soft)", color: "var(--good-ink)" }
-                : { background: "var(--accent-soft)", color: "var(--accent)" }
-            }
+
+        <div className="pg-port-cell">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+            <span>内核 DNS</span>
+            <span className="mono">UDP/TCP</span>
+          </div>
+          <div className="mono text-[15px] font-semibold leading-tight" style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}>
+            {dnsPort}
+          </div>
+          <div className="text-[11px] min-h-[18px] flex items-center" style={{ color: "var(--text-secondary)" }}>
+            内置转发
+          </div>
+        </div>
+
+        <div className="pg-port-cell">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+            <span>混合代理</span>
+            <span className="mono">Mixed</span>
+          </div>
+          <div
+            className="mono text-[15px] font-semibold leading-tight truncate"
+            style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
+            title={mixedDisplay}
           >
-            {detectedPath ? "已自动探测" : "已自定义"}
-          </span>
-        )}
+            {mixedDisplay}
+          </div>
+          <div className="text-[11px] min-h-[18px] flex items-center justify-between gap-2">
+            {resetMixed !== null ? (
+              <>
+                <span style={{ color: resetMixed ? "var(--good-ink)" : "var(--warning-ink)" }}>
+                  {resetMixed ? "仅网关本机" : "局域网开放"}
+                </span>
+                <button
+                  type="button"
+                  className="border-0 bg-transparent p-0 text-[11px] font-semibold cursor-pointer hover:underline shrink-0"
+                  style={{ color: "var(--accent)" }}
+                  onClick={() => onResetMixed(!resetMixed)}
+                >
+                  {resetMixed ? "恢复开放" : "改为仅本机"}
+                </button>
+              </>
+            ) : (
+              <span style={{ color: "var(--text-secondary)" }}>受控监听</span>
+            )}
+          </div>
+        </div>
+
+        <div
+          className={`pg-port-cell interactive-link${monitorLinkActive ? " linked-glow" : ""}`}
+          onMouseEnter={() => onMonitorLinkHover?.(true)}
+          onMouseLeave={() => onMonitorLinkHover?.(false)}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+            <span>监控管理口</span>
+            <span>Clash 协议</span>
+          </div>
+          <div
+            className="mono text-[15px] font-semibold leading-tight truncate"
+            style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
+            title={clashApiListen}
+          >
+            {clashApiListen || "未配置"}
+          </div>
+          <div className="text-[11px] min-h-[18px] flex items-center" style={{ color: "var(--text-secondary)" }}>
+            对应上方监听端
+          </div>
+        </div>
       </div>
 
-      {/* Collapsible Advanced Drawer (100% Editable When Expanded) */}
-      <div className="pt-0.5">
-        <button
-          type="button"
-          className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer py-1 px-0 bg-transparent border-0"
-          style={{ color: "var(--text-secondary)" }}
-          aria-expanded={showAdvanced}
-          onClick={() => setShowAdvanced((v) => !v)}
+      {/* Inline security confirmation when unauthenticated public Mixed listener is pending reset */}
+      {resetMixed === false && <MixedLoopbackReset checked={resetMixed} onChange={onResetMixed} />}
+
+      {/* Collapsible Template & Advanced Port Drawer */}
+      {showAdvanced && (
+        <div
+          className="rounded-xl p-4 space-y-3.5"
+          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
         >
-          {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          高级端口与路径（一般无需修改）
-        </button>
-
-        {showAdvanced && (
-          <div className="mt-2.5 space-y-3 pt-2.5" style={{ borderTop: "1px solid var(--grid)" }}>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium">TProxy 端口</label>
-                <input
-                  type="number"
-                  className="pp-input w-full mono"
-                  value={tproxyPort}
-                  onChange={(e) => {
-                    setDetectedPath(null);
-                    onFieldsChange({ tproxyPort: Number(e.target.value), preset: "custom" });
-                  }}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium">DNS 端口</label>
-                <input
-                  type="number"
-                  className="pp-input w-full mono"
-                  value={dnsPort}
-                  onChange={(e) => {
-                    setDetectedPath(null);
-                    onFieldsChange({ dnsPort: Number(e.target.value), preset: "custom" });
-                  }}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium">Mixed 混合代理端口</label>
-                <input
-                  type="number"
-                  className="pp-input w-full mono"
-                  value={mixedPort}
-                  onChange={(e) => {
-                    setDetectedPath(null);
-                    onFieldsChange({ mixedPort: Number(e.target.value), preset: "custom" });
-                  }}
-                />
-              </div>
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+              端口模板预设
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium">Clash API 监听地址</label>
-                <input
-                  type="text"
-                  className="pp-input w-full mono"
-                  value={clashApiListen}
-                  onChange={(e) => {
-                    setDetectedPath(null);
-                    onFieldsChange({ clashApiListen: e.target.value, preset: "custom" });
-                  }}
-                />
-                <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
-                  非本机回环地址须设置密钥；Mixed 默认仅本机，远程访问需配置 users。
-                </p>
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium">缓存文件路径（cache_file.path）</label>
-                <input
-                  type="text"
-                  className="pp-input w-full mono"
-                  value={cacheFilePath}
-                  onChange={(e) => {
-                    setDetectedPath(null);
-                    onFieldsChange({ cacheFilePath: e.target.value, preset: "custom" });
-                  }}
-                />
-              </div>
+            <div className="pg-driver-strip" role="radiogroup" aria-label="端口模板预设">
+              {PRESET_OPTIONS.map((opt) => {
+                const active = overlayPreset === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`pg-driver-option${active ? " active" : ""}`}
+                    onClick={() => handlePresetClick(opt.id)}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+                        {opt.title}
+                      </div>
+                      <div className="text-[11px] truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+                        {opt.subtitle}
+                      </div>
+                    </div>
+                    <span className="pg-radio-dot" aria-hidden="true" />
+                  </button>
+                );
+              })}
             </div>
           </div>
-        )}
-      </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                TProxy 端口
+              </label>
+              <input
+                type="number"
+                className="pp-input w-full mono"
+                value={tproxyPort}
+                onChange={(e) => {
+                  setDetectedPath(null);
+                  onFieldsChange({ tproxyPort: Number(e.target.value), preset: "custom" });
+                }}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                DNS 端口
+              </label>
+              <input
+                type="number"
+                className="pp-input w-full mono"
+                value={dnsPort}
+                onChange={(e) => {
+                  setDetectedPath(null);
+                  onFieldsChange({ dnsPort: Number(e.target.value), preset: "custom" });
+                }}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                Mixed 混合代理端口
+              </label>
+              <input
+                type="number"
+                className="pp-input w-full mono"
+                value={mixedPort}
+                onChange={(e) => {
+                  setDetectedPath(null);
+                  onFieldsChange({ mixedPort: Number(e.target.value), preset: "custom" });
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                <label>网关侧监控监听地址</label>
+                <span className="mono font-normal" style={{ color: "var(--text-muted)" }}>external_controller</span>
+              </div>
+              <input
+                type="text"
+                className="pp-input w-full mono"
+                value={clashApiListen}
+                onChange={(e) => {
+                  setDetectedPath(null);
+                  onFieldsChange({ clashApiListen: e.target.value, preset: "custom" });
+                }}
+              />
+              <p className="text-[11px] m-0" style={{ color: "var(--text-muted)" }}>
+                非本机回环地址须设置密钥；Mixed 默认仅本机，远程访问需配置 users。
+              </p>
+            </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+                <label>状态缓存路径</label>
+                <span className="mono font-normal" style={{ color: "var(--text-muted)" }}>cache_file.path</span>
+              </div>
+              <input
+                type="text"
+                className="pp-input w-full mono"
+                value={cacheFilePath}
+                onChange={(e) => {
+                  setDetectedPath(null);
+                  onFieldsChange({ cacheFilePath: e.target.value, preset: "custom" });
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              className="pp-btn pp-btn-primary text-xs"
+              disabled={savingOverlay}
+              onClick={() => void onSaveOverlay()}
+            >
+              {savingOverlay ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+              保存网关模板
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

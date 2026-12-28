@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Cloud,
   Copy,
@@ -239,6 +241,7 @@ export function RemoteAccessCard({
   const [renewingAcme, setRenewingAcme] = useState(false);
   const [cleaningTxt, setCleaningTxt] = useState(false);
   const [acmeActionError, setAcmeActionError] = useState("");
+  const [showStagingDetails, setShowStagingDetails] = useState(false);
 
   // Mode B Step 4: Anti-pollution DDNS sync & conflict-fingerprint-bound explicit takeover confirmation
   const [syncingDdns, setSyncingDdns] = useState(false);
@@ -2272,7 +2275,7 @@ export function RemoteAccessCard({
                 >
                   <div className="flex items-start justify-between gap-2 flex-wrap">
                     <div className="space-y-0.5 min-w-0">
-                      <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                      <div className="font-semibold flex items-center gap-2 flex-wrap">
                         <span
                           className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                           style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
@@ -2280,7 +2283,17 @@ export function RemoteAccessCard({
                           Step 2 &amp; 3
                         </span>
                         <ShieldCheck size={14} style={{ color: "var(--accent)" }} />
-                        <span>ACME DNS-01 自动证书（Let&apos;s Encrypt）</span>
+                        <span>ACME 自动证书</span>
+                        <span
+                          className="inline-flex items-center h-5 px-2 rounded-md text-[10.5px] font-semibold"
+                          style={{
+                            background: "var(--surface-1)",
+                            color: "var(--text-secondary)",
+                            border: "1px solid var(--border)",
+                          }}
+                        >
+                          Let&apos;s Encrypt · DNS-01
+                        </span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                         自动签发并续签单域名证书，到期前 30 天内自动更新至网关。
@@ -2322,28 +2335,33 @@ export function RemoteAccessCard({
                         data-testid="ra-acme-tos-checkbox"
                       />
                       <span>
-                        我已阅读并同意 <strong>Let&apos;s Encrypt 服务条款（Subscriber Agreement / ToS）</strong>
-                        ，允许面板自动注册 ACME 账户并通过 DNS-01 写入/清理临时 TXT 挑战记录。
+                        我已阅读并同意 <strong>Let&apos;s Encrypt 服务条款</strong>
+                        ，允许面板自动注册 ACME 账户并通过 DNS-01 写入或清理临时 TXT 挑战记录。
                       </span>
                     </label>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                       <div className="space-y-1">
-                        <label className="block text-xs font-medium" htmlFor="ra-acme-email-input">
-                          ACME 联系邮箱（contact_email，可选）
-                        </label>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-medium" htmlFor="ra-acme-email-input">
+                            ACME 联系邮箱
+                          </label>
+                          <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                            可选
+                          </span>
+                        </div>
                         <input
                           id="ra-acme-email-input"
                           type="email"
                           className="pp-input w-full mono"
-                          placeholder="可选，例如 admin@example.com"
+                          placeholder="admin@example.com"
                           value={acmeContactEmail}
                           onChange={(e) => setAcmeContactEmail(e.target.value)}
                           data-testid="ra-acme-email-input"
                         />
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        联系邮箱仅在首次注册 ACME 账户时向 Let&apos;s Encrypt 提交，用于接收证书到期或安全通知。
+                        仅在首次注册 ACME 账户时向 Let&apos;s Encrypt 提交，用于接收证书到期或安全通知。
                       </div>
                     </div>
                   </div>
@@ -2367,7 +2385,7 @@ export function RemoteAccessCard({
                           )}
                         </div>
                         <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                          仅验证 DNS-01 传播与凭据链路，不会签发受信任证书，也绝不会下发或暂存给网关。
+                          仅验证 DNS-01 传播与凭据链路，不会签发受信任证书，也不会下发至网关。
                         </div>
                       </div>
                       <button
@@ -2398,7 +2416,7 @@ export function RemoteAccessCard({
                           </span>
                         </div>
                         <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                          签发正式受信任证书；若当前已启用托管模式，签发后将自动更新至网关。
+                          签发正式受信任证书；若已启用托管模式，签发后将自动更新至网关。
                         </div>
                       </div>
                       <button
@@ -2434,275 +2452,388 @@ export function RemoteAccessCard({
                     </div>
                   )}
 
-                  {/* ACME Status Cards: Staging & Production Separated */}
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                    {/* Staging Status Card */}
+                  {/* V3 Hierarchy: Full-Width 3-Column Production Status + Quiet Sandbox Bottom Bar */}
+                  <div className="space-y-2.5">
+                    {/* Production 3-Column Strip */}
                     {(() => {
-                      const stg = acmeStatus?.staging;
-                      const stgStyle = toneStyles(stagingAcmeEval.statusBadge.tone);
-                      return (
-                        <div
-                          className="rounded-lg p-3 space-y-2"
-                          style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
-                          data-testid="ra-acme-staging-card"
-                        >
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="font-semibold text-xs">Staging 测试环境</span>
-                            <span
-                              className="pp-chip text-[10px] font-semibold"
-                              style={{ background: stgStyle.bg, color: stgStyle.fg }}
-                              data-testid="ra-acme-staging-status"
-                            >
-                              {stagingAcmeEval.statusBadge.label}
-                            </span>
-                          </div>
+                      const prod = acmeStatus?.production;
+                      const prodStyle = toneStyles(prodAcmeEval.statusBadge.tone);
+                      const align = prodAcmeEval.gatewayAlignment;
+                      const alignStyle = toneStyles(align.tone);
+                      const totalLife =
+                        typeof prod?.total_lifetime_days === "number" && prod.total_lifetime_days > 0
+                          ? prod.total_lifetime_days
+                          : 90;
+                      const remDays = typeof prod?.days_remaining === "number" ? prod.days_remaining : null;
+                      const lifePct =
+                        remDays === null ? 0 : Math.max(0, Math.min(100, (remDays / totalLife) * 100));
+                      const lifeFillColor =
+                        prodAcmeEval.expiryBadge?.tone === "error"
+                          ? "var(--critical)"
+                          : prodAcmeEval.expiryBadge?.tone === "warn"
+                          ? "var(--warning)"
+                          : "var(--good)";
+                      const shortFp = (fp?: string | null) => {
+                        const s = (fp || "").trim();
+                        if (!s) return "";
+                        return s.length > 20 ? `${s.slice(0, 12)}…${s.slice(-4)}` : s;
+                      };
+                      const renewalDaysLabel = Math.max(
+                        1,
+                        Math.round(prodAcmeEval.expiryBadge?.renewalWindowDays ?? 30)
+                      );
+                      const hasProdAlerts = Boolean(
+                        (prodAcmeEval.backoffActive && prodAcmeEval.backoffDeadline) ||
+                          prodAcmeEval.circuitOpen ||
+                          (prod?.last_error_code && !prodAcmeEval.circuitOpen)
+                      );
 
-                          <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <span>目标域名：{stg?.fqdn ? <span className="mono">{stg.fqdn}</span> : "-"}</span>
-                              <span>账户：{stg?.has_account ? "已注册" : "未注册"}</span>
+                      return (
+                        <div className="space-y-2" data-testid="ra-acme-production-card">
+                          <div
+                            className="pg-cert-strip"
+                            style={{
+                              borderColor: prodAcmeEval.circuitOpen
+                                ? "var(--critical)"
+                                : align.canRetryDelivery
+                                ? "var(--warning)"
+                                : "var(--border)",
+                            }}
+                          >
+                            {/* Column 1: Domain & Status */}
+                            <div className="pg-cert-col">
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+                                <span>托管域名</span>
+                                <span
+                                  className="pp-chip text-[10px] font-semibold"
+                                  style={{ background: prodStyle.bg, color: prodStyle.fg }}
+                                  data-testid="ra-acme-prod-status"
+                                >
+                                  {prodAcmeEval.statusBadge.label}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 text-[15px] font-semibold mono min-w-0" style={{ color: "var(--text-primary)" }}>
+                                <span
+                                  className={`pg-status-dot ${
+                                    prodAcmeEval.circuitOpen
+                                      ? "pg-status-dot-error"
+                                      : prodAcmeEval.statusBadge.tone === "ok"
+                                      ? "pg-status-dot-good"
+                                      : prodAcmeEval.statusBadge.tone === "warn"
+                                      ? "pg-status-dot-warn"
+                                      : "pg-status-dot-muted"
+                                  }`}
+                                />
+                                <span className="truncate" title={prod?.fqdn || form?.fqdn || ""}>
+                                  {prod?.fqdn || form?.fqdn || "未配置域名"}
+                                </span>
+                              </div>
+                              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                                自动写入并清理 DNS TXT 记录
+                              </div>
                             </div>
-                            {stg?.not_after && (
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span>到期时间：<span className="mono">{formatDateTimeShort(stg.not_after)}</span></span>
-                                {stagingAcmeEval.expiryBadge && (
-                                  <span
-                                    className="pp-chip text-[10px]"
-                                    style={{
-                                      background: toneStyles(stagingAcmeEval.expiryBadge.tone).bg,
-                                      color: toneStyles(stagingAcmeEval.expiryBadge.tone).fg,
-                                    }}
-                                  >
-                                    {stagingAcmeEval.expiryBadge.label}
+
+                            {/* Column 2: Certificate Lifetime */}
+                            <div className="pg-cert-col">
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+                                <span>证书余量</span>
+                                <span>≤{renewalDaysLabel} 天自动续签</span>
+                              </div>
+                              <div className="flex items-baseline gap-2">
+                                {remDays !== null ? (
+                                  <>
+                                    <span className="text-[15px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                                      {remDays > 0 ? `剩余 ${remDays} 天` : "已过期"}
+                                    </span>
+                                    <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                                      / {totalLife} 天
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-[15px] font-semibold" style={{ color: "var(--text-muted)" }}>
+                                    尚未签发
                                   </span>
                                 )}
                               </div>
-                            )}
-                            {stg?.leaf_sha256 && (
-                              <div className="truncate" title={stg.leaf_sha256}>
-                                证书指纹：<span className="mono">{stg.leaf_sha256.slice(0, 24)}...</span>
+                              <div className="pg-life-bar" aria-hidden="true">
+                                <div
+                                  className="pg-life-bar-fill"
+                                  style={{ width: `${lifePct}%`, background: lifeFillColor }}
+                                />
                               </div>
-                            )}
+                              <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                                <span className="mono">{prod?.not_after ? `${formatDateTimeShort(prod.not_after)} 到期` : "等待首次签发"}</span>
+                                {prodAcmeEval.expiryBadge && (
+                                  <span
+                                    className="sr-only"
+                                    data-testid="ra-acme-prod-expiry"
+                                  >
+                                    {prodAcmeEval.expiryBadge.label}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Column 3: Dual-End Fingerprint Alignment */}
+                            <div className="pg-cert-col" data-testid="ra-acme-fingerprint-align">
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+                                <span>双端部署一致性</span>
+                                <span
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold shrink-0"
+                                  style={{ color: alignStyle.fg }}
+                                  data-testid="ra-acme-align-badge"
+                                >
+                                  {align.status === "aligned" && <Check size={12} />}
+                                  {align.status === "aligned" ? "已同步" : align.label}
+                                </span>
+                              </div>
+                              <div
+                                className="text-[13.5px] font-semibold mono truncate"
+                                style={{ color: prod?.leaf_sha256 ? "var(--text-primary)" : "var(--text-muted)" }}
+                                title={prod?.leaf_sha256 || ""}
+                              >
+                                {prod?.leaf_sha256 ? shortFp(prod.leaf_sha256) : "未签发"}
+                              </div>
+                              <div className="space-y-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                                {align.status === "aligned" ? (
+                                  <div>面板生产证书与网关在用指纹一致</div>
+                                ) : (
+                                  <>
+                                    <div className="mono text-[10.5px] truncate" title={prod?.leaf_sha256 || ""}>
+                                      面板 {prod?.leaf_sha256 ? shortFp(prod.leaf_sha256) : "未签发"} · 网关{" "}
+                                      {prod?.gateway_installed_sha256 ? shortFp(prod.gateway_installed_sha256) : "尚未安装"}
+                                    </div>
+                                    <div>{align.detail}</div>
+                                  </>
+                                )}
+                                {prod?.delivery_next_retry_at && align.canRetryDelivery && (
+                                  <div style={{ color: "var(--warning-ink)" }}>
+                                    自动交付重试：{formatDateTimeShort(prod.delivery_next_retry_at)}
+                                  </div>
+                                )}
+                                {align.canRetryDelivery && (
+                                  <div className="pt-0.5">
+                                    <button
+                                      type="button"
+                                      className="pp-btn !py-0.5 !px-2 text-[11px]"
+                                      disabled={renewingAcme}
+                                      onClick={() => void handleAcmeRenewNow()}
+                                      data-testid="ra-acme-inline-retry-delivery-btn"
+                                    >
+                                      {renewingAcme ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                                      重试交付到网关
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
                           </div>
 
-                          {/* Staging Backoff Notice */}
-                          {stagingAcmeEval.backoffActive && stagingAcmeEval.backoffDeadline && (
-                            <div
-                              className="rounded px-2.5 py-2 text-[11px] space-y-0.5"
-                              style={{
-                                background: "var(--warning-soft)",
-                                color: "var(--warning-ink)",
-                                border: "1px solid var(--warning)",
-                              }}
-                              data-testid="ra-acme-staging-backoff"
-                            >
-                              <div className="font-semibold flex items-center gap-1">
-                                <Clock size={12} /> Staging 退避窗口截止：{formatDateTimeShort(stagingAcmeEval.backoffDeadline)}
-                              </div>
-                              <div>退避期内禁止重复下单（手动点击亦不可绕过退避）。</div>
-                            </div>
-                          )}
+                          {/* Production Alerts (Shown Only When Active) */}
+                          {hasProdAlerts && (
+                            <div className="space-y-2">
+                              {prodAcmeEval.backoffActive && prodAcmeEval.backoffDeadline && (
+                                <div
+                                  className="rounded-lg px-3 py-2 text-[11px] space-y-0.5"
+                                  style={{
+                                    background: "var(--warning-soft)",
+                                    color: "var(--warning-ink)",
+                                    border: "1px solid var(--warning)",
+                                  }}
+                                  data-testid="ra-acme-prod-backoff"
+                                >
+                                  <div className="font-semibold flex items-center gap-1">
+                                    <Clock size={12} /> 限流/失败退避截止：{formatDateTimeShort(prodAcmeEval.backoffDeadline)}
+                                  </div>
+                                  <div>
+                                    已累计失败 {prod?.consecutive_failures || 1} 次；退避期满前拒绝向 ACME 重复下单，手动触发不可绕过退避。
+                                  </div>
+                                </div>
+                              )}
 
-                          {/* Staging Circuit Open Alert */}
-                          {stagingAcmeEval.circuitOpen && (
-                            <div
-                              className="rounded px-2.5 py-2 text-[11px] space-y-1.5"
-                              style={{
-                                background: "var(--critical-soft)",
-                                color: "var(--critical-ink)",
-                                border: "1px solid var(--critical)",
-                              }}
-                              data-testid="ra-acme-staging-circuit"
-                            >
-                              <div className="font-semibold flex items-center gap-1">
-                                <ShieldAlert size={13} /> Staging 签发已熔断（{stg?.circuit_reason || "CIRCUIT_OPEN"}）
-                              </div>
-                              <div>{stagingAcmeEval.circuitReasonLabel}</div>
-                              <button
-                                type="button"
-                                className="pp-btn !py-1 !px-2 text-[11px]"
-                                disabled={Boolean(issuingAcmeEnv)}
-                                onClick={() => void handleAcmeIssue("staging", { resetCircuit: true })}
-                                data-testid="ra-acme-reset-staging-circuit-btn"
-                              >
-                                <Wrench size={11} /> 重置熔断并重试
-                              </button>
-                            </div>
-                          )}
+                              {prodAcmeEval.circuitOpen && (
+                                <div
+                                  className="rounded-lg px-3 py-2 text-[11px] space-y-1.5"
+                                  style={{
+                                    background: "var(--critical-soft)",
+                                    color: "var(--critical-ink)",
+                                    border: "1px solid var(--critical)",
+                                  }}
+                                  data-testid="ra-acme-prod-circuit"
+                                >
+                                  <div className="font-semibold flex items-center gap-1">
+                                    <ShieldAlert size={13} /> 生产签发已熔断 · {prod?.circuit_reason || "RA_ACME_CIRCUIT_OPEN"}
+                                  </div>
+                                  <div>{prodAcmeEval.circuitReasonLabel}</div>
+                                  {prod?.last_error_message && (
+                                    <div className="opacity-90 break-words">{prod.last_error_message}</div>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="pp-btn !py-1 !px-2.5 text-[11px]"
+                                    disabled={Boolean(issuingAcmeEnv)}
+                                    onClick={() => void handleAcmeIssue("production", { resetCircuit: true })}
+                                    data-testid="ra-acme-reset-prod-circuit-btn"
+                                  >
+                                    {issuingAcmeEnv === "production" ? (
+                                      <Loader2 size={11} className="animate-spin" />
+                                    ) : (
+                                      <Wrench size={11} />
+                                    )}
+                                    重置熔断并重试
+                                  </button>
+                                </div>
+                              )}
 
-                          {stg?.last_error_code && !stagingAcmeEval.circuitOpen && (
-                            <div className="text-[11px] break-words" style={{ color: "var(--critical-ink)" }}>
-                              最近异常：<span className="mono font-semibold">[{stg.last_error_code}]</span>{" "}
-                              {stg.last_error_message || REMOTE_ACCESS_ERROR_LABELS[stg.last_error_code] || ""}
+                              {prod?.last_error_code && !prodAcmeEval.circuitOpen && (
+                                <div className="text-[11px] break-words px-1" style={{ color: "var(--critical-ink)" }}>
+                                  最近异常：<span className="mono font-semibold">[{prod.last_error_code}]</span>{" "}
+                                  {prod.last_error_message || REMOTE_ACCESS_ERROR_LABELS[prod.last_error_code] || ""}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
                       );
                     })()}
 
-                    {/* Production Status Card */}
+                    {/* Quiet Sandbox Bottom Bar */}
                     {(() => {
-                      const prod = acmeStatus?.production;
-                      const prodStyle = toneStyles(prodAcmeEval.statusBadge.tone);
-                      const align = prodAcmeEval.gatewayAlignment;
-                      const alignStyle = toneStyles(align.tone);
+                      const stg = acmeStatus?.staging;
+                      const stgStyle = toneStyles(stagingAcmeEval.statusBadge.tone);
+                      const stagingNeedsAttention = stagingAcmeEval.backoffActive || stagingAcmeEval.circuitOpen;
+                      const stagingExpanded = stagingNeedsAttention || showStagingDetails;
+                      const stagingSummary = stagingAcmeEval.circuitOpen
+                        ? `熔断中 · ${stg?.circuit_reason || "CIRCUIT_OPEN"}`
+                        : stagingAcmeEval.backoffActive && stagingAcmeEval.backoffDeadline
+                        ? `退避等待至 ${formatDateTimeShort(stagingAcmeEval.backoffDeadline)}`
+                        : stg?.cert_valid
+                        ? "DNS-01 传播校验通过，未触碰生产证书"
+                        : stg?.last_error_code
+                        ? stg.status === "backoff" && stg.next_allowed_at && !Number.isNaN(Date.parse(stg.next_allowed_at))
+                          ? `上次记录为 ${stg.last_error_code}，退避窗口已结束，不影响线上续签`
+                          : `上次记录为 ${stg.last_error_code}，不影响线上续签`
+                        : "尚未执行沙箱演练，不影响生产证书";
+
                       return (
-                        <div
-                          className="rounded-lg p-3 space-y-2"
-                          style={{
-                            background: "var(--surface-1)",
-                            border: `1px solid ${
-                              prodAcmeEval.circuitOpen
-                                ? "var(--critical)"
-                                : align.canRetryDelivery
-                                ? "var(--warning)"
-                                : "var(--border)"
-                            }`,
-                          }}
-                          data-testid="ra-acme-production-card"
-                        >
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="font-semibold text-xs">生产证书状态</span>
-                            <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="space-y-2" data-testid="ra-acme-staging-card">
+                          <div className="pg-sandbox-bar">
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                              <span
+                                className={`pg-status-dot ${
+                                  stagingAcmeEval.circuitOpen
+                                    ? "pg-status-dot-error"
+                                    : stagingAcmeEval.backoffActive
+                                    ? "pg-status-dot-warn"
+                                    : stg?.cert_valid
+                                    ? "pg-status-dot-good"
+                                    : "pg-status-dot-muted"
+                                }`}
+                              />
+                              <strong className="text-xs" style={{ color: "var(--text-primary)" }}>
+                                沙箱演练
+                              </strong>
                               <span
                                 className="pp-chip text-[10px] font-semibold"
-                                style={{ background: prodStyle.bg, color: prodStyle.fg }}
-                                data-testid="ra-acme-prod-status"
+                                style={{ background: stgStyle.bg, color: stgStyle.fg }}
+                                data-testid="ra-acme-staging-status"
                               >
-                                {prodAcmeEval.statusBadge.label}
+                                {stagingAcmeEval.statusBadge.label}
                               </span>
-                              {prodAcmeEval.expiryBadge && (
-                                <span
-                                  className="pp-chip text-[10px] font-semibold"
-                                  style={{
-                                    background: toneStyles(prodAcmeEval.expiryBadge.tone).bg,
-                                    color: toneStyles(prodAcmeEval.expiryBadge.tone).fg,
-                                  }}
-                                  data-testid="ra-acme-prod-expiry"
-                                >
-                                  {prodAcmeEval.expiryBadge.label}
-                                </span>
-                              )}
+                              <span className="text-[11.5px] truncate" style={{ color: "var(--text-secondary)" }}>
+                                {stagingSummary}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                className="pp-btn !h-[26px] !px-2.5 !text-[11.5px]"
+                                disabled={Boolean(issuingAcmeEnv) || !dnsCredsSummary?.configured}
+                                onClick={() => void handleAcmeIssue("staging")}
+                              >
+                                {issuingAcmeEnv === "staging" ? <Loader2 size={11} className="animate-spin" /> : "测试签发"}
+                              </button>
+                              <button
+                                type="button"
+                                className={`pg-text-btn${stagingExpanded ? " active" : ""}`}
+                                aria-expanded={stagingExpanded}
+                                onClick={() => setShowStagingDetails((v) => !v)}
+                              >
+                                日志
+                                {stagingExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                              </button>
                             </div>
                           </div>
 
-                          <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <span>目标域名：{prod?.fqdn ? <span className="mono">{prod.fqdn}</span> : "-"}</span>
-                              <span>到期时间：<span className="mono">{formatDateTimeShort(prod?.not_after)}</span></span>
-                            </div>
-
-                            {/* Leaf SHA-256 vs Gateway Installed SHA-256 Fingerprint Alignment */}
+                          {stagingExpanded && (
                             <div
-                              className="pt-2 mt-1 space-y-1"
-                              style={{ borderTop: "1px solid var(--grid)" }}
-                              data-testid="ra-acme-fingerprint-align"
+                              className="rounded-xl p-3 space-y-2 text-[11px]"
+                              style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
                             >
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span className="font-semibold text-[11px]" style={{ color: "var(--text-primary)" }}>
-                                  网关证书同步状态
-                                </span>
-                                <span
-                                  className="pp-chip text-[10px] font-semibold"
-                                  style={{ background: alignStyle.bg, color: alignStyle.fg }}
-                                  data-testid="ra-acme-align-badge"
-                                >
-                                  {align.label}
-                                </span>
+                              <div className="flex items-center justify-between gap-2 flex-wrap" style={{ color: "var(--text-secondary)" }}>
+                                <span>目标域名：{stg?.fqdn ? <span className="mono">{stg.fqdn}</span> : "-"}</span>
+                                <span>账户：{stg?.has_account ? "已注册" : "未注册"}</span>
+                                {stg?.not_after && (
+                                  <span>到期时间：<span className="mono">{formatDateTimeShort(stg.not_after)}</span></span>
+                                )}
                               </div>
-                              <div className="mono text-[10px] truncate" title={prod?.leaf_sha256 || ""}>
-                                面板证书：{prod?.leaf_sha256 ? `${prod.leaf_sha256.slice(0, 24)}...` : "未签发"}
-                              </div>
-                              <div className="mono text-[10px] truncate" title={prod?.gateway_installed_sha256 || ""}>
-                                网关当前证书：
-                                {prod?.gateway_installed_sha256
-                                  ? `${prod.gateway_installed_sha256.slice(0, 24)}...`
-                                  : "尚未安装"}
-                              </div>
-                              <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                                {align.detail}
-                              </div>
-                              {prod?.delivery_next_retry_at && align.canRetryDelivery && (
-                                <div className="text-[10px]" style={{ color: "var(--warning-ink)" }}>
-                                  自动交付重试窗口：{formatDateTimeShort(prod.delivery_next_retry_at)}
+                              {stg?.leaf_sha256 && (
+                                <div className="truncate mono" style={{ color: "var(--text-secondary)" }} title={stg.leaf_sha256}>
+                                  证书指纹：{stg.leaf_sha256.slice(0, 24)}...
                                 </div>
                               )}
-                              {align.canRetryDelivery && (
-                                <div className="pt-1">
+
+                              {stagingAcmeEval.backoffActive && stagingAcmeEval.backoffDeadline && (
+                                <div
+                                  className="rounded px-2.5 py-2 text-[11px] space-y-0.5"
+                                  style={{
+                                    background: "var(--warning-soft)",
+                                    color: "var(--warning-ink)",
+                                    border: "1px solid var(--warning)",
+                                  }}
+                                  data-testid="ra-acme-staging-backoff"
+                                >
+                                  <div className="font-semibold flex items-center gap-1">
+                                    <Clock size={12} /> Staging 退避窗口截止：{formatDateTimeShort(stagingAcmeEval.backoffDeadline)}
+                                  </div>
+                                  <div>退避期内禁止重复下单，手动点击亦不可绕过退避。</div>
+                                </div>
+                              )}
+
+                              {stagingAcmeEval.circuitOpen && (
+                                <div
+                                  className="rounded px-2.5 py-2 text-[11px] space-y-1.5"
+                                  style={{
+                                    background: "var(--critical-soft)",
+                                    color: "var(--critical-ink)",
+                                    border: "1px solid var(--critical)",
+                                  }}
+                                  data-testid="ra-acme-staging-circuit"
+                                >
+                                  <div className="font-semibold flex items-center gap-1">
+                                    <ShieldAlert size={13} /> Staging 签发已熔断 · {stg?.circuit_reason || "CIRCUIT_OPEN"}
+                                  </div>
+                                  <div>{stagingAcmeEval.circuitReasonLabel}</div>
                                   <button
                                     type="button"
-                                    className="pp-btn !py-0.5 !px-2 text-[11px]"
-                                    disabled={renewingAcme}
-                                    onClick={() => void handleAcmeRenewNow()}
-                                    data-testid="ra-acme-inline-retry-delivery-btn"
+                                    className="pp-btn !py-1 !px-2 text-[11px]"
+                                    disabled={Boolean(issuingAcmeEnv)}
+                                    onClick={() => void handleAcmeIssue("staging", { resetCircuit: true })}
+                                    data-testid="ra-acme-reset-staging-circuit-btn"
                                   >
-                                    {renewingAcme ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
-                                    重试交付到网关
+                                    <Wrench size={11} /> 重置熔断并重试
                                   </button>
                                 </div>
                               )}
-                            </div>
-                          </div>
 
-                          {/* Production Backoff Notice (Unbypassable) */}
-                          {prodAcmeEval.backoffActive && prodAcmeEval.backoffDeadline && (
-                            <div
-                              className="rounded px-2.5 py-2 text-[11px] space-y-0.5"
-                              style={{
-                                background: "var(--warning-soft)",
-                                color: "var(--warning-ink)",
-                                border: "1px solid var(--warning)",
-                              }}
-                              data-testid="ra-acme-prod-backoff"
-                            >
-                              <div className="font-semibold flex items-center gap-1">
-                                <Clock size={12} /> 限流/失败退避截止：{formatDateTimeShort(prodAcmeEval.backoffDeadline)}
-                              </div>
-                              <div>
-                                已累计失败 {prod?.consecutive_failures || 1} 次；退避期满前拒绝向 ACME 重复下单，手动触发不可绕过退避。
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Production Circuit Breaker Alert + Explicit Reset & Retry */}
-                          {prodAcmeEval.circuitOpen && (
-                            <div
-                              className="rounded px-2.5 py-2 text-[11px] space-y-1.5"
-                              style={{
-                                background: "var(--critical-soft)",
-                                color: "var(--critical-ink)",
-                                border: "1px solid var(--critical)",
-                              }}
-                              data-testid="ra-acme-prod-circuit"
-                            >
-                              <div className="font-semibold flex items-center gap-1">
-                                <ShieldAlert size={13} /> 生产签发已熔断（{prod?.circuit_reason || "RA_ACME_CIRCUIT_OPEN"}）
-                              </div>
-                              <div>{prodAcmeEval.circuitReasonLabel}</div>
-                              {prod?.last_error_message && (
-                                <div className="opacity-90 break-words">{prod.last_error_message}</div>
+                              {stg?.last_error_code && !stagingAcmeEval.circuitOpen && (
+                                <div className="break-words mono" style={{ color: stagingAcmeEval.backoffActive ? "var(--critical-ink)" : "var(--text-secondary)" }}>
+                                  {stg.last_attempt_at ? `${formatDateTimeShort(stg.last_attempt_at)} · ` : ""}
+                                  {stg.last_error_code} ·{" "}
+                                  {stg.last_error_message || REMOTE_ACCESS_ERROR_LABELS[stg.last_error_code] || ""}
+                                </div>
                               )}
-                              <button
-                                type="button"
-                                className="pp-btn !py-1 !px-2.5 text-[11px]"
-                                disabled={Boolean(issuingAcmeEnv)}
-                                onClick={() => void handleAcmeIssue("production", { resetCircuit: true })}
-                                data-testid="ra-acme-reset-prod-circuit-btn"
-                              >
-                                {issuingAcmeEnv === "production" ? (
-                                  <Loader2 size={11} className="animate-spin" />
-                                ) : (
-                                  <Wrench size={11} />
-                                )}
-                                重置熔断并重试
-                              </button>
-                            </div>
-                          )}
-
-                          {prod?.last_error_code && !prodAcmeEval.circuitOpen && (
-                            <div className="text-[11px] break-words" style={{ color: "var(--critical-ink)" }}>
-                              最近异常：<span className="mono font-semibold">[{prod.last_error_code}]</span>{" "}
-                              {prod.last_error_message || REMOTE_ACCESS_ERROR_LABELS[prod.last_error_code] || ""}
                             </div>
                           )}
                         </div>

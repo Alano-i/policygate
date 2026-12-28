@@ -1124,6 +1124,146 @@ test("Phase 2B: ACME status evaluator covers backoff, circuit breaker, renewal w
   assert.equal(prodAligned.gatewayAlignment.status, "aligned");
   assert.equal(prodAligned.gatewayAlignment.tone, "ok");
   assert.equal(prodAligned.gatewayAlignment.canRetryDelivery, false);
+
+  // Backoff active (future deadline) stays warn
+  const stgBackoffActive = evaluateAcmeEnvStatus(
+    {
+      environment: "staging",
+      status: "backoff",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-10T10:00:00Z",
+      active_generation: "",
+      by_fqdn_count: 0,
+      leaf_sha256: "",
+      not_before: null,
+      not_after: null,
+      total_lifetime_days: null,
+      days_remaining: null,
+      cert_valid: false,
+      gateway_installed_sha256: "",
+      gateway_installed_generation: "",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: "2026-12-14T12:30:00Z",
+      consecutive_failures: 1,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "RA_ACME_DNS_PROPAGATION_TIMEOUT",
+      last_error_message: "DNS propagation timeout",
+      last_attempt_at: "2026-12-14T11:55:00Z",
+      last_success_at: null,
+    },
+    { nowMs }
+  );
+  assert.equal(stgBackoffActive.backoffActive, true);
+  assert.equal(stgBackoffActive.statusBadge.tone, "warn");
+  assert.equal(stgBackoffActive.statusBadge.label, "退避等待中");
+
+  // Backoff expired (past deadline) clears false warn state
+  const stgBackoffExpired = evaluateAcmeEnvStatus(
+    {
+      environment: "staging",
+      status: "backoff",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-10T10:00:00Z",
+      active_generation: "",
+      by_fqdn_count: 0,
+      leaf_sha256: "",
+      not_before: null,
+      not_after: null,
+      total_lifetime_days: null,
+      days_remaining: null,
+      cert_valid: false,
+      gateway_installed_sha256: "",
+      gateway_installed_generation: "",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: "2026-12-12T10:00:00Z",
+      consecutive_failures: 1,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "RA_ACME_DNS_PROPAGATION_TIMEOUT",
+      last_error_message: "DNS propagation timeout",
+      last_attempt_at: "2026-12-12T09:50:00Z",
+      last_success_at: null,
+    },
+    { nowMs }
+  );
+  assert.equal(stgBackoffExpired.backoffActive, false);
+  assert.equal(stgBackoffExpired.statusBadge.tone, "neutral");
+  assert.equal(stgBackoffExpired.statusBadge.label, "退避已结束");
+
+  // Backoff expired with valid cert shows ok state
+  const prodBackoffExpiredValid = evaluateAcmeEnvStatus(
+    {
+      environment: "production",
+      status: "backoff",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-10T10:00:00Z",
+      active_generation: "acme-prod-20261210100000-dddddddd",
+      by_fqdn_count: 1,
+      leaf_sha256: "d".repeat(64),
+      not_before: "2026-12-10T10:00:00Z",
+      not_after: "2027-03-10T10:00:00Z",
+      total_lifetime_days: 90,
+      days_remaining: 85,
+      cert_valid: true,
+      gateway_installed_sha256: "d".repeat(64),
+      gateway_installed_generation: "acme-prod-20261210100000-dddddddd",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: "2026-12-12T10:00:00Z",
+      consecutive_failures: 1,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "RA_ACME_DNS_PROPAGATION_TIMEOUT",
+      last_error_message: "Transient timeout",
+      last_attempt_at: "2026-12-12T09:50:00Z",
+      last_success_at: "2026-12-10T10:00:00Z",
+    },
+    { nowMs, activeManagedSameFqdn: true }
+  );
+  assert.equal(prodBackoffExpiredValid.backoffActive, false);
+  assert.equal(prodBackoffExpiredValid.statusBadge.tone, "ok");
+  assert.equal(prodBackoffExpiredValid.statusBadge.label, "证书有效");
+
+  // Backoff without next_allowed_at stays conservative warn
+  const stgBackoffNoDeadline = evaluateAcmeEnvStatus(
+    {
+      environment: "staging",
+      status: "backoff",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-10T10:00:00Z",
+      active_generation: "",
+      by_fqdn_count: 0,
+      leaf_sha256: "",
+      not_before: null,
+      not_after: null,
+      total_lifetime_days: null,
+      days_remaining: null,
+      cert_valid: false,
+      gateway_installed_sha256: "",
+      gateway_installed_generation: "",
+      pending_delivery_generation: "",
+      delivery_next_retry_at: null,
+      next_allowed_at: null,
+      consecutive_failures: 1,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "RA_ACME_RATE_LIMITED",
+      last_error_message: "Rate limited",
+      last_attempt_at: "2026-12-14T11:55:00Z",
+      last_success_at: null,
+    },
+    { nowMs }
+  );
+  assert.equal(stgBackoffNoDeadline.backoffActive, false);
+  assert.equal(stgBackoffNoDeadline.statusBadge.tone, "warn");
+  assert.equal(stgBackoffNoDeadline.statusBadge.label, "退避等待中");
 });
 
 test("Phase 2B: DDNS evaluator covers paused_unverified_wan, debounce/cooldown, explicit allow_takeover, and hard conflicts", () => {
