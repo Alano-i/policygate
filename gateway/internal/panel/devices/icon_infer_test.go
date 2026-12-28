@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -94,7 +95,7 @@ func TestInferIconURLRejectsLowConfidenceNames(t *testing.T) {
 }
 
 func TestIconRulesAreWellFormed(t *testing.T) {
-	for _, r := range iconRules {
+	for _, r := range slices.Concat(iconRules, vendorFallbackRules) {
 		if got, ok := NormalizeSafeIconURL(r.icon); !ok || got != r.icon {
 			t.Errorf("invalid built-in icon %q", r.icon)
 		}
@@ -142,7 +143,7 @@ func TestInferredIconPriorityAndSources(t *testing.T) {
 		}
 	}
 
-	// A container never takes an inferred icon, from its host or its own name.
+	// Without a loaded app catalog, a container never inherits its host's inferred icon.
 	if got := s.EffectiveIconURL("192.168.1.12", "docker-host", "proxmox"); got != "" {
 		t.Errorf("container inherited %q", got)
 	}
@@ -282,5 +283,137 @@ func TestCatalogSearchSplitsSeparatorsAndCamelCase(t *testing.T) {
 	it := IconCatalogItem{idLower: "home-assistant", nameLower: "home assistant", searchBlob: "home-assistant home assistant"}
 	if s := newCatalogQuery("Home_Assistant").score(it); s != 1000 {
 		t.Errorf("normalized exact score = %d", s)
+	}
+}
+
+func TestLayeredFingerprintCatalogAndContainerInference(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	reg := New(state)
+
+	// 写入本地磁盘缓存的应用图库（含 router、et 等泛指/短词条目，验证不会被误选为默认图标）
+	appItems := []diskCatalogItem{
+		{Source: "app", ID: "lucky", Name: "Lucky", IconURL: "/api/devices/icon/app/lucky"},
+		{Source: "app", ID: "syncthing", Name: "Syncthing", IconURL: "/api/devices/icon/app/syncthing"},
+		{Source: "app", ID: "movie-pilot", Name: "MoviePilot", IconURL: "/api/devices/icon/app/movie-pilot"},
+		{Source: "app", ID: "qbittorrent", Name: "qBittorrent", IconURL: "/api/devices/icon/app/qbittorrent"},
+		{Source: "app", ID: "clouddrive", Name: "Clouddrive", IconURL: "/api/devices/icon/app/clouddrive"},
+		{Source: "app", ID: "router", Name: "Router", IconURL: "/api/devices/icon/app/router"},
+		{Source: "app", ID: "et", Name: "ET", IconURL: "/api/devices/icon/app/et"},
+	}
+	tmpFile, err := reg.catalog.writeTemp(time.Now(), appItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpFile, reg.catalog.diskPath("app")); err != nil {
+		t.Fatal(err)
+	}
+	unifiItems := []diskCatalogItem{
+		{Source: "unifi", ID: "4626", Name: "Apple iPhone 13 Mini", Subtitle: "Apple, Inc. · Smartphone", IconURL: "/api/devices/icon/4626"},
+		{Source: "unifi", ID: "5665", Name: "Apple iPhone 17", Subtitle: "Apple, Inc. · Smartphone", IconURL: "/api/devices/icon/5665"},
+		{Source: "unifi", ID: "6110", Name: "Apple iPhone 18 Pro", Subtitle: "Apple, Inc. · Smartphone", IconURL: "/api/devices/icon/6110"},
+		{Source: "unifi", ID: "6112", Name: "Apple iPhone Duo", Subtitle: "Apple, Inc. · Smartphone", IconURL: "/api/devices/icon/6112"},
+		{Source: "unifi", ID: "2141", Name: "Apple Mac Mini", Subtitle: "Apple, Inc. · Desktop/Laptop", IconURL: "/api/devices/icon/2141"},
+		{Source: "unifi", ID: "4593", Name: "Synology DS920+", Subtitle: "Synology Inc. · NAS", IconURL: "/api/devices/icon/4593"},
+		{Source: "unifi", ID: "4152", Name: "T-Mobile Router", Subtitle: "T-Mobile · Network", IconURL: "/api/devices/icon/4152"},
+		{Source: "unifi", ID: "4575", Name: "Lifx Smart Switch", Subtitle: "Lifx · Smart Home", IconURL: "/api/devices/icon/4575"},
+		{Source: "unifi", ID: "2213", Name: "Linux Mint Debian", Subtitle: "Linux Mint · OS", IconURL: "/api/devices/icon/2213"},
+	}
+	unifiTmp, err := reg.catalog.writeTemp(time.Now(), unifiItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(unifiTmp, reg.catalog.diskPath("unifi")); err != nil {
+		t.Fatal(err)
+	}
+
+	reg.ikuaiClients = map[string]M{
+		// 1) 虚拟机业务名称精确命中应用图库，优先于底层 VMware 厂商 OUI
+		"198.51.100.80": {"name": "Lucky", "vendor": "VMware", "online": true},
+		// 2) 底层 model=iPhone + 简短备注 "13 mini" 自动合成精确命中 Apple iPhone 13 Mini (4626)，即使低优先级 dhcp_hostname 为 "iPhone" 也不截胡
+		"198.51.100.114": {"name": "13 mini", "dhcp_hostname": "iPhone", "model": "iPhone", "vendor": "Apple", "online": true},
+		"198.51.100.124": {"name": "晾衣机", "model": "米家智能晾衣架", "vendor": "Xiaomi", "online": true},
+		"198.51.100.129": {"model": "iPhone", "vendor": "Apple"},
+		// 3) 具体代数型号（iPhone_18_pro / iPhone Duo / DS920+）精确命中 UniFi 细分图标，泛称 Mac mini / Debian 仍保持精选代表图标
+		"198.51.100.118": {"name": "iPhone_18_pro", "model": "iPhone", "vendor": "Apple", "online": true},
+		"198.51.100.119": {"name": "iPhone Duo", "model": "iPhone", "vendor": "Apple", "online": true},
+		"198.51.100.116": {"name": "Mac mini", "model": "Apple Mac mini", "vendor": "Apple", "online": true},
+		"198.51.100.88":  {"name": "Debian", "vendor": "VMware", "online": true},
+		"198.51.100.90":  {"name": "DS920+", "vendor": "Synology", "online": true},
+		// 4) DHCP 原始主机名识别
+		"198.51.100.104": {"name": "主卧灯", "dhcp_hostname": "yeelink-ceiling-v6", "vendor": "Espressif"},
+		// 5) 无名称无具体型号时，专有虚拟化/品牌 OUI 保底
+		"198.51.100.120": {"vendor": "HomeAssistant"},
+		"198.51.100.126": {"vendor": "Proxmox"},
+		"198.51.100.13":  {"name": "ET", "vendor": "VMware"},
+		"198.51.100.123": {"vendor": "Apple"},
+		// 6) 通用网卡芯片厂与泛指词（含 T-Mobile Router / Lifx Smart Switch 去品牌前缀后的泛指短词）绝不误判
+		"198.51.100.200": {"name": "router", "vendor": "Intel"},
+		"198.51.100.201": {"name": "smart switch", "vendor": "AzureWave"},
+		"198.51.100.202": {"vendor": "Broadlink"},
+	}
+	reg.ikuaiTimestamp = float64(time.Now().Unix())
+
+	snap := reg.Snapshot()
+	wantDevices := map[string]string{
+		"198.51.100.80":  "/api/devices/icon/app/lucky",
+		"198.51.100.114": "/api/devices/icon/4626",
+		"198.51.100.124": "/api/devices/icon/app/xiaomi-global",
+		"198.51.100.129": "/api/devices/icon/5665",
+		"198.51.100.118": "/api/devices/icon/6110",
+		"198.51.100.119": "/api/devices/icon/6112",
+		"198.51.100.116": "/api/devices/icon/5419",
+		"198.51.100.88":  "/api/devices/icon/app/debian-linux",
+		"198.51.100.90":  "/api/devices/icon/4593",
+		"198.51.100.104": "/api/devices/icon/4801",
+		"198.51.100.120": "/api/devices/icon/app/home-assistant",
+		"198.51.100.126": "/api/devices/icon/app/proxmox",
+		"198.51.100.13":  "/api/devices/icon/app/vmware",
+		"198.51.100.123": "/api/devices/icon/app/apple",
+		"198.51.100.200": "",
+		"198.51.100.201": "",
+		"198.51.100.202": "",
+	}
+	for ip, want := range wantDevices {
+		if got := snap.IconURL(ip); got != want {
+			t.Errorf("IconURL(%q) = %q, want %q", ip, got, want)
+		}
+		if snap.HasCustomIcon(ip) {
+			t.Errorf("HasCustomIcon(%q) must be false for inferred icon", ip)
+		}
+	}
+
+	// 验证设备先无备注（默认通用 iPhone 5665），后续在爱快改名为 iPhone_18_pro 后自动升级为 6110 专属图标
+	reg.ikuaiClients["198.51.100.129"] = M{"name": "iPhone_18_pro", "model": "iPhone", "vendor": "Apple"}
+	if got := reg.Snapshot().IconURL("198.51.100.129"); got != "/api/devices/icon/6110" {
+		t.Errorf("dynamic rename to iPhone_18_pro: got %q, want /api/devices/icon/6110", got)
+	}
+	// 若改为非型号昵称（如“家人的手机”），仍由底层 model=iPhone 稳健兜底通用 iPhone 图标 5665
+	reg.ikuaiClients["198.51.100.129"] = M{"name": "家人的手机", "model": "iPhone", "vendor": "Apple"}
+	if got := reg.Snapshot().IconURL("198.51.100.129"); got != "/api/devices/icon/5665" {
+		t.Errorf("nickname fallback via underlying model: got %q, want /api/devices/icon/5665", got)
+	}
+
+	// 验证 Docker 容器精确匹配、Compose 实例后缀与末尾主版本号剥离，且不标为自定义图标
+	wantContainers := map[string]string{
+		"syncthing":     "/api/devices/icon/app/syncthing",
+		"moviepilot":    "/api/devices/icon/app/movie-pilot",
+		"qbittorrent-1": "/api/devices/icon/app/qbittorrent",
+		"clouddrive2":   "/api/devices/icon/app/clouddrive",
+		"plain":         "",
+		"et":            "",
+		"115sub-lite":   "",
+	}
+	for cname, want := range wantContainers {
+		if got := snap.EffectiveIconURL("198.51.100.80", "nas-host", cname); got != want {
+			t.Errorf("EffectiveIconURL(container=%q) = %q, want %q", cname, got, want)
+		}
+		if snap.HasCustomContainerIcon("nas-host", cname) {
+			t.Errorf("HasCustomContainerIcon(%q) must be false for inferred icon", cname)
+		}
 	}
 }

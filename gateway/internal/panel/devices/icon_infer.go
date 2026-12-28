@@ -156,11 +156,11 @@ var iconRules = []iconRule{
 	rule("/api/devices/icon/5419", "mac mini"),
 	rule("/api/devices/icon/4731", "mac studio"),
 	rule("/api/devices/icon/5048", "mac pro"),
-	rule("/api/devices/icon/5187", "imac"),
+	rule("/api/devices/icon/5187", "imac|applemac"),
 	rule("/api/devices/icon/5808", "ipad|苹果平板"),
 	rule("/api/devices/icon/5665", "iphone|苹果手机"),
 
-	// Routers and hypervisors
+	// Routers, hypervisors, OS and home platforms
 	rule("/api/devices/icon/app/proxmox-backup-server", "proxmox backup|pbs"),
 	rule("/api/devices/icon/app/proxmox", "proxmox|pve"),
 	rule("/api/devices/icon/app/ikuai", "ikuai|爱快").not("可爱快|爱快乐"),
@@ -169,8 +169,13 @@ var iconRules = []iconRule{
 	rule("/api/devices/icon/app/vmware", "vmware"),
 	rule("/api/devices/icon/app/unraid", "unraid"),
 	rule("/api/devices/icon/app/truenas", "truenas"),
+	rule("/api/devices/icon/app/home-assistant", "home assistant|homeassistant"),
+	rule("/api/devices/icon/app/adguard-home", "adguard home|adguard"),
+	rule("/api/devices/icon/app/debian-linux", "debian"),
+	rule("/api/devices/icon/app/ubuntu-linux", "ubuntu"),
 
 	// NAS
+	rule("/api/devices/icon/app/synology-dsm", "synology dsm|群晖dsm|dsm"),
 	{icon: "/api/devices/icon/2295", any: phrases("synology|diskstation|群晖"), model: synologyModel, without: phrases("router|路由")},
 	rule("/api/devices/icon/5135", "qnap|威联通").not("switch|交换机"),
 	rule("/api/devices/icon/6267", "ugreen|绿联"),
@@ -194,6 +199,10 @@ var iconRules = []iconRule{
 	rule("/api/devices/icon/4133", "raspberry pi|raspberry|raspi|rpi|树莓派"),
 	rule("/api/devices/icon/3578", "hue sync|hue play"),
 	rule("/api/devices/icon/2014", "philips hue|hue bridge"),
+	rule("/api/devices/icon/4543", "aqara g2h|camera hub g2h|g2h智能摄像头|g2h摄像头"),
+	rule("/api/devices/icon/3545", "aqara|绿米"),
+	rule("/api/devices/icon/4801", "yeelight|yeelink|易来"),
+	rule("/api/devices/icon/4788", "格力空调|格力中央空调|格力智能家居|gree air").not("ugreen"),
 
 	// Phones, tablets and multi-product brands
 	rule("/api/devices/icon/5009", "galaxy watch"),
@@ -205,6 +214,7 @@ var iconRules = []iconRule{
 	rule("/api/devices/icon/1105", "xiaomi router|mi router|小米路由"),
 	rule("/api/devices/icon/app/xiaomi-global", "xiaomi|redmi|mijia|mi tv|小米|红米|米家"),
 	rule("/api/devices/icon/app/huawei", "huawei|华为"),
+	rule("/api/devices/icon/1471", "oppo"),
 
 	// Printers need an explicit printer word next to the brand.
 	rule("/api/devices/icon/2199", "laserjet|officejet|deskjet"),
@@ -213,6 +223,22 @@ var iconRules = []iconRule{
 	rule("/api/devices/icon/1616", "canon|佳能").and(printerWords + "|pixma"),
 	rule("/api/devices/icon/1607", "brother|兄弟").and(printerWords),
 	rule("/api/devices/icon/app/printer", "printer|打印机").not("3d|三维|server"),
+}
+
+// vendorFallbackRules 仅对高专属性厂商/虚拟化平台 OUI 提供保底图标，避免通用网卡芯片厂（如 Intel、Realtek、Broadlink、AzureWave）误判。
+var vendorFallbackRules = []iconRule{
+	rule("/api/devices/icon/app/home-assistant", "home assistant|homeassistant"),
+	rule("/api/devices/icon/app/proxmox", "proxmox"),
+	rule("/api/devices/icon/app/vmware", "vmware"),
+	rule("/api/devices/icon/3545", "aqara|lumiunited"),
+	rule("/api/devices/icon/2295", "synology"),
+	rule("/api/devices/icon/5135", "qnap"),
+	rule("/api/devices/icon/6267", "ugreen"),
+	rule("/api/devices/icon/4133", "raspberry"),
+	rule("/api/devices/icon/app/xiaomi-global", "xiaomi"),
+	rule("/api/devices/icon/app/huawei", "huawei"),
+	rule("/api/devices/icon/1471", "oppo"),
+	rule("/api/devices/icon/app/apple", "apple"),
 }
 
 // inferIconURL returns the default icon for a recognizable device name, or "".
@@ -229,18 +255,79 @@ func inferIconURL(raw string) string {
 	return ""
 }
 
-// inferredIconURL guesses a default icon from names already held in memory. It
-// never touches the network and never counts as a custom icon.
+func inferVendorIconURL(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	n := parseIconName(raw)
+	for _, r := range vendorFallbackRules {
+		if r.matches(n) {
+			return r.icon
+		}
+	}
+	return ""
+}
+
+func (s Snapshot) matchNameOrCatalog(raw string) string {
+	if s.catalog != nil {
+		if icon := s.catalog.ExactUniFiModelIcon(raw); icon != "" {
+			return icon
+		}
+	}
+	if icon := inferIconURL(raw); icon != "" {
+		return icon
+	}
+	if s.catalog != nil {
+		return s.catalog.ExactAppIcon(raw, false)
+	}
+	return ""
+}
+
+// inferredIconURL 按分层优先级推断默认图标（不发起任何网络请求，且从不标记为自定义图标）：
+// 1) 按信号源优先级检查别名与同步名称/主机名（优先精确匹配 UniFi 具体硬件型号如 iPhone_18_pro，其次内置家族规则与应用图库精确匹配；若单名称未命中，当场尝试与底层 model 合成匹配具体代数，防止被更低优先级的 dhcp_hostname=iPhone 提前截胡）；
+// 2) 路由器底层被动识别出的纯具体终端型号（如 UniFi model_name、爱快 client_model）；
+// 3) 底层专有厂商或虚拟化平台 OUI 保底（如无名 HomeAssistant、Proxmox、VMware、Apple 设备）。
 func (s Snapshot) inferredIconURL(ip string) string {
 	ip = clean(ip)
 	c, ik, ow := s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip]
-	for _, name := range []string{
+	names := []string{
 		api.S(s.aliases[ip], "alias"),
-		api.S(c, "name"), api.S(c, "hostname"), api.S(c, "model_name"),
-		api.S(ik, "name"), api.S(ik, "hostname"),
+		api.S(c, "name"), api.S(c, "hostname"),
+		api.S(ik, "name"), api.S(ik, "hostname"), api.S(ik, "dhcp_hostname"),
 		api.S(ow, "name"), api.S(ow, "hostname"),
+	}
+	models := []string{
+		api.S(c, "model_name"),
+		api.S(ik, "model"),
+	}
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		if icon := s.matchNameOrCatalog(name); icon != "" {
+			return icon
+		}
+		if s.catalog != nil {
+			for _, model := range models {
+				if strings.TrimSpace(model) == "" {
+					continue
+				}
+				if icon := s.catalog.ExactUniFiModelIcon(model + " " + name); icon != "" {
+					return icon
+				}
+			}
+		}
+	}
+	for _, model := range models {
+		if icon := s.matchNameOrCatalog(model); icon != "" {
+			return icon
+		}
+	}
+	for _, vendor := range []string{
+		api.S(c, "vendor"), api.S(c, "oui"),
+		api.S(ik, "vendor"),
 	} {
-		if icon := inferIconURL(name); icon != "" {
+		if icon := inferVendorIconURL(vendor); icon != "" {
 			return icon
 		}
 	}

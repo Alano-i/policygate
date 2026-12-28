@@ -212,6 +212,13 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	p.launch(func() {
 		select {
 		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			registry.IconCatalog().Warmup(ctx)
+		}
+	})
+	p.launch(func() {
+		select {
+		case <-ctx.Done():
 		case <-time.After(5 * time.Second):
 			dash.EnsureOriginCalibrated(ctx)
 		}

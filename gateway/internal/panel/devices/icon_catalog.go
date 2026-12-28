@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,12 +67,14 @@ type diskCatalogItem struct {
 }
 
 type catalogSourceState struct {
-	items     []IconCatalogItem
-	byID      map[string]IconCatalogItem
-	fetchedAt time.Time
-	failedAt  time.Time
-	inflight  chan struct{}
-	gen       uint64 // bumped on clear; a load started under an older value is discarded
+	items       []IconCatalogItem
+	byID        map[string]IconCatalogItem
+	exact       map[string]string
+	diskChecked bool
+	fetchedAt   time.Time
+	failedAt    time.Time
+	inflight    chan struct{}
+	gen         uint64 // bumped on clear; a load started under an older value is discarded
 }
 
 // IconCatalog lazily loads, caches on disk (24h TTL), and searches icons across
@@ -584,6 +587,8 @@ func (c *IconCatalog) load(source string, st *catalogSourceState, gen uint64, co
 				return
 			}
 			st.items, st.byID, st.fetchedAt = items, byID, fetchedAt
+			st.diskChecked = true
+			st.exact = buildExactCatalogIndex(source, items)
 			if fresh {
 				st.finish()
 			}
@@ -620,7 +625,272 @@ func (c *IconCatalog) load(source string, st *catalogSourceState, gen uint64, co
 		_ = os.Remove(tmpName)
 	}
 	st.items, st.byID, st.fetchedAt, st.failedAt = items, byID, fetchedAt, time.Time{}
+	st.diskChecked = true
+	st.exact = buildExactCatalogIndex(source, items)
 	st.finish()
+}
+
+// ambiguousCatalogKeys 排除泛指设备名与多义品牌词，防止通用主机名误匹配到同名应用图标。
+var ambiguousCatalogKeys = map[string]bool{
+	"admin": true, "agent": true, "api": true, "app": true, "apple": true,
+	"bot": true, "bridge": true, "brother": true, "camera": true, "canon": true,
+	"client": true, "core": true, "default": true, "desktop": true, "device": true,
+	"dhcp": true, "dns": true, "edge": true, "galaxy": true, "gateway": true,
+	"guest": true, "home": true, "host": true, "http": true, "https": true,
+	"hub": true, "hue": true, "internet": true, "lamp": true, "lan": true,
+	"laptop": true, "light": true, "linux": true, "local": true, "localhost": true,
+	"lock": true, "mac": true, "main": true, "mini": true, "mobile": true,
+	"nas": true, "network": true, "networkswitch": true, "node": true, "office": true,
+	"panel": true, "phone": true, "pixel": true, "plain": true, "plug": true,
+	"printer": true, "proxy": true, "router": true, "scanner": true, "sensor": true,
+	"server": true, "smartswitch": true, "socket": true, "speaker": true, "ssh": true,
+	"switch": true, "system": true, "tablet": true, "test": true, "unknown": true,
+	"vlan": true, "vpn": true, "wan": true, "watch": true, "web": true,
+	"wifi": true, "windows": true, "wlan": true,
+	"主机": true, "交换机": true, "代理": true, "传感器": true, "办公": true,
+	"台灯": true, "平板": true, "开关": true, "打印机": true, "插座": true,
+	"摄像头": true, "手机": true, "手表": true, "服务器": true, "桌面": true,
+	"电视": true, "电脑": true, "石头": true, "网关": true, "网络": true,
+	"苹果": true, "路由": true, "路由器": true, "门锁": true, "音箱": true,
+}
+
+func isHighConfidenceCatalogKey(k string) bool {
+	if k == "" || ambiguousCatalogKeys[k] {
+		return false
+	}
+	cjk, alpha, digits := 0, 0, 0
+	for _, r := range k {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			cjk++
+		case unicode.IsLetter(r):
+			alpha++
+		case unicode.IsDigit(r):
+			digits++
+		}
+	}
+	if cjk >= 2 {
+		return true
+	}
+	// 纯数字或 ≤2 字符短缩写（如 et、mi、hp、pc、ds）不自动匹配应用图库
+	return alpha > 0 && (alpha+digits) >= 3
+}
+
+func buildExactCatalogIndex(source string, items []IconCatalogItem) map[string]string {
+	switch source {
+	case "app":
+		return buildExactAppIndex(items)
+	case "unifi":
+		return buildExactUniFiModelIndex(items)
+	default:
+		return nil
+	}
+}
+
+func buildExactAppIndex(items []IconCatalogItem) map[string]string {
+	idx := make(map[string]string, len(items)*2)
+	for _, it := range items {
+		if k := compactAlphaNum(it.ID); isHighConfidenceCatalogKey(k) {
+			if _, exists := idx[k]; !exists {
+				idx[k] = it.IconURL
+			}
+		}
+	}
+	for _, it := range items {
+		if k := compactAlphaNum(it.Name); isHighConfidenceCatalogKey(k) {
+			if _, exists := idx[k]; !exists {
+				idx[k] = it.IconURL
+			}
+		}
+	}
+	return idx
+}
+
+var companySuffixRe = regexp.MustCompile(`(?i),?\s*\b(inc\.?|corp\.?|corporation|co\.?,?\s*ltd\.?|ltd\.?|llc|gmbh|s\.?a\.?)\s*$`)
+
+// genericFamilyKeys 保留不带具体代数/型号修饰的家族总称给内置 iconRules（内置规则已人工精选最新款代表图标）。
+var genericFamilyKeys = map[string]bool{
+	"applehomepod": true, "appleimac": true, "appleipad": true, "appleiphone": true,
+	"applemacbook": true, "applemacbookair": true, "applemacbookpro": true,
+	"applemacmini": true, "applemacpro": true, "applemacstudio": true,
+	"appletv": true, "applewatch": true,
+	"homepod": true, "imac": true, "ipad": true, "iphone": true,
+	"macbook": true, "macbookair": true, "macbookpro": true,
+	"macmini": true, "macpro": true, "macstudio": true,
+	"playstation": true, "synology": true, "xbox": true,
+}
+
+var specificProductPrefixes = []string{
+	"iphone", "ipad", "ipod", "imac", "macbook", "homepod", "airpods", "applewatch",
+	"playstation", "xbox", "galaxy", "pixel", "surface", "thinkpad", "diskstation",
+}
+
+func cleanCatalogBrand(subtitle string) string {
+	brand := strings.TrimSpace(strings.Split(subtitle, "·")[0])
+	if brand == "" {
+		return ""
+	}
+	return strings.TrimSpace(companySuffixRe.ReplaceAllString(brand, ""))
+}
+
+func isSpecificShortModelKey(k string) bool {
+	if len(k) < 4 || !isHighConfidenceCatalogKey(k) || genericFamilyKeys[k] {
+		return false
+	}
+	alpha, hasDigit := 0, false
+	for _, r := range k {
+		if unicode.IsLetter(r) {
+			alpha++
+		} else if unicode.IsDigit(r) {
+			hasDigit = true
+		}
+	}
+	if hasDigit && alpha >= 2 {
+		return true
+	}
+	for _, pfx := range specificProductPrefixes {
+		if strings.HasPrefix(k, pfx) && len(k) > len(pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildExactUniFiModelIndex 为 6188 款 UniFi 硬件指纹构建高置信度具体型号索引（支持剥离品牌前缀，如 Apple iPhone 18 Pro → iphone18pro）。
+func buildExactUniFiModelIndex(items []IconCatalogItem) map[string]string {
+	ordered := slices.Clone(items)
+	slices.SortFunc(ordered, func(a, b IconCatalogItem) int {
+		na, ea := strconv.Atoi(a.ID)
+		nb, eb := strconv.Atoi(b.ID)
+		if ea == nil && eb == nil && na != nb {
+			return cmp.Compare(nb, na) // ID 越大代表越新收录的设备型号，同名时优先取新款
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	idx := make(map[string]string, len(ordered)*2)
+	for _, it := range ordered {
+		nm := strings.TrimSpace(it.Name)
+		if kFull := compactAlphaNum(nm); len(kFull) >= 4 && isHighConfidenceCatalogKey(kFull) && !genericFamilyKeys[kFull] {
+			if _, exists := idx[kFull]; !exists {
+				idx[kFull] = it.IconURL
+			}
+		}
+		brand := cleanCatalogBrand(it.Subtitle)
+		if brand != "" {
+			nmRunes, brandRunes := []rune(nm), []rune(brand)
+			if len(nmRunes) > len(brandRunes)+1 && strings.EqualFold(string(nmRunes[:len(brandRunes)]), brand) && unicode.IsSpace(nmRunes[len(brandRunes)]) {
+				short := strings.TrimSpace(string(nmRunes[len(brandRunes)+1:]))
+				if kShort := compactAlphaNum(short); isSpecificShortModelKey(kShort) {
+					if _, exists := idx[kShort]; !exists {
+						idx[kShort] = it.IconURL
+					}
+				}
+			}
+		}
+	}
+	return idx
+}
+
+func (c *IconCatalog) peekExactIndex(source string) map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	st := c.sources[source]
+	if st == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	if st.exact != nil || st.diskChecked {
+		idx := st.exact
+		c.mu.Unlock()
+		return idx
+	}
+	gen := st.gen
+	c.mu.Unlock()
+
+	// 冷启动仅尝试一次本地磁盘读取，绝不在同步快照查询中发起网络请求。
+	items, byID, fetchedAt, ok := c.readDisk(source)
+	var idx map[string]string
+	if ok {
+		idx = buildExactCatalogIndex(source, items)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st.gen == gen && st.exact == nil && !st.diskChecked {
+		st.diskChecked = true
+		if ok {
+			if len(st.items) == 0 {
+				st.items, st.byID, st.fetchedAt = items, byID, fetchedAt
+			}
+			st.exact = idx
+		}
+	}
+	return st.exact
+}
+
+var containerInstanceSuffixRe = regexp.MustCompile(`[-_][0-9]+$`)
+
+// ExactUniFiModelIcon 在本地已缓存的 UniFi 硬件指纹库中做非阻塞具体型号精确匹配（如 iPhone_18_pro → 6110）。
+func (c *IconCatalog) ExactUniFiModelIcon(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if c == nil || raw == "" || len([]rune(raw)) > maxInferNameRunes {
+		return ""
+	}
+	idx := c.peekExactIndex("unifi")
+	if len(idx) == 0 {
+		return ""
+	}
+	k := compactAlphaNum(raw)
+	if len(k) < 4 || !isHighConfidenceCatalogKey(k) || genericFamilyKeys[k] {
+		return ""
+	}
+	return idx[k]
+}
+
+// ExactAppIcon 在本地已缓存的 dashboard-icons 应用图库中做非阻塞精确名称/ID 匹配。
+func (c *IconCatalog) ExactAppIcon(raw string, isContainer bool) string {
+	raw = strings.TrimSpace(raw)
+	if c == nil || raw == "" || len([]rune(raw)) > maxInferNameRunes {
+		return ""
+	}
+	idx := c.peekExactIndex("app")
+	if len(idx) == 0 {
+		return ""
+	}
+	if k := compactAlphaNum(raw); isHighConfidenceCatalogKey(k) {
+		if url := idx[k]; url != "" {
+			return url
+		}
+	}
+	if !isContainer {
+		return ""
+	}
+	// 容器常见 Compose 实例后缀（如 qbittorrent-1、syncthing_1）与末尾主版本号（如 clouddrive2、postgres16）
+	if base := containerInstanceSuffixRe.ReplaceAllString(raw, ""); base != raw {
+		if k := compactAlphaNum(base); isHighConfidenceCatalogKey(k) {
+			if url := idx[k]; url != "" {
+				return url
+			}
+		}
+	}
+	k := compactAlphaNum(raw)
+	trimmed := strings.TrimRightFunc(k, unicode.IsDigit)
+	if trimmed != k && len(trimmed) >= 5 && isHighConfidenceCatalogKey(trimmed) {
+		if url := idx[trimmed]; url != "" {
+			return url
+		}
+	}
+	return ""
+}
+
+// Warmup 在后台预热应用与公共 UniFi 硬件指纹图标目录（本地缓存新鲜时仅读磁盘，缺失时拉取一次落盘）。
+func (c *IconCatalog) Warmup(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	_, _, _ = c.ensureSource(ctx, "app")
+	_, _, _ = c.ensureSource(ctx, "unifi")
 }
 
 // finish wakes the waiters of the current load. The caller holds IconCatalog.mu.
@@ -654,7 +924,7 @@ var featuredAppSlugs = []string{
 	"adguard-home", "home-assistant", "proxmox", "synology", "tailscale",
 	"wireguard", "portainer", "nginx-proxy-manager", "vaultwarden", "immich",
 	"sonarr", "radarr", "transmission", "aria2", "grafana", "openwrt",
-	"debian", "ubuntu", "linux", "cloudflare", "github", "gitea",
+	"debian-linux", "ubuntu-linux", "linux", "cloudflare", "github", "gitea",
 	"nextcloud", "minio", "redis", "postgres", "mariadb", "mosquitto",
 	"pihole", "uptime-kuma", "frp", "alist", "moviepilot", "nas-tools",
 	"clash", "sing-box", "homebridge", "esphome", "frigate", "zigbee2mqtt",
