@@ -642,6 +642,15 @@ func ikuaiKnownText(s string) string {
 	return s
 }
 
+func (u Ikuai) firstKnown(v M, keys ...string) string {
+	for _, k := range keys {
+		if val := ikuaiKnownText(u.text(api.S(v, k))); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
 func (u Ikuai) mergeClientRows(clients map[string]M, macComments map[string]string, rows []any, source string, markOnline bool) {
 	for _, raw := range rows {
 		v := api.Obj(raw)
@@ -656,10 +665,10 @@ func (u Ikuai) mergeClientRows(clients map[string]M, macComments map[string]stri
 		comment := u.text(api.S(v, "comment"))
 		tagname := u.text(api.S(v, "tagname"))
 		termname := u.text(api.S(v, "termname"))
-		dhcpHost := ikuaiKnownText(u.text(api.S(v, "hostname")))
-		clientDev := ikuaiKnownText(u.text(api.S(v, "client_device")))
-		model := ikuaiKnownText(u.text(api.Or(api.S(v, "client_model"), clientDev, api.S(v, "model_name"))))
-		vendor := ikuaiKnownText(u.text(api.Or(api.S(v, "client_vendor"), api.S(v, "vendor"), api.S(v, "oui"), api.S(v, "manufacturer"))))
+		dhcpHost := u.firstKnown(v, "hostname")
+		clientDev := u.firstKnown(v, "client_device")
+		model := u.firstKnown(v, "client_model", "client_device", "model_name")
+		vendor := u.firstKnown(v, "client_vendor", "vendor", "oui", "manufacturer")
 		hostname := u.text(api.Or(dhcpHost, termname, clientDev))
 		name := api.Or(macComments[mac], comment, tagname, termname, u.text(api.S(v, "ac_name")), u.text(api.S(v, "name")), hostname)
 		if name == "" && hostname == "" && mac == "" {

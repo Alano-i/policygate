@@ -175,7 +175,7 @@ var iconRules = []iconRule{
 	rule("/api/devices/icon/app/ubuntu-linux", "ubuntu"),
 
 	// NAS
-	rule("/api/devices/icon/app/synology-dsm", "synology dsm|群晖dsm|dsm"),
+	rule("/api/devices/icon/app/synology-dsm", "synology dsm|群晖dsm").not("router|路由"),
 	{icon: "/api/devices/icon/2295", any: phrases("synology|diskstation|群晖"), model: synologyModel, without: phrases("router|路由")},
 	rule("/api/devices/icon/5135", "qnap|威联通").not("switch|交换机"),
 	rule("/api/devices/icon/6267", "ugreen|绿联"),
@@ -283,42 +283,80 @@ func (s Snapshot) matchNameOrCatalog(raw string) string {
 	return ""
 }
 
+func (s Snapshot) aliasSynthesisModels(c, ik, ow M) []string {
+	var present []M
+	for _, rec := range []M{c, ik, ow} {
+		if len(rec) > 0 {
+			present = append(present, rec)
+		}
+	}
+	// 存在多个采集器记录同一 IP 时，必须全部携带相同非空 MAC 才允许将手动 alias 与底层 model 合成，防止陈旧缓存串台。
+	if len(present) > 1 {
+		refMAC := strings.ToLower(strings.TrimSpace(api.S(present[0], "mac")))
+		if refMAC == "" {
+			return nil
+		}
+		for _, rec := range present[1:] {
+			if strings.ToLower(strings.TrimSpace(api.S(rec, "mac"))) != refMAC {
+				return nil
+			}
+		}
+	}
+	var out []string
+	if m := strings.TrimSpace(api.S(c, "model_name")); m != "" {
+		out = append(out, m)
+	}
+	if m := strings.TrimSpace(api.S(ik, "model")); m != "" {
+		out = append(out, m)
+	}
+	return out
+}
+
 // inferredIconURL 按分层优先级推断默认图标（不发起任何网络请求，且从不标记为自定义图标）：
-// 1) 按信号源优先级检查别名与同步名称/主机名（优先精确匹配 UniFi 具体硬件型号如 iPhone_18_pro，其次内置家族规则与应用图库精确匹配；若单名称未命中，当场尝试与底层 model 合成匹配具体代数，防止被更低优先级的 dhcp_hostname=iPhone 提前截胡）；
+// 1) 按信号源优先级检查别名与同步名称/主机名（优先精确匹配 UniFi 具体硬件型号如 iPhone_18_pro，其次内置家族规则与应用图库精确匹配；若单名称未命中，仅与同源或 MAC 一致的底层 model 合成匹配具体代数，防止跨设备串台或被低优先级 dhcp_hostname=iPhone 截胡）；
 // 2) 路由器底层被动识别出的纯具体终端型号（如 UniFi model_name、爱快 client_model）；
 // 3) 底层专有厂商或虚拟化平台 OUI 保底（如无名 HomeAssistant、Proxmox、VMware、Apple 设备）。
 func (s Snapshot) inferredIconURL(ip string) string {
 	ip = clean(ip)
 	c, ik, ow := s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip]
-	names := []string{
-		api.S(s.aliases[ip], "alias"),
-		api.S(c, "name"), api.S(c, "hostname"),
-		api.S(ik, "name"), api.S(ik, "hostname"), api.S(ik, "dhcp_hostname"),
-		api.S(ow, "name"), api.S(ow, "hostname"),
+	type scopedName struct {
+		name   string
+		models []string
 	}
-	models := []string{
-		api.S(c, "model_name"),
-		api.S(ik, "model"),
+	cModels := []string{api.S(c, "model_name")}
+	ikModels := []string{api.S(ik, "model")}
+	candidates := []scopedName{
+		{api.S(s.aliases[ip], "alias"), s.aliasSynthesisModels(c, ik, ow)},
+		{api.S(c, "name"), cModels},
+		{api.S(c, "hostname"), cModels},
+		{api.S(ik, "name"), ikModels},
+		{api.S(ik, "hostname"), ikModels},
+		{api.S(ik, "dhcp_hostname"), ikModels},
+		{api.S(ow, "name"), nil},
+		{api.S(ow, "hostname"), nil},
 	}
-	for _, name := range names {
-		if strings.TrimSpace(name) == "" {
+	for _, cand := range candidates {
+		if strings.TrimSpace(cand.name) == "" {
 			continue
 		}
-		if icon := s.matchNameOrCatalog(name); icon != "" {
+		if icon := s.matchNameOrCatalog(cand.name); icon != "" {
 			return icon
 		}
 		if s.catalog != nil {
-			for _, model := range models {
+			for _, model := range cand.models {
 				if strings.TrimSpace(model) == "" {
 					continue
 				}
-				if icon := s.catalog.ExactUniFiModelIcon(model + " " + name); icon != "" {
+				if icon := s.catalog.ExactUniFiModelIcon(model + " " + cand.name); icon != "" {
 					return icon
 				}
 			}
 		}
 	}
-	for _, model := range models {
+	for _, model := range []string{
+		api.S(c, "model_name"),
+		api.S(ik, "model"),
+	} {
 		if icon := s.matchNameOrCatalog(model); icon != "" {
 			return icon
 		}

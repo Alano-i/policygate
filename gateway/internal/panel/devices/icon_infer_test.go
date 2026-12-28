@@ -85,7 +85,7 @@ func TestInferIconURLRejectsLowConfidenceNames(t *testing.T) {
 		"DESKTOP-AB12CD3", "android-1a2b3c4d", "IP-AD-01", "ipaddress", "pvector", "tps5", "ps42", "vps5",
 		"DS-7608", "DS7616", "DS1307", "ds", "ds920client", "hdmi-tv", "hp", "brother", "my-brother-pc", "canon",
 		"pixel", "pixel-clock", "pixel-64", "Pixel Watch 3", "galaxy", "galaxy-server", "Galaxy Buds", "hue", "3D Printer", "3D打印机",
-		"可爱快乐", "石头", "苹果", "交换机", "客厅的灯", "raspberries", "Synology Router", "QNAP Switch",
+		"可爱快乐", "石头", "苹果", "交换机", "客厅的灯", "raspberries", "Synology Router", "Synology DSM Router", "dsm", "QNAP Switch",
 		"\x00\xff\xfe", strings.Repeat("x", 4096) + "-iphone",
 	} {
 		if got := inferIconURL(name); got != "" {
@@ -396,6 +396,43 @@ func TestLayeredFingerprintCatalogAndContainerInference(t *testing.T) {
 	reg.ikuaiClients["198.51.100.129"] = M{"name": "家人的手机", "model": "iPhone", "vendor": "Apple"}
 	if got := reg.Snapshot().IconURL("198.51.100.129"); got != "/api/devices/icon/5665" {
 		t.Errorf("nickname fallback via underlying model: got %q, want /api/devices/icon/5665", got)
+	}
+
+	// 验证跨采集源不同 MAC 绝不错误合成（例如陈旧 UniFi 缓存为 iPhone，而爱快/OpenWrt 同 IP 已分配给另一台不同 MAC 设备）
+	reg.clients = map[string]M{
+		"198.51.100.210": {"mac": "aa:bb:cc:00:11:01", "model_name": "iPhone"},
+	}
+	reg.ikuaiClients["198.51.100.210"] = M{"mac": "aa:bb:cc:00:11:02", "name": "13 mini", "vendor": "AzureWave"}
+	reg.aliases = map[string]M{"198.51.100.210": {"alias": "13 mini"}}
+	if got := reg.Snapshot().IconURL("198.51.100.210"); got == "/api/devices/icon/4626" {
+		t.Fatalf("cross-collector mismatched MAC must not synthesize specific model icon, got %q", got)
+	}
+
+	// 验证 IconCatalog.Close 可立即取消在途请求并干净汇合后台加载协程
+	hang := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-hang:
+		}
+	}))
+	defer close(hang)
+	defer slowSrv.Close()
+	closingCat := NewIconCatalog(filepath.Join(t.TempDir(), "closing"), filepath.Join(t.TempDir(), "missing.env"))
+	closingCat.appMetaURL = slowSrv.URL + "/metadata.json"
+	closingCat.unifiPublicURL = slowSrv.URL + "/devicelist.json"
+	closingCat.fetcher.direct = slowSrv.Client()
+	warmDone := make(chan struct{})
+	go func() {
+		defer close(warmDone)
+		closingCat.Warmup(context.Background())
+	}()
+	time.Sleep(30 * time.Millisecond)
+	closingCat.Close()
+	select {
+	case <-warmDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Warmup outlived IconCatalog.Close")
 	}
 
 	// 验证 Docker 容器精确匹配、Compose 实例后缀与末尾主版本号剥离，且不标为自定义图标

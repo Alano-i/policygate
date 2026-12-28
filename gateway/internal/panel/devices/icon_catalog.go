@@ -93,12 +93,17 @@ type IconCatalog struct {
 	failCooldown   time.Duration
 	now            func() time.Time
 	readFile       func(string) ([]byte, error)
+	closeCtx       context.Context
+	closeCancel    context.CancelFunc
+	closed         bool
+	wg             sync.WaitGroup
 
 	mu      sync.Mutex
 	sources map[string]*catalogSourceState
 }
 
 func NewIconCatalog(dir, unifiEnvPath string) *IconCatalog {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &IconCatalog{
 		dir:            dir,
 		unifiEnvPath:   unifiEnvPath,
@@ -111,12 +116,29 @@ func NewIconCatalog(dir, unifiEnvPath string) *IconCatalog {
 		failCooldown:   iconCatalogFailCooldown,
 		now:            time.Now,
 		readFile:       os.ReadFile,
+		closeCtx:       closeCtx,
+		closeCancel:    closeCancel,
 		sources: map[string]*catalogSourceState{
 			"app":   {},
 			"ui":    {},
 			"unifi": {},
 		},
 	}
+}
+
+// Close cancels any in-flight catalog fetches and waits for background loaders to exit.
+func (c *IconCatalog) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.closeCancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.wg.Wait()
 }
 
 // ClearUniFi drops the cached UniFi catalog and invalidates any load still in
@@ -243,8 +265,11 @@ func (c *IconCatalog) writeTemp(fetchedAt time.Time, items []diskCatalogItem) (s
 }
 
 // fetchPublicBody downloads one public catalog within its own fetch budget.
-func (c *IconCatalog) fetchPublicBody(target string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), iconCatalogFetchBudget)
+func (c *IconCatalog) fetchPublicBody(parentCtx context.Context, target string) ([]byte, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, iconCatalogFetchBudget)
 	defer cancel()
 	data, status, err := c.fetcher.get(ctx, target, "application/json", maxCatalogResponseBytes)
 	if err != nil {
@@ -436,21 +461,29 @@ func parseUIPublicCatalog(raw []byte) ([]diskCatalogItem, error) {
 // fetchUniFiFingerprints prefers the configured local controller and falls back
 // to the public index when there is none or it yields no usable catalog. The
 // controller timeout does not count against the public fetch budget.
-func (c *IconCatalog) fetchUniFiFingerprints() ([]diskCatalogItem, error) {
+func (c *IconCatalog) fetchUniFiFingerprints(parentCtx context.Context) ([]diskCatalogItem, error) {
 	if u := Load(c.unifiEnvPath); u.Configured() {
-		if items, err := c.fetchControllerFingerprints(u); err == nil && len(items) > 0 {
+		if items, err := c.fetchControllerFingerprints(parentCtx, u); err == nil && len(items) > 0 {
 			return items, nil
 		}
+		if parentCtx != nil && parentCtx.Err() != nil {
+			return nil, parentCtx.Err()
+		}
 	}
-	raw, err := c.fetchPublicBody(c.unifiPublicURL)
+	raw, err := c.fetchPublicBody(parentCtx, c.unifiPublicURL)
 	if err != nil {
 		return nil, err
 	}
 	return parseUniFiFingerprintCatalog(raw, UniFi{})
 }
 
-func (c *IconCatalog) fetchControllerFingerprints(u UniFi) ([]diskCatalogItem, error) {
-	req, err := http.NewRequest(http.MethodGet, u.Host+"/proxy/network/v2/api/fingerprint_devices/0", nil)
+func (c *IconCatalog) fetchControllerFingerprints(parentCtx context.Context, u UniFi) ([]diskCatalogItem, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, c.unifiTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.Host+"/proxy/network/v2/api/fingerprint_devices/0", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -552,10 +585,24 @@ func (c *IconCatalog) ensureSource(ctx context.Context, source string) ([]IconCa
 			c.mu.Unlock()
 			return items, byID, len(items) > 0
 		}
+		baseCtx := c.closeCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		if c.closed || baseCtx.Err() != nil {
+			items, byID := st.items, st.byID
+			c.mu.Unlock()
+			return items, byID, len(items) > 0
+		}
 		gen := st.gen
 		if st.inflight == nil {
 			st.inflight = make(chan struct{})
-			go c.load(source, st, gen, len(st.items) == 0)
+			cold := len(st.items) == 0
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				c.load(baseCtx, source, st, gen, cold)
+			}()
 		}
 		wait := st.inflight
 		c.mu.Unlock()
@@ -563,6 +610,7 @@ func (c *IconCatalog) ensureSource(ctx context.Context, source string) ([]IconCa
 		select {
 		case <-wait:
 		case <-ctx.Done():
+		case <-baseCtx.Done():
 		}
 		c.mu.Lock()
 		items, byID, cleared := st.items, st.byID, st.gen != gen
@@ -577,7 +625,7 @@ func (c *IconCatalog) ensureSource(ctx context.Context, source string) ([]IconCa
 // load fills one source from disk when its memory cache is cold, then from
 // upstream when the disk copy is missing or expired. Every result is dropped if
 // the source was cleared after gen was read.
-func (c *IconCatalog) load(source string, st *catalogSourceState, gen uint64, cold bool) {
+func (c *IconCatalog) load(loadCtx context.Context, source string, st *catalogSourceState, gen uint64, cold bool) {
 	if cold {
 		if items, byID, fetchedAt, ok := c.readDisk(source); ok {
 			fresh := c.now().Sub(fetchedAt) < c.ttl
@@ -599,13 +647,15 @@ func (c *IconCatalog) load(source string, st *catalogSourceState, gen uint64, co
 		}
 	}
 
-	parsed, err := c.fetchSource(source)
+	parsed, err := c.fetchSource(loadCtx, source)
 	fetchedAt := c.now()
 	if err != nil || len(parsed) == 0 {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if st.gen == gen {
-			st.failedAt = fetchedAt
+			if loadCtx == nil || loadCtx.Err() == nil {
+				st.failedAt = fetchedAt
+			}
 			st.finish()
 		}
 		return
@@ -899,22 +949,22 @@ func (st *catalogSourceState) finish() {
 	st.inflight = nil
 }
 
-func (c *IconCatalog) fetchSource(source string) ([]diskCatalogItem, error) {
+func (c *IconCatalog) fetchSource(ctx context.Context, source string) ([]diskCatalogItem, error) {
 	switch source {
 	case "app":
-		raw, err := c.fetchPublicBody(c.appMetaURL)
+		raw, err := c.fetchPublicBody(ctx, c.appMetaURL)
 		if err != nil {
 			return nil, err
 		}
 		return parseDashboardIconsCatalog(raw)
 	case "ui":
-		raw, err := c.fetchPublicBody(c.uiPublicURL)
+		raw, err := c.fetchPublicBody(ctx, c.uiPublicURL)
 		if err != nil {
 			return nil, err
 		}
 		return parseUIPublicCatalog(raw)
 	case "unifi":
-		return c.fetchUniFiFingerprints()
+		return c.fetchUniFiFingerprints(ctx)
 	}
 	return nil, errors.New("unknown icon catalog source")
 }

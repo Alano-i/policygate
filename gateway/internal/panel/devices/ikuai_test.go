@@ -513,9 +513,9 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 		"aa:bb:cc:00:00:02": "历史离线手机",
 		"aa:bb:cc:00:00:04": "Aqara P100门锁",
 	}
-	// 在线设备占领 198.51.100.118（无备注名，但有底层 client_model）
+	// 在线设备占领 198.51.100.118（首候选 client_vendor/client_model 为 Unknown 时不遮蔽后续有效 manufacturer/model_name）
 	ikUnit.mergeClientRows(merged, comments, []any{
-		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:01", "client_vendor": "Unknown", "client_model": "OPPO%20Watch%20A58"},
+		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:01", "client_vendor": "Unknown", "manufacturer": "OPPO", "client_model": "Unknown", "model_name": "OPPO%20Watch%20A58"},
 	}, "ikuai-lanip", true)
 	// 同一 MAC 的 DHCP 租约应能正常补齐 dhcp_hostname 与真实 vendor
 	ikUnit.mergeClientRows(merged, comments, []any{

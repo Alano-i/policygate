@@ -794,7 +794,7 @@ func TestClearUniFiDiscardsInflightFetch(t *testing.T) {
 		// Let the old fetch finish, then replay a load of the old generation to
 		// completion so its late publish is covered without sleeping.
 		close(release)
-		cat.load("unifi", st, oldGen, false)
+		cat.load(context.Background(), "unifi", st, oldGen, false)
 		check("memory after the old load", cat.Search(context.Background(), "unifi", "device", 10)["items"].([]IconCatalogItem))
 		disk, _, _, ok := cat.readDisk("unifi")
 		if !ok {
@@ -823,7 +823,7 @@ func TestClearUniFiDropsStaleLoadResult(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cat.load("unifi", st, 0, true)
+		cat.load(context.Background(), "unifi", st, 0, true)
 	}()
 	waitSignal(t, started, "the fetch")
 	cat.ClearUniFi()
