@@ -196,7 +196,7 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 			}
 			d.Kind, d.Host, d.Name = "container", host, name
 			d.IconURL = s.ContainerIconURL(host, name)
-			d.IconCustom = d.IconURL != ""
+			d.IconCustom = s.HasCustomContainerIcon(host, name)
 		}
 		d.observe(item)
 	}

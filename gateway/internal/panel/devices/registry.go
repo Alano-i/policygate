@@ -187,6 +187,7 @@ func (d *DeviceRegistry) Set(ip, alias, note string, remove bool) *api.Failure {
 type Snapshot struct {
 	aliases, clients, ikuaiClients, openwrtClients map[string]M
 	iconOverrides                                  map[string]string
+	catalog                                        *IconCatalog
 	wg                                             map[string]string
 	updated, lastError                             any
 	ikuaiUpdated, ikuaiLastError                   any
@@ -219,6 +220,7 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 		aliases:          d.aliases,
 		clients:          d.clients,
 		iconOverrides:    d.iconOverrides,
+		catalog:          d.catalog,
 		ikuaiClients:     d.ikuaiClients,
 		openwrtClients:   d.openwrtClients,
 		wg:               map[string]string{},
@@ -290,9 +292,21 @@ func (s Snapshot) IconURL(ip string) string {
 	return s.inferredIconURL(ip)
 }
 
+func (s Snapshot) HasCustomContainerIcon(host, name string) bool {
+	if key := ContainerIconKey(host, name); key != "" {
+		return s.iconOverrides[key] != ""
+	}
+	return false
+}
+
 func (s Snapshot) ContainerIconURL(host, name string) string {
 	if key := ContainerIconKey(host, name); key != "" {
-		return s.iconOverrides[key]
+		if custom := s.iconOverrides[key]; custom != "" {
+			return custom
+		}
+	}
+	if s.catalog != nil {
+		return s.catalog.ExactAppIcon(name, true)
 	}
 	return ""
 }

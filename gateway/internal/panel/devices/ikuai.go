@@ -633,6 +633,24 @@ func (u Ikuai) getV4JSON(ctx context.Context, c *http.Client, base *string, apiP
 	return nil, errors.New("无法连接爱快路由器")
 }
 
+// ikuaiKnownText 过滤爱快接口常见的占位值 Unknown，避免占坑遮蔽后续数据源的真实型号与厂商。
+func ikuaiKnownText(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.EqualFold(s, "unknown") {
+		return ""
+	}
+	return s
+}
+
+func (u Ikuai) firstKnown(v M, keys ...string) string {
+	for _, k := range keys {
+		if val := ikuaiKnownText(u.text(api.S(v, k))); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
 func (u Ikuai) mergeClientRows(clients map[string]M, macComments map[string]string, rows []any, source string, markOnline bool) {
 	for _, raw := range rows {
 		v := api.Obj(raw)
@@ -647,12 +665,27 @@ func (u Ikuai) mergeClientRows(clients map[string]M, macComments map[string]stri
 		comment := u.text(api.S(v, "comment"))
 		tagname := u.text(api.S(v, "tagname"))
 		termname := u.text(api.S(v, "termname"))
-		hostname := u.text(api.Or(api.S(v, "hostname"), termname, api.S(v, "client_device")))
+		dhcpHost := u.firstKnown(v, "hostname")
+		clientDev := u.firstKnown(v, "client_device")
+		model := u.firstKnown(v, "client_model", "client_device", "model_name")
+		vendor := u.firstKnown(v, "client_vendor", "vendor", "oui", "manufacturer")
+		hostname := u.text(api.Or(dhcpHost, termname, clientDev))
 		name := api.Or(macComments[mac], comment, tagname, termname, u.text(api.S(v, "ac_name")), u.text(api.S(v, "name")), hostname)
 		if name == "" && hostname == "" && mac == "" {
 			continue
 		}
 		entry := clients[ip]
+		if entry != nil {
+			existingMAC := api.S(entry, "mac")
+			if existingMAC != "" && mac != "" && existingMAC != mac {
+				// 同一动态 IP 被不同 MAC 复用时禁止跨设备拼合字段；仅当两条均为离线历史且旧条目无名称时，整条替换为带名称的新离线记录。
+				if api.S(entry, "source") == "ikuai-offline" && source == "ikuai-offline" && api.S(entry, "name") == "" && name != "" {
+					entry = nil
+				} else {
+					continue
+				}
+			}
+		}
 		if entry == nil {
 			entry = M{"source": source}
 			clients[ip] = entry
@@ -664,8 +697,14 @@ func (u Ikuai) mergeClientRows(clients map[string]M, macComments map[string]stri
 			entry["name"] = api.Or(api.S(entry, "name"), name)
 		}
 		entry["hostname"] = api.Or(api.S(entry, "hostname"), hostname)
+		if dhcpHost != "" {
+			entry["dhcp_hostname"] = api.Or(api.S(entry, "dhcp_hostname"), dhcpHost)
+		}
+		if model != "" {
+			entry["model"] = api.Or(api.S(entry, "model"), model)
+		}
 		entry["mac"] = api.Or(api.S(entry, "mac"), mac)
-		entry["vendor"] = api.Or(api.S(entry, "vendor"), u.text(api.Or(api.S(v, "client_vendor"), api.S(v, "vendor"), api.S(v, "oui"), api.S(v, "manufacturer"))))
+		entry["vendor"] = api.Or(api.S(entry, "vendor"), vendor)
 		entry["network"] = api.Or(api.S(entry, "network"), u.text(api.Or(api.S(v, "ssid"), api.S(v, "apname"), api.S(v, "interface"))))
 		if entry["vlan"] == nil {
 			if n := api.Int(api.Default(v["vlan"], v["vlan_id"])); n > 0 {

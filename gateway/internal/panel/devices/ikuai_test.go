@@ -505,4 +505,41 @@ func TestIkuaiV4TokenSyncAndSecurity(t *testing.T) {
 	if LoadIkuai(ikPath).Configured() {
 		t.Fatal("inherited env token must not pair with file host")
 	}
+
+	// 验证爱快底层 client_model / dhcp_hostname 提取、Unknown 过滤以及同 IP 跨 MAC 防串台
+	ikUnit := Ikuai{}
+	merged := map[string]M{}
+	comments := map[string]string{
+		"aa:bb:cc:00:00:02": "历史离线手机",
+		"aa:bb:cc:00:00:04": "Aqara P100门锁",
+	}
+	// 在线设备占领 198.51.100.118（直接提取 client_model）；198.51.100.119 单独验证首候选 Unknown 时回退至 model_name / manufacturer
+	ikUnit.mergeClientRows(merged, comments, []any{
+		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:01", "client_vendor": "Unknown", "client_model": "OPPO%20Watch%20A58"},
+		M{"ip_addr": "198.51.100.119", "mac": "aa:bb:cc:00:00:09", "client_vendor": "Unknown", "manufacturer": "Apple", "client_model": "Unknown", "model_name": "HomePod%20mini"},
+	}, "ikuai-lanip", true)
+	// 同一 MAC 的 DHCP 租约应能正常补齐 dhcp_hostname 与真实 vendor
+	ikUnit.mergeClientRows(merged, comments, []any{
+		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:01", "hostname": "oppo-watch", "client_vendor": "OPPO"},
+	}, "ikuai-dhcp-lease", false)
+	// 不同 MAC 的离线历史记录不得篡改在线设备的名称或型号
+	ikUnit.mergeClientRows(merged, comments, []any{
+		M{"ip_addr": "198.51.100.118", "mac": "aa:bb:cc:00:00:02", "client_vendor": "Apple", "client_model": "iPhone"},
+		// 同为离线历史时，带明确备注名的记录应整条替换前一条无名随机 MAC 空壳记录，且不混拼前一条的 vendor
+		M{"ip_addr": "198.51.100.122", "mac": "aa:bb:cc:00:00:03", "client_vendor": "Apple", "client_model": "iPhone"},
+		M{"ip_addr": "198.51.100.122", "mac": "aa:bb:cc:00:00:04", "client_vendor": "AzureWave", "termname": "Aqara%20P100门锁"},
+	}, "ikuai-offline", false)
+
+	c118 := merged["198.51.100.118"]
+	if api.S(c118, "mac") != "aa:bb:cc:00:00:01" || api.S(c118, "model") != "OPPO Watch A58" || api.S(c118, "dhcp_hostname") != "oppo-watch" || api.S(c118, "vendor") != "OPPO" || api.S(c118, "name") == "历史离线手机" {
+		t.Fatalf("unexpected merged online client 198.51.100.118: %+v", c118)
+	}
+	c119 := merged["198.51.100.119"]
+	if api.S(c119, "model") != "HomePod mini" || api.S(c119, "vendor") != "Apple" {
+		t.Fatalf("expected Unknown candidates on 198.51.100.119 to fall back to model_name/manufacturer: %+v", c119)
+	}
+	c122 := merged["198.51.100.122"]
+	if api.S(c122, "mac") != "aa:bb:cc:00:00:04" || api.S(c122, "name") != "Aqara P100门锁" || api.S(c122, "vendor") != "AzureWave" || api.S(c122, "model") != "" {
+		t.Fatalf("offline cross-MAC fields leaked into 198.51.100.122: %+v", c122)
+	}
 }

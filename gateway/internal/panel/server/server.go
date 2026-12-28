@@ -45,10 +45,14 @@ type Panel struct {
 	wg        sync.WaitGroup
 	collector *traffic.TrafficCollector
 	dashboard *dashboard.Service
+	catalog   *devices.IconCatalog
 }
 
 func (p *Panel) Close() error {
 	p.cancel()
+	if p.catalog != nil {
+		p.catalog.Close()
+	}
 	p.wg.Wait()
 	return errors.Join(p.dashboard.Close(), p.collector.Close())
 }
@@ -208,7 +212,14 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	}
 	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
 	handler := a.Middleware(cors(m))
-	p := &Panel{cancel: cancel, collector: collector, dashboard: dash}
+	p := &Panel{cancel: cancel, collector: collector, dashboard: dash, catalog: registry.IconCatalog()}
+	p.launch(func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			registry.IconCatalog().Warmup(ctx)
+		}
+	})
 	p.launch(func() {
 		select {
 		case <-ctx.Done():
