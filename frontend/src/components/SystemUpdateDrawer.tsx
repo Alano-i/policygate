@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { Loader2, X } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { api } from "../api/client";
+import { Drawer } from "./Drawer";
 import { useToast } from "./ToastProvider";
 import type { SystemUpdateStatusResponse } from "../types";
 import { copyToClipboard } from "../utils/settingsMeta";
@@ -107,16 +107,6 @@ export function SystemUpdateDrawer({
   useEffect(() => {
     setNotesExpanded(false);
   }, [releaseNotes?.tag]);
-
-  // ESC 关闭抽屉
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   // 检测更新日志渲染高度是否超过 10 行（20px × 10 = 200px）
   useLayoutEffect(() => {
@@ -266,78 +256,46 @@ export function SystemUpdateDrawer({
   const showTaskError =
     data?.task?.state === "failed" && (data.task.message || data.task.error);
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex justify-end"
-      style={{
-        background: "var(--glass-backdrop)",
-        backdropFilter: "blur(3px)",
-        WebkitBackdropFilter: "blur(3px)",
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+  return (
+    <Drawer
+      open={open}
+      onClose={onClose}
+      ariaLabel="系统更新"
+      widthClass="max-w-[448px]"
+      title={
+        <>
+          <span className="text-[15px] font-semibold">系统更新</span>
+          {badge ? (
+            <span
+              className={`text-[11px] px-2 py-0.5 rounded-full ${
+                badge.tone === "neutral" ? "font-medium" : "font-semibold"
+              }`}
+              style={
+                badge.tone === "good"
+                  ? {
+                      background: "var(--good-soft)",
+                      color: "var(--good-ink)",
+                      border: "1px solid color-mix(in srgb, var(--good) 35%, transparent)",
+                    }
+                  : badge.tone === "warning"
+                    ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                    : { background: "var(--chip)", color: "var(--text-secondary)" }
+              }
+            >
+              {badge.label}
+            </span>
+          ) : null}
+        </>
+      }
+      subtitle={
+        data
+          ? `本机 ${displayVer(data.current_version)} · ${data.arch} · ${
+              isDocker ? "Docker 容器" : "systemd 托管"
+            } · 最后检查 ${formatShortTime(data.checked_at)}`
+          : "正在获取本机版本信息..."
+      }
+      bodyClassName="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3.5"
     >
-      <aside
-        role="dialog"
-        aria-modal="true"
-        aria-label="系统更新"
-        className="w-full max-w-[448px] h-full flex flex-col"
-        style={{
-          background: "var(--drawer-surface)",
-          borderLeft: "1px solid var(--border)",
-          boxShadow: "var(--drawer-shadow)",
-        }}
-      >
-        {/* 顶栏 Header（含环境与最后检查副标题） */}
-        <div
-          className="px-5 py-4 flex items-center justify-between gap-3 shrink-0"
-          style={{ borderBottom: "1px solid var(--border)" }}
-        >
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[15px] font-semibold">系统更新</span>
-              {badge ? (
-                <span
-                  className={`text-[11px] px-2 py-0.5 rounded-full ${
-                    badge.tone === "neutral" ? "font-medium" : "font-semibold"
-                  }`}
-                  style={
-                    badge.tone === "good"
-                      ? {
-                          background: "var(--good-soft)",
-                          color: "var(--good-ink)",
-                          border: "1px solid color-mix(in srgb, var(--good) 35%, transparent)",
-                        }
-                      : badge.tone === "warning"
-                        ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
-                        : { background: "var(--chip)", color: "var(--text-secondary)" }
-                  }
-                >
-                  {badge.label}
-                </span>
-              ) : null}
-            </div>
-            <div className="text-[11px] mt-0.5 truncate" style={{ color: "var(--text-muted)" }}>
-              {data
-                ? `本机 ${displayVer(data.current_version)} · ${data.arch} · ${
-                    isDocker ? "Docker 容器" : "systemd 托管"
-                  } · 最后检查 ${formatShortTime(data.checked_at)}`
-                : "正在获取本机版本信息..."}
-            </div>
-          </div>
-          <button
-            type="button"
-            className="pp-btn !px-2 !py-1.5 shrink-0"
-            onClick={onClose}
-            aria-label="关闭"
-          >
-            <X size={14} />
-          </button>
-        </div>
-
-        {/* 抽屉主体（严格极简三块：版本与卡片内裸排日志 / 自动更新 / 版本回退） */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3.5">
           {loading && !data ? (
             <div
               className="rounded-xl p-6 text-center text-xs flex items-center justify-center gap-2"
@@ -722,9 +680,6 @@ export function SystemUpdateDrawer({
               )}
             </>
           ) : null}
-        </div>
-      </aside>
-    </div>,
-    document.body
+    </Drawer>
   );
 }

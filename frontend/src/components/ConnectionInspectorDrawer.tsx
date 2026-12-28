@@ -1,5 +1,4 @@
 import React, { useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
 import {
   ArrowDown,
   ArrowUp,
@@ -27,6 +26,7 @@ import {
 } from "../utils/connectionHelpers";
 import { formatBytes, formatSpeed } from "../utils/format";
 import { DeviceIcon } from "./DeviceIcon";
+import { Drawer } from "./Drawer";
 
 export interface ConnectionInspectorDrawerProps {
   conn: EnrichedConn | null;
@@ -173,143 +173,138 @@ export function ConnectionInspectorDrawer({
   const closedClock = !isLive ? formatClockTime(closedAt) : "";
   const durationLabel = formatConnectionDuration(conn.start, isLive ? null : closedAt);
 
-  const drawer = (
-    <>
-      {/* Mobile & Tablet (< lg) subtle dismiss backdrop; desktop lg+ stays non-blocking */}
-      <div
-        data-pg-drawer-backdrop="true"
-        className="lg:hidden fixed inset-0 z-40 pg-modal-backdrop"
-        aria-hidden="true"
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={onClose}
-      />
+  const header = (
+    <div className="shrink-0 pg-conn-drawer-header px-4 pt-3.5 pb-3 space-y-2.5">
+      {/* Status Pill + Protocol + Close */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+          <span className={`pg-proto-badge pg-proto-${conn.protocol.kind}`}>
+            {conn.protocol.label}
+          </span>
 
-      <aside
-        ref={drawerRef}
-        data-pg-conn-drawer="true"
-        role="complementary"
-        aria-label="连接详情抽屉"
-        className="fixed top-0 bottom-0 right-0 lg:top-14 z-[41] w-full sm:w-[440px] max-w-[92vw] flex flex-col pg-conn-drawer"
-      >
-        {/* Sticky Drawer Header */}
-        <div className="shrink-0 pg-conn-drawer-header px-4 pt-3.5 pb-3 space-y-2.5">
-          {/* Status Pill + Protocol + Close */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-              <span className={`pg-proto-badge pg-proto-${conn.protocol.kind}`}>
-                {conn.protocol.label}
-              </span>
-
-              {isLive ? (
-                <span
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium"
-                  style={{
-                    background: "var(--good-soft)",
-                    color: "var(--good-ink)",
-                    border: "1px solid color-mix(in srgb, var(--good) 24%, transparent)",
-                  }}
-                  title={streamPaused ? "连接活跃（列表已手动暂停）" : "连接活跃，实时同步中"}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${!streamPaused ? "pg-sonar-dot" : ""}`}
-                    style={{ background: "var(--good)" }}
-                  />
-                  <span>活跃中</span>
-                </span>
-              ) : (
-                <span
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium"
-                  style={{
-                    background: "var(--surface-2)",
-                    color: "var(--text-secondary)",
-                    border: "1px solid var(--border)",
-                  }}
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ background: "var(--text-muted)" }}
-                  />
-                  <span>已断开 · 保留快照</span>
-                </span>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className="pp-btn !p-1.5 shrink-0"
-              onClick={onClose}
-              aria-label="关闭详情抽屉"
-              title="关闭 (Esc)"
+          {isLive ? (
+            <span
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium"
+              style={{
+                background: "var(--good-soft)",
+                color: "var(--good-ink)",
+                border: "1px solid color-mix(in srgb, var(--good) 24%, transparent)",
+              }}
+              title={streamPaused ? "连接活跃（列表已手动暂停）" : "连接活跃，实时同步中"}
             >
-              <X size={15} />
-            </button>
-          </div>
-
-          {/* Full untruncated target host + port */}
-          <div className="space-y-0.5 min-w-0">
-            <div
-              className="mono font-semibold text-[13.5px] leading-snug break-all"
-              style={{ color: "var(--text-primary)" }}
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${!streamPaused ? "pg-sonar-dot" : ""}`}
+                style={{ background: "var(--good)" }}
+              />
+              <span>活跃中</span>
+            </span>
+          ) : (
+            <span
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium"
+              style={{
+                background: "var(--surface-2)",
+                color: "var(--text-secondary)",
+                border: "1px solid var(--border)",
+              }}
             >
-              {conn.targetHost}
-              {conn.metadata?.destinationPort && (
-                <span
-                  className="font-normal text-xs tabular-nums"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  :{conn.metadata.destinationPort}
-                </span>
-              )}
-            </div>
-            {conn.metadata?.host && conn.metadata?.destinationIP && (
-              <div
-                className="mono text-[11px] tabular-nums break-all"
-                style={{ color: "var(--text-muted)" }}
-              >
-                解析目标 IP：{conn.metadata.destinationIP}
-              </div>
-            )}
-          </div>
-
-          {/* Sticky Quick Actions Row */}
-          <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-            <button
-              type="button"
-              className="pp-btn !py-1.5 !px-2.5 text-xs"
-              disabled={!addTarget}
-              onClick={() => onCopy(addTarget, conn.metadata?.host ? "域名" : "目标地址")}
-            >
-              <Copy size={12} />
-              <span>{conn.metadata?.host ? "复制域名" : "复制目标"}</span>
-            </button>
-
-            <button
-              type="button"
-              className="pp-btn pp-btn-primary !py-1.5 !px-2.5 text-xs flex-1 min-w-[116px]"
-              disabled={!addTarget}
-              onClick={() => onAddRule(addTarget)}
-            >
-              <Plus size={12} />
-              <span>加入分流规则</span>
-            </button>
-
-            {isLive && (
-              <button
-                type="button"
-                className="pp-btn pp-btn-danger !py-1.5 !px-2.5 text-xs"
-                disabled={closing}
-                title="断开此连接"
-                onClick={() => onDisconnect(conn.id)}
-              >
-                {closing ? <Loader2 size={12} className="animate-spin" /> : <X size={12} />}
-                <span>断开连接</span>
-              </button>
-            )}
-          </div>
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: "var(--text-muted)" }}
+              />
+              <span>已断开 · 保留快照</span>
+            </span>
+          )}
         </div>
 
-        {/* Scrollable Inspector Cards */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 space-y-3 text-xs">
+        <button
+          type="button"
+          className="pp-btn !p-1.5 shrink-0"
+          onClick={onClose}
+          aria-label="关闭详情抽屉"
+          title="关闭 (Esc)"
+        >
+          <X size={15} />
+        </button>
+      </div>
+
+      {/* Full untruncated target host + port */}
+      <div className="space-y-0.5 min-w-0">
+        <div
+          className="mono font-semibold text-[13.5px] leading-snug break-all"
+          style={{ color: "var(--text-primary)" }}
+        >
+          {conn.targetHost}
+          {conn.metadata?.destinationPort && (
+            <span
+              className="font-normal text-xs tabular-nums"
+              style={{ color: "var(--text-muted)" }}
+            >
+              :{conn.metadata.destinationPort}
+            </span>
+          )}
+        </div>
+        {conn.metadata?.host && conn.metadata?.destinationIP && (
+          <div
+            className="mono text-[11px] tabular-nums break-all"
+            style={{ color: "var(--text-muted)" }}
+          >
+            解析目标 IP：{conn.metadata.destinationIP}
+          </div>
+        )}
+      </div>
+
+      {/* Sticky Quick Actions Row */}
+      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+        <button
+          type="button"
+          className="pp-btn !py-1.5 !px-2.5 text-xs"
+          disabled={!addTarget}
+          onClick={() => onCopy(addTarget, conn.metadata?.host ? "域名" : "目标地址")}
+        >
+          <Copy size={12} />
+          <span>{conn.metadata?.host ? "复制域名" : "复制目标"}</span>
+        </button>
+
+        <button
+          type="button"
+          className="pp-btn pp-btn-primary !py-1.5 !px-2.5 text-xs flex-1 min-w-[116px]"
+          disabled={!addTarget}
+          onClick={() => onAddRule(addTarget)}
+        >
+          <Plus size={12} />
+          <span>加入分流规则</span>
+        </button>
+
+        {isLive && (
+          <button
+            type="button"
+            className="pp-btn pp-btn-danger !py-1.5 !px-2.5 text-xs"
+            disabled={closing}
+            title="断开此连接"
+            onClick={() => onDisconnect(conn.id)}
+          >
+            {closing ? <Loader2 size={12} className="animate-spin" /> : <X size={12} />}
+            <span>断开连接</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <Drawer
+      open={isOpen}
+      onClose={onClose}
+      role="complementary"
+      backdrop="mobile"
+      closeOnEscape={!modalOpen}
+      ariaLabel="连接详情抽屉"
+      panelRef={drawerRef}
+      panelClassName="fixed top-0 bottom-0 right-0 lg:top-14 z-[41] w-full sm:w-[440px] max-w-[92vw] flex flex-col pg-conn-drawer"
+      panelDataAttributes={{ "data-pg-conn-drawer": "true" }}
+      header={header}
+      bodyClassName="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 space-y-3 text-xs"
+    >
           {!isLive && (
             <div
               className="rounded-xl px-3 py-2 flex items-start gap-2 text-[11px] leading-relaxed"
@@ -702,13 +697,6 @@ export function ConnectionInspectorDrawer({
               </div>
             </dl>
           </InspectorCard>
-        </div>
-      </aside>
-    </>
+    </Drawer>
   );
-
-  if (typeof document !== "undefined" && document.body) {
-    return createPortal(drawer, document.body);
-  }
-  return drawer;
 }

@@ -461,15 +461,19 @@ test("resolvePanelLoadingCardClassName omits fade-in animation during slow-auth 
 
 test("app version stays in desktop sidebar and SystemSettings without an extra mobile nav bar", () => {
   const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const sidebarSource = fs.readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
+  const mobileNavSource = fs.readFileSync(new URL("../src/components/MobileBottomNav.tsx", import.meta.url), "utf8");
+  const dirtyBannerSource = fs.readFileSync(new URL("../src/components/DirtyDraftBanner.tsx", import.meta.url), "utf8");
   const settingsSource = fs.readFileSync(new URL("../src/pages/SystemSettings.tsx", import.meta.url), "utf8");
 
-  assert.match(appSource, /data-testid="sidebar-app-version"/);
+  assert.match(sidebarSource, /data-testid="sidebar-app-version"/);
   assert.doesNotMatch(appSource, /data-testid="mobile-nav-app-version"/);
+  assert.doesNotMatch(mobileNavSource, /data-testid="mobile-nav-app-version"/);
   assert.match(
-    appSource,
+    mobileNavSource,
     /<nav\s+className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"/
   );
-  assert.match(appSource, /className="fixed bottom-16 left-3 right-3 md:bottom-5/);
+  assert.match(dirtyBannerSource, /className="fixed bottom-16 left-3 right-3 md:bottom-5/);
   assert.match(appSource, /showDirtyBanner \? "pb-36 md:pb-20" : "pb-24 md:pb-12"/);
   assert.match(settingsSource, /displayVer\(sysUpdate\.current_version\)/);
 });
@@ -549,10 +553,12 @@ test("login theme sync and persistence clear dashboard override and tolerate Sec
 
 test("login page renders non-submitting theme toggle button and shares lifted theme state with Panel", () => {
   const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const loginViewSource = fs.readFileSync(new URL("../src/components/LoginView.tsx", import.meta.url), "utf8");
 
-  // Theme state is lifted to top-level App and passed down to Panel (no duplicate state in Panel).
+  // Theme state is lifted to top-level App and passed down to both LoginView and Panel (no duplicate state in Panel).
   const readInitialMatches = appSource.match(/useState<boolean>\(\(\) => readInitialDarkTheme\(\)\)/g) ?? [];
   assert.equal(readInitialMatches.length, 1, "dark theme state must be lifted once in App");
+  assert.match(appSource, /<LoginView[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
   assert.match(appSource, /<Panel[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
 
   // toggleTheme keeps React state updater pure and delegates side effects to useLayoutEffect.
@@ -570,12 +576,12 @@ test("login page renders non-submitting theme toggle button and shares lifted th
 
   // Login card header button must explicitly be type="button" so clicking inside <form> never submits.
   const loginToggleBtnPattern = /<button(?=[^>]*data-testid="login-theme-toggle")[^>]*>[\s\S]*?<\/button>/;
-  const toggleBtnMatch = appSource.match(loginToggleBtnPattern);
-  assert.ok(toggleBtnMatch, "login page must render login-theme-toggle button");
+  const toggleBtnMatch = loginViewSource.match(loginToggleBtnPattern);
+  assert.ok(toggleBtnMatch, "LoginView must render login-theme-toggle button");
   const toggleBtn = toggleBtnMatch[0];
   assert.match(toggleBtn, /type="button"/);
   assert.match(toggleBtn, /className="pp-btn !p-1\.5 shrink-0"/);
-  assert.match(toggleBtn, /onClick=\{toggleTheme\}/);
+  assert.match(toggleBtn, /onClick=\{onToggleTheme\}/);
   assert.match(toggleBtn, /title=\{dark \? "切换到浅色模式" : "切换到深色模式"\}/);
   assert.match(toggleBtn, /aria-label="切换深浅色"/);
   assert.match(toggleBtn, /aria-pressed=\{dark\}/);

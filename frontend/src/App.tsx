@@ -1,24 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  Activity,
-  ArrowRight,
-  Globe2,
-  MonitorSmartphone,
-  Moon,
-  Network,
-  Rocket,
-  Route,
-  Server,
-  Settings,
-  Shield,
-  Sun,
-  TrendingUp,
-} from "lucide-react";
 import { api, subscribeAuthChanges, type AuthStatus } from "./api/client";
 import { guideDnsProvider } from "./utils/networkingGuideData";
-import { BrandLogo } from "./components/BrandLogo";
+import { DirtyDraftBanner } from "./components/DirtyDraftBanner";
+import { LoginView } from "./components/LoginView";
+import { MobileBottomNav } from "./components/MobileBottomNav";
 import { NetworkingGuideModal, type GuideTabId } from "./components/NetworkingGuideModal";
 import { SetupWizard } from "./components/SetupWizard";
+import { Sidebar } from "./components/Sidebar";
 import { ToastProvider } from "./components/ToastProvider";
 import { useRuntimeMode } from "./components/ModeSwitch";
 import { Topbar } from "./components/Topbar";
@@ -87,18 +75,6 @@ function useDelayedLoading(
 }
 
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
-
-const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.ReactNode }[] = [
-  { id: "overview", label: "实时总览", shortLabel: "总览", icon: <Activity size={16} /> },
-  { id: "traffic", label: "流量大盘", shortLabel: "流量", icon: <TrendingUp size={16} /> },
-  { id: "connections", label: "实时连接", shortLabel: "连接", icon: <Network size={16} /> },
-  { id: "devices", label: "设备中心", shortLabel: "设备", icon: <MonitorSmartphone size={16} /> },
-  { id: "dns", label: "DNS 管理", shortLabel: "DNS", icon: <Shield size={16} /> },
-  { id: "rules", label: "路由规则工作台", shortLabel: "规则", icon: <Route size={16} /> },
-  { id: "scenes", label: "场景与地区", shortLabel: "场景", icon: <Globe2 size={16} /> },
-  { id: "nodes", label: "节点与订阅", shortLabel: "节点", icon: <Server size={16} /> },
-  { id: "publish", label: "预演与发布", shortLabel: "发布", icon: <Rocket size={16} /> },
-];
 
 export function App() {
   const logoutBusyRef = useRef(false);
@@ -197,63 +173,28 @@ export function App() {
   if (auth.auth_required && !auth.authenticated) {
     authLoadingRevealedRef.current = false;
     return (
-    <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
-      <form className="pp-card pg-page-enter p-8 space-y-5 w-full max-w-sm" onSubmit={async (event) => {
-        event.preventDefault();
-        const form = event.currentTarget;
-        setBusy(true);
-        setError("");
-        try {
-          const status = await api.login(String(new FormData(form).get("token")));
-          if (!status.authenticated) setError("登录失败，请检查浏览器是否允许 Cookie");
-          setAuth(status);
-        } catch (ex) {
-          setError(ex instanceof Error ? ex.message : "登录失败");
-        } finally {
-          setBusy(false);
-        }
-      }}>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h1 className="flex gap-2 items-center font-semibold text-xl"><BrandLogo size={26} /> PolicyGate</h1>
-            <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>统一网关控制与策略中心</p>
-          </div>
-          <button
-            type="button"
-            className="pp-btn !p-1.5 shrink-0"
-            onClick={toggleTheme}
-            title={dark ? "切换到浅色模式" : "切换到深色模式"}
-            aria-label="切换深浅色"
-            aria-pressed={dark}
-            data-testid="login-theme-toggle"
-          >
-            {dark ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-        </div>
-        <input type="text" name="username" value="admin" readOnly autoComplete="username" tabIndex={-1} aria-hidden="true" className="sr-only" />
-        <label className="block text-sm">管理令牌
-          <input name="token" className="pp-input mt-2 w-full" type="password" required autoComplete="current-password" autoFocus />
-        </label>
-        {error && <p role="alert" className="text-sm" style={{ color: "var(--critical-ink)" }}>{error}</p>}
-        <button type="submit" className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录..." : "登录"}</button>
-        <div className="pt-1 text-center">
-          <button
-            type="button"
-            className="text-xs underline bg-transparent border-0 cursor-pointer"
-            style={{ color: "var(--text-muted)" }}
-            onClick={() => setLoginGuideOpen(true)}
-          >
-            组网与离线排障手册
-          </button>
-        </div>
-      </form>
-      <NetworkingGuideModal
-        offline
-        open={loginGuideOpen}
-        onClose={() => setLoginGuideOpen(false)}
-        initialTab="rescue"
+      <LoginView
+        dark={dark}
+        busy={busy}
+        error={error}
+        loginGuideOpen={loginGuideOpen}
+        onToggleTheme={toggleTheme}
+        onSubmitToken={async (token) => {
+          setBusy(true);
+          setError("");
+          try {
+            const status = await api.login(token);
+            if (!status.authenticated) setError("登录失败，请检查浏览器是否允许 Cookie");
+            setAuth(status);
+          } catch (ex) {
+            setError(ex instanceof Error ? ex.message : "登录失败");
+          } finally {
+            setBusy(false);
+          }
+        }}
+        onOpenGuide={() => setLoginGuideOpen(true)}
+        onCloseGuide={() => setLoginGuideOpen(false)}
       />
-    </main>
     );
   }
 
@@ -328,23 +269,6 @@ function Panel({
   const [detourOptionsStale, setDetourOptionsStale] = useState(false);
   const [syncingPolicy, setSyncingPolicy] = useState(false);
   const [policySyncError, setPolicySyncError] = useState<string | null>(null);
-  const asideRef = useRef<HTMLElement | null>(null);
-  const asideSizeRef = useRef<{ width: number; height: number } | null>(null);
-  const tabRef = useRef<TabId>(tab);
-  tabRef.current = tab;
-  const navBtnRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
-  const [navIndicator, setNavIndicator] = useState<{
-    top: number;
-    height: number;
-    ready: boolean;
-    animate: boolean;
-  }>({ top: 0, height: 0, ready: false, animate: false });
-  const [hoverIndicator, setHoverIndicator] = useState<{
-    top: number;
-    height: number;
-    visible: boolean;
-    animate: boolean;
-  }>({ top: 0, height: 0, visible: false, animate: false });
 
   const navigate = useCallback(
     (next: RouteState, options?: { replace?: boolean }) => {
@@ -628,88 +552,6 @@ function Panel({
     tab === "overview" || onDashboard
   );
 
-  const measureNavIndicator = useCallback((allowAnimate: boolean) => {
-    const aside = asideRef.current;
-    const btn = navBtnRefs.current[tabRef.current];
-    if (!aside || !btn) return;
-    const asideRect = aside.getBoundingClientRect();
-    const btnRect = btn.getBoundingClientRect();
-    if (asideRect.height === 0 || btnRect.height === 0) return;
-    const top = Math.round((btnRect.top - asideRect.top - aside.clientTop + aside.scrollTop) * 10) / 10;
-    const height = Math.round(btnRect.height * 10) / 10;
-    setNavIndicator((prev) => {
-      const nextAnimate = allowAnimate && prev.ready;
-      if (prev.ready && prev.top === top && prev.height === height && prev.animate === nextAnimate) {
-        return prev;
-      }
-      return {
-        top,
-        height,
-        ready: true,
-        animate: nextAnimate,
-      };
-    });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (loading || showWizard || onDashboard) {
-      asideSizeRef.current = null;
-      setNavIndicator((prev) => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
-      setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    measureNavIndicator(true);
-  }, [tab, loading, showWizard, onDashboard, measureNavIndicator]);
-
-  useEffect(() => {
-    if (loading || showWizard || onDashboard) return;
-    const aside = asideRef.current;
-    const onWindowResize = () => measureNavIndicator(false);
-    window.addEventListener("resize", onWindowResize);
-    let ro: ResizeObserver | null = null;
-    if (aside && typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver((entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        const { width, height } = entry.contentRect;
-        const prev = asideSizeRef.current;
-        asideSizeRef.current = { width, height };
-        if (!prev) return;
-        if (prev.width === width && prev.height === height) return;
-        measureNavIndicator(false);
-      });
-      ro.observe(aside);
-    }
-    return () => {
-      window.removeEventListener("resize", onWindowResize);
-      ro?.disconnect();
-    };
-  }, [loading, showWizard, onDashboard, measureNavIndicator]);
-
-  const handleNavPointerEnter = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    if (e.pointerType !== "mouse") return;
-    const aside = asideRef.current;
-    const btn = e.currentTarget;
-    if (!aside) return;
-    const asideRect = aside.getBoundingClientRect();
-    const btnRect = btn.getBoundingClientRect();
-    if (asideRect.height === 0 || btnRect.height === 0) return;
-    const top = Math.round((btnRect.top - asideRect.top - aside.clientTop + aside.scrollTop) * 10) / 10;
-    const height = Math.round(btnRect.height * 10) / 10;
-    setHoverIndicator((prev) => ({
-      top,
-      height,
-      visible: true,
-      animate: prev.visible,
-    }));
-  }, []);
-
-  const handleAsidePointerLeave = useCallback(() => {
-    setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-  }, []);
-
-  const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
-
   const panelView = resolveStartupViewState({
     loading,
     error: loadErr,
@@ -802,105 +644,15 @@ function Panel({
 
       <div className="flex flex-1 min-h-0">
         {/* Desktop Sidebar */}
-        <aside
-          ref={asideRef}
-          onPointerLeave={handleAsidePointerLeave}
-          className="hidden md:flex flex-col w-56 shrink-0 p-3 gap-1 sticky top-14 h-[calc(100vh-3.5rem)] overflow-y-auto self-start pg-glass-bar"
-          style={{ borderRight: "1px solid var(--border)" }}
-        >
-          {/* Magnetic hover glide highlight (desktop fine pointer only) */}
-          <div
-            aria-hidden="true"
-            className="pg-sidebar-hover-indicator"
-            data-animate={hoverIndicator.animate ? "true" : "false"}
-            style={{
-              transform: `translateY(${hoverIndicator.top}px)`,
-              height: `${hoverIndicator.height}px`,
-              opacity: hoverIndicator.visible ? 1 : 0,
-            }}
-          />
-
-          {/* Elastic sliding active highlight + glowing left accent indicator */}
-          <div
-            aria-hidden="true"
-            className="pg-sidebar-indicator"
-            data-animate={navIndicator.animate ? "true" : "false"}
-            style={{
-              transform: `translateY(${navIndicator.top}px)`,
-              height: `${navIndicator.height}px`,
-              opacity: navIndicator.ready ? 1 : 0,
-            }}
-          />
-
-          {NAV_ITEMS.map((item) => {
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                ref={(el) => {
-                  navBtnRefs.current[item.id] = el;
-                }}
-                onPointerEnter={handleNavPointerEnter}
-                onClick={() => navigateTab(item.id)}
-                className="pg-sidebar-item relative z-10 flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left bg-transparent border-0"
-                style={{
-                  color: active ? "var(--accent)" : "var(--text-secondary)",
-                  fontWeight: active ? 600 : 400,
-                }}
-              >
-                <span className="pg-sidebar-icon inline-flex shrink-0" data-active={active ? "true" : "false"}>
-                  {item.icon}
-                </span>
-                <span className="flex-1">{item.label}</span>
-                {item.id === "rules" && conflictCount > 0 && (
-                  <span
-                    className="text-[11px] px-1.5 rounded-full font-semibold"
-                    style={{ background: "var(--warning)", color: "#3a2a00" }}
-                  >
-                    {conflictCount}
-                  </span>
-                )}
-                {item.id === "publish" && (dirty || !hasLive) && (
-                  <span className="w-2 h-2 rounded-full" style={{ background: "var(--warning)" }} />
-                )}
-              </button>
-            );
-          })}
-
-          <div className="mt-auto pt-3 space-y-1.5" style={{ borderTop: "1px solid var(--border)" }}>
-            <button
-              type="button"
-              ref={(el) => {
-                navBtnRefs.current.settings = el;
-              }}
-              onPointerEnter={handleNavPointerEnter}
-              onClick={() => navigateTab("settings")}
-              className="pg-sidebar-item relative z-10 flex items-center gap-2.5 w-full px-3 py-2 rounded-lg text-[13px] cursor-pointer text-left bg-transparent border-0"
-              style={{
-                color: tab === "settings" ? "var(--accent)" : "var(--text-secondary)",
-                fontWeight: tab === "settings" ? 600 : 400,
-              }}
-            >
-              <span className="pg-sidebar-icon inline-flex shrink-0" data-active={tab === "settings" ? "true" : "false"}>
-                <Settings size={16} />
-              </span>
-              <span className="flex-1">系统设置</span>
-            </button>
-            {appVersionLabel && (
-              <button
-                type="button"
-                onClick={() => navigateTab("settings")}
-                title={`PolicyGate ${appVersionRaw}（点击前往系统设置）`}
-                data-testid="sidebar-app-version"
-                className="w-full px-3 py-1 rounded-md text-[11px] mono text-left truncate cursor-pointer bg-transparent border-0 transition-opacity opacity-70 hover:opacity-100"
-                style={{ color: "var(--text-muted)" }}
-              >
-                PolicyGate {appVersionLabel}
-              </button>
-            )}
-          </div>
-        </aside>
+        <Sidebar
+          tab={tab}
+          conflictCount={conflictCount}
+          dirty={dirty}
+          hasLive={hasLive}
+          appVersionRaw={appVersionRaw}
+          appVersionLabel={appVersionLabel}
+          onNavigateTab={navigateTab}
+        />
 
         {/* Main View */}
         <main
@@ -1080,71 +832,15 @@ function Panel({
       </div>
 
       {/* Sticky Dirty-Draft Banner (shown whenever draft has unpublished edits outside Publish page) */}
-      {showDirtyBanner && (
-        <div
-          className="fixed bottom-16 left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs pg-glass-bar pg-page-enter"
-          style={{
-            border: "1px solid var(--warning)",
-            boxShadow: "0 10px 28px rgba(0,0,0,0.22), inset 0 1px 0 var(--glass-rim)",
-          }}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: "var(--warning)" }} />
-            <span className="font-medium truncate">草稿有未发布改动</span>
-          </div>
-          <button
-            className="pp-btn pp-btn-primary !py-1.5 !px-3 text-xs shrink-0"
-            onClick={() => navigateTab("publish")}
-          >
-            去预演并发布 <ArrowRight size={13} />
-          </button>
-        </div>
-      )}
+      {showDirtyBanner && <DirtyDraftBanner onGoPublish={() => navigateTab("publish")} />}
 
       {/* Mobile Bottom Navigation */}
-      <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"
-        style={{ borderTop: "1px solid var(--border)" }}
-      >
-        {mobileNavIndex >= 0 && (
-          <div
-            aria-hidden="true"
-            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
-            style={{
-              width: `${100 / NAV_ITEMS.length}%`,
-              transform: `translateX(${mobileNavIndex * 100}%)`,
-            }}
-          >
-            <div
-              className="mx-auto w-7 h-full rounded-full"
-              style={{
-                background: "var(--accent)",
-                boxShadow: "0 0 8px color-mix(in srgb, var(--accent) 65%, transparent)",
-              }}
-            />
-          </div>
-        )}
-        {NAV_ITEMS.map((item) => {
-          const active = tab === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => navigateTab(item.id)}
-              className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative transition-colors duration-150"
-              style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
-            >
-              {item.icon}
-              <span className="truncate max-w-full">{item.shortLabel}</span>
-              {item.id === "publish" && (dirty || !hasLive) && (
-                <span
-                  className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
-                  style={{ background: "var(--warning)" }}
-                />
-              )}
-            </button>
-          );
-        })}
-      </nav>
+      <MobileBottomNav
+        tab={tab}
+        dirty={dirty}
+        hasLive={hasLive}
+        onNavigateTab={navigateTab}
+      />
     </div>
   );
 }

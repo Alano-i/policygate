@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { Activity, AlertCircle, Check, Copy, Download, Globe2, Loader2, Route, X } from "lucide-react";
+import { Activity, AlertCircle, Check, Copy, Download, Globe2, Loader2, Route } from "lucide-react";
 import { api, ApiError } from "../api/client";
+import { Drawer } from "./Drawer";
 import { RouteTraceForm } from "./RouteTraceCard";
 import type { ExitProbeResult, ServiceProbeResult, TraceNode } from "../types";
 import { asnLabel, availability, countryPill, downloadRate, serviceBadge } from "../utils/exitProbe";
@@ -91,7 +91,6 @@ export function NodeExitProbeDrawer({
 }: Props) {
   const [routeTab, setRouteTab] = useState(!!reason && !!traceAvailable);
   const tracing = traceAvailable && routeTab;
-  const dialog = useRef<HTMLDialogElement>(null);
   const request = useRef<AbortController>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -100,11 +99,8 @@ export function NodeExitProbeDrawer({
   const disabled = loading || !!reason;
 
   useEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
     return () => {
       request.current?.abort();
-      element.close();
     };
   }, []);
 
@@ -127,19 +123,28 @@ export function NodeExitProbeDrawer({
     }
   }
 
-  return createPortal(
-    <dialog ref={dialog} aria-labelledby="exit-probe-title" onCancel={onClose}
-      className="fixed inset-0 m-0 ml-auto w-full max-w-[580px] h-dvh max-h-dvh p-0 border-0 backdrop:bg-[var(--glass-backdrop)] backdrop:backdrop-blur-[3px]"
-      style={{ background: "var(--drawer-body-bg)", color: "var(--text-primary)", boxShadow: "var(--drawer-shadow)" }}
-      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="flex flex-col h-full text-xs [overflow-wrap:anywhere]">
-        <header className="shrink-0 space-y-3 p-4 sm:p-5 border-b border-[var(--border)] bg-[var(--drawer-surface)]">
-          <div className="flex items-center justify-between gap-3">
-            <h2 id="exit-probe-title" className="flex items-center gap-2 font-semibold text-[15px]">
-              <Activity size={17} color="var(--accent)" /> 出口体检
-            </h2>
-            <button type="button" aria-label="关闭出口体检" onClick={onClose} className="pp-btn !p-1.5"><X size={16} /></button>
-          </div>
+  return (
+    <Drawer
+      open
+      onClose={onClose}
+      ariaLabelledBy="exit-probe-title"
+      widthClass="max-w-[580px]"
+      closeLabel="关闭出口体检"
+      panelClassName="w-full max-w-[580px] h-dvh max-h-dvh flex flex-col text-xs [overflow-wrap:anywhere]"
+      panelStyle={{
+        background: "var(--drawer-body-bg)",
+        color: "var(--text-primary)",
+        boxShadow: "var(--drawer-shadow)",
+      }}
+      headerClassName="shrink-0 space-y-3 p-4 sm:p-5 border-b border-[var(--border)] bg-[var(--drawer-surface)]"
+      headerStyle={{}}
+      title={
+        <h2 id="exit-probe-title" className="flex items-center gap-2 font-semibold text-[15px] m-0">
+          <Activity size={17} color="var(--accent)" /> 出口体检
+        </h2>
+      }
+      headerExtra={
+        <>
           <div className="flex items-center gap-2 flex-wrap">
             <strong className="text-base max-h-16 overflow-y-auto">{displayName}</strong>
             <span className="pp-chip mono">{protocol}</span>
@@ -166,7 +171,10 @@ export function NodeExitProbeDrawer({
               <Download size={14} /> 测速（约 10 MB）
             </button>
           </div>
-        </header>
+        </>
+      }
+      bodyWrapper={false}
+    >
         {tracing && (
           <div className="p-4 sm:p-5 overflow-y-auto overscroll-contain">
             <RouteTraceForm key={`${source}:${name}`} node={{ tag: name, source }} maskTarget={maskTarget} compact />
@@ -222,8 +230,6 @@ export function NodeExitProbeDrawer({
             </section>
           )}
         </div>
-      </div>
-    </dialog>,
-    document.body
+    </Drawer>
   );
 }
