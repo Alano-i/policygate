@@ -35,6 +35,7 @@ func StartEmbedded(ctx context.Context, cfg Config) (*Server, error) {
 	if sup.certManager != nil {
 		sup.certManager.StartWatcher()
 	}
+	sup.StartDataplaneWatcher()
 	s := NewServer(cfg, sup, logs, dp, Version)
 	if err := s.dns.Start(); err != nil {
 		sup.Shutdown(context.Background())

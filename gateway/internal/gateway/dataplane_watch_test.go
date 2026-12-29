@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -423,6 +424,43 @@ echo "$1" >> "`+actionsPath+`"
 
 			if raw, err := os.ReadFile(actionsPath); err == nil && strings.Contains(string(raw), "reconcile") {
 				t.Fatalf("watcher must stay disabled for mode=%q, got %q", mode, string(raw))
+			}
+		})
+	}
+}
+
+func TestStartEmbeddedStartsDataplaneWatcher(t *testing.T) {
+	t.Setenv("GATEWAY_BUILTIN_DNS_ENABLED", "0")
+	for _, interval := range []time.Duration{time.Minute, 0} {
+		t.Run(interval.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			hookPath := filepath.Join(dir, "hook.sh")
+			writeTestFile(t, hookPath, "#!/bin/sh\nexit 0\n", 0o755)
+			cfg := Config{
+				SingBoxBin:             writeFakeSingBox(t, dir),
+				ConfigPath:             filepath.Join(dir, "config.json"),
+				BootstrapConfig:        "../../bootstrap-config.json",
+				SocketPath:             filepath.Join(dir, "gateway.sock"),
+				DataplaneScript:        hookPath,
+				NetworkMode:            "pbr_return",
+				ProxyEngine:            "tproxy",
+				StabilityWindow:        20 * time.Millisecond,
+				ProbeInterval:          10 * time.Millisecond,
+				DataplaneWatchInterval: interval,
+			}
+			cfg.DNS.Enabled = false
+			srv, err := StartEmbedded(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("StartEmbedded: %v", err)
+			}
+			if runtime.GOOS == "linux" {
+				if got, want := srv.supervisor.dataplaneWatchStarted, interval > 0; got != want {
+					t.Errorf("dataplaneWatchStarted = %v, want %v", got, want)
+				}
+			}
+			srv.StopEmbedded()
+			if pid := srv.supervisor.CurrentPID(); pid != 0 {
+				t.Errorf("sing-box PID after StopEmbedded = %d, want 0", pid)
 			}
 		})
 	}
