@@ -182,6 +182,7 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 	if sup.certManager != nil {
 		sup.certManager.StartWatcher()
 	}
+	sup.StartDataplaneWatcher()
 
 	srv := NewServer(cfg, sup, logs, dataplane, Version)
 

@@ -104,6 +104,9 @@ type Supervisor struct {
 	certManager               *CertManager
 	fallback                  *FallbackController
 	lkgMetaWriteFn            func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
+	dataplaneWatchStarted     bool
+	watchWg                   sync.WaitGroup
+	dataplaneReadyFn          func(context.Context, Config) bool
 }
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {
@@ -548,7 +551,7 @@ func (s *Supervisor) BeginShutdown() {
 	s.mu.Unlock()
 }
 
-func (s *Supervisor) Shutdown(_ context.Context) {
+func (s *Supervisor) Shutdown(ctx context.Context) {
 	s.BeginShutdown()
 	if s.fallback != nil {
 		s.fallback.Stop()
@@ -556,6 +559,7 @@ func (s *Supervisor) Shutdown(_ context.Context) {
 	if s.certManager != nil {
 		s.certManager.WaitWatcherStopped()
 	}
+	s.WaitDataplaneWatcherStopped(ctx)
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.stopCurrent(s.cfg.StopGraceTimeout)

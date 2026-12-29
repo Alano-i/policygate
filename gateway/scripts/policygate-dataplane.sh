@@ -3,7 +3,7 @@
 # Idempotent dual-mode transparent proxy dataplane setup & atomic cleanup
 # for PolicyGate Native Gateway (TProxy + nftables primary engine, TUN side-router fallback).
 #
-# Subcommands: apply | tun-route | clear | status
+# Subcommands: apply | reconcile | ra-acl-apply | ra-acl-clear | tun-route | clear | status
 #
 # Orthogonal fwmark & routing table allocation (zero bit overlap):
 #   0x0001 / table 100 / pref 1000 : TProxy local delivery to sing-box
@@ -58,6 +58,17 @@ BYPASS_MARK="0x0200"
 PBR_TABLE="${PBR_RETURN_TABLE:-${PBR_TABLE:-90}}"
 PBR_MARK="0x1000"
 PBR_PREF="${PBR_PREF:-2000}"
+
+PBR_READY_RETRIES="${GATEWAY_PBR_READY_RETRIES:-8}"
+case "$PBR_READY_RETRIES" in
+  ''|*[!0-9]*) PBR_READY_RETRIES=8 ;;
+esac
+PBR_READY_INTERVAL="${GATEWAY_PBR_READY_INTERVAL:-1}"
+case "$PBR_READY_INTERVAL" in
+  ''|0|*[!0-9]*) PBR_READY_INTERVAL=1 ;;
+esac
+PBR_RETRY_ENABLED=0
+pbr_retries_left="$PBR_READY_RETRIES"
 
 # Optional Managed Remote Access per-packet secondary ACL (disabled by default; zero impact when off)
 RA_ACL_ENABLED="${GATEWAY_RA_ACL_ENABLED:-0}"
@@ -128,11 +139,14 @@ infer_default_iface() {
   ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev" && i < NF) { print $(i+1); exit }}'
 }
 
-resolve_transit_iface() {
+resolve_transit_iface_once() {
   [ "$MODE" = pbr_return ] && [ "$TRANSIT_IFACE" = auto ] || return 0
   # A default route via another router does not identify an on-link transit peer.
-  route="$(ip -4 route get "$PBR_GW")" || return 1
-  TRANSIT_IFACE="$(printf '%s\n' "$route" | awk '
+  if ! route="$(ip -4 route get "$PBR_GW" 2>&1)"; then
+    TRANSIT_RESOLVE_ERR="$route"
+    return 1
+  fi
+  resolved="$(printf '%s\n' "$route" | awk '
     NR == 1 {
       for (i=1; i<=NF; i++) {
         if ($i == "via") exit
@@ -140,18 +154,59 @@ resolve_transit_iface() {
       }
       if (dev != "lo") print dev
     }')"
-  [ -n "$TRANSIT_IFACE" ] || { log_err "no on-link transit interface for $PBR_GW"; return 1; }
+  if [ -z "$resolved" ]; then
+    TRANSIT_RESOLVE_ERR="no on-link transit interface for $PBR_GW"
+    return 1
+  fi
+  TRANSIT_IFACE="$resolved"
+  TRANSIT_RESOLVE_ERR=""
 }
 
-resolve_lan_iface() {
+resolve_transit_iface() {
+  [ "$MODE" = pbr_return ] && [ "$TRANSIT_IFACE" = auto ] || return 0
+  TRANSIT_RESOLVE_ERR=""
+  while :; do
+    if resolve_transit_iface_once; then
+      return 0
+    fi
+    if [ "$PBR_RETRY_ENABLED" -eq 1 ] && [ "$pbr_retries_left" -gt 0 ]; then
+      pbr_retries_left=$((pbr_retries_left - 1))
+      sleep "$PBR_READY_INTERVAL"
+      continue
+    fi
+    if [ -n "$TRANSIT_RESOLVE_ERR" ]; then
+      log_err "$TRANSIT_RESOLVE_ERR"
+    fi
+    return 1
+  done
+}
+
+resolve_lan_iface_once() {
   [ "$LAN_IFACE" = auto ] || return 0
-  LAN_IFACE="$(ip -4 -o addr show | awk -v transit="$TRANSIT_IFACE" -v lan="$LAN_IP" '
+  resolved="$(ip -4 -o addr show | awk -v transit="$TRANSIT_IFACE" -v lan="$LAN_IP" '
     $3 == "inet" {
       sub(/@.*/, "", $2)
       split($4, addr, "/")
       if ($2 != "lo" && $2 != transit && (!lan || addr[1] == lan)) { print $2; exit }
     }')"
-  [ -n "$LAN_IFACE" ] || { log_err "no matching IPv4 LAN interface"; return 1; }
+  [ -n "$resolved" ] || return 1
+  LAN_IFACE="$resolved"
+}
+
+resolve_lan_iface() {
+  [ "$LAN_IFACE" = auto ] || return 0
+  while :; do
+    if resolve_lan_iface_once; then
+      return 0
+    fi
+    if [ "$PBR_RETRY_ENABLED" -eq 1 ] && [ "$pbr_retries_left" -gt 0 ]; then
+      pbr_retries_left=$((pbr_retries_left - 1))
+      sleep "$PBR_READY_INTERVAL"
+      continue
+    fi
+    log_err "no matching IPv4 LAN interface"
+    return 1
+  done
 }
 
 format_bypass_cidrs() {
@@ -399,10 +454,15 @@ validate_inputs() {
       log_err "pbr_return requires a LAN interface distinct from transit"
       exit 1
     fi
-    if ! ip link show "$TRANSIT_IFACE" >/dev/null 2>&1; then
+    while ! ip link show "$TRANSIT_IFACE" >/dev/null 2>&1; do
+      if [ "$PBR_RETRY_ENABLED" -eq 1 ] && [ "$pbr_retries_left" -gt 0 ]; then
+        pbr_retries_left=$((pbr_retries_left - 1))
+        sleep "$PBR_READY_INTERVAL"
+        continue
+      fi
       log_err "transit interface '${TRANSIT_IFACE}' not found"
       exit 1
-    fi
+    done
   else
     resolve_lan_iface
     if [ -z "$LAN_IFACE" ]; then
@@ -421,8 +481,26 @@ validate_inputs() {
   validate_nft_iface GATEWAY_TRANSIT_IFACE "$TRANSIT_IFACE"
 }
 
+replace_pbr_return_route() {
+  while :; do
+    if route_err="$(ip -4 route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE" 2>&1)"; then
+      return 0
+    fi
+    if [ "$PBR_RETRY_ENABLED" -eq 1 ] && [ "$pbr_retries_left" -gt 0 ]; then
+      pbr_retries_left=$((pbr_retries_left - 1))
+      sleep "$PBR_READY_INTERVAL"
+      continue
+    fi
+    if [ -n "$route_err" ]; then
+      printf '%s\n' "$route_err" >&2
+    fi
+    log_err "failed to install PBR return route via ${PBR_GW} dev ${TRANSIT_IFACE} table ${PBR_TABLE}"
+    return 1
+  done
+}
+
 apply_pbr_return_table() {
-  ip route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
+  replace_pbr_return_route
   replace_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
 
   dns_bypass_rules="$(build_dns_bypass_rules "$TRANSIT_IFACE")"
@@ -738,9 +816,127 @@ show_status() {
   nft list table inet policygate_ra_acl 2>/dev/null || true
 }
 
+route_present() {
+  family="$1"
+  table="$2"
+  prefix="$3"
+  routes="$(ip "$family" route show table "$table" 2>/dev/null || true)"
+  printf '%s\n' "$routes" | awk -v prefix="$prefix" '
+    {
+      gsub(/[[:space:]]+/, " ")
+      sub(/^ /, "")
+      sub(/ $/, "")
+      line = $0 " "
+      if (index(line, prefix " ") == 1 && index(" " line, " linkdown ") == 0) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }'
+}
+
+ensure_ip_rule() {
+  family="$1"
+  pref="$2"
+  mark="$3"
+  table="$4"
+  rules="$(ip "$family" -N rule show 2>/dev/null || ip "$family" rule show 2>/dev/null || true)"
+  count="$(printf '%s\n' "$rules" | awk -v pref="${pref}:" -v mark="$mark" -v table="$table" '
+    function norm_hex(s) {
+      s = tolower(s)
+      sub(/^0x/, "", s)
+      sub(/^0+/, "", s)
+      return s == "" ? "0" : s
+    }
+    BEGIN { want = norm_hex(mark); c = 0 }
+    $1 == pref && $2 == "from" && $3 == "all" && $4 == "fwmark" && $6 == "lookup" && $7 == table {
+      n = split($5, parts, "/")
+      if (n == 2 && norm_hex(parts[1]) == want && norm_hex(parts[2]) == want) c++
+    }
+    END { print c }')"
+  if [ "$count" -eq 1 ]; then
+    return 0
+  fi
+  if [ "$count" -eq 0 ]; then
+    ip "$family" rule add pref "$pref" fwmark "${mark}/${mark}" lookup "$table"
+    return 0
+  fi
+  replace_ip_rule "$family" "$pref" "$mark" "$table"
+}
+
+reconcile_dataplane() {
+  if [ "$MODE" = "none" ]; then
+    return 0
+  fi
+  PBR_RETRY_ENABLED=0
+  validate_inputs
+  case "$MODE:$ENGINE" in
+    pbr_return:tproxy)
+      if nft list table inet policygate_pbr >/dev/null 2>&1 && nft list table inet policygate_tproxy >/dev/null 2>&1; then
+        if ! route_present -4 "$PBR_TABLE" "default via ${PBR_GW} dev ${TRANSIT_IFACE}"; then
+          ip -4 route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
+        fi
+        ensure_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+        if ! route_present -4 "$TPROXY_TABLE" "local default dev lo"; then
+          ip -4 route replace local default dev lo table "$TPROXY_TABLE"
+        fi
+        ensure_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+        if is_truthy "$ENABLE_IPV6"; then
+          if ! route_present -6 "$TPROXY_TABLE" "local default dev lo"; then
+            ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+          fi
+          ensure_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
+        fi
+        log_info "reconciled routes/rules engine=tproxy mode=${MODE} transit_iface=${TRANSIT_IFACE} ipv6=${ENABLE_IPV6}"
+        return 0
+      fi
+      apply_sysctls
+      apply_tproxy
+      apply_ra_acl
+      ;;
+    side_router:tproxy)
+      if nft list table inet policygate_tproxy >/dev/null 2>&1; then
+        if ! route_present -4 "$TPROXY_TABLE" "local default dev lo"; then
+          ip -4 route replace local default dev lo table "$TPROXY_TABLE"
+        fi
+        ensure_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+        if is_truthy "$ENABLE_IPV6"; then
+          if ! route_present -6 "$TPROXY_TABLE" "local default dev lo"; then
+            ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+          fi
+          ensure_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
+        fi
+        log_info "reconciled routes/rules engine=tproxy mode=${MODE} lan_iface=${LAN_IFACE} ipv6=${ENABLE_IPV6}"
+        return 0
+      fi
+      apply_sysctls
+      apply_tproxy
+      apply_ra_acl
+      ;;
+    side_router:tun)
+      if nft list table inet policygate_tun >/dev/null 2>&1; then
+        ensure_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+        if ip link show "$TUN_IFACE" >/dev/null 2>&1; then
+          if ! route_present -4 "$TUN_TABLE" "default dev ${TUN_IFACE}"; then
+            ip -4 route replace default dev "$TUN_IFACE" table "$TUN_TABLE"
+          fi
+        fi
+        log_info "reconciled routes/rules engine=tun mode=${MODE} tun_iface=${TUN_IFACE}"
+        return 0
+      fi
+      apply_sysctls
+      apply_tun_routes
+      apply_ra_acl
+      ;;
+  esac
+}
+
 validate_tables
 case "${1:-apply}" in
   apply)
+    if [ "$MODE" = "pbr_return" ]; then
+      PBR_RETRY_ENABLED=1
+    fi
     validate_inputs
     if [ "$MODE" = "none" ]; then
       log_info "mode=none: skipping dataplane setup"
@@ -754,6 +950,9 @@ case "${1:-apply}" in
       apply_tun_routes
     fi
     apply_ra_acl
+    ;;
+  reconcile)
+    reconcile_dataplane
     ;;
   ra-acl-apply)
     RA_ACL_ENABLED="1"
@@ -778,7 +977,7 @@ case "${1:-apply}" in
     show_status
     ;;
   *)
-    log_err "usage: $0 {apply|ra-acl-apply|ra-acl-clear|tun-route|clear|status}"
+    log_err "usage: $0 {apply|reconcile|ra-acl-apply|ra-acl-clear|tun-route|clear|status}"
     exit 1
     ;;
 esac

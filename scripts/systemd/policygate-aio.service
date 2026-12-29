@@ -1,6 +1,6 @@
 [Unit]
 Description=PolicyGate aio
-After=network-online.target
+After=network-online.target networking.service systemd-networkd-wait-online.service
 Wants=network-online.target
 
 [Service]
