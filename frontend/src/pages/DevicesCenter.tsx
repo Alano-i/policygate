@@ -5,6 +5,7 @@ import { DeviceBoostModal } from "../components/DeviceBoostModal";
 import { DeviceIcon, isSafeDeviceIconUrl } from "../components/DeviceIcon";
 import { DeviceIconPickerModal } from "../components/DeviceIconPickerModal";
 import { useToast } from "../components/ToastProvider";
+import { EmptyState, StatusBanner } from "../components/ui";
 import { countdown, routeBadge, visibleDevices, type BoostRequest, type Device,
   type DeviceFilter, type DeviceOverview, type DeviceSort } from "../utils/deviceCenter";
 import { formatBytes } from "../utils/format";
@@ -197,15 +198,17 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
           <button className="pp-btn pp-btn-primary" disabled={disabled} onClick={() => open(null)}><Plus size={15} />按 IP 临时加速</button>
         </div>
       </header>
-      {error && <p role="alert" className="text-sm text-[var(--critical-ink)]">{error}</p>}
+      {error && <StatusBanner tone="critical">{error}</StatusBanner>}
       {overview && (!overview.boost_supported || !overview.connections_available) && (
-        <p className="rounded-lg px-3 py-2 bg-[var(--warning-soft)] text-[var(--warning-ink)] text-xs">
+        <StatusBanner tone="warning">
           {overview.boost_unsupported_reason || "实时连接暂不可用，仍可查看设备和策略。"}
-        </p>
+        </StatusBanner>
       )}
-      {overview?.revert_pending && <p role="status" className="text-xs text-[var(--warning-ink)]">
-        有临时规则已到期，正在等待网关恢复原策略。
-      </p>}
+      {overview?.revert_pending && (
+        <StatusBanner tone="warning" compact>
+          有临时规则已到期，正在等待网关恢复原策略。
+        </StatusBanner>
+      )}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         {metrics.map(([key, label, count, Icon, color]) => (
           <button key={key} className="pp-card device-metric" aria-pressed={filter === key} onClick={() => setFilter(key)}>
@@ -240,9 +243,11 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
           {devices.map(renderDevice)}
         </div>
       ) : (
-        <div className="pp-card text-center text-sm text-[var(--text-secondary)] p-10">
-          {!overview ? loading ? "正在读取设备…" : "暂时无法读取设备" : query || filter !== "all" ? "没有匹配的设备" : "暂无设备"}
-        </div>
+        <EmptyState
+          className="pp-card"
+          icon={<MonitorSmartphone size={24} />}
+          title={!overview ? (loading ? "正在读取设备…" : "暂时无法读取设备") : query || filter !== "all" ? "没有匹配的设备" : "暂无设备"}
+        />
       )}
       {modal !== undefined && overview && (
         <DeviceBoostModal device={modal} options={overview.outbound_options} error={formError} busy={busy}

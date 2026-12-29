@@ -22,6 +22,7 @@ import { api } from "../api/client";
 import { DeviceIcon, isSafeDeviceIconUrl } from "../components/DeviceIcon";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
+import { SectionCard } from "../components/ui";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import type {
   ConnAgentHealth,
@@ -946,9 +947,10 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       </div>
 
       {/* Interactive Trend Chart */}
-      <div className="pp-card p-4 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold m-0">流量趋势分布</h3>
+      <SectionCard
+        title="流量趋势分布"
+        className="!p-4 !space-y-2"
+        actions={
           <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
             <span className="inline-flex items-center gap-1">
               <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: "var(--warning)" }} />
@@ -963,9 +965,10 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               直连
             </span>
           </div>
-        </div>
+        }
+      >
         <StackedTrendChart points={summary?.trend || []} bucketSec={summary?.bucket_sec || 3600} />
-      </div>
+      </SectionCard>
 
       {/* Main 2-Column Drill-Down: Clients/Containers & Domains */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1328,7 +1331,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <div
                 key={item.domain_root}
                 className="group p-2.5 rounded-lg text-xs space-y-1.5 transition-colors"
-                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                style={{ background: "var(--surface-2)" }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">

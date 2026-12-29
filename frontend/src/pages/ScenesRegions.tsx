@@ -19,6 +19,7 @@ import {
 } from "../utils/sceneRegions";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
+import { StatusBanner } from "../components/ui";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import type {
   AutoRegionGroupType,
@@ -568,26 +569,22 @@ export function ScenesRegions({
         />
       )}
       {nodesReloadError && (
-        <div
-          className="px-3.5 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs"
-          style={{
-            background: "var(--warning-soft)",
-            border: "1px solid var(--warning)",
-            color: "var(--warning-ink)",
-          }}
+        <StatusBanner
+          tone="warning"
+          compact
+          actions={
+            <button
+              type="button"
+              className="pp-btn !py-1 !px-2.5 text-xs shrink-0"
+              disabled={reloadingNodes}
+              onClick={() => void retryReloadNodes()}
+            >
+              {reloadingNodes ? "刷新中..." : "重试刷新节点预览"}
+            </button>
+          }
         >
-          <span>
-            策略草稿已保存，但节点匹配预览刷新失败（{nodesReloadError}），无需重复提交。
-          </span>
-          <button
-            type="button"
-            className="pp-btn !py-1 !px-2.5 text-xs shrink-0"
-            disabled={reloadingNodes}
-            onClick={() => void retryReloadNodes()}
-          >
-            {reloadingNodes ? "刷新中..." : "重试刷新节点预览"}
-          </button>
-        </div>
+          策略草稿已保存，但节点匹配预览刷新失败（{nodesReloadError}），无需重复提交。
+        </StatusBanner>
       )}
 
       {/* 场景组 (Scenes) */}

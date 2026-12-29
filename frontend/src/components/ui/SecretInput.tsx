@@ -6,6 +6,8 @@ export interface SecretInputProps
   showLabel?: string;
   hideLabel?: string;
   wrapperClassName?: string;
+  visible?: boolean;
+  onVisibleChange?: (visible: boolean) => void;
 }
 
 export const SecretInput = React.forwardRef<HTMLInputElement, SecretInputProps>(
@@ -15,12 +17,24 @@ export const SecretInput = React.forwardRef<HTMLInputElement, SecretInputProps>(
       wrapperClassName = "",
       showLabel = "显示密钥",
       hideLabel = "隐藏密钥",
+      visible,
+      onVisibleChange,
       disabled,
       ...rest
     },
     ref
   ) {
-    const [revealed, setRevealed] = useState(false);
+    const [internalRevealed, setInternalRevealed] = useState(false);
+    const isControlled = visible !== undefined;
+    const revealed = isControlled ? visible : internalRevealed;
+
+    const handleToggle = () => {
+      const next = !revealed;
+      if (!isControlled) {
+        setInternalRevealed(next);
+      }
+      onVisibleChange?.(next);
+    };
 
     return (
       <div className={`relative flex items-center ${wrapperClassName}`.trim()}>
@@ -34,7 +48,7 @@ export const SecretInput = React.forwardRef<HTMLInputElement, SecretInputProps>(
         <button
           type="button"
           disabled={disabled}
-          onClick={() => setRevealed((prev) => !prev)}
+          onClick={handleToggle}
           aria-label={revealed ? hideLabel : showLabel}
           aria-pressed={revealed}
           title={revealed ? hideLabel : showLabel}

@@ -1672,7 +1672,7 @@ export function SetupWizard({
                     {/* Block 1: Single Gateway IP Input + Inline Test + Conditional Secret */}
                     <div
                       className="rounded-xl p-4 space-y-3"
-                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                      style={{ background: "var(--surface-2)" }}
                     >
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <label className="font-semibold text-sm flex items-center gap-1.5">
@@ -1772,7 +1772,7 @@ export function SetupWizard({
                     {/* Block 2: One-Click SSH Auth + Auto-Match */}
                     <div
                       className="rounded-xl p-4 space-y-3"
-                      style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                      style={{ background: "var(--surface-2)" }}
                     >
                       <div className="space-y-1">
                         <div className="font-semibold text-sm flex items-center gap-1.5">
@@ -2167,7 +2167,7 @@ export function SetupWizard({
                 {/* AdGuard Home */}
                 <div
                   className="rounded-xl p-4 space-y-3"
-                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  style={{ background: "var(--surface-2)" }}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-sm flex items-center gap-1.5">
@@ -2692,7 +2692,7 @@ export function SetupWizard({
                 {/* Quick First Subscription */}
                 <div
                   className="rounded-xl p-4 space-y-3"
-                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  style={{ background: "var(--surface-2)" }}
                 >
                   <div className="font-semibold text-sm">快速添加首个外部订阅（可选）</div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

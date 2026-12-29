@@ -2270,7 +2270,7 @@ export function RemoteAccessCard({
                 {/* ---------- STEP 2 & STEP 3: Built-in ACME DNS-01 Certificate Engine ---------- */}
                 <div
                   className="rounded-xl p-3.5 space-y-3 text-xs"
-                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  style={{ background: "var(--surface-2)" }}
                   data-testid="ra-managed-step23-acme"
                 >
                   <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -2910,7 +2910,7 @@ export function RemoteAccessCard({
                 {/* ---------- STEP 4: Anti-Pollution DDNS Config & WAN Evidence Status ---------- */}
                 <div
                   className="rounded-xl p-3.5 space-y-3 text-xs"
-                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  style={{ background: "var(--surface-2)" }}
                   data-testid="ra-managed-step4-ddns"
                 >
                   <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -3608,7 +3608,7 @@ export function RemoteAccessCard({
                       className="rounded-xl p-3.5 space-y-3"
                       style={{
                         background: "var(--surface-2)",
-                        border: `1px solid ${epErrs.length > 0 ? "var(--critical)" : "var(--border)"}`,
+                        boxShadow: epErrs.length > 0 ? "inset 0 0 0 1px var(--critical)" : undefined,
                       }}
                       data-testid={`ra-endpoint-${idx}`}
                     >
@@ -4524,7 +4524,7 @@ export function RemoteAccessCard({
           {/* ==================== Device Exclusive Subscription Token Management ==================== */}
           <div
             className="rounded-xl p-3.5 space-y-3 text-xs"
-            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+            style={{ background: "var(--surface-2)" }}
             data-testid="ra-tokens-section"
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">

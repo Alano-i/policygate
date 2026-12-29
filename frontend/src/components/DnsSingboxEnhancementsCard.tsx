@@ -332,11 +332,10 @@ export function DnsSingboxEnhancementsCard({
           className={`rounded-xl p-3 space-y-2 transition ${evalLockedAndUnconfigured ? "opacity-60" : ""}`}
           style={{
             background: "var(--surface-2)",
-            border: `1px solid ${
+            boxShadow:
               !evalSupported && (evalConfiguredInPolicy || evalEnabled)
-                ? "var(--warning)"
-                : "var(--border)"
-            }`,
+                ? "inset 0 0 0 1px var(--warning)"
+                : undefined,
           }}
         >
           <div className="flex items-start justify-between gap-3">
@@ -505,11 +504,10 @@ export function DnsSingboxEnhancementsCard({
                 className={`rounded-xl p-3 space-y-2 transition ${optLockedAndUnconfigured ? "opacity-60" : ""}`}
                 style={{
                   background: "var(--surface-2)",
-                  border: `1px solid ${
+                  boxShadow:
                     !optSupported && (optConfiguredInPolicy || optEnabled)
-                      ? "var(--warning)"
-                      : "var(--border)"
-                  }`,
+                      ? "inset 0 0 0 1px var(--warning)"
+                      : undefined,
                 }}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -644,11 +642,10 @@ export function DnsSingboxEnhancementsCard({
                 className={`rounded-xl p-3 space-y-2 transition ${timeoutLockedAndUnconfigured ? "opacity-60" : ""}`}
                 style={{
                   background: "var(--surface-2)",
-                  border: `1px solid ${
+                  boxShadow:
                     !timeoutSupported && (timeoutConfiguredInPolicy || Boolean(dnsTimeout.trim()))
-                      ? "var(--warning)"
-                      : "var(--border)"
-                  }`,
+                      ? "inset 0 0 0 1px var(--warning)"
+                      : undefined,
                 }}
               >
                 <div className="flex items-start justify-between gap-3 flex-wrap">

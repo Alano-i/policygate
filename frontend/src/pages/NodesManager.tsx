@@ -35,6 +35,7 @@ import { exitBadge } from "../utils/exitProbe";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { EmptyState } from "../components/ui";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep, reorderItemsByKeyOrder } from "../utils/uiHelpers";
 import type {
@@ -1166,21 +1167,17 @@ export function NodesManager({
           </div>
 
           {subscriptions.length === 0 ? (
-            <div
-              className="pp-card p-8 text-center space-y-3 text-xs"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              <CloudDownload size={26} className="mx-auto opacity-60" style={{ color: "var(--accent)" }} />
-              <div className="font-medium text-sm" style={{ color: "var(--text-primary)" }}>
-                尚未添加外部订阅
-              </div>
-              <p className="m-0 max-w-md mx-auto leading-relaxed">
-                添加第三方外部订阅链接后，PolicyGate 会自动解析节点、过滤剩余流量/到期提示等无效条目，并按地区正则自动归类，实现自建节点与外部订阅整合，统一编译下发至 sing-box、Mihomo 与 Surge。
-              </p>
-              <button className="pp-btn pp-btn-primary text-xs" onClick={openCreateSub}>
-                <Plus size={14} /> 添加第一个外部订阅
-              </button>
-            </div>
+            <EmptyState
+              className="pp-card"
+              icon={<CloudDownload size={26} style={{ color: "var(--accent)" }} />}
+              title="尚未添加外部订阅"
+              description="添加第三方外部订阅链接后，PolicyGate 会自动解析节点、过滤剩余流量/到期提示等无效条目，并按地区正则自动归类，实现自建节点与外部订阅整合，统一编译下发至 sing-box、Mihomo 与 Surge。"
+              action={
+                <button className="pp-btn pp-btn-primary text-xs" onClick={openCreateSub}>
+                  <Plus size={14} /> 添加第一个外部订阅
+                </button>
+              }
+            />
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4 gap-3.5">
               {subscriptions.map((sub) => {

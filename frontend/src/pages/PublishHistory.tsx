@@ -6,6 +6,7 @@ import { Modal } from "../components/Modal";
 import { SmoothCollapse } from "../components/SmoothCollapse";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { SubSection } from "../components/ui";
 import {
   formatArtifactBytes,
   formatArtifactDeltaBytes,
@@ -612,9 +613,9 @@ export function PublishHistory({
       {/* Clean Action Controls Card */}
       <div className="pp-card p-4 space-y-3.5">
         {displayKernel && displayKernelSource && (
-          <div
-            className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs"
-            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          <SubSection
+            variant="tinted"
+            className="flex items-center justify-between gap-2 flex-wrap text-xs !py-2 !px-3"
           >
             <div className="flex items-center gap-2 flex-wrap">
               <Cpu size={13} style={{ color: "var(--accent)" }} />
@@ -643,7 +644,7 @@ export function PublishHistory({
                 {degradations.length} 项版本能力降级
               </span>
             )}
-          </div>
+          </SubSection>
         )}
 
         <div className="space-y-1.5">

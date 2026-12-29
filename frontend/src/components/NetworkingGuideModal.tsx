@@ -731,7 +731,7 @@ export function NetworkingGuideModal({
               {/* Router header + sub-mode toggle */}
               <div
                 className="rounded-xl p-3.5 space-y-3"
-                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                style={{ background: "var(--surface-2)" }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
@@ -882,7 +882,7 @@ export function NetworkingGuideModal({
                   className="rounded-xl p-3.5 sm:p-4 space-y-2.5"
                   style={{
                     background: "var(--surface-2)",
-                    border: "1px solid var(--accent)",
+                    boxShadow: "inset 3px 0 0 var(--accent)",
                   }}
                 >
                   <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1017,7 +1017,7 @@ export function NetworkingGuideModal({
                       <div
                         key={card.id}
                         className="rounded-xl p-3.5 space-y-2.5 flex flex-col"
-                        style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                        style={{ background: "var(--surface-2)" }}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold">{card.title}</span>
@@ -1117,7 +1117,7 @@ export function NetworkingGuideModal({
               {/* AIO -> 2-Container Split Lossless Migration */}
               <div
                 className="rounded-xl p-4 space-y-3"
-                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                style={{ background: "var(--surface-2)" }}
               >
                 <div className="text-xs font-semibold">
                   单容器 AIO 无损迁移至双容器分离部署（保留 ./data 与 ./secrets）

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   ArrowDownToLine,
   Check,
   ChevronDown,
@@ -9,8 +8,6 @@ import {
   ChevronUp,
   Compass,
   Copy,
-  Eye,
-  EyeOff,
   KeyRound,
   Loader2,
   Lock,
@@ -26,6 +23,14 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
+import {
+  OptionCardGrid,
+  SecretInput,
+  SectionCard,
+  SegmentedControl,
+  StatusBanner,
+  SubSection,
+} from "../components/ui";
 import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
 import type { GuideTabId } from "../components/NetworkingGuideModal";
@@ -213,6 +218,7 @@ export function SystemSettings({
   const [aghUrl, setAghUrl] = useState("");
   const [aghUsername, setAghUsername] = useState("");
   const [aghPassword, setAghPassword] = useState("");
+  const [showAghPassword, setShowAghPassword] = useState(false);
   const [aghClearPassword, setAghClearPassword] = useState(false);
   const [aghPasswordSet, setAghPasswordSet] = useState(false);
   const [aghConfigured, setAghConfigured] = useState(false);
@@ -230,6 +236,7 @@ export function SystemSettings({
 
   const [unifiUrl, setUnifiUrl] = useState("");
   const [unifiApiKey, setUnifiApiKey] = useState("");
+  const [showUnifiApiKey, setShowUnifiApiKey] = useState(false);
   const [unifiHasKey, setUnifiHasKey] = useState(false);
   const [unifiConfigured, setUnifiConfigured] = useState(false);
   const [unifiSite, setUnifiSite] = useState("default");
@@ -245,11 +252,12 @@ export function SystemSettings({
   const [ikuaiUrl, setIkuaiUrl] = useState("");
   const [ikuaiSavedUrl, setIkuaiSavedUrl] = useState("");
   const [ikuaiApiToken, setIkuaiApiToken] = useState("");
+  const [showIkuaiToken, setShowIkuaiToken] = useState(false);
   const [ikuaiHasToken, setIkuaiHasToken] = useState(false);
-  const [ikuaiShowToken, setIkuaiShowToken] = useState(false);
   const [ikuaiUsername, setIkuaiUsername] = useState("");
   const [ikuaiSavedUsername, setIkuaiSavedUsername] = useState("");
   const [ikuaiPassword, setIkuaiPassword] = useState("");
+  const [showIkuaiPassword, setShowIkuaiPassword] = useState(false);
   const [ikuaiHasPassword, setIkuaiHasPassword] = useState(false);
   const [ikuaiConfigured, setIkuaiConfigured] = useState(false);
   const [ikuaiVerifySsl, setIkuaiVerifySsl] = useState(false);
@@ -369,6 +377,7 @@ export function SystemSettings({
     setAghUrl(dnsCfg.url || "");
     setAghUsername(dnsCfg.username || "");
     setAghPassword("");
+    setShowAghPassword(false);
     setAghClearPassword(false);
     setAghPasswordSet(dnsCfg.password_set);
     setAghConfigured(dnsCfg.configured);
@@ -406,6 +415,8 @@ export function SystemSettings({
       applyDnsConfig(dnsCfg);
 
       setUnifiUrl(unifiCfg.url || "");
+      setUnifiApiKey("");
+      setShowUnifiApiKey(false);
       setUnifiHasKey(unifiCfg.has_api_key);
       setUnifiConfigured(unifiCfg.configured);
       setUnifiSite(unifiCfg.site || "default");
@@ -417,9 +428,13 @@ export function SystemSettings({
       setIkuaiSavedAuthMode(ikMode);
       setIkuaiUrl(ikuaiCfg.url || "");
       setIkuaiSavedUrl(ikuaiCfg.url || "");
+      setIkuaiApiToken("");
+      setShowIkuaiToken(false);
       setIkuaiHasToken(Boolean(ikuaiCfg.has_token));
       setIkuaiUsername(ikuaiCfg.username || "");
       setIkuaiSavedUsername(ikuaiCfg.username || "");
+      setIkuaiPassword("");
+      setShowIkuaiPassword(false);
       setIkuaiHasPassword(Boolean(ikuaiCfg.has_password));
       setIkuaiConfigured(ikuaiCfg.configured);
       setIkuaiVerifySsl(Boolean(ikuaiCfg.verify_ssl));
@@ -981,6 +996,7 @@ export function SystemSettings({
       setUnifiConfigured(res.configured);
       setUnifiHasKey(res.has_api_key);
       setUnifiApiKey("");
+      setShowUnifiApiKey(false);
       await onSettingsChanged();
       flash("ok", "UniFi 设备同步配置已保存");
     } catch (ex) {
@@ -997,6 +1013,7 @@ export function SystemSettings({
       setUnifiConfigured(res.configured);
       setUnifiUrl("");
       setUnifiApiKey("");
+      setShowUnifiApiKey(false);
       setUnifiHasKey(false);
       setUnifiSyncedCount(0);
       setUnifiTestRes(null);
@@ -1107,7 +1124,8 @@ export function SystemSettings({
       setIkuaiSyncedCount(res.synced_count || 0);
       setIkuaiApiToken("");
       setIkuaiPassword("");
-      setIkuaiShowToken(false);
+      setShowIkuaiToken(false);
+      setShowIkuaiPassword(false);
       setIkuaiTestRes(null);
       await onSettingsChanged();
       if (res.configured) {
@@ -1145,11 +1163,12 @@ export function SystemSettings({
       setIkuaiUrl("");
       setIkuaiSavedUrl("");
       setIkuaiApiToken("");
+      setShowIkuaiToken(false);
       setIkuaiHasToken(false);
-      setIkuaiShowToken(false);
       setIkuaiUsername("");
       setIkuaiSavedUsername("");
       setIkuaiPassword("");
+      setShowIkuaiPassword(false);
       setIkuaiHasPassword(false);
       setIkuaiSyncedCount(0);
       setIkuaiTestRes(null);
@@ -1362,13 +1381,11 @@ export function SystemSettings({
       </div>
 
       {/* ==================== Card 1: Basic & Deployment Mode ==================== */}
-      <section className="pp-card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Compass size={16} style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-semibold m-0">1. 基础与运行模式</h3>
-            <SourceBadge source={sources.deployment_mode} />
-          </div>
+      <SectionCard
+        icon={<Compass size={16} />}
+        title="1. 基础与运行模式"
+        badges={<SourceBadge source={sources.deployment_mode} />}
+        actions={
           <button
             type="button"
             className="pp-btn pp-btn-primary text-xs"
@@ -1378,43 +1395,32 @@ export function SystemSettings({
             {savingBasic ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
             保存基础设置
           </button>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {DEPLOYMENT_MODE_OPTIONS.map((opt) => {
-            const active = deploymentMode === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setDeploymentMode(opt.id)}
-                className="rounded-xl p-3.5 text-left cursor-pointer transition space-y-1.5"
+        }
+      >
+        <OptionCardGrid
+          ariaLabel="运行模式"
+          columns={3}
+          value={deploymentMode}
+          onChange={setDeploymentMode}
+          options={DEPLOYMENT_MODE_OPTIONS.map((opt) => ({
+            value: opt.id,
+            title: opt.title,
+            description: opt.summary,
+            badge: (
+              <span
+                className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
                 style={{
-                  background: active ? "var(--accent-soft)" : "var(--surface-2)",
-                  border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                  background: deploymentMode === opt.id ? "var(--accent)" : "var(--chip)",
+                  color: deploymentMode === opt.id ? "#ffffff" : "var(--text-secondary)",
                 }}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold">{opt.title}</span>
-                  <span
-                    className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
-                    style={{
-                      background: active ? "var(--accent)" : "var(--chip)",
-                      color: active ? "#ffffff" : "var(--text-secondary)",
-                    }}
-                  >
-                    {opt.badge}
-                  </span>
-                </div>
-                <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {opt.summary}
-                </p>
-              </button>
-            );
-          })}
-        </div>
+                {opt.badge}
+              </span>
+            ),
+          }))}
+        />
 
-        <div className="space-y-1.5 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
+        <SubSection variant="divider" className="!pt-3 !space-y-1.5">
           <div className="flex items-center gap-2">
             <label className="text-xs font-semibold">面板对外访问地址（SUB_BASE_URL）</label>
             <SourceBadge source={sources.sub_base_url} />
@@ -1427,22 +1433,12 @@ export function SystemSettings({
             onChange={(e) => setSubBaseUrl(e.target.value)}
           />
           {loopbackHint && (
-            <div
-              className="rounded-lg px-3 py-2 text-xs flex items-start gap-2"
-              style={{
-                background: "var(--warning-soft)",
-                color: "var(--warning-ink)",
-                border: "1px solid var(--warning)",
-              }}
-            >
-              <AlertTriangle size={14} className="shrink-0 mt-0.5" />
-              <span>
-                检测到回环地址（localhost / 127.0.0.1），局域网设备与网关将无法直接拉取订阅，建议修改为宿主机局域网 IP。
-              </span>
-            </div>
+            <StatusBanner tone="warning" compact>
+              检测到回环地址（localhost / 127.0.0.1），局域网设备与网关将无法直接拉取订阅，建议修改为宿主机局域网 IP。
+            </StatusBanner>
           )}
-        </div>
-      </section>
+        </SubSection>
+      </SectionCard>
 
       {/* ==================== Card 2: Gateway & sing-box Overlay (V3 Precision Layout) ==================== */}
       <section className="pp-card p-4 sm:p-5 space-y-5">
@@ -2110,28 +2106,29 @@ export function SystemSettings({
 
       {/* ==================== Card 3: Gateway SSH & Key Management (Hidden in Native Gateway Mode) ==================== */}
       {gatewayDriver === "legacy_ssh" && (
-      <section id="gateway-ssh-card" className="pp-card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Terminal size={16} style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-semibold m-0">3. 网关 SSH 与密钥管理</h3>
-            {sshInfo && (
-              <span
-                className="pp-chip text-[11px]"
-                style={{
-                  background: sshInfo.active_key_source !== "none" ? "var(--good-soft)" : "var(--chip)",
-                  color: sshInfo.active_key_source !== "none" ? "var(--good-ink)" : "var(--text-muted)",
-                }}
-              >
-                {sshInfo.active_key_source === "managed"
-                  ? "生效密钥：面板托管 (/secrets/ssh)"
-                  : sshInfo.active_key_source === "legacy"
-                  ? "生效密钥：外部挂载 (/root/.ssh)"
-                  : "未生成 SSH 密钥"}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
+      <SectionCard
+        id="gateway-ssh-card"
+        icon={<Terminal size={16} />}
+        title="3. 网关 SSH 与密钥管理"
+        badges={
+          sshInfo ? (
+            <span
+              className="pp-chip text-[11px]"
+              style={{
+                background: sshInfo.active_key_source !== "none" ? "var(--good-soft)" : "var(--chip)",
+                color: sshInfo.active_key_source !== "none" ? "var(--good-ink)" : "var(--text-muted)",
+              }}
+            >
+              {sshInfo.active_key_source === "managed"
+                ? "生效密钥：面板托管 (/secrets/ssh)"
+                : sshInfo.active_key_source === "legacy"
+                ? "生效密钥：外部挂载 (/root/.ssh)"
+                : "未生成 SSH 密钥"}
+            </span>
+          ) : undefined
+        }
+        actions={
+          <>
             <button
               type="button"
               className="pp-btn text-xs"
@@ -2150,9 +2147,9 @@ export function SystemSettings({
               {savingSsh ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
               保存 SSH 设置
             </button>
-          </div>
-        </div>
-
+          </>
+        }
+      >
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -2222,11 +2219,8 @@ export function SystemSettings({
           </div>
         )}
 
-        {/* Key Management Box */}
-        <div
-          className="rounded-xl p-3.5 space-y-3"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-        >
+        {/* Key Management Box (Flat SubSection) */}
+        <SubSection variant="tinted">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5 text-xs">
               <div className="font-semibold flex items-center gap-1.5">
@@ -2286,32 +2280,20 @@ export function SystemSettings({
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span style={{ color: "var(--text-secondary)" }}>复制网关公钥写入命令：</span>
-                <div className="inline-flex items-center gap-1">
+                <div className="inline-flex items-center gap-2 flex-wrap">
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="SSH 公钥安装命令格式"
+                    value={sshAuthTab}
+                    onChange={setSshAuthTab}
+                    options={[
+                      { value: "dropbear", label: "OpenWrt Dropbear" },
+                      { value: "openssh", label: "通用 OpenSSH" },
+                    ]}
+                  />
                   <button
                     type="button"
-                    className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
-                    style={{
-                      background: sshAuthTab === "dropbear" ? "var(--accent-soft)" : "var(--surface-1)",
-                      color: sshAuthTab === "dropbear" ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                    onClick={() => setSshAuthTab("dropbear")}
-                  >
-                    OpenWrt Dropbear
-                  </button>
-                  <button
-                    type="button"
-                    className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
-                    style={{
-                      background: sshAuthTab === "openssh" ? "var(--accent-soft)" : "var(--surface-1)",
-                      color: sshAuthTab === "openssh" ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                    onClick={() => setSshAuthTab("openssh")}
-                  >
-                    通用 OpenSSH
-                  </button>
-                  <button
-                    type="button"
-                    className="pp-btn !py-0.5 !px-2 text-[11px]"
+                    className="pp-btn !py-1 !px-2 text-[11px]"
                     onClick={() => void handleCopy(sshInfo.public_key, "纯公钥")}
                   >
                     <Copy size={11} /> 复制公钥
@@ -2342,23 +2324,16 @@ export function SystemSettings({
           )}
 
           {sshTestRes && (
-            <div
-              className="rounded-lg px-3 py-2 text-xs"
-              style={{
-                background: sshTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                color: sshTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-                border: `1px solid ${sshTestRes.ok ? "var(--good)" : "var(--critical)"}`,
-              }}
-            >
+            <StatusBanner compact tone={sshTestRes.ok ? "good" : "critical"}>
               {sshTestRes.ok
                 ? `SSH 连通正常（${sshTestRes.latency_ms} ms）${
                     sshTestRes.host_key_saved ? " · 已写入 /secrets/ssh/known_hosts" : ""
                   }${sshTestRes.singbox_version ? ` · ${sshTestRes.singbox_version}` : ""}`
                 : sshTestRes.error}
-            </div>
+            </StatusBanner>
           )}
-        </div>
-      </section>
+        </SubSection>
+      </SectionCard>
       )}
 
       {/* ==================== Top-Level Card: Managed Remote Access ==================== */}
@@ -2409,13 +2384,11 @@ export function SystemSettings({
             : "未启用 / 已停用";
 
         return (
-          <section className="pp-card p-4 sm:p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 flex-wrap">
-                <Shield size={16} style={{ color: "var(--accent)" }} />
-                <h3 className="text-sm font-semibold m-0">
-                  {gatewayDriver === "legacy_ssh" ? "5." : "4."} DNS 服务
-                </h3>
+          <SectionCard
+            icon={<Shield size={16} />}
+            title={`${gatewayDriver === "legacy_ssh" ? "5." : "4."} DNS 服务`}
+            badges={
+              <>
                 <SourceBadge source={sources.dns_provider} />
                 <span
                   className="pp-chip text-[11px]"
@@ -2423,8 +2396,10 @@ export function SystemSettings({
                 >
                   {statusChipText}
                 </span>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap">
+              </>
+            }
+            actions={
+              <>
                 {showAghInputs && aghSource === "file" && (
                   <button
                     type="button"
@@ -2455,96 +2430,65 @@ export function SystemSettings({
                   {savingAgh ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
                   保存 DNS 配置
                 </button>
-              </div>
-            </div>
+              </>
+            }
+          >
 
             {/* DNS Engine Mode Selector */}
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold">DNS 引擎模式</label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                {DNS_PROVIDER_OPTIONS.map((opt) => {
-                  const active = dnsProvider === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        setDnsProvider(opt.id);
-                        setAghTestMsg(null);
-                      }}
-                      className="rounded-xl p-3 text-left cursor-pointer transition space-y-1"
+              <OptionCardGrid
+                ariaLabel="DNS 引擎模式"
+                columns={2}
+                className="lg:grid-cols-4"
+                value={dnsProvider}
+                onChange={(next) => {
+                  setDnsProvider(next);
+                  setAghTestMsg(null);
+                }}
+                options={DNS_PROVIDER_OPTIONS.map((opt) => ({
+                  value: opt.id,
+                  title: opt.title,
+                  description: opt.summary,
+                  badge: (
+                    <span
+                      className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
                       style={{
-                        background: active ? "var(--accent-soft)" : "var(--surface-2)",
-                        border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
+                        background: dnsProvider === opt.id ? "var(--accent)" : "var(--chip)",
+                        color: dnsProvider === opt.id ? "#ffffff" : "var(--text-secondary)",
                       }}
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span
-                          className="text-xs font-semibold"
-                          style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
-                        >
-                          {opt.title}
-                        </span>
-                        <span
-                          className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
-                          style={{
-                            background: active ? "var(--accent)" : "var(--chip)",
-                            color: active ? "#ffffff" : "var(--text-secondary)",
-                          }}
-                        >
-                          {opt.badge}
-                        </span>
-                      </div>
-                      <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                        {opt.summary}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
+                      {opt.badge}
+                    </span>
+                  ),
+                }))}
+              />
             </div>
 
             {/* Builtin DNS Status Bar / Enablement Guide */}
             {(dnsProvider === "builtin" || (dnsProvider === "auto" && (builtinAvailable || !aghConfigured))) && (
               builtinAvailable ? (
-                <div
-                  className="rounded-xl px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
-                  style={{
-                    background: "var(--good-soft)",
-                    border: "1px solid var(--good)",
-                    color: "var(--good-ink)",
-                  }}
+                <StatusBanner
+                  tone="good"
+                  compact
+                  actions={<span className="text-[11px] opacity-85">无需填写 AdGuard Home 地址</span>}
                 >
-                  <div className="flex items-center gap-2 flex-wrap font-medium">
-                    <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--good)" }} />
-                    <span>内置 DNS 服务运行中</span>
-                    <span className="mono text-[11px] opacity-90">
-                      监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream}
-                      {builtinSummary.fallbackUpstreams.length > 0
-                        ? ` · 备用 ${builtinSummary.fallbackUpstreams.join(", ")}`
-                        : ""}
-                      {" · "}重写规则 {builtinSummary.rewritesCount} 条
-                    </span>
-                  </div>
-                  <span className="text-[11px] opacity-85">无需填写 AdGuard Home 地址</span>
-                </div>
+                  <span className="font-medium">内置 DNS 服务运行中</span>
+                  <span className="mono text-[11px] opacity-90 ml-2">
+                    监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream}
+                    {builtinSummary.fallbackUpstreams.length > 0
+                      ? ` · 备用 ${builtinSummary.fallbackUpstreams.join(", ")}`
+                      : ""}
+                    {" · "}重写规则 {builtinSummary.rewritesCount} 条
+                  </span>
+                </StatusBanner>
               ) : (
-                <div
-                  className="rounded-xl px-3.5 py-3 text-xs space-y-1.5"
-                  style={{
-                    background: dnsProvider === "builtin" ? "var(--warning-soft)" : "var(--surface-2)",
-                    border: `1px solid ${dnsProvider === "builtin" ? "var(--warning)" : "var(--border)"}`,
-                    color: dnsProvider === "builtin" ? "var(--warning-ink)" : "var(--text-secondary)",
-                  }}
+                <StatusBanner
+                  tone={dnsProvider === "builtin" ? "warning" : "info"}
+                  title="原生网关尚未开启内置 DNS 服务"
                 >
-                  <div className="font-semibold flex items-center gap-1.5">
-                    <AlertTriangle size={14} className="shrink-0" />
-                    <span>原生网关尚未开启内置 DNS 服务</span>
-                  </div>
-                  <p className="m-0 leading-relaxed text-[11px]">
-                    如需启用内置 DNS，请先释放网关宿主机 <code className="mono">53</code> 端口（停止占用 53 端口的 AdGuard Home / dnsmasq / systemd-resolved），并在原生网关环境配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
-                  </p>
-                </div>
+                  如需启用内置 DNS，请先释放网关宿主机 <code className="mono">53</code> 端口（停止占用 53 端口的 AdGuard Home / dnsmasq / systemd-resolved），并在原生网关环境配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code> 后重启网关生效。保存此模式无需填写 AdGuard Home 地址。
+                </StatusBanner>
               )
             )}
 
@@ -2585,16 +2529,18 @@ export function SystemSettings({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-xs font-medium">密码（只写）</label>
-                    <input
-                      type="password"
-                      className="pp-input w-full"
+                    <SecretInput
                       placeholder={
                         aghPasswordSet && !aghClearPassword
                           ? "已保存（留空保留原密码）"
                           : "选填"
                       }
                       value={aghPassword}
+                      visible={showAghPassword}
+                      onVisibleChange={setShowAghPassword}
                       disabled={aghClearPassword}
+                      showLabel="显示 AGH 密码"
+                      hideLabel="隐藏 AGH 密码"
                       onChange={(e) => {
                         setAghPassword(e.target.value);
                         setAghClearPassword(false);
@@ -2614,7 +2560,10 @@ export function SystemSettings({
                       checked={aghClearPassword}
                       onChange={(e) => {
                         setAghClearPassword(e.target.checked);
-                        if (e.target.checked) setAghPassword("");
+                        if (e.target.checked) {
+                          setAghPassword("");
+                          setShowAghPassword(false);
+                        }
                         setAghDirty(true);
                       }}
                     />
@@ -2623,16 +2572,9 @@ export function SystemSettings({
                 )}
 
                 {aghTestMsg && (
-                  <div
-                    className="rounded-lg px-3 py-2 text-xs"
-                    style={{
-                      background: aghTestMsg.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                      color: aghTestMsg.ok ? "var(--good-ink)" : "var(--critical-ink)",
-                      border: `1px solid ${aghTestMsg.ok ? "var(--good)" : "var(--critical)"}`,
-                    }}
-                  >
+                  <StatusBanner compact tone={aghTestMsg.ok ? "good" : "critical"}>
                     {aghTestMsg.text}
-                  </div>
+                  </StatusBanner>
                 )}
               </div>
             )}
@@ -2642,19 +2584,16 @@ export function SystemSettings({
                 保存后将隐藏面板 DNS 查询日志与域名重写入口，不影响网关 sing-box 正常分流解析；随时可重新切换启用。
               </p>
             )}
-          </section>
+          </SectionCard>
         );
       })()}
 
       {/* ==================== Card 5: Fetch Proxy & Optional Integrations ==================== */}
-      <section className="pp-card p-4 sm:p-5 space-y-5">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Network size={16} style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-semibold m-0">
-              {gatewayDriver === "legacy_ssh" ? "6." : "5."} 外部订阅代理与可选集成
-            </h3>
-          </div>
+      <SectionCard
+        icon={<Network size={16} />}
+        title={`${gatewayDriver === "legacy_ssh" ? "6." : "5."} 外部订阅代理与可选集成`}
+        bodyClassName="space-y-5"
+        actions={
           <button
             type="button"
             className="pp-btn pp-btn-primary text-xs"
@@ -2664,7 +2603,8 @@ export function SystemSettings({
             {savingIntegrations ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
             保存代理与探针
           </button>
-        </div>
+        }
+      >
 
         {/* Fetch Proxy */}
         <div className="space-y-1.5">
@@ -2698,10 +2638,7 @@ export function SystemSettings({
         </div>
 
         {/* UniFi */}
-        <div
-          className="rounded-xl p-4 space-y-3"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-        >
+        <SubSection variant="divider">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold">UniFi 设备名称同步（unifi.env）</span>
@@ -2755,11 +2692,14 @@ export function SystemSettings({
               value={unifiUrl}
               onChange={(e) => setUnifiUrl(e.target.value)}
             />
-            <input
-              type="password"
-              className="pp-input mono"
+            <SecretInput
+              className="mono"
               placeholder={unifiHasKey ? "已保存 API Key（留空保留）" : "UniFi API Key"}
               value={unifiApiKey}
+              visible={showUnifiApiKey}
+              onVisibleChange={setShowUnifiApiKey}
+              showLabel="显示 API Key"
+              hideLabel="隐藏 API Key"
               onChange={(e) => setUnifiApiKey(e.target.value)}
             />
             <input
@@ -2781,19 +2721,13 @@ export function SystemSettings({
           </label>
 
           {unifiTestRes && (
-            <div
-              className="rounded-lg px-3 py-2 text-xs"
-              style={{
-                background: unifiTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                color: unifiTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-              }}
-            >
+            <StatusBanner compact tone={unifiTestRes.ok ? "good" : "critical"}>
               {unifiTestRes.ok
                 ? `连接正常：获取到 ${unifiTestRes.device_count} 台客户端记录（${unifiTestRes.latency_ms} ms）`
                 : unifiTestRes.error}
-            </div>
+            </StatusBanner>
           )}
-        </div>
+        </SubSection>
 
         {/* 爱快 iKuai */}
         {(() => {
@@ -2813,10 +2747,7 @@ export function SystemSettings({
           const switchingIkuaiMode = ikuaiConfigured && ikuaiSavedAuthMode !== ikuaiAuthMode;
 
           return (
-            <div
-              className="rounded-xl p-4 space-y-3"
-              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-            >
+            <SubSection variant="divider">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xs font-semibold">爱快 (iKuai) 设备名称同步（ikuai.env）</span>
@@ -2866,81 +2797,53 @@ export function SystemSettings({
 
               {/* 认证方式分段切换 */}
               <div className="flex items-center gap-3 flex-wrap">
-                <div
-                  className="inline-flex items-center p-[3px] rounded-[9px] gap-0.5"
-                  role="tablist"
-                  aria-label="爱快认证方式"
-                  style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isTokenMode}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
-                    style={{
-                      background: isTokenMode ? "var(--surface-1)" : "transparent",
-                      color: isTokenMode ? "var(--text-primary)" : "var(--text-secondary)",
-                      fontWeight: isTokenMode ? 600 : 500,
-                      boxShadow: isTokenMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
-                      border: "none",
-                    }}
-                    onClick={() => {
-                      setIkuaiAuthMode("token");
-                      setIkuaiTestRes(null);
-                    }}
-                  >
-                    <KeyRound size={13} />
-                    <span>API 令牌</span>
-                    <span
-                      className="text-[10px] font-semibold px-1.5 py-[1px] rounded"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      4.0+ 推荐
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={!isTokenMode}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
-                    style={{
-                      background: !isTokenMode ? "var(--surface-1)" : "transparent",
-                      color: !isTokenMode ? "var(--text-primary)" : "var(--text-secondary)",
-                      fontWeight: !isTokenMode ? 600 : 500,
-                      boxShadow: !isTokenMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
-                      border: "none",
-                    }}
-                    onClick={() => {
-                      setIkuaiAuthMode("password");
-                      setIkuaiShowToken(false);
-                      setIkuaiTestRes(null);
-                    }}
-                  >
-                    <Lock size={13} />
-                    <span>账号密码</span>
-                    <span
-                      className="text-[10px] font-medium px-1.5 py-[1px] rounded"
-                      style={{ background: "var(--chip)", color: "var(--text-muted)" }}
-                    >
-                      3.x / 4.x
-                    </span>
-                  </button>
-                </div>
+                <SegmentedControl
+                  size="sm"
+                  ariaLabel="爱快认证方式"
+                  value={ikuaiAuthMode}
+                  onChange={(next) => {
+                    setIkuaiAuthMode(next);
+                    setShowIkuaiToken(false);
+                    setShowIkuaiPassword(false);
+                    setIkuaiTestRes(null);
+                  }}
+                  options={[
+                    {
+                      value: "token",
+                      label: "API 令牌",
+                      icon: <KeyRound size={13} />,
+                      badge: (
+                        <span
+                          className="text-[10px] font-semibold px-1.5 py-[1px] rounded"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          4.0+ 推荐
+                        </span>
+                      ),
+                    },
+                    {
+                      value: "password",
+                      label: "账号密码",
+                      icon: <Lock size={13} />,
+                      badge: (
+                        <span
+                          className="text-[10px] font-medium px-1.5 py-[1px] rounded"
+                          style={{ background: "var(--chip)", color: "var(--text-muted)" }}
+                        >
+                          3.x / 4.x
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
               </div>
 
               {switchingIkuaiMode && (
-                <div
-                  className="rounded-lg px-3 py-2 text-xs"
-                  style={{
-                    background: "var(--warning-soft)",
-                    border: "1px solid color-mix(in srgb, var(--warning) 35%, transparent)",
-                    color: "var(--warning-ink)",
-                  }}
-                >
+                <StatusBanner tone="warning" compact>
                   {isTokenMode
                     ? `当前仍在使用「账号密码」模式同步（已同步 ${ikuaiSyncedCount} 台）；填入个人 API 令牌并保存后将平滑切换至 4.0 令牌模式。`
                     : `当前正在使用「API 令牌」模式同步（已同步 ${ikuaiSyncedCount} 台）；填写账号密码并保存后将切回兼容模式。`}
-                </div>
+                </StatusBanner>
               )}
 
               {isTokenMode ? (
@@ -2952,29 +2855,21 @@ export function SystemSettings({
                     value={ikuaiUrl}
                     onChange={(e) => setIkuaiUrl(e.target.value)}
                   />
-                  <div className="relative flex items-center sm:col-span-7">
-                    <input
-                      type={ikuaiShowToken ? "text" : "password"}
-                      className="pp-input mono w-full pr-9"
-                      placeholder={
-                        ikuaiHasToken && ikuaiSavedAuthMode === "token"
-                          ? "已保存 API 令牌（留空保留）"
-                          : "粘贴爱快 4.0 个人 API 令牌（Bearer Token）"
-                      }
-                      value={ikuaiApiToken}
-                      onChange={(e) => setIkuaiApiToken(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="absolute right-2 p-1 rounded cursor-pointer"
-                      style={{ color: "var(--text-muted)", background: "transparent", border: "none" }}
-                      title={ikuaiShowToken ? "隐藏令牌" : "显示令牌"}
-                      aria-label={ikuaiShowToken ? "隐藏令牌" : "显示令牌"}
-                      onClick={() => setIkuaiShowToken((v) => !v)}
-                    >
-                      {ikuaiShowToken ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
+                  <SecretInput
+                    className="mono"
+                    wrapperClassName="sm:col-span-7"
+                    placeholder={
+                      ikuaiHasToken && ikuaiSavedAuthMode === "token"
+                        ? "已保存 API 令牌（留空保留）"
+                        : "粘贴爱快 4.0 个人 API 令牌（Bearer Token）"
+                    }
+                    value={ikuaiApiToken}
+                    visible={showIkuaiToken}
+                    onVisibleChange={setShowIkuaiToken}
+                    showLabel="显示令牌"
+                    hideLabel="隐藏令牌"
+                    onChange={(e) => setIkuaiApiToken(e.target.value)}
+                  />
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2992,15 +2887,18 @@ export function SystemSettings({
                     value={ikuaiUsername}
                     onChange={(e) => setIkuaiUsername(e.target.value)}
                   />
-                  <input
-                    type="password"
-                    className="pp-input mono"
+                  <SecretInput
+                    className="mono"
                     placeholder={
                       ikuaiHasPassword && ikuaiSavedAuthMode === "password"
                         ? "已保存密码（留空保留）"
                         : "爱快登录密码"
                     }
                     value={ikuaiPassword}
+                    visible={showIkuaiPassword}
+                    onVisibleChange={setShowIkuaiPassword}
+                    showLabel="显示爱快密码"
+                    hideLabel="隐藏爱快密码"
                     onChange={(e) => setIkuaiPassword(e.target.value)}
                   />
                 </div>
@@ -3021,19 +2919,13 @@ export function SystemSettings({
               </div>
 
               {ikuaiTestRes && (
-                <div
-                  className="rounded-lg px-3 py-2 text-xs"
-                  style={{
-                    background: ikuaiTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                    color: ikuaiTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-                  }}
-                >
+                <StatusBanner compact tone={ikuaiTestRes.ok ? "good" : "critical"}>
                   {ikuaiTestRes.ok
                     ? `连接正常（${ikuaiTestRes.auth_mode === "token" ? "v4.0 API 令牌" : "账号密码"}）：获取到 ${ikuaiTestRes.device_count} 台终端记录（${ikuaiTestRes.latency_ms} ms）`
                     : ikuaiTestRes.error}
-                </div>
+                </StatusBanner>
               )}
-            </div>
+            </SubSection>
           );
         })()}
 
@@ -3049,10 +2941,7 @@ export function SystemSettings({
           const owTestRes = owForm.testRes;
 
           return (
-            <div
-              className="rounded-xl p-4 space-y-3"
-              style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-            >
+            <SubSection variant="divider">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xs font-semibold">OpenWrt 设备名称同步（openwrt.env）</span>
@@ -3102,106 +2991,62 @@ export function SystemSettings({
 
               {/* 认证方式分段切换 */}
               <div className="flex items-center gap-3 flex-wrap">
-                <div
-                  className="inline-flex items-center p-[3px] rounded-[9px] gap-0.5"
-                  role="tablist"
-                  aria-label="OpenWrt SSH 认证方式"
-                  style={{ background: "var(--bg)", border: "1px solid var(--border)" }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isKeyMode}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
-                    style={{
-                      background: isKeyMode ? "var(--surface-1)" : "transparent",
-                      color: isKeyMode ? "var(--text-primary)" : "var(--text-secondary)",
-                      fontWeight: isKeyMode ? 600 : 500,
-                      boxShadow: isKeyMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
-                      border: "none",
-                    }}
-                    onClick={() => setOwForm((prev) => updateOpenWrtFormField(prev, { authMode: "key" }))}
-                  >
-                    <KeyRound size={13} />
-                    <span>SSH 私钥</span>
-                    <span
-                      className="text-[10px] font-semibold px-1.5 py-[1px] rounded"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      推荐
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={!isKeyMode}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-xs transition-all cursor-pointer"
-                    style={{
-                      background: !isKeyMode ? "var(--surface-1)" : "transparent",
-                      color: !isKeyMode ? "var(--text-primary)" : "var(--text-secondary)",
-                      fontWeight: !isKeyMode ? 600 : 500,
-                      boxShadow: !isKeyMode ? "0 1px 2px rgba(0,0,0,0.22)" : "none",
-                      border: "none",
-                    }}
-                    onClick={() => setOwForm((prev) => updateOpenWrtFormField(prev, { authMode: "password" }))}
-                  >
-                    <Lock size={13} />
-                    <span>SSH 密码</span>
-                    <span
-                      className="text-[10px] font-medium px-1.5 py-[1px] rounded"
-                      style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
-                    >
-                      通用
-                    </span>
-                  </button>
-                </div>
+                <SegmentedControl
+                  size="sm"
+                  ariaLabel="OpenWrt SSH 认证方式"
+                  value={owForm.authMode}
+                  onChange={(next) => setOwForm((prev) => updateOpenWrtFormField(prev, { authMode: next }))}
+                  options={[
+                    {
+                      value: "key",
+                      label: "SSH 私钥",
+                      icon: <KeyRound size={13} />,
+                      badge: (
+                        <span
+                          className="text-[10px] font-semibold px-1.5 py-[1px] rounded"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          推荐
+                        </span>
+                      ),
+                    },
+                    {
+                      value: "password",
+                      label: "SSH 密码",
+                      icon: <Lock size={13} />,
+                      badge: (
+                        <span
+                          className="text-[10px] font-medium px-1.5 py-[1px] rounded"
+                          style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                        >
+                          通用
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
 
                 {isKeyMode && (
-                  <div className="inline-flex items-center gap-1.5 flex-wrap">
-                    {(
-                      [
-                        { id: "pasted", label: "粘贴私钥" },
-                        { id: "managed", label: "复用面板 SSH 密钥" },
-                        { id: "path", label: "私钥文件路径" },
-                      ] as const
-                    ).map((opt) => {
-                      const active = owForm.keySource === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className="px-2.5 py-1 rounded-md text-[11px] transition-all cursor-pointer"
-                          style={{
-                            background: active ? "var(--accent-soft)" : "var(--surface-1)",
-                            color: active ? "var(--accent)" : "var(--text-secondary)",
-                            border: active
-                              ? "1px solid color-mix(in srgb, var(--accent) 45%, transparent)"
-                              : "1px solid var(--border)",
-                            fontWeight: active ? 600 : 500,
-                          }}
-                          onClick={() => setOwForm((prev) => updateOpenWrtFormField(prev, { keySource: opt.id }))}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="OpenWrt SSH 私钥来源"
+                    value={owForm.keySource}
+                    onChange={(next) => setOwForm((prev) => updateOpenWrtFormField(prev, { keySource: next }))}
+                    options={[
+                      { value: "pasted", label: "粘贴私钥" },
+                      { value: "managed", label: "复用面板 SSH 密钥" },
+                      { value: "path", label: "私钥文件路径" },
+                    ]}
+                  />
                 )}
               </div>
 
               {switchingOwMode && (
-                <div
-                  className="rounded-lg px-3 py-2 text-xs"
-                  style={{
-                    background: "var(--warning-soft)",
-                    border: "1px solid color-mix(in srgb, var(--warning) 35%, transparent)",
-                    color: "var(--warning-ink)",
-                  }}
-                >
+                <StatusBanner tone="warning" compact>
                   {isKeyMode
                     ? `当前仍在使用「SSH 密码」模式同步（已同步 ${owForm.syncedCount} 台）；配置 SSH 私钥并保存后将切换至私钥模式并清理旧密码。`
                     : `当前正在使用「SSH 私钥」模式同步（已同步 ${owForm.syncedCount} 台）；填写 SSH 密码并保存后将切换至密码模式并移除旧私钥文件。`}
-                </div>
+                </StatusBanner>
               )}
 
               {/* 通用主机 / 端口 / 用户名首行 */}
@@ -3282,51 +3127,47 @@ export function SystemSettings({
                   </div>
                 ) : owForm.keySource === "managed" ? (
                   sshInfo?.has_managed_key ? (
-                    <div
-                      className="rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap"
-                      style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                    <StatusBanner
+                      tone="info"
+                      compact
+                      actions={
+                        sshInfo.install_cmd_dropbear ? (
+                          <button
+                            type="button"
+                            className="pp-btn !py-1 !px-2 text-[11px]"
+                            onClick={() => {
+                              void copyToClipboard(sshInfo.install_cmd_dropbear);
+                              flash("ok", "已复制 Dropbear 公钥安装命令");
+                            }}
+                          >
+                            <Copy size={12} /> 复制 Dropbear 公钥命令
+                          </button>
+                        ) : undefined
+                      }
                     >
-                      <span style={{ color: "var(--text-primary)" }}>
-                        复用面板托管 SSH 密钥
-                        {sshInfo.fingerprint ? (
-                          <span className="mono ml-1.5" style={{ color: "var(--text-secondary)" }}>
-                            ({sshInfo.fingerprint})
-                          </span>
-                        ) : null}
-                      </span>
-                      {sshInfo.install_cmd_dropbear && (
+                      复用面板托管 SSH 密钥
+                      {sshInfo.fingerprint ? (
+                        <span className="mono ml-1.5 opacity-90">({sshInfo.fingerprint})</span>
+                      ) : null}
+                    </StatusBanner>
+                  ) : (
+                    <StatusBanner
+                      tone="warning"
+                      compact
+                      actions={
                         <button
                           type="button"
-                          className="pp-btn !py-1 !px-2 text-[11px]"
-                          onClick={() => {
-                            void copyToClipboard(sshInfo.install_cmd_dropbear);
-                            flash("ok", "已复制 Dropbear 公钥安装命令");
-                          }}
+                          className="pp-btn !py-1 !px-2.5 text-[11px] shrink-0"
+                          disabled={generatingKey}
+                          onClick={() => void handleGenerateSshKey(false)}
                         >
-                          <Copy size={12} /> 复制 Dropbear 公钥命令
+                          {generatingKey ? <Loader2 size={12} className="animate-spin" /> : <KeyRound size={12} />}
+                          立即生成托管密钥
                         </button>
-                      )}
-                    </div>
-                  ) : (
-                    <div
-                      className="rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap"
-                      style={{
-                        background: "var(--warning-soft)",
-                        border: "1px solid color-mix(in srgb, var(--warning) 35%, transparent)",
-                        color: "var(--warning-ink)",
-                      }}
+                      }
                     >
-                      <span>尚未生成面板托管 SSH 密钥，可在此直接生成（0600 隔离存储）或改用「粘贴私钥」。</span>
-                      <button
-                        type="button"
-                        className="pp-btn !py-1 !px-2.5 text-[11px] shrink-0"
-                        disabled={generatingKey}
-                        onClick={() => void handleGenerateSshKey(false)}
-                      >
-                        {generatingKey ? <Loader2 size={12} className="animate-spin" /> : <KeyRound size={12} />}
-                        立即生成托管密钥
-                      </button>
-                    </div>
+                      尚未生成面板托管 SSH 密钥，可在此直接生成（0600 隔离存储）或改用「粘贴私钥」。
+                    </StatusBanner>
                   )
                 ) : (
                   <input
@@ -3339,31 +3180,22 @@ export function SystemSettings({
                 )
               ) : (
                 <div className="space-y-1.5">
-                  <div className="relative flex items-center">
-                    <input
-                      type={owForm.showPassword ? "text" : "password"}
-                      className="pp-input mono w-full pr-9"
-                      placeholder={
-                        owForm.hasPassword && owForm.savedAuthMode === "password" && !owForm.clearPassword
-                          ? "已保存密码（留空保留）"
-                          : "OpenWrt SSH 登录密码"
-                      }
-                      value={owForm.password}
-                      onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { password: e.target.value }))}
-                    />
-                    <button
-                      type="button"
-                      className="absolute right-2 p-1 rounded cursor-pointer"
-                      style={{ color: "var(--text-secondary)", background: "transparent", border: "none" }}
-                      title={owForm.showPassword ? "隐藏密码" : "显示密码"}
-                      aria-label={owForm.showPassword ? "隐藏密码" : "显示密码"}
-                      onClick={() =>
-                        setOwForm((prev) => updateOpenWrtFormField(prev, { showPassword: !prev.showPassword }))
-                      }
-                    >
-                      {owForm.showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
+                  <SecretInput
+                    className="mono"
+                    placeholder={
+                      owForm.hasPassword && owForm.savedAuthMode === "password" && !owForm.clearPassword
+                        ? "已保存密码（留空保留）"
+                        : "OpenWrt SSH 登录密码"
+                    }
+                    value={owForm.password}
+                    visible={owForm.showPassword}
+                    onVisibleChange={(next) =>
+                      setOwForm((prev) => updateOpenWrtFormField(prev, { showPassword: next }))
+                    }
+                    showLabel="显示密码"
+                    hideLabel="隐藏密码"
+                    onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { password: e.target.value }))}
+                  />
                   {owForm.hasPassword && owForm.savedAuthMode === "password" && (
                     <div className="flex items-center justify-end text-[11px]">
                       <button
@@ -3377,6 +3209,7 @@ export function SystemSettings({
                             updateOpenWrtFormField(prev, {
                               clearPassword: !prev.clearPassword,
                               password: !prev.clearPassword ? "" : prev.password,
+                              showPassword: !prev.clearPassword ? false : prev.showPassword,
                             })
                           )
                         }
@@ -3403,93 +3236,84 @@ export function SystemSettings({
 
               {/* 仅在主机指纹冲突时渐进披露重新信任勾选，并严格绑定本次冲突返回的新指纹 */}
               {owTestRes?.host_key_mismatch && owForm.mismatchFingerprint && (
-                <div
-                  className="rounded-lg px-3 py-2 text-xs space-y-1"
-                  style={{
-                    background: "var(--warning-soft)",
-                    border: "1px solid color-mix(in srgb, var(--warning) 40%, transparent)",
-                    color: "var(--warning-ink)",
-                  }}
-                >
-                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
-                    <input
-                      type="checkbox"
-                      checked={owForm.resetHostKey}
-                      onChange={(e) =>
-                        setOwForm((prev) => updateOpenWrtFormField(prev, { resetHostKey: e.target.checked }))
-                      }
-                    />
-                    <span>
-                      确认路由器已重刷，重新信任新的 SSH 主机指纹
-                      <span className="mono ml-1">({owForm.mismatchFingerprint})</span>
-                    </span>
-                  </label>
-                  {owForm.mismatchOldFingerprint && (
-                    <div className="text-[11px] mono pl-5 opacity-90">
-                      原登记指纹：{owForm.mismatchOldFingerprint}
-                    </div>
-                  )}
-                </div>
+                <StatusBanner tone="warning" compact>
+                  <div className="space-y-1">
+                    <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                      <input
+                        type="checkbox"
+                        checked={owForm.resetHostKey}
+                        onChange={(e) =>
+                          setOwForm((prev) => updateOpenWrtFormField(prev, { resetHostKey: e.target.checked }))
+                        }
+                      />
+                      <span>
+                        确认路由器已重刷，重新信任新的 SSH 主机指纹
+                        <span className="mono ml-1">({owForm.mismatchFingerprint})</span>
+                      </span>
+                    </label>
+                    {owForm.mismatchOldFingerprint && (
+                      <div className="text-[11px] mono pl-5 opacity-90">
+                        原登记指纹：{owForm.mismatchOldFingerprint}
+                      </div>
+                    )}
+                  </div>
+                </StatusBanner>
               )}
 
               {/* 测试结果与最多 5 台示例设备预览 */}
               {owTestRes && (
-                <div
-                  className="rounded-lg px-3 py-2.5 text-xs space-y-2"
-                  style={{
-                    background: owTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                    color: owTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span>
-                      {owTestRes.ok
-                        ? `连接正常（${owTestRes.auth_mode === "key" ? "SSH 私钥" : "SSH 密码"}）：获取到 ${owTestRes.device_count} 台终端（具名 ${owTestRes.named_count} 台 · ${owTestRes.latency_ms} ms）`
-                        : owTestRes.error}
-                    </span>
-                    {owTestRes.ok && owTestRes.sources_present && (
-                      <span className="inline-flex items-center gap-1.5 text-[11px] flex-wrap">
-                        {owTestRes.sources_present.uci_dhcp && <span className="px-1.5 py-0.5 rounded bg-black/10">UCI 静态名</span>}
-                        {owTestRes.sources_present.dhcp_leases && <span className="px-1.5 py-0.5 rounded bg-black/10">DHCP 租约</span>}
-                        {owTestRes.sources_present.arp && <span className="px-1.5 py-0.5 rounded bg-black/10">ARP 表</span>}
-                        {owTestRes.host_key_saved && <span className="px-1.5 py-0.5 rounded bg-black/10">已登记指纹</span>}
+                <StatusBanner compact tone={owTestRes.ok ? "good" : "critical"}>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span>
+                        {owTestRes.ok
+                          ? `连接正常（${owTestRes.auth_mode === "key" ? "SSH 私钥" : "SSH 密码"}）：获取到 ${owTestRes.device_count} 台终端（具名 ${owTestRes.named_count} 台 · ${owTestRes.latency_ms} ms）`
+                          : owTestRes.error}
                       </span>
+                      {owTestRes.ok && owTestRes.sources_present && (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] flex-wrap">
+                          {owTestRes.sources_present.uci_dhcp && <span className="px-1.5 py-0.5 rounded bg-black/10">UCI 静态名</span>}
+                          {owTestRes.sources_present.dhcp_leases && <span className="px-1.5 py-0.5 rounded bg-black/10">DHCP 租约</span>}
+                          {owTestRes.sources_present.arp && <span className="px-1.5 py-0.5 rounded bg-black/10">ARP 表</span>}
+                          {owTestRes.host_key_saved && <span className="px-1.5 py-0.5 rounded bg-black/10">已登记指纹</span>}
+                        </span>
+                      )}
+                    </div>
+                    {owTestRes.ok && owTestRes.sample_devices && owTestRes.sample_devices.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                        {owTestRes.sample_devices.map((dev) => (
+                          <span
+                            key={dev.ip}
+                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px]"
+                            style={{
+                              background: "var(--surface-1)",
+                              border: "1px solid var(--border)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ background: dev.online ? "var(--good)" : "var(--text-secondary)" }}
+                            />
+                            <span className="font-medium">{dev.name || dev.ip}</span>
+                            {dev.name && (
+                              <span className="mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                                {dev.ip}
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
                     )}
                   </div>
-                  {owTestRes.ok && owTestRes.sample_devices && owTestRes.sample_devices.length > 0 && (
-                    <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                      {owTestRes.sample_devices.map((dev) => (
-                        <span
-                          key={dev.ip}
-                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px]"
-                          style={{
-                            background: "var(--surface-1)",
-                            border: "1px solid var(--border)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
-                            style={{ background: dev.online ? "var(--good)" : "var(--text-secondary)" }}
-                          />
-                          <span className="font-medium">{dev.name || dev.ip}</span>
-                          {dev.name && (
-                            <span className="mono text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                              {dev.ip}
-                            </span>
-                          )}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                </StatusBanner>
               )}
-            </div>
+            </SubSection>
           );
         })()}
 
         {/* CONN_AGENTS */}
-        <div className="space-y-2.5">
+        <SubSection variant="divider" className="!space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold">Docker 容器归属探针（CONN_AGENTS）</span>
@@ -3545,18 +3369,14 @@ export function SystemSettings({
               ))}
             </div>
           )}
-        </div>
-      </section>
+        </SubSection>
+      </SectionCard>
 
       {/* ==================== Card 6: Diagnostics Parameters ==================== */}
-      <section className="pp-card p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Stethoscope size={16} style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-semibold m-0">
-              {gatewayDriver === "legacy_ssh" ? "7." : "6."} 节点测速与链路体检
-            </h3>
-          </div>
+      <SectionCard
+        icon={<Stethoscope size={16} />}
+        title={`${gatewayDriver === "legacy_ssh" ? "7." : "6."} 节点测速与链路体检`}
+        actions={
           <button
             type="button"
             className="pp-btn pp-btn-primary text-xs"
@@ -3566,7 +3386,8 @@ export function SystemSettings({
             {savingDiag ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
             保存测速与体检参数
           </button>
-        </div>
+        }
+      >
 
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -3661,7 +3482,7 @@ export function SystemSettings({
           </div>
         </div>
 
-        <div className="space-y-1.5 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
+        <SubSection variant="divider" className="!pt-3 !space-y-2">
           <div className="flex items-center gap-2 flex-wrap">
             <label className="text-xs font-semibold">对称回程（pbr_return）探测模式</label>
             <SourceBadge source={sources.diag_pbr_probe_enabled} />
@@ -3669,35 +3490,19 @@ export function SystemSettings({
               当前实际状态：{effectivePbr ? "已开启" : "已关闭（体检时跳过）"}
             </span>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                { id: "auto", label: "跟随运行模式自动（推荐）" },
-                { id: "on", label: "强制开启" },
-                { id: "off", label: "强制关闭" },
-              ] as const
-            ).map((opt) => {
-              const active = diagPbrMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setDiagPbrMode(opt.id)}
-                  className="px-3 py-1.5 rounded-lg text-xs cursor-pointer transition"
-                  style={{
-                    background: active ? "var(--accent)" : "var(--surface-2)",
-                    color: active ? "#ffffff" : "var(--text-primary)",
-                    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                    fontWeight: active ? 600 : 400,
-                  }}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </section>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="对称回程探测模式"
+            value={diagPbrMode}
+            onChange={setDiagPbrMode}
+            options={[
+              { value: "auto", label: "跟随运行模式自动（推荐）" },
+              { value: "on", label: "强制开启" },
+              { value: "off", label: "强制关闭" },
+            ]}
+          />
+        </SubSection>
+      </SectionCard>
 
       <NotificationsCard key={`alerts-${raRefreshSignal}`} />
       {admin && <BackupRestoreCard onGoPublish={onGoPublish} onRestored={async () => {

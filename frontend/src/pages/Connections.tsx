@@ -27,6 +27,7 @@ import { ConnectionInspectorDrawer } from "../components/ConnectionInspectorDraw
 import { DeviceIcon } from "../components/DeviceIcon";
 import { SmoothCollapse, SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
+import { EmptyState, SegmentedControl } from "../components/ui";
 import type {
   ClashConnectionItem,
   ClashConnectionsSnapshot,
@@ -1334,37 +1335,17 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
 
           <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
             {/* Quick Traffic-Type Segmented Filter */}
-            <div
-              role="group"
-              aria-label="按流量类型筛选"
-              className="inline-flex items-center rounded-lg p-0.5 shrink-0"
-              style={{
-                background: "var(--surface-2)",
-                border: "1px solid color-mix(in srgb, var(--border) 72%, transparent)",
-              }}
-            >
-              {trafficSegments.map((seg) => {
-                const active = trafficType === seg.value;
-                return (
-                  <button
-                    key={seg.value}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setTrafficType(seg.value)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs cursor-pointer transition border-0"
-                    style={{
-                      background: active ? "var(--surface-1)" : "transparent",
-                      color: active ? seg.activeColor : "var(--text-secondary)",
-                      fontWeight: active ? 600 : 400,
-                      boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.09)" : "none",
-                    }}
-                  >
-                    <span>{seg.label}</span>
-                    <span className="mono tabular-nums text-[10px] opacity-75">{seg.count}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl
+              ariaLabel="按流量类型筛选"
+              size="sm"
+              value={trafficType}
+              onChange={(val) => setTrafficType(val)}
+              options={trafficSegments.map((seg) => ({
+                value: seg.value,
+                label: seg.label,
+                badge: seg.count,
+              }))}
+            />
 
             <select
               className="pp-input text-xs sm:w-44 shrink-0"
@@ -2202,20 +2183,22 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
         })}
 
         {filtered.length === 0 && (
-          <div className="pp-card p-8 text-center text-xs space-y-2" style={{ color: "var(--text-muted)" }}>
-            <div>
-              {emptyMessage}
-            </div>
-            {displayEnriched.length > 0 && hasActiveFilters && (
-              <button
-                type="button"
-                className="pp-btn !py-1 !px-2.5 text-xs"
-                onClick={resetFilters}
-              >
-                重置筛选
-              </button>
-            )}
-          </div>
+          <EmptyState
+            className="pp-card"
+            compact
+            title={emptyMessage}
+            action={
+              displayEnriched.length > 0 && hasActiveFilters ? (
+                <button
+                  type="button"
+                  className="pp-btn !py-1 !px-2.5 text-xs"
+                  onClick={resetFilters}
+                >
+                  重置筛选
+                </button>
+              ) : undefined
+            }
+          />
         )}
       </div>
 

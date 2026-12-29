@@ -33,6 +33,7 @@ import { Modal } from "../components/Modal";
 import { RulesetStatusCard } from "../components/RulesetStatusCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { StatusBanner, SubSection } from "../components/ui";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import {
   formatMatchScopePreview,
@@ -1905,8 +1906,11 @@ export function RulesWorkbench({
                     {/* Fuzzy Autocomplete + Domain Reverse-Lookup Dropdown */}
                     {dropdownOpen && saGeosite.trim() && (searchResults || searchingCatalog) && (
                       <div
-                        className="pp-card absolute left-0 right-0 top-full mt-1 z-40 shadow-xl max-h-72 overflow-y-auto text-xs p-1.5 space-y-1.5"
-                        style={{ borderColor: "var(--accent)" }}
+                        className="absolute left-0 right-0 top-full mt-1 z-40 rounded-xl shadow-xl max-h-72 overflow-y-auto text-xs p-1.5 space-y-1.5"
+                        style={{
+                          background: "var(--surface-1)",
+                          border: "1px solid var(--accent)",
+                        }}
                       >
                         {searchingCatalog && !searchResults && (
                           <div className="px-2 py-2" style={{ color: "var(--text-muted)" }}>
@@ -2401,13 +2405,13 @@ export function RulesWorkbench({
           </button>
         </form>
 
-        {/* Diagnosis Result Card */}
+        {/* Diagnosis Result Card (Flat Tinted Surface) */}
         {testResult && diagMeta && (
           <div
             className="rounded-xl overflow-hidden text-xs"
             style={{
               background: "var(--surface-2)",
-              border: `1px solid ${diagMeta.isFinal ? "var(--warning)" : "var(--border)"}`,
+              boxShadow: diagMeta.isFinal ? "inset 0 0 0 1px var(--warning)" : undefined,
             }}
           >
             {/* Verdict Header */}
@@ -2523,7 +2527,7 @@ export function RulesWorkbench({
             {/* Visual Route Flow Strip + Compact 3-Client Consistency */}
             <div
               className="mx-3.5 mb-3 px-3 py-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2.5"
-              style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+              style={{ background: "var(--surface-1)" }}
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 {testResult.chain.map((step, i) => {
@@ -2774,14 +2778,12 @@ export function RulesWorkbench({
 
         {testResult && <DomainDiagnosticsCard key={testResult.domain} result={testResult} />}
 
-        {/* Progressive Smart "调整分流" Panel */}
+        {/* Progressive Smart "调整分流" Panel (Flat Divider SubSection) */}
         {testResult && diagMeta && overrideOpen && (
           <div
-            className="rounded-xl p-3.5 sm:p-4 space-y-3.5 text-xs"
+            className="pt-3.5 space-y-3.5 text-xs"
             style={{
-              background: "var(--surface-1)",
-              border: "1px solid var(--accent)",
-              boxShadow: "0 0 0 1px rgba(51, 140, 237, 0.12)",
+              borderTop: "1px solid var(--grid)",
             }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -3211,10 +3213,7 @@ export function RulesWorkbench({
 
             {/* Collapsible Advanced Options */}
             {overrideAdvOpen && (
-              <div
-                className="p-3 rounded-lg space-y-2.5 text-xs"
-                style={{ background: "var(--surface-2)", border: "1px dashed var(--border)" }}
-              >
+              <SubSection variant="tinted" className="space-y-2.5 text-xs">
                 {(overrideScope === "override_domain" || overrideScope === "migrate_inline") && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div>
@@ -3374,22 +3373,14 @@ export function RulesWorkbench({
                     />
                   </div>
                 )}
-              </div>
+              </SubSection>
             )}
 
             {/* REJECT Warning */}
             {overrideTarget === "REJECT" && (
-              <div
-                className="flex items-center gap-1.5 text-xs px-2.5 py-2 rounded-lg"
-                style={{
-                  background: "var(--critical-soft)",
-                  color: "var(--critical-ink)",
-                  border: "1px solid var(--critical)",
-                }}
-              >
-                <AlertTriangle size={13} className="shrink-0" />
-                <span>当前目标为拦截（REJECT），命中的域名将无法访问，请确认后再保存。</span>
-              </div>
+              <StatusBanner tone="critical" compact>
+                当前目标为拦截（REJECT），命中的域名将无法访问，请确认后再保存。
+              </StatusBanner>
             )}
 
             {/* Natural-Language Preview + Save */}

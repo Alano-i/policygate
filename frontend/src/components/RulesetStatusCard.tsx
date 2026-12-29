@@ -348,7 +348,7 @@ export function RulesetStatusCard({
         {/* a) Panel Ruleset Index */}
         <div
           className="lg:col-span-4 rounded-xl px-3 py-2.5 space-y-1.5 min-w-0"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          style={{ background: "var(--surface-2)" }}
           title={indexTooltip || undefined}
         >
           <div className="flex items-center justify-between gap-2">
@@ -565,7 +565,7 @@ export function RulesetStatusCard({
         {/* c) Ruleset Download Detour Selector */}
         <div
           className="lg:col-span-4 rounded-xl px-3 py-2.5 space-y-1.5 min-w-0"
-          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+          style={{ background: "var(--surface-2)" }}
         >
           <div className="flex items-center justify-between gap-2">
             <label

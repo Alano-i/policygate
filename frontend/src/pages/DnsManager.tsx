@@ -30,6 +30,7 @@ import { DnsSingboxEnhancementsCard } from "../components/DnsSingboxEnhancements
 import { Modal } from "../components/Modal";
 import { SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
+import { StatusBanner, SubSection } from "../components/ui";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import { copyToClipboard } from "../utils/settingsMeta";
 import type {
@@ -855,10 +856,7 @@ export function DnsManager({
             </span>
           </div>
 
-          <div
-            className="rounded-xl p-3.5 text-xs space-y-2"
-            style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-          >
+          <SubSection variant="tinted" className="text-xs space-y-2">
             <div className="font-semibold flex items-center gap-1.5">
               <AlertTriangle size={14} style={{ color: "var(--warning)" }} />
               开启步骤
@@ -877,7 +875,7 @@ export function DnsManager({
                 当前状态：{status.error}
               </div>
             )}
-          </div>
+          </SubSection>
 
           <div className="flex flex-wrap items-center gap-2">
             {onGoSettings && (
@@ -912,10 +910,7 @@ export function DnsManager({
 
           {dnsViewMode.dnsProvider !== "disabled" && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div
-                className="rounded-xl p-3.5 space-y-1.5"
-                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-              >
+              <SubSection variant="tinted" className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold">内置 DNS 服务</span>
                   <span
@@ -928,11 +923,8 @@ export function DnsManager({
                 <p className="m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                   释放网关 <code className="mono">53</code> 端口并配置 <code className="mono">{BUILTIN_DNS_ENABLE_ENV}</code>，即可直接使用内置 DNS 的查询日志、泛域名重写与内存缓存。
                 </p>
-              </div>
-              <div
-                className="rounded-xl p-3.5 space-y-1.5"
-                style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
-              >
+              </SubSection>
+              <SubSection variant="tinted" className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold">外接 AdGuard Home</span>
                   <span className="pp-chip text-[10px]">可选兼容</span>
@@ -940,7 +932,7 @@ export function DnsManager({
                 <p className="m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                   如果你已部署 AdGuard Home 实例，可在系统设置或「配置 / 切换引擎」中填入地址以保留全部去广告与过滤保护管理。
                 </p>
-              </div>
+              </SubSection>
             </div>
           )}
 
@@ -1084,18 +1076,17 @@ export function DnsManager({
 
       {/* Unreachable banner (AdGuard Home mode) */}
       {!loadingStatus && dnsViewMode.isAdguard && status?.configured && !status.reachable && (
-        <div
-          className="pp-card p-4 text-xs flex flex-wrap items-center justify-between gap-3"
-          style={{ borderColor: "var(--critical)", background: "var(--critical-soft)", color: "var(--critical-ink)" }}
+        <StatusBanner
+          tone="critical"
+          title="无法连接到 AdGuard Home 控制接口"
+          actions={
+            <button type="button" className="pp-btn text-xs shrink-0" onClick={() => void openConfigModal()}>
+              <Settings2 size={13} /> 修改连接设置
+            </button>
+          }
         >
-          <div className="space-y-1 min-w-0">
-            <div className="font-semibold">无法连接到 AdGuard Home 控制接口</div>
-            {status.error && <div className="mono opacity-90 break-all">{status.error}</div>}
-          </div>
-          <button type="button" className="pp-btn text-xs shrink-0" onClick={() => void openConfigModal()}>
-            <Settings2 size={13} /> 修改连接设置
-          </button>
-        </div>
+          {status.error && <span className="mono break-all">{status.error}</span>}
+        </StatusBanner>
       )}
 
       {/* Configured & Reachable Status Summary */}

@@ -32,6 +32,7 @@ import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
 import { SmoothCollapse } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
+import { StatusBanner } from "../components/ui";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import type {
   ClashMemoryFrame,
@@ -1608,72 +1609,61 @@ export function Overview({
 
       {/* Client-Only Mode / Unconfigured Gateway Guidance OR Offline Banner */}
       {!loading && isClientOnly ? (
-        <div
-          className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-          style={{ borderColor: "var(--accent)", background: "var(--accent-soft)" }}
-        >
-          <div className="space-y-1 min-w-0 flex-1">
-            <div className="font-semibold text-sm" style={{ color: "var(--accent)" }}>
-              当前运行在「仅多端订阅与外部订阅整合」模式
-            </div>
-            <div style={{ color: "var(--text-secondary)" }}>
-              透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式。
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {onGoPublish && (
-              <button className="pp-btn text-xs" onClick={onGoPublish}>
-                前往预演与发布
-              </button>
-            )}
-            {onGoSettings && (
-              <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
-                前往系统设置启用网关
-              </button>
-            )}
-          </div>
-        </div>
-      ) : !loading && !gatewayConfigured ? (
-        <div
-          className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-          style={{ borderColor: "var(--warning)", background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-        >
-          <div className="space-y-0.5">
-            <div className="font-semibold">尚未配置代理网关 Clash API 地址</div>
-            <div className="opacity-90">
-              前往「系统设置」填写网关地址即可启用实时监控、延迟测速与流量归因，或切换为纯客户端订阅模式。
-            </div>
-          </div>
-          {onGoSettings && (
-            <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
-              前往系统设置
-            </button>
-          )}
-        </div>
-      ) : (
-        !loading && overview && !overview.online && (
-          <div
-            className="pp-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-            style={{ borderColor: "var(--critical)", background: "var(--critical-soft)", color: "var(--critical-ink)" }}
-          >
-            <div className="flex items-center gap-2">
-              <WifiOff size={16} />
-              <div>
-                <div className="font-semibold">无法连接到网关 Clash API ({overview.momo_api_url})</div>
-                {overview.error && <div className="mono opacity-85 mt-0.5">{overview.error}</div>}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              {onGoSettings && (
-                <button className="pp-btn text-xs" onClick={onGoSettings}>
-                  修改网关设置
+        <StatusBanner
+          tone="info"
+          title="当前运行在「仅多端订阅与外部订阅整合」模式"
+          actions={
+            <>
+              {onGoPublish && (
+                <button className="pp-btn text-xs" onClick={onGoPublish}>
+                  前往预演与发布
                 </button>
               )}
-              <button className="pp-btn text-xs" onClick={() => void fetchOverview(false)}>
-                重新连接
+              {onGoSettings && (
+                <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
+                  前往系统设置启用网关
+                </button>
+              )}
+            </>
+          }
+        >
+          透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式。
+        </StatusBanner>
+      ) : !loading && !gatewayConfigured ? (
+        <StatusBanner
+          tone="warning"
+          title="尚未配置代理网关 Clash API 地址"
+          actions={
+            onGoSettings && (
+              <button className="pp-btn pp-btn-primary text-xs" onClick={onGoSettings}>
+                前往系统设置
               </button>
-            </div>
-          </div>
+            )
+          }
+        >
+          前往「系统设置」填写网关地址即可启用实时监控、延迟测速与流量归因，或切换为纯客户端订阅模式。
+        </StatusBanner>
+      ) : (
+        !loading && overview && !overview.online && (
+          <StatusBanner
+            tone="critical"
+            icon={<WifiOff size={16} />}
+            title={`无法连接到网关 Clash API (${overview.momo_api_url})`}
+            actions={
+              <>
+                {onGoSettings && (
+                  <button className="pp-btn text-xs" onClick={onGoSettings}>
+                    修改网关设置
+                  </button>
+                )}
+                <button className="pp-btn text-xs" onClick={() => void fetchOverview(false)}>
+                  重新连接
+                </button>
+              </>
+            }
+          >
+            {overview.error && <span className="mono">{overview.error}</span>}
+          </StatusBanner>
         )
       )}
 
