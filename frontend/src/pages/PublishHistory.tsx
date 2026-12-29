@@ -615,7 +615,7 @@ export function PublishHistory({
         {displayKernel && displayKernelSource && (
           <SubSection
             variant="tinted"
-            className="flex items-center justify-between gap-2 flex-wrap text-xs !py-2 !px-3"
+            className="flex items-center justify-between gap-2 flex-wrap text-xs !py-2 !px-3 !space-y-0"
           >
             <div className="flex items-center gap-2 flex-wrap">
               <Cpu size={13} style={{ color: "var(--accent)" }} />

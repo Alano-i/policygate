@@ -70,7 +70,7 @@ export function SectionCard({
             )}
           </div>
           {showActions && (
-            <div className="flex items-center gap-2 flex-wrap shrink-0">{actions}</div>
+            <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">{actions}</div>
           )}
         </header>
       )}

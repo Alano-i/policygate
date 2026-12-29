@@ -210,4 +210,11 @@ test("SectionCard and SubSection expose backward-compatible optional layout prop
   assert.match(src, /style\?: React\.CSSProperties/);
   assert.match(src, /id\?: string/);
   assert.match(src, /<section\s+id=\{id\}/);
+  assert.match(src, /<header[\s\S]*?className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">\{actions\}<\/div>/);
+
+  const publishSrc = fs.readFileSync(path.join(SRC_DIR, "pages/PublishHistory.tsx"), "utf8");
+  assert.match(publishSrc, /flex items-center justify-between gap-2 flex-wrap text-xs !py-2 !px-3 !space-y-0/);
+
+  const devicesSrc = fs.readFileSync(path.join(SRC_DIR, "pages/DevicesCenter.tsx"), "utf8");
+  assert.match(devicesSrc, /<StatusBanner tone="warning" compact role="status">/);
 });

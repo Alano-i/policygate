@@ -205,7 +205,7 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
         </StatusBanner>
       )}
       {overview?.revert_pending && (
-        <StatusBanner tone="warning" compact>
+        <StatusBanner tone="warning" compact role="status">
           有临时规则已到期，正在等待网关恢复原策略。
         </StatusBanner>
       )}
