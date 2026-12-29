@@ -115,7 +115,7 @@
 
 ## 快速部署
 
-三个容器镜像共用同一个 Go 二进制 `policygate`，提供 `linux/amd64` 与 `linux/arm64` 构建。Compose 默认拉取 GHCR 预构建镜像（`ghcr.io/jsl9208/policygate:2.4.0`、`policygate-panel`、`policygate-gateway`，版本号可按 Release 替换，亦支持通过 `POLICYGATE_VERSION` 或 `GATEWAY_IMAGE` / `PANEL_IMAGE` / `AIO_IMAGE` 指定镜像）。
+三个容器镜像共用同一个 Go 二进制 `policygate`，提供 `linux/amd64` 与 `linux/arm64` 构建。Compose 默认拉取 GHCR 预构建镜像（`ghcr.io/jsl9208/policygate:2.4.1`、`policygate-panel`、`policygate-gateway`，版本号可按 Release 替换，亦支持通过 `POLICYGATE_VERSION` 或 `GATEWAY_IMAGE` / `PANEL_IMAGE` / `AIO_IMAGE` 指定镜像）。
 
 | 部署模式 | 入口 | 运行形态与体积 | 适用场景与升级特性 |
 | :--- | :--- | :--- | :--- |
@@ -135,7 +135,7 @@ umask 077
 mkdir -p data secrets
 cp -n .env.aio.example .env.aio
 # 编辑 .env.aio，设置 ADMIN_TOKEN 和客户端可达的 SUB_BASE_URL
-# 默认拉取 GHCR 2.4.0 预构建镜像，无需本地编译
+# 默认拉取 GHCR 2.4.1 预构建镜像，无需本地编译
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 ```

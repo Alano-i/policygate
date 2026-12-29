@@ -7,7 +7,7 @@ import (
 )
 
 // Preserve -ldflags "-X main.version=...".
-var version = "2.4.0"
+var version = "2.4.1"
 
 func main() {
 	gateway.Version = version
