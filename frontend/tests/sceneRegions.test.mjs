@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
   candidateGroups,
@@ -158,10 +159,35 @@ test("computeSceneRowVisibleCount fits single-row pills without wrapping and res
     3
   );
 
-  const src = fs.readFileSync(path.resolve(__dirname, "../src/pages/ScenesRegions.tsx"), "utf8");
-  assert.equal(
-    src.includes("relative flex flex-nowrap items-center gap-1.5 min-h-[24px] min-w-0 overflow-hidden"),
-    true,
-    "scene options row must enforce single-line flex-nowrap layout"
-  );
+  // AST 校验：绑定了 sceneRowRefs 的场景卡片候选容器必须使用 flex-nowrap 且不含 flex-wrap（不依赖 class 字符串顺序）
+  const require = createRequire(import.meta.url);
+  const ts = require("typescript");
+  const fullPath = path.resolve(__dirname, "../src/pages/ScenesRegions.tsx");
+  const src = fs.readFileSync(fullPath, "utf8");
+  const sf = ts.createSourceFile(fullPath, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let rowTokens = null;
+  function findSceneRow(node) {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      let hasRowRef = false;
+      let clsText = "";
+      for (const prop of node.attributes.properties) {
+        if (!ts.isJsxAttribute(prop) || !prop.initializer) continue;
+        const propName = prop.name.getText(sf);
+        if (propName === "ref" && prop.initializer.getText(sf).includes("sceneRowRefs")) {
+          hasRowRef = true;
+        }
+        if (propName === "className") {
+          clsText = prop.initializer.getText(sf).replace(/^["'`]|["'`]$/g, "");
+        }
+      }
+      if (hasRowRef) {
+        rowTokens = new Set(clsText.split(/\s+/).filter(Boolean));
+      }
+    }
+    ts.forEachChild(node, findSceneRow);
+  }
+  findSceneRow(sf);
+  assert.ok(rowTokens, "expected to locate sceneRowRefs container in ScenesRegions.tsx");
+  assert.equal(rowTokens.has("flex-nowrap"), true);
+  assert.equal(rowTokens.has("flex-wrap"), false);
 });

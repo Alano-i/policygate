@@ -105,6 +105,16 @@ func TestDetectChangedSelectorDefaultsPrecision(t *testing.T) {
 	if got[2].Group != "新场景" || got[2].Before != "" || got[2].After != "香港" {
 		t.Fatalf("unexpected change[2]: %+v", got[2])
 	}
+
+	// 上一版已发布策略存在（非空 map）但此前尚无任何场景组（groups 为空）时，首次新增的 selector 场景组也应正常同步
+	fromEmptyGroups := detectChangedSelectorDefaults(
+		api.M{"final": "🎯 全球直连", "groups": []any{}},
+		api.M{"groups": []any{api.M{"id": "首个场景", "type": "selector", "children": []any{"香港"}}}},
+		`{"outbounds":[{"type":"selector","tag":"首个场景","outbounds":["香港"]}]}`,
+	)
+	if len(fromEmptyGroups) != 1 || fromEmptyGroups[0].Group != "首个场景" || fromEmptyGroups[0].After != "香港" {
+		t.Fatalf("expected newly added first selector group to sync when prev groups was empty, got %+v", fromEmptyGroups)
+	}
 }
 
 func TestPublishPipelineSyncsOnlyChangedSelectorDefaultsAndRetries(t *testing.T) {

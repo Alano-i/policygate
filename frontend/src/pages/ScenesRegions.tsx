@@ -79,7 +79,6 @@ const AUTO_REGION_TYPE_OPTIONS: { value: AutoRegionGroupType; shortLabel: string
 ];
 
 const CARD_VISIBLE_OPTIONS = 4;
-const MAX_SCENE_MEASURE_OPTIONS = 16;
 const SCENE_ROW_GAP_PX = 6;
 const SCENE_DIVIDER_OUTER_PX = 5;
 const REGION_VISIBLE_NODES = 2;
@@ -816,7 +815,7 @@ export function ScenesRegions({
                   className={`inline-flex items-center gap-1.5 rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none select-none transition-[background-color,color,opacity,transform] duration-150 motion-reduce:transition-none ${
                     inTray
                       ? "max-w-full"
-                      : oIdx === shownOptions.length - 1
+                      : shownOptions.length === 1
                         ? "min-w-0 max-w-full"
                         : "shrink-0 max-w-full"
                   } ${
@@ -1158,7 +1157,7 @@ export function ScenesRegions({
                       aria-hidden="true"
                       className="pointer-events-none invisible absolute left-0 top-0 h-0 w-max flex flex-nowrap items-center gap-1.5 whitespace-nowrap"
                     >
-                      {scene.options.slice(0, MAX_SCENE_MEASURE_OPTIONS).map((opt, mIdx) => {
+                      {scene.options.map((opt, mIdx) => {
                         const mPrimary = mIdx === 0 && !isUrlTest;
                         return (
                           <span

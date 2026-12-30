@@ -54,9 +54,6 @@ func detectChangedSelectorDefaults(prevLiveRules, nextRules api.M, singboxRender
 		}
 		prevGroups[id] = prevGroupMeta{typ: typ, first: first}
 	}
-	if len(prevGroups) == 0 {
-		return nil
-	}
 
 	var sbSelectors map[string]map[string]bool
 	if strings.TrimSpace(singboxRendered) != "" {
@@ -133,11 +130,39 @@ func switchGatewaySelector(ctx context.Context, rt config.Runtime, group, target
 	return gwdriver.JSON(gwdriver.Client(selectorSyncTimeout), req, nil)
 }
 
-func (s *Service) syncSelectorDefaults(ctx context.Context, changes []selectorDefaultChange, logFn func(int, string, string)) []api.M {
-	if len(changes) == 0 || s == nil || s.State == nil {
-		return nil
+func (s *Service) validSelectorGeneration() bool {
+	return s.Drivers == nil || s.Settings == nil || s.Settings.Generation() == s.generation
+}
+
+func (s *Service) withGenerationCancel(parent context.Context) (context.Context, context.CancelFunc) {
+	if s.Drivers == nil || s.Settings == nil {
+		return context.WithCancel(parent)
 	}
-	if s.Drivers != nil && s.Settings != nil && s.Settings.Generation() != s.generation {
+	ctx, cancel := context.WithCancel(parent)
+	if !s.validSelectorGeneration() {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !s.validSelectorGeneration() {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+func (s *Service) syncSelectorDefaults(ctx context.Context, changes []selectorDefaultChange, logFn func(int, string, string)) []api.M {
+	if len(changes) == 0 || s == nil || s.State == nil || !s.validSelectorGeneration() {
 		return nil
 	}
 	rt := s.Runtime()
@@ -148,21 +173,28 @@ func (s *Service) syncSelectorDefaults(ctx context.Context, changes []selectorDe
 	if retryWait <= 0 {
 		retryWait = selectorSyncRetryDelay
 	}
+	genCtx, genCancel := s.withGenerationCancel(ctx)
+	defer genCancel()
 
 	results := make([]api.M, 0, len(changes))
 	for _, ch := range changes {
-		if ctx.Err() != nil || (s.Drivers != nil && s.Settings != nil && s.Settings.Generation() != s.generation) {
+		if genCtx.Err() != nil || !s.validSelectorGeneration() {
 			break
 		}
-		err := switchGatewaySelector(ctx, rt, ch.Group, ch.After)
-		if err != nil && ctx.Err() == nil {
+		err := switchGatewaySelector(genCtx, rt, ch.Group, ch.After)
+		if err != nil && genCtx.Err() == nil && s.validSelectorGeneration() {
 			timer := time.NewTimer(retryWait)
 			select {
-			case <-ctx.Done():
+			case <-genCtx.Done():
 				timer.Stop()
 			case <-timer.C:
-				err = switchGatewaySelector(ctx, rt, ch.Group, ch.After)
+				if s.validSelectorGeneration() {
+					err = switchGatewaySelector(genCtx, rt, ch.Group, ch.After)
+				}
 			}
+		}
+		if genCtx.Err() != nil && !s.validSelectorGeneration() {
+			break
 		}
 		if err == nil {
 			if logFn != nil {
