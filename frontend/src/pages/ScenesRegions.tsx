@@ -1597,7 +1597,7 @@ export function ScenesRegions({
                 autoFocus
                 className="pp-input w-full mono"
                 disabled={saving}
-                placeholder="例如 (?i)港|HK|Hong"
+                placeholder="例如 (?i)🇭🇰|香港|港|(?:^|[^A-Za-z])HK(?:[^A-Za-z]|$)"
                 value={regionRuleModal.filter}
                 onChange={(e) => setRegionRuleModal({ ...regionRuleModal, filter: e.target.value })}
                 onKeyDown={(e) => {
@@ -1607,6 +1607,9 @@ export function ScenesRegions({
                   }
                 }}
               />
+              <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                支持 <span className="mono">(?i)</span> 忽略大小写，以及开头 <span className="mono">^(?!家宽|专线).*</span> 负向前瞻排除特定前缀或关键词（不会吞掉首字符）。
+              </p>
             </div>
             <div>
               <label className="block mb-1 font-medium" htmlFor="region-rule-prefer">
