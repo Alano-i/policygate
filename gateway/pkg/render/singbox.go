@@ -27,6 +27,10 @@ func (j *job) resolveSingbox() map[string]string {
 			j.degrade("socks_tls", "omit_safely", n.s("tag"), "sing-box 原生 socks 出站不支持 TLS，已跳过节点 "+n.s("tag"))
 			continue
 		}
+		if n.low("type") == "snell" {
+			j.degrade("snell_outbound", "omit_safely", n.s("tag"), "sing-box 不支持 Surge Snell 协议，已跳过节点 "+n.s("tag"))
+			continue
+		}
 		n.del("_tls_pin_sha256")
 		active = append(active, n)
 	}

@@ -100,12 +100,12 @@ func (v detourView) mask(records []api.M, regions map[string][]string) []api.M {
 			m["effective_tag"] = tag
 		}
 		if via := api.S(o, "detour"); via != "" {
+			compat := api.Obj(m["client_compat"])
 			issue := v.Problems[tag]
-			if issue == "" && !v.available[via] {
+			if issue == "" && !v.available[via] && !(compat["singbox"] != true && (v.Surge[tag] || v.Clash[tag])) {
 				issue = "前置中转不存在、已禁用或没有可用出口"
 			}
 			m["detour_status"] = api.M{"valid": issue == "", "surge": v.Surge[via], "message": issue}
-			compat := api.Obj(m["client_compat"])
 			compat["singbox"] = compat["singbox"] == true && issue == ""
 			compat["surge"] = compat["surge"] == true && issue == "" && v.Surge[via]
 			compat["clash"] = compat["clash"] == true && issue == "" && v.Clash[via]

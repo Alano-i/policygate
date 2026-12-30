@@ -273,6 +273,55 @@ func socks5SpecFromMap(o api.M) render.SOCKS5Spec {
 	}
 }
 
+func snellSpecFromMap(o api.M) render.SnellSpec {
+	tag, okT := rawStringCheck(o, "tag")
+	srv, okSrv := rawStringCheck(o, "server")
+	psk, okP := rawStringCheck(o, "psk")
+	ob, okOb := rawStringCheck(o, "obfs")
+	obHost, okOh := rawStringCheck(o, "obfs_host")
+	obURI, okOu := rawStringCheck(o, "obfs_uri")
+	mode, okM := rawStringCheck(o, "mode")
+	pref, okPref := rawStringCheck(o, "dns_ip_preference")
+	pin, okPin := rawStringCheck(o, "_tls_pin_sha256")
+	ver, okV := 1, true
+	if v, exists := o["version"]; exists && v != nil {
+		ver, okV = parseStrictInt(v)
+	}
+	udpPort, okUP := 0, true
+	if v, exists := o["udp_port"]; exists && v != nil {
+		udpPort, okUP = parseStrictInt(v)
+		if okUP && (udpPort < 1 || udpPort > 65535) {
+			okUP = false
+		}
+	}
+	hasReuse, reuseVal, okR := false, false, true
+	if v, exists := o["reuse"]; exists && v != nil {
+		reuseVal, okR = v.(bool)
+		hasReuse = okR
+	}
+	tfoVal, okTFO := false, true
+	if v, exists := o["tfo"]; exists && v != nil {
+		tfoVal, okTFO = v.(bool)
+	}
+	return render.SnellSpec{
+		Tag:             tag,
+		Server:          srv,
+		Port:            o["server_port"],
+		PSK:             psk,
+		Version:         ver,
+		HasReuse:        hasReuse,
+		Reuse:           reuseVal,
+		TFO:             tfoVal,
+		UDPPort:         udpPort,
+		Obfs:            ob,
+		ObfsHost:        obHost,
+		ObfsURI:         obURI,
+		Mode:            mode,
+		DNSIPPreference: pref,
+		InvalidType:     !okT || !okSrv || !okP || !okOb || !okOh || !okOu || !okM || !okPref || !okPin || !okV || !okUP || !okR || !okTFO || strings.TrimSpace(pin) != "",
+	}
+}
+
 func Compat(o api.M) api.M {
 	t := strings.ToLower(api.S(o, "type"))
 	trObj := api.Obj(o["transport"])
@@ -310,10 +359,14 @@ func Compat(o api.M) api.M {
 		surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
 	case "socks":
 		surge = render.SurgeSOCKS5Compatible(socks5SpecFromMap(o))
+	case "snell":
+		surge = render.SurgeSnellCompatible(snellSpecFromMap(o))
 	}
 	clash := slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks"}, t)
 	if t == "socks" {
 		clash = render.ClashSOCKS5Compatible(socks5SpecFromMap(o))
+	} else if t == "snell" {
+		clash = render.ClashSnellCompatible(snellSpecFromMap(o))
 	}
 	pin := api.S(o, "_tls_pin_sha256") != ""
 	singboxOK := (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||
@@ -350,12 +403,26 @@ func regions(p api.M, obs []api.M, surge map[string]bool) ([]api.M, map[string][
 		r := api.Obj(x)
 		name := api.S(r, "name")
 		all := Match(r, obs, "singbox")
+		seenInRegion := map[string]bool{}
 		for _, t := range all {
 			by[t] = append(by[t], name)
+			seenInRegion[t] = true
 		}
 		compatible := Match(r, obs, "surge")
 		if surge != nil {
 			compatible = slices.DeleteFunc(compatible, func(tag string) bool { return !surge[tag] })
+		}
+		for _, t := range compatible {
+			if !seenInRegion[t] {
+				by[t] = append(by[t], name)
+				seenInRegion[t] = true
+			}
+		}
+		for _, t := range Match(r, obs, "clash") {
+			if !seenInRegion[t] {
+				by[t] = append(by[t], name)
+				seenInRegion[t] = true
+			}
 		}
 		preview = append(preview, api.M{"name": name, "filter": api.S(r, "filter"), "prefer": api.S(r, "prefer"), "matched_all": all, "matched_surge": compatible})
 	}
@@ -365,16 +432,29 @@ func regions(p api.M, obs []api.M, surge map[string]bool) ([]api.M, map[string][
 func Mask(o api.M, regions []string) api.M {
 	tls, tr := api.Obj(o["tls"]), api.Obj(o["transport"])
 	real := api.Obj(tls["reality"])["enabled"] == true
+	typ := strings.ToLower(api.S(o, "type"))
 	label, mode := api.S(o, "type"), "none"
-	if real {
+	if typ == "snell" {
+		label = fmt.Sprintf("snell-v%d", max(1, api.Int(o["version"])))
+	} else if real {
 		mode = "reality"
 		label += "-reality"
 	} else if tls["enabled"] == true {
 		mode = "tls"
 	}
 	mask := ""
-	if api.S(o, "password") != "" || api.S(o, "uuid") != "" || api.S(o, "username") != "" {
+	if api.S(o, "password") != "" || api.S(o, "uuid") != "" || api.S(o, "username") != "" || api.S(o, "psk") != "" {
 		mask = "••••••••"
+	}
+	snellVer := 0
+	snellObfs := ""
+	if typ == "snell" {
+		snellVer = max(1, api.Int(o["version"]))
+		snellObfs = api.S(o, "obfs")
+	}
+	var reuseVal any
+	if b, ok := o["reuse"].(bool); ok {
+		reuseVal = b
 	}
 	return api.M{
 		"tag":                        api.S(o, "tag"),
@@ -399,11 +479,20 @@ func Mask(o api.M, regions []string) api.M {
 		"ws_host":                    api.S(api.Obj(tr["headers"]), "Host"),
 		"ws_path":                    api.S(tr, "path"),
 		"grpc_service_name":          api.S(tr, "service_name"),
+		"snell_version":              snellVer,
+		"reuse":                      reuseVal,
+		"tfo":                        o["tfo"] == true,
+		"udp_port":                   api.Int(o["udp_port"]),
+		"snell_obfs":                 snellObfs,
+		"obfs_host":                  api.S(o, "obfs_host"),
+		"obfs_uri":                   api.S(o, "obfs_uri"),
+		"snell_mode":                 api.S(o, "mode"),
+		"dns_ip_preference":          api.S(o, "dns_ip_preference"),
 		"has_secret":                 mask != "",
 		"secret_masked":              mask,
 		"client_compat":              Compat(o),
 		"matched_regions":            append([]string{}, regions...),
-		"has_obfs":                   o["obfs"] != nil || o["plugin"] != nil,
+		"has_obfs":                   (o["obfs"] != nil && o["obfs"] != "") || o["plugin"] != nil,
 	}
 }
 
@@ -440,18 +529,18 @@ func Register(m *http.ServeMux, s *api.State, analyze detourAnalyzer) {
 			switch {
 			case strings.HasSuffix(path, "/import-uri"):
 				raw := api.S(b, "uris")
-				if !strings.Contains(raw, "://") {
+				if !IsPlainProxyInput(raw) {
 					raw = Decode(raw)
 				}
 				ids := []string{}
 				for _, line := range strings.Split(raw, "\n") {
 					line = strings.TrimSpace(line)
-					if line == "" || strings.HasPrefix(line, "#") {
+					if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.EqualFold(line, "[Proxy]") {
 						continue
 					}
 					o := Parse(line)
 					if o == nil {
-						return api.Bad("无效节点 URI")
+						return api.Bad("无效节点 URI 或 Surge Snell 配置行")
 					}
 					n := record(o, api.M{})
 					a = append(a, n)

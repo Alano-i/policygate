@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/pkg/render"
 )
 
 func Decode(s string) string {
@@ -61,12 +62,280 @@ func proto(t string) string {
 	return t
 }
 
-func Parse(line string) api.M {
-	scheme, rest, ok := strings.Cut(strings.TrimSpace(line), "://")
+func parseStrictBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "true", "1", "yes":
+			return true, true
+		case "false", "0", "no":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func parseStrictInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case float64:
+		if x == float64(int(x)) {
+			return int(x), true
+		}
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func unquoteSurgeToken(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		q := s[0]
+		inner := s[1 : len(s)-1]
+		var out strings.Builder
+		out.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) && (inner[i+1] == q || inner[i+1] == '\\') {
+				i++
+			}
+			out.WriteByte(inner[i])
+		}
+		return strings.TrimSpace(out.String())
+	}
+	return s
+}
+
+// IsPlainProxyInput 判断批量粘贴或外部订阅文本是否已为明文 URI 或原生 Surge Snell 节点声明，
+// 避免明文 Surge 配置行因不含 "://" 而被误送入 Base64 解码清空。
+func IsPlainProxyInput(raw string) bool {
+	if strings.Contains(raw, "://") {
+		return true
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, ";") || (strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+			continue
+		}
+		lhs, rhs, ok := render.CutSurgeField(s, '=')
+		if !ok || unquoteSurgeToken(lhs) == "" {
+			continue
+		}
+		first, _, _ := render.CutSurgeField(rhs, ',')
+		if strings.EqualFold(unquoteSurgeToken(first), "snell") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSurgeSnellLine(line string) api.M {
+	lhs, rhs, ok := render.CutSurgeField(strings.TrimSpace(line), '=')
 	if !ok {
 		return nil
 	}
+	tag := unquoteSurgeToken(lhs)
+	if tag == "" || strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") {
+		return nil
+	}
+	tokens := []string{}
+	for rhs != "" {
+		tok, rest, hasMore := render.CutSurgeField(rhs, ',')
+		tokens = append(tokens, tok)
+		if !hasMore {
+			break
+		}
+		rhs = rest
+	}
+	if len(tokens) < 4 || !strings.EqualFold(unquoteSurgeToken(tokens[0]), "snell") {
+		return nil
+	}
+	host := unquoteSurgeToken(tokens[1])
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	port, ok := parseStrictInt(unquoteSurgeToken(tokens[2]))
+	if !ok || port < 1 || port > 65535 {
+		return nil
+	}
+	m := api.M{
+		"type":        "snell",
+		"tag":         tag,
+		"server":      host,
+		"server_port": port,
+	}
+	seenKeys := map[string]bool{}
+	for _, rawTok := range tokens[3:] {
+		if strings.TrimSpace(rawTok) == "" {
+			continue
+		}
+		rk, rv, hasEq := render.CutSurgeField(rawTok, '=')
+		if !hasEq {
+			return nil
+		}
+		k := strings.ToLower(strings.TrimSpace(rk))
+		canonKey := k
+		switch canonKey {
+		case "fast-open":
+			canonKey = "tfo"
+		case "underlying_proxy":
+			canonKey = "underlying-proxy"
+		}
+		if seenKeys[canonKey] {
+			return nil
+		}
+		seenKeys[canonKey] = true
+		v := unquoteSurgeToken(rv)
+		switch k {
+		case "psk":
+			m["psk"] = v
+		case "version":
+			m["version"] = v
+		case "reuse":
+			b, ok := parseStrictBool(v)
+			if !ok {
+				return nil
+			}
+			m["reuse"] = b
+		case "tfo", "fast-open":
+			b, ok := parseStrictBool(v)
+			if !ok {
+				return nil
+			}
+			m["tfo"] = b
+		case "udp-port":
+			up, ok := parseStrictInt(v)
+			if !ok || up < 1 || up > 65535 {
+				return nil
+			}
+			m["udp_port"] = up
+		case "obfs":
+			m["snell_obfs"] = v
+		case "obfs-host":
+			m["obfs_host"] = v
+		case "obfs-uri":
+			m["obfs_uri"] = v
+		case "mode":
+			m["snell_mode"] = v
+		case "dns-ip-preference":
+			m["dns_ip_preference"] = v
+		case "underlying-proxy", "underlying_proxy":
+			if v != "" {
+				m["detour"] = v
+			}
+		case "udp-relay":
+			if _, ok := parseStrictBool(v); !ok {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return Build(m, nil)
+}
+
+func parseSnellURI(line string) api.M {
+	u, err := url.Parse(strings.TrimSpace(line))
+	if err != nil || u.Hostname() == "" || u.Port() == "" {
+		return nil
+	}
+	port, ok := parseStrictInt(u.Port())
+	if !ok || port < 1 || port > 65535 {
+		return nil
+	}
+	q := u.Query()
+	psk := ""
+	if u.User != nil {
+		psk = u.User.Username()
+		if pw, has := u.User.Password(); has {
+			psk += ":" + pw
+		}
+	}
+	if psk == "" {
+		psk = q.Get("psk")
+	}
+	firstPresent := func(keys ...string) (string, bool) {
+		for _, k := range keys {
+			if q.Has(k) {
+				return q.Get(k), true
+			}
+		}
+		return "", false
+	}
+	m := api.M{
+		"type":        "snell",
+		"tag":         api.Or(u.Fragment, fmt.Sprintf("snell-%s:%d", u.Hostname(), port)),
+		"server":      u.Hostname(),
+		"server_port": port,
+		"psk":         psk,
+	}
+	if v, has := firstPresent("version", "v"); has {
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		m["version"] = v
+	}
+	if v, has := firstPresent("reuse"); has {
+		b, ok := parseStrictBool(v)
+		if !ok {
+			return nil
+		}
+		m["reuse"] = b
+	}
+	if v, has := firstPresent("tfo", "fast-open", "fast_open"); has {
+		b, ok := parseStrictBool(v)
+		if !ok {
+			return nil
+		}
+		m["tfo"] = b
+	}
+	if v, has := firstPresent("udp-port", "udp_port"); has {
+		up, ok := parseStrictInt(v)
+		if !ok || up < 1 || up > 65535 {
+			return nil
+		}
+		m["udp_port"] = up
+	}
+	if v, has := firstPresent("obfs", "obfs-mode", "obfs_mode"); has {
+		m["snell_obfs"] = v
+	}
+	if v, has := firstPresent("obfs-host", "obfs_host", "host"); has {
+		m["obfs_host"] = v
+	}
+	if v, has := firstPresent("obfs-uri", "obfs_uri", "path"); has {
+		m["obfs_uri"] = v
+	}
+	if v, has := firstPresent("mode"); has {
+		m["snell_mode"] = v
+	}
+	if v, has := firstPresent("dns-ip-preference", "dns_ip_preference"); has {
+		m["dns_ip_preference"] = v
+	}
+	if v, has := firstPresent("detour", "underlying-proxy", "underlying_proxy", "dialer-proxy"); has && strings.TrimSpace(v) != "" {
+		m["detour"] = v
+	}
+	return Build(m, nil)
+}
+
+func Parse(line string) api.M {
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(line), "://")
+	if !ok {
+		return parseSurgeSnellLine(line)
+	}
 	t := proto(scheme)
+	if t == "snell" {
+		return parseSnellURI(line)
+	}
 	if t == "vmess" {
 		var v api.M
 		data, _, _ := strings.Cut(rest, "#")
@@ -311,6 +580,72 @@ func Clash(p api.M) api.M {
 			m["socks_tcp_only"] = true
 		}
 	}
+	if proto(api.S(p, "type")) == "snell" {
+		delete(m, "obfs")
+		if v, exists := p["psk"]; exists && v != nil {
+			switch x := v.(type) {
+			case string:
+				m["psk"] = x
+			case int, int64, uint64, float64:
+				m["psk"] = scalarString(x)
+			default:
+				return nil
+			}
+		}
+		if v, exists := p["version"]; exists && v != nil {
+			m["version"] = v
+		}
+		if v, exists := p["reuse"]; exists && v != nil {
+			b, ok := parseStrictBool(v)
+			if !ok {
+				return nil
+			}
+			m["reuse"] = b
+		}
+		if rawTFO := api.Default(p["tfo"], p["fast-open"]); rawTFO != nil {
+			b, ok := parseStrictBool(rawTFO)
+			if !ok {
+				return nil
+			}
+			m["tfo"] = b
+		}
+		if rawUP := api.Default(p["udp-port"], p["udp_port"]); rawUP != nil {
+			m["udp_port"] = rawUP
+		}
+		if v, exists := p["mode"]; exists && v != nil {
+			m["snell_mode"] = v
+		}
+		if rawPref := api.Default(p["dns-ip-preference"], p["dns_ip_preference"]); rawPref != nil {
+			m["dns_ip_preference"] = rawPref
+		}
+		if rawObfs := api.Default(p["obfs-opts"], p["obfs_opts"]); rawObfs != nil {
+			ob := api.Obj(rawObfs)
+			if ob == nil {
+				return nil
+			}
+			if v, exists := ob["mode"]; exists && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					return nil
+				}
+				m["snell_obfs"] = s
+			}
+			if v, exists := ob["host"]; exists && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					return nil
+				}
+				m["obfs_host"] = s
+			}
+			if v, exists := ob["uri"]; exists && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					return nil
+				}
+				m["obfs_uri"] = s
+			}
+		}
+	}
 	o := Build(m, nil)
 	if o == nil {
 		return nil
@@ -413,6 +748,18 @@ func Build(m, old api.M) api.M {
 				o["network"] = "tcp"
 			}
 		}
+	case "snell":
+		if rawPSK, exists := m["psk"]; exists && rawPSK != nil {
+			s, ok := rawPSK.(string)
+			if !ok {
+				return nil
+			}
+			m = maps.Clone(m)
+			m["psk"] = strings.TrimSpace(s)
+		}
+		if strings.TrimSpace(secret("psk")) == "" {
+			return nil
+		}
 	default:
 		return nil
 	}
@@ -467,8 +814,12 @@ func Build(m, old api.M) api.M {
 				o[k] = x
 			}
 		}
+	case "snell":
+		if !buildSnellFields(o, m, old) {
+			return nil
+		}
 	}
-	if t != "shadowsocks" && ((m["tls_enabled"] != false && t != "http" && t != "socks") || m["tls_enabled"] == true || m["reality_enabled"] == true || slices.Contains([]string{"hysteria2", "tuic", "trojan", "anytls"}, t)) {
+	if t != "shadowsocks" && t != "snell" && ((m["tls_enabled"] != false && t != "http" && t != "socks") || m["tls_enabled"] == true || m["reality_enabled"] == true || slices.Contains([]string{"hysteria2", "tuic", "trojan", "anytls"}, t)) {
 		tls := api.M{"enabled": true}
 		put(tls, "server_name", api.S(m, "sni"))
 		for _, k := range []string{"insecure", "disable_sni"} {
@@ -515,4 +866,124 @@ func Build(m, old api.M) api.M {
 	}
 	put(o, "detour", via)
 	return o
+}
+
+func buildSnellFields(o, m, old api.M) bool {
+	ver := 1
+	rawVer, hasVer := m["snell_version"]
+	if !hasVer {
+		rawVer, hasVer = m["version"]
+	}
+	if hasVer && rawVer != nil && rawVer != "" {
+		v, ok := parseStrictInt(rawVer)
+		if !ok || v < 1 || v > 6 {
+			return false
+		}
+		ver = v
+	} else if old != nil && old["version"] != nil {
+		v, ok := parseStrictInt(old["version"])
+		if !ok || v < 1 || v > 6 {
+			return false
+		}
+		ver = v
+	}
+	o["version"] = ver
+
+	pickStr := func(keys []string, oldKey string, inherit bool) (string, bool) {
+		for _, k := range keys {
+			if v, exists := m[k]; exists {
+				if v == nil {
+					return "", true
+				}
+				s, ok := v.(string)
+				if !ok {
+					return "", false
+				}
+				return strings.TrimSpace(s), true
+			}
+		}
+		if inherit && old != nil {
+			return strings.TrimSpace(api.S(old, oldKey)), true
+		}
+		return "", true
+	}
+
+	if rawR, hasR := m["reuse"]; hasR {
+		if rawR != nil && rawR != "" {
+			b, ok := parseStrictBool(rawR)
+			if !ok {
+				return false
+			}
+			o["reuse"] = b
+		}
+	} else if old != nil {
+		if b, ok := old["reuse"].(bool); ok {
+			o["reuse"] = b
+		}
+	}
+
+	if rawT, hasT := m["tfo"]; hasT {
+		if rawT != nil && rawT != "" {
+			b, ok := parseStrictBool(rawT)
+			if !ok {
+				return false
+			}
+			if b {
+				o["tfo"] = true
+			}
+		}
+	} else if old != nil && old["tfo"] == true {
+		o["tfo"] = true
+	}
+
+	if rawUP, hasUP := m["udp_port"]; hasUP {
+		if rawUP != nil && rawUP != "" && rawUP != 0 && rawUP != float64(0) {
+			up, ok := parseStrictInt(rawUP)
+			if !ok || up < 1 || up > 65535 {
+				return false
+			}
+			o["udp_port"] = up
+		}
+	} else if old != nil && old["udp_port"] != nil {
+		up, ok := parseStrictInt(old["udp_port"])
+		if !ok || up < 1 || up > 65535 {
+			return false
+		}
+		o["udp_port"] = up
+	}
+
+	canInheritObfs := ver <= 5 && !(ver >= 4 && strings.EqualFold(api.S(old, "obfs"), "tls"))
+	ob, ok := pickStr([]string{"snell_obfs", "obfs"}, "obfs", canInheritObfs)
+	if !ok {
+		return false
+	}
+	ob = strings.ToLower(ob)
+	if ob == "none" || ob == "off" {
+		ob = ""
+	}
+	obHost, ok := pickStr([]string{"obfs_host"}, "obfs_host", canInheritObfs && ob != "")
+	if !ok {
+		return false
+	}
+	obURI, ok := pickStr([]string{"obfs_uri"}, "obfs_uri", canInheritObfs && ob == "http")
+	if !ok {
+		return false
+	}
+	put(o, "obfs", ob)
+	put(o, "obfs_host", obHost)
+	put(o, "obfs_uri", obURI)
+
+	canInheritV6 := ver == 6
+	mode, ok := pickStr([]string{"snell_mode", "mode"}, "mode", canInheritV6)
+	if !ok {
+		return false
+	}
+	pref, ok := pickStr([]string{"dns_ip_preference"}, "dns_ip_preference", canInheritV6)
+	if !ok {
+		return false
+	}
+	put(o, "mode", strings.ToLower(mode))
+	put(o, "dns_ip_preference", strings.ToLower(pref))
+
+	return render.SurgeSnellCompatible(snellSpecFromMap(o))
 }
