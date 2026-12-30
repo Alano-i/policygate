@@ -35,7 +35,7 @@ import { exitBadge } from "../utils/exitProbe";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
-import { EmptyState } from "../components/ui";
+import { EmptyState, StatusBanner } from "../components/ui";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
 import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep, reorderItemsByKeyOrder } from "../utils/uiHelpers";
 import type {
@@ -57,6 +57,20 @@ import { formatGB, quotaColor, VPS_PROVIDER_LABELS } from "../utils/format";
 import { detourBadge, detourChoices, detourPreview, detourReferences } from "../utils/nodeDetour";
 import { formatServerEndpoint, maskNodeLabel, maskServerEndpoint, maskSni } from "../utils/serverMask";
 import { copyToClipboard } from "../utils/settingsMeta";
+import {
+  DEFAULT_SNELL_FIELDS,
+  applySnellVersionChange,
+  buildSnellPayloadFields,
+  isSnellClashCompatible,
+  normalizeSnellVersion,
+  validateSnellForm,
+  type SnellDnsIpPrefChoice,
+  type SnellFormFields,
+  type SnellModeChoice,
+  type SnellObfsChoice,
+  type SnellReuseChoice,
+  type SnellVersion,
+} from "../utils/snellForm";
 
 interface NodesManagerProps {
   data: NodesResponse;
@@ -158,10 +172,10 @@ const cdtPayload = (f: VpsFormState) =>
       }
     : {};
 
-interface NodeFormState {
+interface NodeFormState extends SnellFormFields {
   tag: string;
   detour: string;
-  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls" | "socks";
+  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls" | "socks" | "snell";
   server: string;
   server_port: number;
   enabled: boolean;
@@ -188,6 +202,7 @@ interface NodeFormState {
 }
 
 const EMPTY_FORM: NodeFormState = {
+  ...DEFAULT_SNELL_FIELDS,
   tag: "",
   detour: "",
   type: "trojan",
@@ -363,7 +378,13 @@ export function NodesManager({
       ? name
       : maskNodeLabel(name, node.server, "sni" in node ? node.sni : undefined);
     const disabledFeed = !("enabled" in node) && previewSub?.enabled === false;
-    const reason = disabledFeed ? "请先启用该订阅" : features?.nexttrace_available ? "" : exitReason;
+    const reason = disabledFeed
+      ? "请先启用该订阅"
+      : !node.client_compat.singbox
+        ? "当前协议仅客户端（Surge / Mihomo）可用，不支持网关 sing-box 出口体检"
+        : features?.nexttrace_available
+          ? ""
+          : exitReason;
     const cached = Object.prototype.hasOwnProperty.call(exitResults, name) && exitResults[name];
     const label = cached && !reason ? exitBadge(cached) : "";
     return (
@@ -887,6 +908,15 @@ export function NodesManager({
   const openEdit = (n: MaskedNode) => {
     setEditingId(n.id);
     setFormError("");
+    const snellVer = n.type === "snell" ? normalizeSnellVersion(n.snell_version, 1) : 6;
+    const snellReuse: SnellReuseChoice =
+      n.type === "snell"
+        ? typeof n.reuse === "boolean"
+          ? n.reuse
+            ? "true"
+            : "false"
+          : ""
+        : "true";
     setForm({
       tag: n.tag,
       detour: n.detour || "",
@@ -914,6 +944,16 @@ export function NodesManager({
       ws_path: n.ws_path || "",
       ws_host: n.ws_host || "",
       grpc_service_name: n.grpc_service_name || "",
+      psk: "",
+      snell_version: snellVer,
+      snell_reuse: snellReuse,
+      tfo: Boolean(n.tfo),
+      udp_port: n.udp_port && n.udp_port > 0 ? String(n.udp_port) : "",
+      snell_obfs: ((n.snell_obfs || "") as SnellObfsChoice),
+      obfs_host: n.obfs_host || "",
+      obfs_uri: n.obfs_uri || "",
+      snell_mode: ((n.snell_mode || "") as SnellModeChoice),
+      dns_ip_preference: ((n.dns_ip_preference || "") as SnellDnsIpPrefChoice),
     });
     setShowForm(true);
   };
@@ -921,8 +961,20 @@ export function NodesManager({
   const handleSaveForm = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError("");
+    if (form.type === "snell") {
+      const snellErr = validateSnellForm(
+        form,
+        Boolean(editingId),
+        Boolean(editing && editing.type === "snell" && editing.has_secret)
+      );
+      if (snellErr) {
+        setFormError(snellErr);
+        return;
+      }
+    }
     setBusy(true);
     try {
+      const snellPayload = form.type === "snell" ? buildSnellPayloadFields(form) : {};
       const payload = {
         tag: form.tag,
         detour: form.detour,
@@ -942,7 +994,7 @@ export function NodesManager({
         method: form.method || undefined,
         flow: form.flow || undefined,
         tls_enabled:
-          form.type === "shadowsocks"
+          form.type === "shadowsocks" || form.type === "snell"
             ? false
             : form.type === "socks"
               ? editingId
@@ -963,6 +1015,7 @@ export function NodesManager({
         ws_path: form.ws_path || undefined,
         ws_host: form.ws_host || undefined,
         grpc_service_name: form.grpc_service_name || undefined,
+        ...snellPayload,
       };
       const next = editingId ? await api.updateNode(editingId, payload) : await api.createNode(payload);
       onUpdated(next);
@@ -1158,7 +1211,7 @@ export function NodesManager({
               </span>
               <span style={{ color: "var(--text-muted)" }}>·</span>
               <span style={{ color: "var(--text-secondary)" }}>
-                支持 Clash/Mihomo YAML、sing-box JSON、Base64/明文 URI（含 Hysteria2 / TUIC / AnyTLS / VLESS / Trojan / Shadowsocks / VMess）
+                支持 Clash/Mihomo YAML、sing-box JSON、Base64/明文 URI（含 Hysteria2 / TUIC / AnyTLS / VLESS / Trojan / Shadowsocks / VMess / SOCKS5 / Snell）
               </span>
             </div>
             {fetchProxyConfigured && (
@@ -2540,12 +2593,13 @@ export function NodesManager({
           <p className="m-0" style={{ color: "var(--text-secondary)" }}>
             支持每行一条 <span className="mono">trojan://</span>、<span className="mono">vless://</span>（含 Reality）、
             <span className="mono">ss://</span>、<span className="mono">vmess://</span>、<span className="mono">hysteria2://</span>、
-            <span className="mono">tuic://</span>、<span className="mono">anytls://</span>、<span className="mono">socks5://</span>，或直接粘贴 Base64 订阅内容。
+            <span className="mono">tuic://</span>、<span className="mono">anytls://</span>、<span className="mono">socks5://</span>、
+            <span className="mono">snell://</span>、原生 Surge <span className="mono">Tag = snell, ...</span> 配置行，或直接粘贴 Base64 订阅内容。
           </p>
           <textarea
             className="pp-input w-full mono"
             rows={6}
-            placeholder={"trojan://password@us.example.com:443?sni=us.example.com#🇺🇸US-Node-1\nvless://uuid@jp.example.com:443?security=reality&sni=...&fp=chrome&pbk=...&sid=...#🇯🇵JP-Node-1\nhysteria2://password@hk.example.com:443?sni=hk.example.com#🇭🇰HK-Hy2-1"}
+            placeholder={"trojan://password@us.example.com:443?sni=us.example.com#🇺🇸US-Node-1\nvless://uuid@jp.example.com:443?security=reality&sni=...&fp=chrome&pbk=...&sid=...#🇯🇵JP-Node-1\n🇭🇰HK-Snell = snell, hk.example.com, 6160, psk=your-12plus-byte-psk, version=6, reuse=true"}
             value={uriText}
             onChange={(e) => setUriText(e.target.value)}
             required
@@ -2588,12 +2642,15 @@ export function NodesManager({
                 onChange={(e) => {
                   const nextType = e.target.value as NodeFormState["type"];
                   const switchingSocks = (form.type === "socks") !== (nextType === "socks");
+                  const switchingSnell = (form.type === "snell") !== (nextType === "snell");
                   setForm({
                     ...form,
                     type: nextType,
-                    username: switchingSocks ? "" : form.username,
-                    password: switchingSocks ? "" : form.password,
-                    tls_enabled: nextType === "shadowsocks" || nextType === "socks" ? false : true,
+                    username: switchingSocks || switchingSnell ? "" : form.username,
+                    password: switchingSocks || switchingSnell ? "" : form.password,
+                    uuid: switchingSnell ? "" : form.uuid,
+                    psk: switchingSnell ? "" : form.psk,
+                    tls_enabled: nextType === "shadowsocks" || nextType === "socks" || nextType === "snell" ? false : true,
                   });
                 }}
               >
@@ -2605,6 +2662,7 @@ export function NodesManager({
                 <option value="tuic">tuic</option>
                 <option value="anytls">anytls</option>
                 <option value="socks">socks5</option>
+                <option value="snell">snell (Surge v1-v6)</option>
               </select>
             </div>
             <div>
@@ -2717,7 +2775,162 @@ export function NodesManager({
                 />
               </div>
             )}
-            {form.type !== "shadowsocks" && (form.type !== "socks" || form.tls_enabled) && (
+            {form.type === "snell" && (
+              <>
+                <div>
+                  <label className="block mb-1 font-medium">Snell 协议版本</label>
+                  <select
+                    className="pp-input w-full"
+                    value={form.snell_version}
+                    onChange={(e) =>
+                      setForm(applySnellVersionChange(form, normalizeSnellVersion(e.target.value, 6) as SnellVersion))
+                    }
+                  >
+                    <option value={6}>v6（最新，PSK 自动派生特征）</option>
+                    <option value={5}>v5（动态端口增强）</option>
+                    <option value={4}>v4</option>
+                    <option value={3}>v3（兼容 Mihomo / Clash）</option>
+                    <option value={2}>v2（兼容 Mihomo / Clash）</option>
+                    <option value={1}>v1（兼容 Mihomo / Clash）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    预共享密钥 (PSK) {editingId && editing?.type === "snell" ? "（留空保持不变）" : ""}
+                  </label>
+                  <input
+                    type="password"
+                    className="pp-input w-full mono"
+                    placeholder={
+                      form.snell_version === 6
+                        ? editingId && editing?.type === "snell"
+                          ? "留空保留原密钥（v6 需 12～255 字节）"
+                          : "Snell v6 要求 12～255 字节密钥"
+                        : editingId && editing?.type === "snell"
+                          ? "留空保留原密钥"
+                          : "输入 Snell PSK"
+                    }
+                    value={form.psk}
+                    onChange={(e) => setForm({ ...form, psk: e.target.value })}
+                    required={!(editingId && editing?.type === "snell" && editing.has_secret)}
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">连接复用 (reuse)</label>
+                  <select
+                    className="pp-input w-full"
+                    value={form.snell_reuse}
+                    onChange={(e) => setForm({ ...form, snell_reuse: e.target.value as SnellReuseChoice })}
+                  >
+                    <option value="true">开启 (reuse=true)</option>
+                    <option value="false">关闭 (reuse=false)</option>
+                    <option value="">客户端默认（不显式指定）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">独立 UDP 端口（可选）</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="pp-input w-full mono"
+                    placeholder="留空则复用主端口"
+                    value={form.udp_port}
+                    onChange={(e) => setForm({ ...form, udp_port: e.target.value })}
+                  />
+                </div>
+                {form.snell_version <= 5 ? (
+                  <>
+                    <div>
+                      <label className="block mb-1 font-medium">混淆模式 (obfs)</label>
+                      <select
+                        className="pp-input w-full"
+                        value={form.snell_obfs}
+                        onChange={(e) => {
+                          const nextObfs = e.target.value as SnellObfsChoice;
+                          setForm({
+                            ...form,
+                            snell_obfs: nextObfs,
+                            obfs_host: nextObfs ? form.obfs_host : "",
+                            obfs_uri: nextObfs === "http" ? form.obfs_uri : "",
+                          });
+                        }}
+                      >
+                        <option value="">无混淆</option>
+                        <option value="http">HTTP (obfs=http)</option>
+                        {form.snell_version <= 3 && <option value="tls">TLS (obfs=tls)</option>}
+                      </select>
+                    </div>
+                    {form.snell_obfs !== "" && (
+                      <div>
+                        <label className="block mb-1 font-medium">混淆 Host (obfs-host，可选)</label>
+                        <input
+                          className="pp-input w-full mono"
+                          placeholder="例如：bing.com"
+                          value={form.obfs_host}
+                          onChange={(e) => setForm({ ...form, obfs_host: e.target.value })}
+                        />
+                      </div>
+                    )}
+                    {form.snell_obfs === "http" && (
+                      <div className="sm:col-span-2">
+                        <label className="block mb-1 font-medium">混淆 URI (obfs-uri，可选)</label>
+                        <input
+                          className="pp-input w-full mono"
+                          placeholder="例如：/"
+                          value={form.obfs_uri}
+                          onChange={(e) => setForm({ ...form, obfs_uri: e.target.value })}
+                        />
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block mb-1 font-medium">v6 传输模式 (mode)</label>
+                      <select
+                        className="pp-input w-full"
+                        value={form.snell_mode}
+                        onChange={(e) => setForm({ ...form, snell_mode: e.target.value as SnellModeChoice })}
+                      >
+                        <option value="">默认（不显式指定）</option>
+                        <option value="default">default（标准流量整形）</option>
+                        <option value="unshaped">unshaped（关闭长度整形）</option>
+                        <option value="unsafe-raw">unsafe-raw（原始帧）</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium">DNS IP 偏好（v6 可选）</label>
+                      <select
+                        className="pp-input w-full"
+                        value={form.dns_ip_preference}
+                        onChange={(e) =>
+                          setForm({ ...form, dns_ip_preference: e.target.value as SnellDnsIpPrefChoice })
+                        }
+                      >
+                        <option value="">默认（不显式指定）</option>
+                        <option value="default">default</option>
+                        <option value="prefer-ipv4">prefer-ipv4</option>
+                        <option value="prefer-ipv6">prefer-ipv6</option>
+                        <option value="ipv4-only">ipv4-only</option>
+                        <option value="ipv6-only">ipv6-only</option>
+                      </select>
+                    </div>
+                  </>
+                )}
+                <div className="sm:col-span-2 flex items-center pt-0.5">
+                  <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.tfo}
+                      onChange={(e) => setForm({ ...form, tfo: e.target.checked })}
+                    />
+                    启用 TCP Fast Open (tfo=true)
+                  </label>
+                </div>
+              </>
+            )}
+            {form.type !== "shadowsocks" && form.type !== "snell" && (form.type !== "socks" || form.tls_enabled) && (
               <>
                 <div>
                   <label className="block mb-1 font-medium">SNI / Server Name</label>
@@ -2739,6 +2952,14 @@ export function NodesManager({
               </>
             )}
           </div>
+
+          {form.type === "snell" && (
+            <StatusBanner tone="info" compact>
+              {isSnellClashCompatible(form)
+                ? "Snell v1–v3 节点将同步下发至 Surge 与 Mihomo (Clash) 订阅；代理网关 sing-box 内核不支持私有 Snell 协议，编译网关配置时会自动安全跳过。"
+                : "Snell v4–v6（及独立 UDP 端口 / obfs-uri）为 Surge 专属协议特性，将原样下发至 Surge 订阅；网关 sing-box 与 Mihomo (Clash) 编译时会自动安全跳过。"}
+            </StatusBanner>
+          )}
 
           {form.type === "vless" && (
             <div className="p-3 rounded-lg space-y-2.5" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>

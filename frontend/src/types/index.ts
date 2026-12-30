@@ -478,7 +478,7 @@ export interface MaskedNode {
   effective_tag?: string;
   detour?: string;
   detour_status?: { valid: boolean; surge: boolean; message: string };
-  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls";
+  type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls" | "socks" | "snell";
   proto_label: string;
   server: string;
   server_port: number;
@@ -503,6 +503,15 @@ export interface MaskedNode {
   ws_path: string;
   ws_host: string;
   grpc_service_name: string;
+  snell_version?: number;
+  reuse?: boolean | null;
+  tfo?: boolean;
+  udp_port?: number;
+  snell_obfs?: "" | "http" | "tls" | string;
+  obfs_host?: string;
+  obfs_uri?: string;
+  snell_mode?: "" | "default" | "unshaped" | "unsafe-raw" | string;
+  dns_ip_preference?: "" | "default" | "prefer-ipv4" | "prefer-ipv6" | "ipv4-only" | "ipv6-only" | string;
   has_secret: boolean;
   secret_masked: string;
   client_compat: {

@@ -91,12 +91,12 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 			}
 		}
 	} else {
-		if !strings.Contains(body, "://") {
+		if !nodeparser.IsPlainProxyInput(body) {
 			body = strings.TrimPrefix(nodeparser.Decode(body), "\ufeff")
 		}
 		for _, l := range strings.Split(body, "\n") {
 			l = strings.TrimSpace(l)
-			if l == "" || strings.HasPrefix(l, "#") {
+			if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, ";") || strings.EqualFold(l, "[Proxy]") {
 				continue
 			}
 			if o := nodeparser.Parse(l); o != nil {

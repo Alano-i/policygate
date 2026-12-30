@@ -44,7 +44,180 @@ func plugin(n obj) (string, obj) {
 	return name, kv
 }
 
-var clashTypes = names("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "tuic", "anytls", "socks")
+var clashTypes = names("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "tuic", "anytls", "socks", "snell")
+
+// SnellSpec 描述校验 Surge Snell (v1-v6) 与 Mihomo Snell (v1-v3) 导出兼容性的归一化字段。
+type SnellSpec struct {
+	Tag             string
+	Server          string
+	Port            any
+	PSK             string
+	Version         int
+	HasReuse        bool
+	Reuse           bool
+	TFO             bool
+	UDPPort         int
+	Obfs            string
+	ObfsHost        string
+	ObfsURI         string
+	Mode            string
+	DNSIPPreference string
+	InvalidType     bool
+}
+
+// SurgeSnellCompatible 按 Surge 官方手册校验 Snell v1-v6 字段合法性、版本专属参数边界及防行注入约束。
+func SurgeSnellCompatible(s SnellSpec) bool {
+	if s.InvalidType || strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 || strings.TrimSpace(s.PSK) == "" || strings.TrimSpace(s.PSK) != s.PSK {
+		return false
+	}
+	if s.Version < 1 || s.Version > 6 {
+		return false
+	}
+	if s.Version == 6 && (len(s.PSK) < 12 || len(s.PSK) > 255) {
+		return false
+	}
+	if s.UDPPort < 0 || s.UDPPort > 65535 {
+		return false
+	}
+	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
+		return false
+	}
+	if !surgeCleanField(s.Tag, s.Server, s.PSK, s.Obfs, s.ObfsHost, s.ObfsURI, s.Mode, s.DNSIPPreference) {
+		return false
+	}
+	ob := strings.ToLower(strings.TrimSpace(s.Obfs))
+	host := strings.TrimSpace(s.ObfsHost)
+	uri := strings.TrimSpace(s.ObfsURI)
+	mode := strings.ToLower(strings.TrimSpace(s.Mode))
+	pref := strings.ToLower(strings.TrimSpace(s.DNSIPPreference))
+	switch {
+	case s.Version == 6:
+		if ob != "" || host != "" || uri != "" {
+			return false
+		}
+		if mode != "" && mode != "default" && mode != "unshaped" && mode != "unsafe-raw" {
+			return false
+		}
+		if pref != "" && pref != "default" && pref != "prefer-ipv4" && pref != "prefer-ipv6" && pref != "ipv4-only" && pref != "ipv6-only" {
+			return false
+		}
+	case s.Version == 4 || s.Version == 5:
+		if mode != "" || pref != "" {
+			return false
+		}
+		if ob != "" && ob != "http" {
+			return false
+		}
+		if ob == "" && (host != "" || uri != "") {
+			return false
+		}
+	default:
+		if mode != "" || pref != "" {
+			return false
+		}
+		if ob != "" && ob != "http" && ob != "tls" {
+			return false
+		}
+		if ob == "" && (host != "" || uri != "") {
+			return false
+		}
+		if ob == "tls" && uri != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// ClashSnellCompatible 校验 Snell 节点是否可无损导出为 Mihomo / Clash snell 代理（仅支持 v1-v3）。
+func ClashSnellCompatible(s SnellSpec) bool {
+	if s.InvalidType || strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 || strings.TrimSpace(s.PSK) == "" {
+		return false
+	}
+	if s.Version < 1 || s.Version > 3 {
+		return false
+	}
+	if s.UDPPort != 0 || strings.TrimSpace(s.ObfsURI) != "" || strings.TrimSpace(s.Mode) != "" || strings.TrimSpace(s.DNSIPPreference) != "" {
+		return false
+	}
+	ob := strings.ToLower(strings.TrimSpace(s.Obfs))
+	if ob != "" && ob != "http" && ob != "tls" {
+		return false
+	}
+	if ob == "" && strings.TrimSpace(s.ObfsHost) != "" {
+		return false
+	}
+	return true
+}
+
+func snellIntField(o obj, key string, defaultVal int) (int, bool) {
+	if o == nil || !o.has(key) || o.get(key) == nil {
+		return defaultVal, true
+	}
+	switch v := o.get(key).(type) {
+	case int:
+		return v, true
+	case float64:
+		if v == float64(int(v)) {
+			return int(v), true
+		}
+		return 0, false
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return defaultVal, true
+		}
+		n, err := strconv.Atoi(s)
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func snellBoolField(o obj, key string) (val bool, present bool, ok bool) {
+	if o == nil || !o.has(key) || o.get(key) == nil {
+		return false, false, true
+	}
+	b, isBool := o.get(key).(bool)
+	return b, isBool, isBool
+}
+
+func snellSpecFromObj(n obj) SnellSpec {
+	tag, okT := socks5StringField(n, "tag")
+	srv, okSrv := socks5StringField(n, "server")
+	psk, okP := socks5StringField(n, "psk")
+	ob, okOb := socks5StringField(n, "obfs")
+	obHost, okOh := socks5StringField(n, "obfs_host")
+	obURI, okOu := socks5StringField(n, "obfs_uri")
+	mode, okM := socks5StringField(n, "mode")
+	pref, okPref := socks5StringField(n, "dns_ip_preference")
+	ver, okV := snellIntField(n, "version", 1)
+	udpPort, okUP := 0, true
+	if n != nil && n.has("udp_port") && n.get("udp_port") != nil {
+		udpPort, okUP = snellIntField(n, "udp_port", 0)
+		if okUP && (udpPort < 1 || udpPort > 65535) {
+			okUP = false
+		}
+	}
+	reuseVal, hasReuse, okR := snellBoolField(n, "reuse")
+	tfoVal, _, okTFO := snellBoolField(n, "tfo")
+	return SnellSpec{
+		Tag:             tag,
+		Server:          srv,
+		Port:            n.get("server_port"),
+		PSK:             psk,
+		Version:         ver,
+		HasReuse:        hasReuse,
+		Reuse:           reuseVal,
+		TFO:             tfoVal,
+		UDPPort:         udpPort,
+		Obfs:            ob,
+		ObfsHost:        obHost,
+		ObfsURI:         obURI,
+		Mode:            mode,
+		DNSIPPreference: pref,
+		InvalidType:     !okT || !okSrv || !okP || !okOb || !okOh || !okOu || !okM || !okPref || !okV || !okUP || !okR || !okTFO,
+	}
+}
 
 // SOCKS5Spec 描述校验 SOCKS 节点向 Clash / Surge 导出兼容性所需的归一化字段。
 type SOCKS5Spec struct {
@@ -168,6 +341,9 @@ func clashCompatible(n obj) bool {
 	if t == "socks" {
 		return ClashSOCKS5Compatible(socks5SpecFromObj(n))
 	}
+	if t == "snell" {
+		return ClashSnellCompatible(snellSpecFromObj(n))
+	}
 	return clashTypes[t] && n.truth("server") && n.truth("server_port")
 }
 
@@ -197,6 +373,22 @@ func clashProxy(n obj) obj {
 		if n.s("username") != "" && n.s("password") != "" {
 			p.set("username", n.s("username"), "password", n.s("password"))
 		}
+	case "snell":
+		ver, _ := snellIntField(n, "version", 1)
+		p.set("psk", n.s("psk"), "version", ver, "udp", true)
+		if b, present, ok := snellBoolField(n, "reuse"); ok && present {
+			p.set("reuse", b)
+		}
+		if n.truth("tfo") {
+			p.set("tfo", true)
+		}
+		if ob := strings.ToLower(strings.TrimSpace(n.s("obfs"))); ob != "" {
+			opts := newObj("mode", ob)
+			if host := strings.TrimSpace(n.s("obfs_host")); host != "" {
+				opts.set("host", host)
+			}
+			p.set("obfs-opts", opts)
+		}
 	default:
 		if t == "hysteria2" {
 			p.optional("fingerprint", n, "_tls_pin_sha256")
@@ -205,7 +397,7 @@ func clashProxy(n obj) obj {
 	}
 	tls := n.sub("tls")
 	explicit := t == "vmess" || t == "vless" || t == "socks"
-	if t != "shadowsocks" && tls != nil && (!explicit || tls.truth("enabled")) {
+	if t != "shadowsocks" && t != "snell" && tls != nil && (!explicit || tls.truth("enabled")) {
 		if explicit {
 			p.set("tls", true)
 			if t != "socks" {
@@ -402,6 +594,8 @@ func surgeCompatible(n obj) bool {
 		return true
 	case "socks":
 		return SurgeSOCKS5Compatible(socks5SpecFromObj(n))
+	case "snell":
+		return !n.truth("_tls_pin_sha256") && SurgeSnellCompatible(snellSpecFromObj(n))
 	}
 	return false
 }
@@ -453,13 +647,45 @@ func surgeProxy(n obj) string {
 		if n.low("network") != "tcp" {
 			add("udp-relay=true")
 		}
+	case "snell":
+		ver, _ := snellIntField(n, "version", 1)
+		add("psk=" + n.s("psk"))
+		add("version=" + strconv.Itoa(ver))
+		if b, present, ok := snellBoolField(n, "reuse"); ok && present {
+			add("reuse=" + strconv.FormatBool(b))
+		}
+		if n.truth("tfo") {
+			add("tfo=true")
+		}
+		if up := portNumber(n.get("udp_port")); up > 0 {
+			add("udp-port=" + strconv.Itoa(up))
+		}
+		if ob := strings.ToLower(strings.TrimSpace(n.s("obfs"))); ob != "" {
+			add("obfs=" + ob)
+			if host := strings.TrimSpace(n.s("obfs_host")); host != "" {
+				add("obfs-host=" + host)
+			}
+			if ob == "http" {
+				if uri := strings.TrimSpace(n.s("obfs_uri")); uri != "" {
+					add("obfs-uri=" + uri)
+				}
+			}
+		}
+		if ver == 6 {
+			if mode := strings.ToLower(strings.TrimSpace(n.s("mode"))); mode != "" {
+				add("mode=" + mode)
+			}
+			if pref := strings.ToLower(strings.TrimSpace(n.s("dns_ip_preference"))); pref != "" {
+				add("dns-ip-preference=" + pref)
+			}
+		}
 	default:
 		add("password=" + n.s("password"))
 		if t == "trojan" {
 			add("skip-cert-verify=" + strconv.FormatBool(tls.truth("insecure")))
 		}
 	}
-	if t != "shadowsocks" && (t != "vmess" && t != "vless" && t != "socks" || tls.truth("enabled")) {
+	if t != "shadowsocks" && t != "snell" && (t != "vmess" && t != "vless" && t != "socks" || tls.truth("enabled")) {
 		if sni := strings.TrimSpace(tls.s("server_name")); sni != "" {
 			add("sni=" + sni)
 		}
