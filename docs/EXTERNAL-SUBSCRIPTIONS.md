@@ -10,9 +10,9 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 
 1. **Clash / Mihomo YAML**（包含 `proxies:` 列表，推荐在订阅配置中使用 `clash-verge` 或 `mihomo` User-Agent 获取最完整节点参数）
 2. **`sing-box` JSON**（包含 `outbounds:` 数组，自动过滤 `direct` / `block` / `dns` / `selector` / `urltest` 等内置非代理出站）
-3. **Base64 编码或明文 URI 列表**（每行一条节点链接）
+3. **Base64 编码或明文 URI 列表**（每行一条节点链接；另支持原生 Surge `Tag = snell` 配置行、`snell://` 链接与 Clash YAML `snell` 节点）
 
-遇到个别不支持或格式损坏的节点条目（例如旧版 `ssr`、`snell`）时，PolicyGate 会安全跳过并记录跳过数量与原因，**绝不会导致整份订阅解析失败**。
+遇到个别不支持或格式损坏的节点条目（例如旧版 `ssr`）时，PolicyGate 会安全跳过并记录跳过数量与原因，**绝不会导致整份订阅解析失败**。
 
 ---
 
@@ -36,6 +36,7 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 | `AnyTLS` | ✅ | ✅ | ✅ | 适配 `sing-box`（1.12+）、`Mihomo` 与 Surge（需 Surge iOS 5.17.0+ / Mac 6.4.3+），`sing-box` 与 `Mihomo` 同时保留 `utls` 与空闲会话参数 |
 | `SOCKS5` | ✅ | ✅ | ✅ | 支持无认证与用户名/密码配对认证、UDP 转发及链式中转；旧版 `SOCKS4/4a` 与 `sing-box` 专有 `uot` 自动从 `Mihomo` 与 `Surge` 中剔除 |
 | `SOCKS5`（显式开启 TLS） | ⏭️ 自动跳过 | ✅ | ✅ | 显式 TLS 节点仅在 `Mihomo`（`tls` / `skip-cert-verify`）与 `Surge`（`socks5-tls`，按配置带出 SNI）生效，`sing-box` 端自动安全跳过且不降级为明文 |
+| `Snell` (v1–v6) | ⏭️ 自动跳过 | ✅ (v1–v3) | ✅ (v1–v6) | 支持原生 Surge 配置行、`snell://` 与 Clash YAML 解析及可视化管理；v4–v6 仅导出至 Surge（v6 支持 12–255 字节 PSK、`mode` 与 `dns-ip-preference`），`sing-box` 端自动安全跳过并裁剪关联空分组 |
 
 > **安全边界**：Surge 渲染采用**能力白名单**机制，任何不兼容节点都会被直接剔除并同步更新策略组，避免节点被错误回落为 `= direct` 导致流量直连泄露。
 
