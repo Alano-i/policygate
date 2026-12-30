@@ -43,6 +43,30 @@ import {
   normalizeDomainCandidateInput,
 } from "../utils/domainHierarchy";
 import {
+  VISUAL_WRITE_DIRTY_YAML_MESSAGE,
+  areClientsConsistent,
+  canAdjustPanelRouting,
+  countInlineDomainEntries,
+  countNativeRouteRules,
+  evaluateOverrideDomainGuard,
+  formatMatchEvidenceLabel,
+  formatPrecedingSummary,
+  formatRuleSourceBadge,
+  getClientsMap,
+  getDecisionMeta,
+  getDisplayChain,
+  getGuardedSourceGuidance,
+  hasNonDomainMatchers,
+  isEditablePanelRuleMatch,
+  normalizeDomainHost,
+  normalizeMatchDetailText,
+  normalizePanelRoutes,
+  removeDomainEntryFromPanelRoute,
+  resolveDomainDecision,
+  resolveGeositeSuggestionAction,
+  verifyMatchedPanelRoute,
+} from "../utils/domainTest";
+import {
   buildStableItemKeys,
   computeDragPreviewOrder,
   getRouteRuleFingerprint,
@@ -106,7 +130,11 @@ interface RulesWorkbenchProps {
   onViewModeChange?: (mode: "visual" | "devices" | "yaml") => void;
 }
 
-type MatchSituation = "specific_ruleset" | "catch_all_or_final" | "inline_group";
+type MatchSituation =
+  | "specific_ruleset"
+  | "catch_all_or_final"
+  | "inline_group"
+  | "non_panel_or_uncertain";
 type OverrideScope = "edit_matched_rule" | "override_domain" | "add_geosite" | "migrate_inline";
 type MatchType = "domain_suffix" | "domain" | "domain_keyword";
 type WriteMode = "auto" | "new_inline";
@@ -177,39 +205,6 @@ function isCatchAllRule(rule: RouteRule | undefined, matched: DomainTestResponse
   return identLow === "geoip:cn" || identLow === "geoip-lite:cn" || identLow === "geoip:private";
 }
 
-function normalizeHostValue(v: string): string {
-  return v.trim().toLowerCase().replace(/\.+$/, "");
-}
-
-function domainMatchesSuffix(host: string, suffix: string): boolean {
-  const s = normalizeHostValue(suffix);
-  const h = normalizeHostValue(host);
-  return h === s || h.endsWith(`.${s}`);
-}
-
-function findMatchedInlineEntry(
-  rule: RouteRule | undefined,
-  host: string
-): { field: MatchType; value: string } | null {
-  if (!rule) return null;
-  const h = normalizeHostValue(host);
-  for (const d of rule.domain || []) {
-    if (h === normalizeHostValue(d)) return { field: "domain", value: d };
-  }
-  for (const s of rule.domain_suffix || []) {
-    if (domainMatchesSuffix(h, s)) return { field: "domain_suffix", value: s };
-  }
-  for (const kw of rule.domain_keyword || []) {
-    if (kw && h.includes(kw.toLowerCase())) return { field: "domain_keyword", value: kw };
-  }
-  return null;
-}
-
-function countInlineEntries(rule: RouteRule | undefined): number {
-  if (!rule) return 0;
-  return (rule.domain?.length || 0) + (rule.domain_suffix?.length || 0) + (rule.domain_keyword?.length || 0);
-}
-
 function findInlineGroupWithIndex(
   routes: RouteRule[],
   targetExit: string,
@@ -243,9 +238,10 @@ function getChainStepLabel(
   total: number,
   isFinal: boolean,
   sceneNames: Set<string>,
-  regionNames: Set<string>
+  regionNames: Set<string>,
+  isConditional = false
 ): string {
-  if (idx === total - 1) return "最终出口";
+  if (idx === total - 1) return isConditional ? "预计出口（条件候选）" : "预计出口";
   if (idx === 0) {
     if (isFinal) return "兜底场景";
     if (regionNames.has(step)) return "固定地区";
@@ -333,14 +329,19 @@ export function RulesWorkbench({
 }: RulesWorkbenchProps) {
   const [localViewMode, setLocalViewMode] = useState<"visual" | "devices" | "yaml">("visual");
   const viewMode = onViewModeChange ? (viewModeProp ?? "visual") : localViewMode;
-  const setViewMode = (next: "visual" | "devices" | "yaml") => {
-    if (onViewModeChange) {
-      if (next !== viewMode) onViewModeChange(next);
-    } else {
-      setLocalViewMode(next);
-    }
-  };
+  const setViewMode = useCallback(
+    (next: "visual" | "devices" | "yaml") => {
+      if (onViewModeChange) {
+        if (next !== viewMode) onViewModeChange(next);
+      } else {
+        setLocalViewMode(next);
+      }
+    },
+    [onViewModeChange, viewMode]
+  );
   const [yamlText, setYamlText] = useState(data.raw_yaml);
+  const yamlEditorRef = useRef<HTMLDivElement | null>(null);
+  const pendingYamlScrollRef = useRef(false);
   const localCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const [localPolicyBusy, setLocalPolicyBusy] = useState(false);
   const saving = Boolean(policyBusy || localPolicyBusy || draftStale);
@@ -351,6 +352,7 @@ export function RulesWorkbench({
   const [domainInput, setDomainInput] = useState("");
   const [testing, setTesting] = useState(false);
   const domainTestSeqRef = useRef(0);
+  const overrideHintSeqRef = useRef(0);
   const [testResult, setTestResult] = useState<DomainTestResponse | null>(null);
   const [showBroadMatches, setShowBroadMatches] = useState(false);
 
@@ -461,6 +463,47 @@ export function RulesWorkbench({
   } | null>(null);
 
   const policy = data.policy;
+  const safeRoutes = useMemo(() => normalizePanelRoutes(policy), [policy]);
+  const draftSnapshot = useMemo(
+    () => `${data.raw_yaml}\u0000${JSON.stringify(safeRoutes)}`,
+    [data.raw_yaml, safeRoutes]
+  );
+  const lastDraftSnapshotRef = useRef(draftSnapshot);
+
+  const invalidateDomainTest = useCallback(() => {
+    domainTestSeqRef.current += 1;
+    overrideHintSeqRef.current += 1;
+    setTesting(false);
+    setTestResult(null);
+    setOverrideOpen(false);
+    setOverrideDomainHint(null);
+    setOverrideHintLoading(false);
+  }, []);
+
+  const openYamlEditor = useCallback(() => {
+    if (viewMode === "yaml") {
+      yamlEditorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    pendingYamlScrollRef.current = true;
+    setViewMode("yaml");
+  }, [viewMode, setViewMode]);
+
+  useEffect(() => {
+    if (viewMode !== "yaml" || !pendingYamlScrollRef.current) return;
+    pendingYamlScrollRef.current = false;
+    const raf = window.requestAnimationFrame(() => {
+      yamlEditorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (draftSnapshot === lastDraftSnapshotRef.current) return;
+    lastDraftSnapshotRef.current = draftSnapshot;
+    invalidateDomainTest();
+  }, [draftSnapshot, invalidateDomainTest]);
+
   const regionNames = useMemo(() => new Set((policy.regions?.list || []).map((r) => r.name)), [policy]);
   const sceneNames = useMemo(() => new Set((policy.scenes || []).map((s) => s.name)), [policy]);
 
@@ -590,17 +633,25 @@ export function RulesWorkbench({
   const executePolicyWrite = useCallback(
     async (
       fn: () => Promise<PolicyResponse>,
-      onAccepted?: (res: PolicyResponse) => void
+      onAccepted?: (res: PolicyResponse) => void,
+      opts?: { allowWhileYamlDirty?: boolean }
     ): Promise<PolicyResponse | null> => {
+      if (yamlDirty && !opts?.allowWhileYamlDirty) {
+        flash("warn", VISUAL_WRITE_DIRTY_YAML_MESSAGE);
+        return null;
+      }
       if (draftStale) {
         flash("warn", DRAFT_STALE_BLOCK_MESSAGE);
         return null;
       }
+      const applyAccepted = (res: PolicyResponse) => {
+        lastDraftSnapshotRef.current = `${res.raw_yaml}\u0000${JSON.stringify(normalizePanelRoutes(res.policy))}`;
+        invalidateDomainTest();
+        onUpdated(res);
+        onAccepted?.(res);
+      };
       if (runPolicyMutation) {
-        const exec = await runPolicyMutation(fn, (res) => {
-          onUpdated(res);
-          onAccepted?.(res);
-        });
+        const exec = await runPolicyMutation(fn, applyAccepted);
         if (!exec.started) {
           flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
           return null;
@@ -618,10 +669,7 @@ export function RulesWorkbench({
       }
       setLocalPolicyBusy(true);
       try {
-        const exec = await executeCoordinatedPolicyMutation(coordinator, fn, (res) => {
-          onUpdated(res);
-          onAccepted?.(res);
-        });
+        const exec = await executeCoordinatedPolicyMutation(coordinator, fn, applyAccepted);
         if (!exec.started) {
           flash("warn", exec.draftStale ? DRAFT_STALE_BLOCK_MESSAGE : POLICY_BUSY_BLOCK_MESSAGE);
           return null;
@@ -633,7 +681,7 @@ export function RulesWorkbench({
         }
       }
     },
-    [draftStale, runPolicyMutation, onUpdated, flash]
+    [yamlDirty, draftStale, runPolicyMutation, invalidateDomainTest, onUpdated, flash]
   );
 
   useEffect(() => {
@@ -692,11 +740,13 @@ export function RulesWorkbench({
     routes: RouteRule[],
     fromPrefill: boolean
   ) => {
+    const decision = resolveDomainDecision(res);
     const matched = res.matched_rule;
-    const matchedRoute = matched ? routes[matched.index] : undefined;
-    const isFinal = res.is_final_fallback || !matched;
-    const catchAll = isFinal || isCatchAllRule(matchedRoute, matched);
-    const specificUncollected = (res.matching_rulesets?.specific || []).filter((m) => !m.in_policy);
+    const editablePanel = isEditablePanelRuleMatch(matched);
+    const verified = editablePanel && matched ? verifyMatchedPanelRoute(routes, matched, res.domain) : null;
+    const matchedRoute = verified?.ok ? verified.route ?? undefined : undefined;
+    const isFinal = decision === "final";
+    const canAdjust = canAdjustPanelRouting(res);
 
     setOverrideAdvOpen(false);
     setOverrideNewTag("");
@@ -704,6 +754,14 @@ export function RulesWorkbench({
     setOverrideProbeResult(null);
     setOverrideSurgeVerifyRes(null);
     setOverrideDomainHint(null);
+
+    if (!canAdjust || (editablePanel && matched && !verified?.ok)) {
+      setOverrideOpen(false);
+      return;
+    }
+
+    const catchAll = isFinal || isCatchAllRule(matchedRoute, matched);
+    const specificUncollected = (res.matching_rulesets?.specific || []).filter((m) => !m.in_policy);
 
     if (catchAll) {
       if (specificUncollected.length > 0) {
@@ -721,17 +779,17 @@ export function RulesWorkbench({
       setOverrideDomain(res.domain);
       setOverrideMatchType("domain_suffix");
       setOverrideWhy("");
-    } else if (matched && matched.kind === "inline") {
-      const entry = findMatchedInlineEntry(matchedRoute, res.domain);
+    } else if (editablePanel && matched && verified?.matchedEntry) {
+      const entry = verified.matchedEntry;
       setOverrideScope("migrate_inline");
       setOverrideAppCat("");
       setOverrideSurgeList("");
       setOverrideTarget(matched.to);
-      setOverrideDomain(entry?.value || res.domain);
-      setOverrideMatchType(entry?.field || "domain_suffix");
+      setOverrideDomain(entry.value);
+      setOverrideMatchType(entry.field);
       setOverrideWhy(matched.why || "");
-    } else if (matched) {
-      // Specific service ruleset (e.g., geosite:telegram)
+    } else if (editablePanel && matched) {
+      // Specific service ruleset or multi-condition panel row without removable domain entry
       setOverrideScope("edit_matched_rule");
       setOverrideAppCat("");
       setOverrideSurgeList("");
@@ -741,7 +799,7 @@ export function RulesWorkbench({
       setOverrideWhy(matched.why || "");
     }
 
-    // Auto-open ONLY when navigated from another page or when domain fell through to FINAL
+    // Auto-open ONLY when navigated from another page or when domain confirmed fell through to FINAL
     setOverrideOpen(fromPrefill || isFinal);
   };
 
@@ -755,7 +813,7 @@ export function RulesWorkbench({
       const res = await api.testDomain(first);
       if (seq !== domainTestSeqRef.current) return;
       setTestResult(res);
-      initOverrideStateFromResult(res, routesOverride || policy.routes || [], fromPrefill);
+      initOverrideStateFromResult(res, routesOverride ?? safeRoutes, fromPrefill);
     } catch (ex) {
       if (seq === domainTestSeqRef.current) flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -787,17 +845,16 @@ export function RulesWorkbench({
   }, [data.conflicts]);
 
   const routeEntries = useMemo(() => {
-    const routes = policy.routes || [];
-    const keys = buildStableItemKeys(routes, getRouteRuleFingerprint);
-    return routes.map((rule, index) => ({
+    const keys = buildStableItemKeys(safeRoutes, getRouteRuleFingerprint);
+    return safeRoutes.map((rule, index) => ({
       key: keys[index],
       rule,
       index,
-      meta: data.route_meta[index],
+      meta: data.route_meta?.[index],
       kind: getRuleKind(rule),
       conflicts: conflictsByRule.get(index) || [],
     }));
-  }, [policy.routes, data.route_meta, conflictsByRule]);
+  }, [safeRoutes, data.route_meta, conflictsByRule]);
 
   const isFiltered = filterKind !== "all" || Boolean(search.trim()) || Boolean(targetFilter);
   const canDesktopDrag = !isFiltered && !saving && !isTouchOrCompact;
@@ -821,7 +878,7 @@ export function RulesWorkbench({
 
   useEffect(() => {
     clearRouteDrag();
-  }, [canDesktopDrag, policy.routes, clearRouteDrag]);
+  }, [canDesktopDrag, safeRoutes, clearRouteDrag]);
 
   const filteredRoutes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -1010,67 +1067,104 @@ export function RulesWorkbench({
 
   const diagMeta = useMemo(() => {
     if (!testResult) return null;
+    const decisionMeta = getDecisionMeta(testResult);
+    const decision = decisionMeta.decision;
     const matched = testResult.matched_rule;
-    const matchedIdx = matched ? matched.index : null;
-    const matchedRoute = matchedIdx !== null ? policy.routes[matchedIdx] : undefined;
-    const isFinal = testResult.is_final_fallback || !matched;
-    const isCatchAll = isFinal || isCatchAllRule(matchedRoute, matched);
+    const editablePanel = isEditablePanelRuleMatch(matched);
+    const verifiedMatchedRoute =
+      editablePanel && matched
+        ? verifyMatchedPanelRoute(safeRoutes, matched, testResult.domain)
+        : null;
+    const matchedDrifted = Boolean(
+      editablePanel && matched && verifiedMatchedRoute && !verifiedMatchedRoute.ok
+    );
+    const matchedIdx =
+      verifiedMatchedRoute?.ok && matched ? verifiedMatchedRoute.index : null;
+    const matchedRoute = verifiedMatchedRoute?.ok
+      ? verifiedMatchedRoute.route ?? undefined
+      : undefined;
+    const isFinal = decisionMeta.isFinal;
+    const isUncertain = decisionMeta.isUncertain;
+    const isConditional = decisionMeta.isConditional;
+    const isNonPanel = decisionMeta.isNonPanelMatch;
+    const canAdjust = decisionMeta.canAdjustPanel && !matchedDrifted;
+    const isCatchAll = isFinal || (editablePanel && !matchedDrifted && isCatchAllRule(matchedRoute, matched));
+
+    const matchedInlineEntry =
+      verifiedMatchedRoute?.ok ? verifiedMatchedRoute.matchedEntry : null;
+    const canMigrateInline = Boolean(
+      !isCatchAll && verifiedMatchedRoute?.ok && matchedInlineEntry
+    );
 
     let situation: MatchSituation;
-    if (isCatchAll) situation = "catch_all_or_final";
-    else if (matched?.kind === "inline") situation = "inline_group";
+    if (!canAdjust) situation = "non_panel_or_uncertain";
+    else if (isCatchAll) situation = "catch_all_or_final";
+    else if (canMigrateInline) situation = "inline_group";
     else situation = "specific_ruleset";
 
-    const singboxRes = testResult.per_client.singbox;
-    const cl = testResult.per_client.clash;
-    const sg = testResult.per_client.surge;
-    const allClientsConsistent =
-      singboxRes.status === "ok" &&
-      cl.status === "ok" &&
-      sg.status === "ok" &&
-      singboxRes.exit === cl.exit &&
-      cl.exit === sg.exit;
+    const allClientsConsistent = areClientsConsistent(testResult);
+    const precedingSummary = formatPrecedingSummary(testResult);
+    const sourceBadge = formatRuleSourceBadge(matched);
+    const clients = getClientsMap(testResult);
+    const displayChain = getDisplayChain(testResult);
+    const guardedGuidance = getGuardedSourceGuidance(testResult);
 
-    const matchedInlineEntry = situation === "inline_group" ? findMatchedInlineEntry(matchedRoute, testResult.domain) : null;
     const origInlineRemaining =
-      situation === "inline_group" && matchedRoute
-        ? Math.max(0, countInlineEntries(matchedRoute) - (matchedInlineEntry ? 1 : 0))
+      canMigrateInline && matchedRoute
+        ? Math.max(0, countInlineDomainEntries(matchedRoute) - 1)
         : 0;
+    const origHasOtherMatchers = Boolean(matchedRoute && hasNonDomainMatchers(matchedRoute));
 
     return {
+      decision,
+      decisionMeta,
       matched,
+      editablePanel: editablePanel && !matchedDrifted,
+      matchedDrifted,
       matchedIdx,
       matchedRoute,
       isFinal,
+      isUncertain,
+      isConditional,
+      isNonPanel,
+      canAdjust,
       isCatchAll,
       situation,
       allClientsConsistent,
+      precedingSummary,
+      sourceBadge,
+      clients,
+      displayChain,
+      guardedGuidance,
       matchedInlineEntry,
       origInlineRemaining,
+      origHasOtherMatchers,
     };
-  }, [testResult, policy.routes]);
+  }, [testResult, safeRoutes]);
 
   // Target inline group for "override_domain" (must precede matchedIdx if matched)
   const overrideDomainPlan = useMemo(() => {
     if (!diagMeta) return null;
     const matchedIdx = diagMeta.matchedIdx;
-    const groupMatch = findInlineGroupWithIndex(policy.routes, overrideTarget);
+    const groupMatch = findInlineGroupWithIndex(safeRoutes, overrideTarget);
     const canMerge =
       Boolean(groupMatch) &&
       (matchedIdx === null || groupMatch!.index < matchedIdx) &&
       overrideWriteMode !== "new_inline";
     return { groupMatch, canMerge, matchedIdx };
-  }, [diagMeta, policy.routes, overrideTarget, overrideWriteMode]);
+  }, [diagMeta, safeRoutes, overrideTarget, overrideWriteMode]);
 
   // Target inline group for "migrate_inline" (exclude original matchedIdx)
   const migrateInlinePlan = useMemo(() => {
-    if (!diagMeta || diagMeta.situation !== "inline_group") return null;
-    const targetGroup = findInlineGroupWithIndex(policy.routes, overrideTarget, diagMeta.matchedIdx);
+    if (!diagMeta || diagMeta.situation !== "inline_group" || !diagMeta.matchedInlineEntry) return null;
+    const targetGroup = findInlineGroupWithIndex(safeRoutes, overrideTarget, diagMeta.matchedIdx);
     const canMerge = Boolean(targetGroup) && overrideWriteMode !== "new_inline";
-    const willDeleteOrig = diagMeta.origInlineRemaining === 0;
-    const entryVal = diagMeta.matchedInlineEntry?.value || testResult?.domain || "";
-    return { targetGroup, canMerge, willDeleteOrig, entryVal };
-  }, [diagMeta, policy.routes, overrideTarget, overrideWriteMode, testResult]);
+    const willDeleteOrig = diagMeta.origInlineRemaining === 0 && !diagMeta.origHasOtherMatchers;
+    const willPreserveOtherMatchers =
+      diagMeta.origInlineRemaining === 0 && diagMeta.origHasOtherMatchers;
+    const entryVal = diagMeta.matchedInlineEntry.value;
+    return { targetGroup, canMerge, willDeleteOrig, willPreserveOtherMatchers, entryVal };
+  }, [diagMeta, safeRoutes, overrideTarget, overrideWriteMode]);
 
   // Selected app item metadata for "add_geosite"
   const selectedAppMeta = useMemo(() => {
@@ -1098,14 +1192,16 @@ export function RulesWorkbench({
     [overrideHierarchySource]
   );
 
-  // Live hit / geosite preview when user promotes or edits target domain to a parent domain
+  // Live hit / geosite preview when user promotes or edits target domain to a parent or different domain
   useEffect(() => {
     if (!overrideOpen || !testResult || (overrideScope !== "override_domain" && overrideScope !== "migrate_inline")) {
+      overrideHintSeqRef.current += 1;
       setOverrideDomainHint(null);
       setOverrideHintLoading(false);
       return;
     }
     if (overrideMatchType === "domain_keyword") {
+      overrideHintSeqRef.current += 1;
       setOverrideDomainHint(null);
       setOverrideHintLoading(false);
       return;
@@ -1113,45 +1209,80 @@ export function RulesWorkbench({
     const normCur = normalizeDomainCandidateInput(overrideDomain);
     const normOrig = normalizeDomainCandidateInput(testResult.domain);
     if (!normCur || normCur === normOrig || !normCur.includes(".")) {
+      overrideHintSeqRef.current += 1;
       setOverrideDomainHint(null);
       setOverrideHintLoading(false);
       return;
     }
-    let cancelled = false;
+    const hintSeq = ++overrideHintSeqRef.current;
+    setOverrideDomainHint(null);
     setOverrideHintLoading(true);
     const timer = window.setTimeout(async () => {
       try {
         const res = await api.testDomain(normCur);
-        if (!cancelled) setOverrideDomainHint(res);
+        if (hintSeq === overrideHintSeqRef.current) setOverrideDomainHint(res);
       } catch {
-        if (!cancelled) setOverrideDomainHint(null);
+        if (hintSeq === overrideHintSeqRef.current) setOverrideDomainHint(null);
       } finally {
-        if (!cancelled) setOverrideHintLoading(false);
+        if (hintSeq === overrideHintSeqRef.current) setOverrideHintLoading(false);
       }
     }, 220);
     return () => {
-      cancelled = true;
+      overrideHintSeqRef.current += 1;
       window.clearTimeout(timer);
     };
   }, [overrideOpen, overrideScope, overrideDomain, overrideMatchType, testResult]);
 
+  const overrideDomainGuard = useMemo(
+    () =>
+      evaluateOverrideDomainGuard({
+        scope: overrideScope,
+        testedResult: testResult,
+        editedDomain: overrideDomain,
+        matchType: overrideMatchType,
+        matchedEntry: diagMeta?.matchedInlineEntry ?? null,
+        hintResult: overrideDomainHint,
+        hintLoading: overrideHintLoading,
+      }),
+    [
+      overrideScope,
+      testResult,
+      overrideDomain,
+      overrideMatchType,
+      diagMeta?.matchedInlineEntry,
+      overrideDomainHint,
+      overrideHintLoading,
+    ]
+  );
+
   const isSameExitBlocked = Boolean(
-    diagMeta?.matched &&
+    diagMeta?.editablePanel &&
+      diagMeta.matched &&
       (overrideScope === "edit_matched_rule" || overrideScope === "migrate_inline") &&
       overrideTarget === diagMeta.matched.to
   );
 
   const canSaveOverride = Boolean(
     testResult &&
+      diagMeta?.canAdjust &&
+      !diagMeta.matchedDrifted &&
       !saving &&
       !isSameExitBlocked &&
+      overrideDomainGuard.allowed &&
+      ((overrideScope !== "edit_matched_rule" && overrideScope !== "migrate_inline") ||
+        (diagMeta.editablePanel && diagMeta.matchedIdx !== null)) &&
       (overrideScope !== "add_geosite" || Boolean(overrideAppCat.trim())) &&
       ((overrideScope !== "override_domain" && overrideScope !== "migrate_inline") || Boolean(effectiveOverrideDomain))
   );
 
   const selectPublicRulesetForOverride = (item: MatchingRulesetItem) => {
-    if (item.in_policy && item.route_index !== null) {
-      jumpToRuleRow(item.route_index);
+    const action = resolveGeositeSuggestionAction(item, Boolean(diagMeta?.canAdjust));
+    if (action.type === "preview") {
+      void openGeositePreview(action.category);
+      return;
+    }
+    if (action.type === "jump_panel_row") {
+      jumpToRuleRow(action.routeIndex);
       return;
     }
     setOverrideScope("add_geosite");
@@ -1166,14 +1297,45 @@ export function RulesWorkbench({
   };
 
   const handleSaveOverride = async () => {
-    if (!testResult || !diagMeta || !canSaveOverride) return;
+    if (!testResult || !diagMeta || !diagMeta.canAdjust || !canSaveOverride) return;
+
+    const domainGuard = evaluateOverrideDomainGuard({
+      scope: overrideScope,
+      testedResult: testResult,
+      editedDomain: overrideDomain,
+      matchType: overrideMatchType,
+      matchedEntry: diagMeta.matchedInlineEntry,
+      hintResult: overrideDomainHint,
+      hintLoading: overrideHintLoading,
+    });
+    if (!domainGuard.allowed) {
+      flash("warn", domainGuard.message || "目标域名校验未通过，请重新测试后再保存");
+      return;
+    }
+
+    const needsVerifiedPanelRow =
+      overrideScope === "edit_matched_rule" ||
+      overrideScope === "migrate_inline" ||
+      diagMeta.matchedIdx !== null;
+    const verifiedPanelRow = needsVerifiedPanelRow && testResult.matched_rule
+      ? verifyMatchedPanelRoute(safeRoutes, testResult.matched_rule, testResult.domain)
+      : null;
+
+    if (needsVerifiedPanelRow && testResult.matched_rule && (!verifiedPanelRow || !verifiedPanelRow.ok)) {
+      invalidateDomainTest();
+      flash("warn", "草稿规则已发生变化，原测试结果已失效，请重新测试后再调整分流");
+      return;
+    }
+
+    const retestDomain = testResult.domain;
+
     try {
       let successMsg = "";
       let requestFn: () => Promise<PolicyResponse>;
 
-      if (overrideScope === "edit_matched_rule" && diagMeta.matchedIdx !== null) {
-        const idx = diagMeta.matchedIdx;
-        const nextRoutes = policy.routes.map((r, i) => {
+      if (overrideScope === "edit_matched_rule" && verifiedPanelRow?.ok) {
+        const idx = verifiedPanelRow.index;
+        const nextRoutes = safeRoutes.map((r, i) => {
           if (i !== idx) return r;
           const updated: RouteRule = { ...r, to: overrideTarget };
           if (overrideWhy.trim()) updated.why = overrideWhy.trim();
@@ -1182,42 +1344,39 @@ export function RulesWorkbench({
         });
         requestFn = () => api.savePolicy({ ...policy, routes: nextRoutes });
         successMsg = `已将规则 #${idx + 1} (${diagMeta.matched?.ident}) 出口修改为 ${formatExitLabel(overrideTarget)}`;
-      } else if (overrideScope === "migrate_inline" && diagMeta.matchedIdx !== null && migrateInlinePlan) {
-        const origIdx = diagMeta.matchedIdx;
-        const routesCopy: RouteRule[] = policy.routes.map((r) => ({
-          ...r,
-          ...(r.domain ? { domain: [...r.domain] } : {}),
-          ...(r.domain_suffix ? { domain_suffix: [...r.domain_suffix] } : {}),
-          ...(r.domain_keyword ? { domain_keyword: [...r.domain_keyword] } : {}),
-        }));
-
-        const orig = routesCopy[origIdx];
-        const matchedEntry = findMatchedInlineEntry(orig, testResult.domain);
-        const valueToMove = effectiveOverrideDomain || matchedEntry?.value || testResult.domain;
-        if (matchedEntry) {
-          const list = orig[matchedEntry.field] || [];
-          const targetNorm = normalizeHostValue(matchedEntry.value);
-          const filtered = list.filter((x) => normalizeHostValue(x) !== targetNorm);
-          if (filtered.length > 0) orig[matchedEntry.field] = filtered;
-          else delete orig[matchedEntry.field];
-        }
-
-        const remaining = countInlineEntries(orig);
-        if (remaining === 0) {
-          routesCopy.splice(origIdx, 1);
-        }
+      } else if (
+        overrideScope === "migrate_inline" &&
+        verifiedPanelRow?.ok &&
+        verifiedPanelRow.matchedEntry &&
+        domainGuard.allowMigrateRemoval &&
+        migrateInlinePlan
+      ) {
+        const origIdx = verifiedPanelRow.index;
+        const matchedEntry = verifiedPanelRow.matchedEntry;
+        const valueToMove = domainGuard.effectiveDomain || matchedEntry.value;
+        const removed = removeDomainEntryFromPanelRoute(safeRoutes, origIdx, matchedEntry);
+        const routesCopy = removed.routes;
 
         const targetGroupInCopy = findInlineGroupWithIndex(
           routesCopy,
           overrideTarget,
-          remaining === 0 ? null : origIdx
+          removed.deletedRow ? null : origIdx
         );
 
         if (targetGroupInCopy && overrideWriteMode !== "new_inline") {
           const grp = routesCopy[targetGroupInCopy.index];
           const existingList = [...(grp[overrideMatchType] || [])];
-          const normVal = normalizeHostValue(valueToMove);
-          if (!existingList.some((x) => normalizeHostValue(x) === normVal)) {
+          const normVal =
+            overrideMatchType === "domain_keyword"
+              ? valueToMove.trim().toLowerCase()
+              : normalizeDomainHost(valueToMove);
+          if (
+            !existingList.some((x) =>
+              overrideMatchType === "domain_keyword"
+                ? x.trim().toLowerCase() === normVal
+                : normalizeDomainHost(x) === normVal
+            )
+          ) {
             existingList.push(valueToMove);
           }
           grp[overrideMatchType] = existingList;
@@ -1234,7 +1393,9 @@ export function RulesWorkbench({
         }
 
         requestFn = () => api.savePolicy({ ...policy, routes: routesCopy });
-        successMsg = `已将 ${valueToMove} 迁移至 ${formatExitLabel(overrideTarget)}`;
+        successMsg = removed.preservedOtherMatchers
+          ? `已将 ${valueToMove} 迁移至 ${formatExitLabel(overrideTarget)}（原规则其他匹配条件已保留）`
+          : `已将 ${valueToMove} 迁移至 ${formatExitLabel(overrideTarget)}`;
       } else if (overrideScope === "add_geosite") {
         const payload: Record<string, unknown> = {
           mode: "new_geosite",
@@ -1249,15 +1410,15 @@ export function RulesWorkbench({
             .filter(Boolean);
           payload.surge_list = parts.length === 1 ? parts[0] : parts;
         }
-        // If overriding a specific non-catch-all rule (e.g. placing cursor above category-ai-!cn), insert right before it
-        if (diagMeta.matchedIdx !== null && !diagMeta.isCatchAll) {
-          payload.insert_index = diagMeta.matchedIdx;
+        // If overriding a specific non-catch-all rule (e.g. placing cursor above a broad ruleset), insert right before it
+        if (verifiedPanelRow?.ok && !diagMeta.isCatchAll) {
+          payload.insert_index = verifiedPanelRow.index;
         }
         requestFn = () => api.quickAdd(payload);
         successMsg = `已新增应用规则 geosite:${overrideAppCat.trim()} → ${formatExitLabel(overrideTarget)}`;
       } else {
         // override_domain
-        const targetDomainVal = effectiveOverrideDomain || testResult.domain;
+        const targetDomainVal = domainGuard.effectiveDomain || testResult.domain;
         if (overrideDomainPlan?.canMerge && overrideDomainPlan.groupMatch) {
           const groupMatch = overrideDomainPlan.groupMatch;
           requestFn = () =>
@@ -1277,8 +1438,8 @@ export function RulesWorkbench({
             tag: overrideNewTag.trim() || undefined,
             why: overrideWhy.trim() || undefined,
           };
-          if (diagMeta.matchedIdx !== null) {
-            payload.insert_index = diagMeta.matchedIdx;
+          if (verifiedPanelRow?.ok) {
+            payload.insert_index = verifiedPanelRow.index;
           }
           requestFn = () => api.quickAdd(payload);
           successMsg = `已新建规则：${targetDomainVal} → ${formatExitLabel(overrideTarget)}`;
@@ -1290,7 +1451,7 @@ export function RulesWorkbench({
         setOverrideOpen(false);
       });
       if (next) {
-        await runDomainTest(testResult.domain, false, next.policy.routes);
+        await runDomainTest(retestDomain, false, normalizePanelRoutes(next.policy));
       }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -1299,8 +1460,8 @@ export function RulesWorkbench({
 
   // --- Standalone "+ 新增规则" helpers ---
   const saDomainGroupMatch = useMemo(
-    () => findInlineGroupWithIndex(policy.routes, saTarget),
-    [policy.routes, saTarget]
+    () => findInlineGroupWithIndex(safeRoutes, saTarget),
+    [safeRoutes, saTarget]
   );
   const saDomainCanMerge = Boolean(saDomainGroupMatch) && saWriteMode !== "new_inline";
   const saCandidates = useMemo(() => {
@@ -1415,9 +1576,10 @@ export function RulesWorkbench({
         }
       }
 
+      const retestDomain = testResult && domainInput.trim() ? domainInput : "";
       const next = await executePolicyWrite(requestFn, onSuccess);
-      if (next && testResult && domainInput.trim()) {
-        void runDomainTest(domainInput, false, next.policy.routes);
+      if (next && retestDomain) {
+        void runDomainTest(retestDomain, false, normalizePanelRoutes(next.policy));
       }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -1442,13 +1604,13 @@ export function RulesWorkbench({
     if (!active || saving || isFiltered) return;
     if (!hasOrderChanged(active.initialOrder, active.previewOrder)) return;
     const currentKeys = routeEntries.map((item) => item.key);
-    const nextRoutes = reorderItemsByKeyOrder(policy.routes, currentKeys, active.previewOrder);
+    const nextRoutes = reorderItemsByKeyOrder(safeRoutes, currentKeys, active.previewOrder);
     void commitRoutes(nextRoutes);
   };
 
   const stepRoute = async (fromIndex: number, delta: -1 | 1) => {
     if (saving || isFiltered) return;
-    const { next, moved, targetIndex } = moveItemByStep(policy.routes, fromIndex, delta);
+    const { next, moved, targetIndex } = moveItemByStep(safeRoutes, fromIndex, delta);
     if (!moved) return;
     const targetKey = buildStableItemKeys(next, getRouteRuleFingerprint)[targetIndex];
     const ok = await commitRoutes(next);
@@ -1459,7 +1621,7 @@ export function RulesWorkbench({
 
   const deleteRoute = (idx: number) => {
     if (saving) return;
-    const r = policy.routes[idx];
+    const r = safeRoutes[idx];
     if (!r) return;
     const label =
       r.geosite
@@ -1472,13 +1634,13 @@ export function RulesWorkbench({
 
   const confirmDeleteRoute = async () => {
     if (!deleteRouteTarget || saving) return;
-    const arr = policy.routes.filter((_, i) => i !== deleteRouteTarget.idx);
+    const arr = safeRoutes.filter((_, i) => i !== deleteRouteTarget.idx);
     await commitRoutes(arr);
     setDeleteRouteTarget(null);
   };
 
   const toggleShortcut = async (key: "bittorrent_direct" | "block_quic") => {
-    if (saving || yamlDirty) return;
+    if (saving) return;
     const settings = { ...policy.settings, [key]: !policy.settings?.[key] };
     try {
       await executePolicyWrite(() => api.savePolicy({ ...policy, settings }), () => {
@@ -1490,10 +1652,10 @@ export function RulesWorkbench({
   };
 
   const addAdvanced = async () => {
-    if (saving || yamlDirty) return;
+    if (saving) return;
     try {
       const rule = applyConditions({ to: advancedTo, why: advancedWhy.trim() || undefined }, newConditions);
-      if (await commitRoutes([rule, ...policy.routes])) {
+      if (await commitRoutes([rule, ...safeRoutes])) {
         setNewConditions(conditionDraft());
         setAdvancedWhy("");
         setAdvancedOpen(false);
@@ -1506,7 +1668,8 @@ export function RulesWorkbench({
   };
 
   const openEditModal = (idx: number) => {
-    const r = policy.routes[idx];
+    const r = safeRoutes[idx];
+    if (!r) return;
     const sList = r.surge?.list;
     setEditIdx(idx);
     setEditConditions(conditionDraft(r));
@@ -1526,7 +1689,7 @@ export function RulesWorkbench({
 
   const saveEditModal = async () => {
     if (saving || editIdx === null || !editDraft) return;
-    const orig = policy.routes[editIdx];
+    const orig = safeRoutes[editIdx];
     if (!orig) {
       setEditIdx(null);
       setEditDraft(null);
@@ -1580,7 +1743,7 @@ export function RulesWorkbench({
 
     try {
       const rule = applyConditions(updated, editConditions);
-      const nextRoutes = policy.routes.map((r, i) => (i === editIdx ? rule : r));
+      const nextRoutes = safeRoutes.map((r, i) => (i === editIdx ? rule : r));
       if (await commitRoutes(nextRoutes)) {
         setEditIdx(null);
         setEditDraft(null);
@@ -1597,7 +1760,8 @@ export function RulesWorkbench({
         () => api.saveRawYaml(rawSnapshot),
         () => {
           flash("ok", "policy.yaml 草稿已保存");
-        }
+        },
+        { allowWhileYamlDirty: true }
       );
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -1607,6 +1771,10 @@ export function RulesWorkbench({
   // Plain-language preview text for "调整分流"
   const renderOverridePreview = (): React.ReactNode => {
     if (!testResult || !diagMeta) return null;
+
+    if (!overrideDomainGuard.allowed && overrideDomainGuard.message) {
+      return <span style={{ color: "var(--warning-ink)" }}>{overrideDomainGuard.message}</span>;
+    }
 
     if (isSameExitBlocked && diagMeta.matched) {
       return (
@@ -1630,7 +1798,11 @@ export function RulesWorkbench({
 
     if (overrideScope === "migrate_inline" && diagMeta.matched && diagMeta.matchedIdx !== null && migrateInlinePlan) {
       const displayTargetVal = effectiveOverrideDomain || migrateInlinePlan.entryVal;
-      const deleteNote = migrateInlinePlan.willDeleteOrig ? "（原组已空将一并删除）" : "";
+      const deleteNote = migrateInlinePlan.willDeleteOrig
+        ? "（原组已空将一并删除）"
+        : migrateInlinePlan.willPreserveOtherMatchers
+          ? "（原规则上的其他匹配条件将保留）"
+          : "";
       if (migrateInlinePlan.canMerge && migrateInlinePlan.targetGroup) {
         return (
           <span>
@@ -1757,7 +1929,9 @@ export function RulesWorkbench({
     </div>
   );
 
-  const editingRoute = editIdx !== null ? policy.routes[editIdx] : undefined;
+  const nativeRuleCount = countNativeRouteRules(policy);
+  const deviceRouteCount = policy.client_routes?.length || 0;
+  const editingRoute = editIdx !== null ? safeRoutes[editIdx] : undefined;
 
   return (
     <div className="space-y-3 sm:space-y-4">
@@ -1766,8 +1940,7 @@ export function RulesWorkbench({
         <div>
           <h2 className="text-lg sm:text-xl font-semibold m-0">路由规则工作台</h2>
           <p className="text-xs mt-0.5 m-0" style={{ color: "var(--text-secondary)" }}>
-            共 {policy.routes.length} 条规则（固定地区 {data.compile.stats.constraints} 条）
-            {(policy.client_routes?.length || 0) > 0 && ` · ${policy.client_routes!.length} 条设备分流`}
+            面板规则 {safeRoutes.length}（固定地区 {data.compile.stats.constraints}）· 原生规则 {nativeRuleCount} · 设备分流 {deviceRouteCount}
           </p>
         </div>
 
@@ -1947,7 +2120,7 @@ export function RulesWorkbench({
                     <div className="flex gap-1">
                       <input
                         className="pp-input flex-1 mono text-xs"
-                        placeholder="如 bili / spotify / claude.ai"
+                        placeholder="如 bili / spotify / example.com"
                         value={saGeosite}
                         onFocus={() => setDropdownOpen(true)}
                         onChange={(e) => {
@@ -2649,7 +2822,7 @@ export function RulesWorkbench({
             <input
               type="text"
               className="pp-input w-full !pl-9 !py-2 mono text-xs sm:text-[13px]"
-              placeholder="输入域名或粘贴 URL，查看实际路由路径..."
+              placeholder="输入域名或粘贴 URL，进行草稿静态模拟（规则模式）..."
               value={domainInput}
               onChange={(e) => setDomainInput(e.target.value)}
             />
@@ -2669,15 +2842,28 @@ export function RulesWorkbench({
             className="rounded-xl overflow-hidden text-xs"
             style={{
               background: "var(--surface-2)",
-              boxShadow: diagMeta.isFinal ? "inset 0 0 0 1px var(--warning)" : undefined,
+              boxShadow:
+                diagMeta.isFinal || diagMeta.isConditional || diagMeta.isUncertain
+                  ? "inset 0 0 0 1px var(--warning)"
+                  : undefined,
             }}
           >
             {/* Verdict Header */}
             <div className="p-3.5 pb-3 flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 space-y-1.5">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="mono font-semibold text-[15px] [overflow-wrap:anywhere]" style={{ color: "var(--text-primary)" }}>
+                  <span
+                    className="mono font-semibold text-[15px] [overflow-wrap:anywhere]"
+                    style={{ color: "var(--text-primary)" }}
+                  >
                     {testResult.domain}
+                  </span>
+
+                  <span
+                    className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium"
+                    style={{ background: "var(--surface-1)", color: "var(--text-secondary)" }}
+                  >
+                    草稿静态模拟 · 规则模式
                   </span>
 
                   {diagMeta.isFinal ? (
@@ -2685,9 +2871,23 @@ export function RulesWorkbench({
                       className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
                       style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
                     >
-                      命中兜底
+                      兜底命中
                     </span>
-                  ) : diagMeta.isCatchAll ? (
+                  ) : diagMeta.isUncertain ? (
+                    <span
+                      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                      style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                    >
+                      无法仅凭域名确定
+                    </span>
+                  ) : diagMeta.isConditional ? (
+                    <span
+                      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                      style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                    >
+                      条件候选命中
+                    </span>
+                  ) : diagMeta.isCatchAll && diagMeta.editablePanel ? (
                     <span
                       className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
                       style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
@@ -2706,7 +2906,7 @@ export function RulesWorkbench({
 
                 <div className="flex flex-wrap items-center gap-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
                   <span>命中：</span>
-                  {diagMeta.matched && diagMeta.matchedIdx !== null ? (
+                  {diagMeta.editablePanel && diagMeta.matched && diagMeta.matchedIdx !== null ? (
                     <button
                       type="button"
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md mono text-[11px] font-medium cursor-pointer transition hover:border-[var(--accent)]"
@@ -2719,11 +2919,39 @@ export function RulesWorkbench({
                       title="在下方规则表中定位并高亮该规则"
                     >
                       <span>
-                        #{diagMeta.matchedIdx + 1} {diagMeta.matched.ident}
+                        {diagMeta.sourceBadge || `面板 #${diagMeta.matchedIdx + 1}`} {diagMeta.matched.ident}
                       </span>
                       <span style={{ color: "var(--accent)" }}>↓ 定位</span>
                     </button>
-                  ) : (
+                  ) : diagMeta.matched ? (
+                    <span
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md mono text-[11px] font-medium"
+                      style={{
+                        background: "var(--surface-1)",
+                        border: "1px solid var(--border)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {diagMeta.sourceBadge && (
+                        <span
+                          className="px-1.5 py-0 rounded text-[10px] font-semibold"
+                          style={{
+                            background:
+                              diagMeta.decisionMeta.source === "native"
+                                ? "var(--accent-soft)"
+                                : "var(--chip)",
+                            color:
+                              diagMeta.decisionMeta.source === "native"
+                                ? "var(--accent)"
+                                : "var(--text-secondary)",
+                          }}
+                        >
+                          {diagMeta.sourceBadge}
+                        </span>
+                      )}
+                      <span>{diagMeta.matched.ident}</span>
+                    </span>
+                  ) : diagMeta.isFinal ? (
                     <button
                       type="button"
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md mono text-[11px] font-medium cursor-pointer transition"
@@ -2738,120 +2966,229 @@ export function RulesWorkbench({
                       <span>兜底 FINAL</span>
                       <span style={{ color: "var(--accent)" }}>↓ 定位</span>
                     </button>
+                  ) : (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium"
+                      style={{
+                        background: "var(--surface-1)",
+                        border: "1px solid var(--border)",
+                        color: "var(--warning-ink)",
+                      }}
+                    >
+                      前置条件未决
+                    </span>
                   )}
 
                   <span
                     className="px-1.5 py-0.5 rounded text-[11px] font-medium"
                     style={{
-                      background: testResult.index_backed ? "var(--good-soft)" : "var(--warning-soft)",
-                      color: testResult.index_backed ? "var(--good-ink)" : "var(--warning-ink)",
+                      background:
+                        diagMeta.isUncertain
+                          ? "var(--warning-soft)"
+                          : testResult.index_backed
+                            ? "var(--good-soft)"
+                            : "var(--chip)",
+                      color:
+                        diagMeta.isUncertain
+                          ? "var(--warning-ink)"
+                          : testResult.index_backed
+                            ? "var(--good-ink)"
+                            : "var(--text-secondary)",
                     }}
                   >
-                    {testResult.index_backed ? "规则库实测" : "静态估算"}
+                    {formatMatchEvidenceLabel(testResult)}
                   </span>
 
-                  <span className="break-all">{testResult.match_detail}</span>
+                  <span className="break-all">{normalizeMatchDetailText(testResult.match_detail)}</span>
                 </div>
               </div>
 
-              {/* Single action toggle button */}
-              <button
-                type="button"
-                className="pp-btn text-xs shrink-0"
-                style={
-                  overrideOpen
-                    ? {
-                        background: "var(--accent-soft)",
-                        borderColor: "var(--accent)",
-                        color: "var(--accent)",
-                        fontWeight: 600,
-                      }
-                    : undefined
-                }
-                onClick={() => setOverrideOpen((v) => !v)}
-              >
-                {overrideOpen ? (
-                  <>
-                    收起调整 <ChevronUp size={13} />
-                  </>
-                ) : (
-                  <>
-                    调整分流 <ChevronDown size={13} />
-                  </>
-                )}
-              </button>
+              {/* Single action button: Adjust panel routing OR View YAML (native only) OR source indicator */}
+              {diagMeta.canAdjust ? (
+                <button
+                  type="button"
+                  className="pp-btn text-xs shrink-0"
+                  style={
+                    overrideOpen
+                      ? {
+                          background: "var(--accent-soft)",
+                          borderColor: "var(--accent)",
+                          color: "var(--accent)",
+                          fontWeight: 600,
+                        }
+                      : undefined
+                  }
+                  onClick={() => setOverrideOpen((v) => !v)}
+                >
+                  {overrideOpen ? (
+                    <>
+                      收起调整 <ChevronUp size={13} />
+                    </>
+                  ) : (
+                    <>
+                      调整分流 <ChevronDown size={13} />
+                    </>
+                  )}
+                </button>
+              ) : diagMeta.guardedGuidance.showYamlAction ? (
+                <button
+                  type="button"
+                  className="pp-btn text-xs shrink-0"
+                  onClick={openYamlEditor}
+                >
+                  <Code2 size={13} /> 查看 YAML
+                </button>
+              ) : diagMeta.guardedGuidance.sourceLabel ? (
+                <span
+                  className="inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0"
+                  style={{
+                    background: "var(--surface-1)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {diagMeta.guardedGuidance.sourceLabel}
+                </span>
+              ) : null}
             </div>
+
+            {/* Preceding Conditional / Uncertain Notice */}
+            {(diagMeta.isConditional || diagMeta.isUncertain) && diagMeta.precedingSummary && (
+              <div
+                className="mx-3.5 mb-2.5 px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+              >
+                <div className="flex items-start gap-1.5 min-w-0">
+                  <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                  <span className="min-w-0 break-words">{diagMeta.precedingSummary}</span>
+                </div>
+                {diagMeta.canAdjust && diagMeta.guardedGuidance.showPrecedingYamlAction ? (
+                  <button
+                    type="button"
+                    className="pp-btn !py-0.5 !px-2 text-[11px] shrink-0"
+                    onClick={openYamlEditor}
+                  >
+                    <Code2 size={11} /> 查看 YAML
+                  </button>
+                ) : diagMeta.canAdjust &&
+                  (testResult.preceding_conditions?.first_source === "overlay" ||
+                    testResult.preceding_conditions?.first_source === "builtin") ? (
+                  <span className="text-[11px] font-medium shrink-0">
+                    {testResult.preceding_conditions.first_source === "overlay"
+                      ? "来自网关 Overlay / 高级附加规则"
+                      : "来自 sing-box 内置守卫规则"}
+                  </span>
+                ) : null}
+              </div>
+            )}
+
+            {/* Non-panel rule mis-edit guard notice */}
+            {diagMeta.isNonPanel && diagMeta.guardedGuidance.bannerText && (
+              <div
+                className="mx-3.5 mb-2.5 px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                style={{ background: "var(--surface-1)", color: "var(--text-secondary)" }}
+              >
+                <span>{diagMeta.guardedGuidance.bannerText}</span>
+              </div>
+            )}
 
             {/* Visual Route Flow Strip + Compact 3-Client Consistency */}
             <div
               className="mx-3.5 mb-3 px-3 py-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2.5"
               style={{ background: "var(--surface-1)" }}
             >
-              <div className="flex flex-wrap items-center gap-1.5">
-                {testResult.chain.map((step, i) => {
-                  const isLast = i === testResult.chain.length - 1;
-                  const isReject = isLast && step === "REJECT";
-                  const label = getChainStepLabel(
-                    step,
-                    i,
-                    testResult.chain.length,
-                    diagMeta.isFinal,
-                    sceneNames,
-                    regionNames
-                  );
-                  const backupNote = isLast ? testResult.per_client.singbox.note : "";
+              {diagMeta.isUncertain ? (
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+                      预计出口
+                    </span>
+                    <span
+                      className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold"
+                      style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                    >
+                      无法仅凭域名确定
+                    </span>
+                  </div>
+                  {diagMeta.decisionMeta.possibleFinal && (
+                    <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      若前置条件均未命中，预计兜底走{" "}
+                      <strong className="mono" style={{ color: "var(--text-primary)" }}>
+                        {diagMeta.decisionMeta.possibleFinalChain.length > 0
+                          ? diagMeta.decisionMeta.possibleFinalChain.join(" → ")
+                          : diagMeta.decisionMeta.possibleFinal}
+                      </strong>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {diagMeta.displayChain.map((step, i) => {
+                    const isLast = i === diagMeta.displayChain.length - 1;
+                    const isReject = isLast && step === "REJECT";
+                    const label = getChainStepLabel(
+                      step,
+                      i,
+                      diagMeta.displayChain.length,
+                      diagMeta.isFinal,
+                      sceneNames,
+                      regionNames,
+                      diagMeta.isConditional
+                    );
+                    const backupNote = isLast ? diagMeta.clients?.singbox?.note || "" : "";
 
-                  const nodeBg = isLast
-                    ? isReject
-                      ? "var(--critical-soft)"
-                      : diagMeta.isFinal
-                      ? "var(--warning-soft)"
-                      : "var(--accent-soft)"
-                    : "var(--surface-2)";
-                  const nodeBorder = isLast
-                    ? isReject
-                      ? "var(--critical)"
-                      : diagMeta.isFinal
-                      ? "var(--warning)"
-                      : "var(--accent)"
-                    : "var(--border)";
-                  const valColor = isLast
-                    ? isReject
-                      ? "var(--critical-ink)"
-                      : diagMeta.isFinal
-                      ? "var(--warning-ink)"
-                      : "var(--accent)"
-                    : "var(--text-primary)";
+                    const nodeBg = isLast
+                      ? isReject
+                        ? "var(--critical-soft)"
+                        : diagMeta.isFinal || diagMeta.isConditional
+                          ? "var(--warning-soft)"
+                          : "var(--accent-soft)"
+                      : "var(--surface-2)";
+                    const nodeBorder = isLast
+                      ? isReject
+                        ? "var(--critical)"
+                        : diagMeta.isFinal || diagMeta.isConditional
+                          ? "var(--warning)"
+                          : "var(--accent)"
+                      : "var(--border)";
+                    const valColor = isLast
+                      ? isReject
+                        ? "var(--critical-ink)"
+                        : diagMeta.isFinal || diagMeta.isConditional
+                          ? "var(--warning-ink)"
+                          : "var(--accent)"
+                      : "var(--text-primary)";
 
-                  return (
-                    <React.Fragment key={`${step}-${i}`}>
-                      {i > 0 && <ArrowRight size={13} style={{ color: "var(--text-muted)" }} />}
-                      <div
-                        className="inline-flex flex-col px-2.5 py-1 rounded-lg"
-                        style={{ background: nodeBg, border: `1px solid ${nodeBorder}` }}
-                      >
-                        <span className="text-[10px] leading-tight" style={{ color: "var(--text-muted)" }}>
-                          {label}
-                        </span>
-                        <span className="text-xs font-semibold leading-snug" style={{ color: valColor }}>
-                          {step}
-                          {backupNote && (
-                            <span className="font-normal text-[10px] opacity-80 ml-1.5">({backupNote})</span>
-                          )}
-                        </span>
-                      </div>
-                    </React.Fragment>
-                  );
-                })}
-              </div>
+                    return (
+                      <React.Fragment key={`${step}-${i}`}>
+                        {i > 0 && <ArrowRight size={13} style={{ color: "var(--text-muted)" }} />}
+                        <div
+                          className="inline-flex flex-col px-2.5 py-1 rounded-lg"
+                          style={{ background: nodeBg, border: `1px solid ${nodeBorder}` }}
+                        >
+                          <span className="text-[10px] leading-tight" style={{ color: "var(--text-muted)" }}>
+                            {label}
+                          </span>
+                          <span className="text-xs font-semibold leading-snug" style={{ color: valColor }}>
+                            {step}
+                            {backupNote && (
+                              <span className="font-normal text-[10px] opacity-80 ml-1.5">({backupNote})</span>
+                            )}
+                          </span>
+                        </div>
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              )}
 
-              {diagMeta.allClientsConsistent ? (
+              {diagMeta.allClientsConsistent && diagMeta.clients ? (
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[11px] font-semibold inline-flex items-center gap-1" style={{ color: "var(--good-ink)" }}>
                     三端一致 <Check size={12} strokeWidth={2.8} />
                   </span>
                   {(["singbox", "clash", "surge"] as const).map((cli) => {
-                    const res = testResult.per_client[cli];
+                    const res = diagMeta.clients![cli];
                     return (
                       <span
                         key={cli}
@@ -2877,16 +3214,20 @@ export function RulesWorkbench({
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
                   style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
                 >
-                  <AlertTriangle size={11} /> 三端存在差异
+                  <AlertTriangle size={11} />{" "}
+                  {diagMeta.isUncertain || diagMeta.isConditional ? "存在条件或三端差异" : "三端存在差异"}
                 </span>
               )}
             </div>
 
             {/* Auto-expanded 3-Column Comparison when clients differ or any client is not ok */}
-            {!diagMeta.allClientsConsistent && (
+            {!diagMeta.allClientsConsistent && diagMeta.clients && (
               <div className="mx-3.5 mb-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {(["singbox", "clash", "surge"] as const).map((cli) => {
-                  const res = testResult.per_client[cli];
+                  const res = diagMeta.clients![cli];
+                  const exitText =
+                    res.exit || res.target || (cli === "singbox" && diagMeta.isUncertain ? "无法确定" : "—");
+                  const noteText = res.note || (cli === "singbox" ? diagMeta.clients!.singbox.warn : "");
                   return (
                     <div
                       key={cli}
@@ -2897,8 +3238,8 @@ export function RulesWorkbench({
                           res.status === "error"
                             ? "var(--critical)"
                             : res.status === "warn"
-                            ? "var(--warning)"
-                            : "var(--border)"
+                              ? "var(--warning)"
+                              : "var(--border)"
                         }`,
                       }}
                     >
@@ -2906,10 +3247,10 @@ export function RulesWorkbench({
                         <div className="font-semibold text-[11px]" style={{ color: "var(--text-muted)" }}>
                           {CLIENT_LABELS[cli]}
                         </div>
-                        <div className="font-medium truncate">{res.exit}</div>
-                        {res.note && (
-                          <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }} title={res.note}>
-                            {res.note}
+                        <div className="font-medium truncate">{exitText}</div>
+                        {noteText && (
+                          <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }} title={noteText}>
+                            {noteText}
                           </div>
                         )}
                       </div>
@@ -2921,7 +3262,9 @@ export function RulesWorkbench({
             )}
 
             {/* Public Rulesets Containing This Domain */}
-            {testResult.index_backed && (
+            {((testResult.index_ready ?? testResult.index_backed) ||
+              specificMatches.length > 0 ||
+              broadMatches.length > 0) && (
               <div
                 className="px-3.5 py-2.5 space-y-2"
                 style={{ borderTop: "1px solid var(--border)", background: "rgba(127, 127, 127, 0.03)" }}
@@ -2956,9 +3299,11 @@ export function RulesWorkbench({
                           className="px-2 py-1 inline-flex items-center gap-1.5 cursor-pointer hover:opacity-80"
                           onClick={() => selectPublicRulesetForOverride(item)}
                           title={
-                            item.in_policy
-                              ? `已在策略 #${(item.route_index ?? 0) + 1}，点击定位`
-                              : `点击在「调整分流」中选用 geosite:${item.category}`
+                            !diagMeta.canAdjust
+                              ? `点击预览 geosite:${item.category} 包含的域名`
+                              : item.in_policy
+                                ? `已在面板策略 #${(item.route_index ?? 0) + 1}，点击定位`
+                                : `点击在「调整分流」中选用 geosite:${item.category}`
                           }
                         >
                           <span className="mono font-semibold">{item.category}</span>
@@ -2993,7 +3338,7 @@ export function RulesWorkbench({
                   </div>
                 ) : (
                   <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    公开规则库未收录该专属服务，可直接按域名调整分流。
+                    公开规则库未收录该专属服务{diagMeta.canAdjust ? "，可直接按域名调整分流。" : "。"}
                   </div>
                 )}
 
@@ -3009,6 +3354,13 @@ export function RulesWorkbench({
                           type="button"
                           className="px-2 py-0.5 inline-flex items-center gap-1 cursor-pointer hover:opacity-80"
                           onClick={() => selectPublicRulesetForOverride(item)}
+                          title={
+                            !diagMeta.canAdjust
+                              ? `点击预览 geosite:${item.category} 包含的域名`
+                              : item.in_policy
+                                ? `已在面板策略 #${(item.route_index ?? 0) + 1}，点击定位`
+                                : `点击在「调整分流」中选用 geosite:${item.category}`
+                          }
                         >
                           <span className="mono">{item.category}</span>
                           <span style={{ color: "var(--text-muted)" }}>({item.domain_count})</span>
@@ -3037,7 +3389,7 @@ export function RulesWorkbench({
         {testResult && <DomainDiagnosticsCard key={testResult.domain} result={testResult} />}
 
         {/* Progressive Smart "调整分流" Panel (Flat Divider SubSection) */}
-        {testResult && diagMeta && overrideOpen && (
+        {testResult && diagMeta && diagMeta.canAdjust && overrideOpen && (
           <div
             className="pt-3.5 space-y-3.5 text-xs"
             style={{
@@ -3290,7 +3642,12 @@ export function RulesWorkbench({
                     <div className="text-[11px] mt-1" style={{ color: "var(--text-secondary)" }}>
                       从 #{diagMeta.matchedIdx + 1} ({diagMeta.matched.ident}) 移除
                       {diagMeta.matchedInlineEntry ? ` ${diagMeta.matchedInlineEntry.value}` : ""}
-                      {diagMeta.origInlineRemaining === 0 ? "（移除后原组为空将自动删除）" : ""}，避免冲突
+                      {diagMeta.origInlineRemaining === 0
+                        ? diagMeta.origHasOtherMatchers
+                          ? "（原规则上的其他匹配条件将保留）"
+                          : "（移除后原组为空将自动删除）"
+                        : ""}
+                      ，避免冲突
                     </div>
                   </button>
 
@@ -3310,7 +3667,7 @@ export function RulesWorkbench({
                       修改整组 <span className="mono">#{diagMeta.matchedIdx + 1} ({diagMeta.matched.ident})</span> 的出口
                     </div>
                     <div className="text-[11px] mt-1" style={{ color: "var(--text-secondary)" }}>
-                      该组内全部 {countInlineEntries(diagMeta.matchedRoute)} 条规则一起切换至新出口
+                      该组内全部 {countInlineDomainEntries(diagMeta.matchedRoute)} 条域名规则一起切换至新出口
                     </div>
                   </button>
                 </div>
@@ -3409,35 +3766,82 @@ export function RulesWorkbench({
                         <>
                           <span>
                             上级域名 <strong className="mono">{overrideDomainHint.domain}</strong> 当前命中：
-                            {overrideDomainHint.matched_rule ? (
-                              <strong className="mono">
-                                #{overrideDomainHint.matched_rule.index + 1} {overrideDomainHint.matched_rule.ident} →{" "}
-                                {overrideDomainHint.matched_rule.to}
-                              </strong>
-                            ) : (
-                              <strong>兜底 {overrideDomainHint.default_exit}</strong>
-                            )}
+                            {(() => {
+                              const hintDecision = resolveDomainDecision(overrideDomainHint);
+                              const hintRule = overrideDomainHint.matched_rule;
+                              if (hintRule) {
+                                const badge = formatRuleSourceBadge(hintRule);
+                                return (
+                                  <strong className="mono">
+                                    {badge ? `${badge} ` : ""}
+                                    {hintRule.ident} → {hintRule.to}
+                                    {hintDecision === "conditional" ? "（条件候选）" : ""}
+                                  </strong>
+                                );
+                              }
+                              if (hintDecision === "uncertain") {
+                                return (
+                                  <strong>
+                                    无法仅凭域名确定
+                                    {overrideDomainHint.possible_final
+                                      ? `（若前置条件均未命中，预计兜底 ${overrideDomainHint.possible_final}）`
+                                      : ""}
+                                  </strong>
+                                );
+                              }
+                              return (
+                                <strong>
+                                  兜底 {overrideDomainHint.default_exit || overrideDomainHint.target}
+                                </strong>
+                              );
+                            })()}
                           </span>
-                          {(overrideDomainHint.matching_rulesets?.specific || [])
-                            .filter((m) => !m.in_policy)
-                            .slice(0, 2)
-                            .map((m) => (
-                              <button
-                                key={m.category}
-                                type="button"
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md cursor-pointer"
-                                style={{
-                                  background: "var(--surface-1)",
-                                  border: "1px solid var(--accent)",
-                                  color: "var(--accent)",
-                                }}
-                                onClick={() => selectPublicRulesetForOverride(m)}
-                              >
-                                改用公开合集 geosite:{m.category} ({m.domain_count})
-                              </button>
-                            ))}
+                          {canAdjustPanelRouting(overrideDomainHint) &&
+                            (overrideDomainHint.matching_rulesets?.specific || [])
+                              .filter((m) => !m.in_policy)
+                              .slice(0, 2)
+                              .map((m) => (
+                                <button
+                                  key={m.category}
+                                  type="button"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md cursor-pointer"
+                                  style={{
+                                    background: "var(--surface-1)",
+                                    border: "1px solid var(--accent)",
+                                    color: "var(--accent)",
+                                  }}
+                                  onClick={() => selectPublicRulesetForOverride(m)}
+                                >
+                                  改用公开合集 geosite:{m.category} ({m.domain_count})
+                                </button>
+                              ))}
                         </>
                       )
+                    )}
+                  </div>
+                )}
+
+                {!overrideDomainGuard.allowed && overrideDomainGuard.message && (
+                  <div
+                    className="px-2.5 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                  >
+                    <span className="inline-flex items-start gap-1.5 min-w-0">
+                      <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                      <span className="min-w-0 break-words">{overrideDomainGuard.message}</span>
+                    </span>
+                    {overrideDomainGuard.suggestRetestDomain && (
+                      <button
+                        type="button"
+                        className="pp-btn !py-0.5 !px-2 text-[11px] shrink-0"
+                        onClick={() => {
+                          const target = overrideDomainGuard.suggestRetestDomain!;
+                          setDomainInput(target);
+                          void runDomainTest(target, false);
+                        }}
+                      >
+                        测试 {overrideDomainGuard.suggestRetestDomain}
+                      </button>
                     )}
                   </div>
                 )}
@@ -3673,7 +4077,7 @@ export function RulesWorkbench({
           runPolicyMutation={runPolicyMutation}
         />
       ) : viewMode === "yaml" ? (
-        <div className="pp-card p-4 space-y-3">
+        <div ref={yamlEditorRef} className="pp-card p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
               <span className="mono">policy.yaml</span> 草稿
@@ -3758,7 +4162,7 @@ export function RulesWorkbench({
                   ["geoip", "IP / Custom"],
                   ["advanced", "高级匹配"],
                   ["constraint", "固定地区"],
-                  ["conflict", `冲突/告警 (${data.conflicts.length})`],
+                  ["conflict", `冲突/告警 (${(data.conflicts || []).length})`],
                 ] as const
               ).map(([k, label]) => (
                 <button
@@ -4019,7 +4423,7 @@ export function RulesWorkbench({
                               className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
                               title={isFiltered ? "清空筛选后可调整顺序" : "下移规则"}
                               aria-label={`下移规则 ${getRuleLabel(rule)}`}
-                              disabled={index >= policy.routes.length - 1 || saving || isFiltered}
+                              disabled={index >= safeRoutes.length - 1 || saving || isFiltered}
                               onClick={() => void stepRoute(index, 1)}
                             >
                               <ArrowDown size={13} />
@@ -4051,7 +4455,24 @@ export function RulesWorkbench({
                 {displayedRoutes.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                      没有匹配的路由规则
+                      {safeRoutes.length === 0 && nativeRuleCount > 0 ? (
+                        <div className="inline-flex flex-col items-center gap-2">
+                          <div>
+                            当前未配置面板规则，草稿已配置{" "}
+                            <strong style={{ color: "var(--text-primary)" }}>{nativeRuleCount}</strong> 条原生{" "}
+                            <span className="mono">route.rules</span>（执行优先级高于面板规则）。
+                          </div>
+                          <button
+                            type="button"
+                            className="pp-btn text-xs !py-1 !px-2.5"
+                            onClick={openYamlEditor}
+                          >
+                            <Code2 size={12} /> 查看 YAML
+                          </button>
+                        </div>
+                      ) : (
+                        "没有匹配的路由规则"
+                      )}
                     </td>
                   </tr>
                 )}
@@ -4200,7 +4621,7 @@ export function RulesWorkbench({
           setEditDraft(null);
         }}
       >
-        {editingRoute && editDraft && (
+        {editIdx !== null && editingRoute && editDraft && (
           <div className="space-y-3 text-xs">
             <div>
               <label className="block mb-1 font-medium">出口目标 (to)</label>

@@ -7,6 +7,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
 )
 
@@ -80,5 +81,38 @@ func TestTopology(t *testing.T) {
 		if mode, engine := k.topology(tc.deployment, tc.probe); mode != tc.mode || engine != tc.engine {
 			t.Errorf("got %s %s", mode, engine)
 		}
+	}
+}
+
+func TestCachedCompatDoesNotProbe(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "version")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ntouch \"$0.called\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, SingBoxBin: bin, Runtime: config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlSocket: "/run/fixture.sock"}}
+	s := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	if got := CachedCompat(s); got["semver"] != "1.12.0" {
+		t.Fatal(got)
+	}
+	k := Resolver{State: s, Drivers: &gwdriver.Manager{State: s}}
+	cache := filepath.Join(st.DataDir, file)
+	if err := store.WriteJSON(cache, api.M{"cache_key": k.key(s.Runtime()), "source": "native_agent_live", "detected_version": "1.14.1", "tags_known": true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := CachedCompat(s); got["semver"] != "1.14.1" || got["tags_known"] != true {
+		t.Fatal(got)
+	}
+	if err := s.Settings.SavePanelData(api.M{"target_singbox_version": "1.13"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := CachedCompat(s); got["semver"] != "1.13.0" || got["source"] != "manual_override" {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat(bin + ".called"); !os.IsNotExist(err) {
+		t.Fatal("unexpected local probe")
 	}
 }

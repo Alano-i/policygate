@@ -56,7 +56,9 @@ func TestAdvancedValidation(t *testing.T) {
 		t.Fatal(meta, issues)
 	}
 	sim, err := simulate(p, "www.example.test", nil, &rulesets.Index{})
-	if err != nil || sim["target"] != "DIRECT" || len(sim["available_inline_groups"].([]api.M)) != 1 {
+	if err != nil || sim["target"] != "DIRECT" || sim["decision"] != "conditional" ||
+		api.Obj(sim["matched_rule"])["index"] != 4 || api.Obj(sim["preceding_conditions"])["count"] != 3 ||
+		len(sim["available_inline_groups"].([]api.M)) != 1 {
 		t.Fatal(sim, err)
 	}
 }

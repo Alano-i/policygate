@@ -739,22 +739,13 @@ func resolve(p api.M, t string, nodes []api.M, client string) api.M {
 	return res
 }
 
-// TestDomain is shared by the quick test and runtime diagnostics.
-func TestDomain(s *api.State, idx *rulesets.Service, query string) (api.M, *api.Failure) {
-	p, _, _ := s.Policy()
-	return simulate(p, query, nodeparser.All(s), idx.Index())
-}
-
-func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *api.Failure) {
-	h := rulesets.Host(q)
-	if h == "" {
-		return api.Bad("请输入有效的域名或 URL")
-	}
-	match := idx.Matcher(h)
+// panelTarget keeps the existing panel-only client estimate and editor groups.
+// Neither native nor gateway overlay rules are part of this lookup.
+func panelTarget(p api.M, h string, match func(string) (bool, string)) (string, []api.M) {
 	routes := api.Arr(p["routes"])
 	groups := []api.M{}
 	target := api.Or(api.S(p, "final"), "🐠 漏网之鱼")
-	confidence, detail := "final", "未命中具体规则，落入兜底 "+target
+
 	hit, fallback := -1, -1
 	for i, x := range routes {
 		r := api.Obj(x)
@@ -779,8 +770,6 @@ func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *ap
 				for _, d := range api.Strings(r[f]) {
 					if matches(f, d, h) {
 						hit = i
-						confidence = "exact"
-						detail = f + ":" + d
 						break
 					}
 				}
@@ -793,8 +782,6 @@ func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *ap
 			if ok, d := match(c); ok {
 				if d != "" {
 					hit = i
-					confidence = "geosite_exact"
-					detail = "geosite:" + c + "（geosite.dat 实测命中 " + d + "）"
 				}
 				continue
 			}
@@ -804,8 +791,6 @@ func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *ap
 			for _, v := range rulesets.Hints[c] {
 				if matches("domain_suffix", v, h) {
 					hit = i
-					confidence = "geosite_known"
-					detail = "geosite:" + c + "（启发式特征后缀 " + v + "）"
 					break
 				}
 			}
@@ -813,39 +798,11 @@ func simulate(p api.M, q string, nodes []api.M, idx *rulesets.Index) (api.M, *ap
 	}
 	if hit < 0 && fallback >= 0 {
 		hit = fallback
-		confidence = "geosite_heuristic"
-		detail = "内置启发式匹配"
 	}
-	var matched api.M
 	if hit >= 0 {
-		r := api.Obj(routes[hit])
-		target = api.S(r, "to")
-		id := ident(r, hit)
-		if kind(r) == "geosite" {
-			id = "geosite:" + id
-		}
-		matched = api.M{"index": hit, "kind": kind(r), "ident": id, "to": target, "why": api.S(r, "why")}
+		target = api.S(api.Obj(routes[hit]), "to")
 	}
-	clients := api.M{}
-	for _, c := range []string{"singbox", "clash", "surge"} {
-		clients[c] = resolve(p, target, nodes, c)
-	}
-	singbox := api.Obj(clients["singbox"])
-	return api.M{
-		"query":                   q,
-		"domain":                  h,
-		"index_backed":            idx.Ready(),
-		"is_final_fallback":       hit < 0,
-		"match_confidence":        confidence,
-		"match_detail":            detail,
-		"matched_rule":            matched,
-		"target":                  target,
-		"chain":                   singbox["chain"],
-		"default_exit":            singbox["exit"],
-		"per_client":              clients,
-		"available_inline_groups": groups,
-		"matching_rulesets":       idx.Lookup(h, p, 1<<30),
-	}, nil
+	return target, groups
 }
 
 func probe(r *http.Request, b api.M, f rulesets.Fetcher) (api.M, *api.Failure) {

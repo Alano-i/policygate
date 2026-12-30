@@ -52,6 +52,10 @@ func TestCT03PolicyNodesRulesets(t *testing.T) {
 	check(t, api("GET", "rulesets/search?q=www.fixture.example", nil)["by_content"].(object)["specific"].([]any)[0].(object), "category", "github")
 	sim := api("POST", "policy/test-domain", object{"query": "https://www.fixture.example/path"})
 	check(t, sim, "match_confidence", "geosite_exact")
+	check(t, sim, "decision", "matched")
+	check(t, sim, "index_backed", true)
+	check(t, sim["matched_rule"].(object), "source", "panel")
+	check(t, sim["matched_rule"].(object), "index", 0)
 	check(t, sim, "target", "DIRECT")
 	if len(sim["per_client"].(object)) != 3 {
 		t.Fatal("client chains")
@@ -102,6 +106,59 @@ func TestCT03PolicyNodesRulesets(t *testing.T) {
 		if strings.Contains(u, "<TOKEN>") == reveal {
 			t.Fatal("token reveal")
 		}
+	}
+}
+
+func TestDomainDraftContract(t *testing.T) {
+	v := seed(t)
+	write(t, filepath.Join(v.data, "cache/geosite.dat"), wire(10, wire(10, "SAMPLE")+wire(18, "\x08\x02"+wire(18, "fixture.example"))))
+	s := start(t, v)
+	p := object{"regions": object{"list": []any{}}, "scenes": []any{object{"name": "proxy", "options": []string{"DIRECT"}}},
+		"routes": []any{}, "final": "proxy"}
+	test := func(host string) object {
+		t.Helper()
+		call(t, s, "PUT", "policy", object{"policy": p})
+		return call(t, s, "POST", "policy/test-domain", object{"query": host})
+	}
+	route := object{"rules": []any{object{"domain_suffix": "fixture.example", "outbound": "🎯 全球直连"}}, "final": "🎯 全球直连"}
+	p["route"] = route
+	got := test("www.fixture.example")
+	check(t, got, "decision", "matched")
+	check(t, got, "host", "www.fixture.example")
+	check(t, got, "target", "🎯 全球直连")
+	r := got["matched_rule"].(object)
+	check(t, r, "source", "native")
+	check(t, r, "index", -1)
+	check(t, r, "source_index", 0)
+	for _, key := range []string{"per_client", "clients"} {
+		clients := got[key].(object)
+		check(t, clients["singbox"].(object), "target", "🎯 全球直连")
+		check(t, clients["clash"].(object), "target", "proxy")
+		check(t, clients["surge"].(object), "target", "proxy")
+	}
+	route["rules"] = []any{object{"rule_set": "geosite-sample", "action": "reject"}}
+	p["routes"] = []any{object{"geosite": "sample", "to": "DIRECT"}}
+	got = test("www.fixture.example")
+	check(t, got, "target", "REJECT")
+	check(t, got, "match_confidence", "geosite_exact")
+	check(t, got["matched_rule"].(object), "source", "native")
+	got = test("other.example")
+	check(t, got, "decision", "final")
+	check(t, got, "target", "proxy")
+	check(t, got, "is_final_fallback", true)
+
+	// The tag alone must never grant an unrelated remote definition an index hit.
+	p["routes"] = []any{}
+	route["rule_set"] = []any{object{"tag": "geosite-sample", "type": "remote", "url": "https://example.org/sample.srs"}}
+	got = test("www.fixture.example")
+	check(t, got, "decision", "uncertain")
+	check(t, got, "is_final_fallback", false)
+	check(t, got, "index_backed", false)
+	check(t, got, "possible_final", "proxy")
+	check(t, got, "target", "")
+	check(t, got["preceding_conditions"].(object), "first_source", "native")
+	if got["matched_rule"] != nil || len(got["chain"].([]any)) != 0 || len(got["possible_final_chain"].([]any)) == 0 || got["clients"].(object)["singbox"].(object)["warn"] == "" {
+		t.Fatal(got)
 	}
 }
 func TestCT03Subscriptions(t *testing.T) {

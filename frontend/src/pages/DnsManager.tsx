@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CheckCircle2,
   ChevronRight,
+  Code2,
   Copy,
   Database,
   Eraser,
@@ -32,6 +33,14 @@ import { SmoothCollapseRow } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
 import { StatusBanner, SubSection } from "../components/ui";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
+import {
+  formatPrecedingSummary,
+  getClientsMap,
+  getDecisionMeta,
+  getDisplayChain,
+  getGuardedSourceGuidance,
+  normalizeMatchDetailText,
+} from "../utils/domainTest";
 import { copyToClipboard } from "../utils/settingsMeta";
 import type {
   DnsConfigResponse,
@@ -2082,75 +2091,190 @@ export function DnsManager({
       {/* Modal: Domain Policy Match Simulation ("查命中") */}
       <Modal
         open={simModalOpen}
-        title={`策略命中模拟：${simDomain}`}
+        title={`草稿静态模拟：${simDomain}`}
         onClose={() => setSimModalOpen(false)}
         maxWidth="max-w-lg"
       >
         <div className="space-y-3 text-xs">
           {simLoading ? (
             <div className="py-6 text-center" style={{ color: "var(--text-muted)" }}>
-              正在根据当前 policy.yaml 模拟路由命中...
+              正在根据当前 policy.yaml 草稿模拟规则命中...
             </div>
           ) : simError ? (
             <div style={{ color: "var(--critical-ink)" }}>{simError}</div>
           ) : (
-            simResult && (
-              <>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="pp-chip font-semibold">
-                    {simResult.matched_rule?.ident || "兜底规则"}
-                  </span>
-                  <ArrowRight size={12} style={{ color: "var(--text-muted)" }} />
-                  {simResult.chain.map((step, i) => (
-                    <React.Fragment key={i}>
-                      {i > 0 && <ArrowRight size={11} style={{ color: "var(--text-muted)" }} />}
-                      <span className={`pp-chip ${i === simResult.chain.length - 1 ? "pp-chip-scene" : ""}`}>
-                        {step}
-                      </span>
-                    </React.Fragment>
-                  ))}
-                </div>
-                <div style={{ color: "var(--text-secondary)" }}>{simResult.match_detail}</div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {(["singbox", "clash", "surge"] as const).map((k) => {
-                    const c = simResult.per_client[k];
-                    const label = k === "singbox" ? "sing-box" : k === "clash" ? "Clash / Mihomo" : "Surge";
-                    return (
+            simResult &&
+            (() => {
+              const meta = getDecisionMeta(simResult);
+              const guidance = getGuardedSourceGuidance(simResult);
+              const displayChain = getDisplayChain(simResult);
+              const precedingSummary = formatPrecedingSummary(simResult);
+              const clients = getClientsMap(simResult);
+              const badgeStyle =
+                meta.tone === "good"
+                  ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                  : { background: "var(--warning-soft)", color: "var(--warning-ink)" };
+              return (
+                <>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                      style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                    >
+                      草稿静态模拟 · 规则模式（预计出口，非实时 DNS 解析）
+                    </span>
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                      style={badgeStyle}
+                    >
+                      {meta.label}
+                    </span>
+                  </div>
+
+                  {meta.isUncertain ? (
+                    <div className="space-y-1.5">
                       <div
-                        key={k}
-                        className="p-2.5 rounded-lg space-y-1"
-                        style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                        className="rounded-lg px-3 py-2 flex items-start gap-2 text-[11px]"
+                        style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
                       >
-                        <div className="font-semibold">{label}</div>
-                        <div className="mono text-[11px]" style={{ color: "var(--accent)" }}>
-                          {c.exit}
-                        </div>
-                        {c.note && (
-                          <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                            {c.note}
-                          </div>
-                        )}
+                        <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                        <span className="min-w-0 break-words">{precedingSummary}</span>
                       </div>
-                    );
-                  })}
-                </div>
-                <div className="flex justify-end gap-2 pt-2" style={{ borderTop: "1px solid var(--grid)" }}>
-                  <button type="button" className="pp-btn" onClick={() => setSimModalOpen(false)}>
-                    关闭
-                  </button>
-                  <button
-                    type="button"
-                    className="pp-btn pp-btn-primary"
-                    onClick={() => {
-                      setSimModalOpen(false);
-                      onAddRule(simResult.domain);
-                    }}
+                      {meta.possibleFinal && (
+                        <div style={{ color: "var(--text-secondary)" }}>
+                          若前置条件均未命中，预计兜底走{" "}
+                          <strong className="mono" style={{ color: "var(--text-primary)" }}>
+                            {meta.possibleFinalChain.length > 0
+                              ? meta.possibleFinalChain.join(" → ")
+                              : meta.possibleFinal}
+                          </strong>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {meta.sourceBadge && (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                            style={{
+                              background:
+                                meta.source === "native" ? "var(--accent-soft)" : "var(--surface-2)",
+                              color:
+                                meta.source === "native" ? "var(--accent)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {meta.sourceBadge}
+                          </span>
+                        )}
+                        <span className="pp-chip font-semibold">
+                          {simResult.matched_rule?.ident || "兜底 FINAL"}
+                        </span>
+                        <ArrowRight size={12} style={{ color: "var(--text-muted)" }} />
+                        <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          预计出口
+                        </span>
+                        {displayChain.map((step, i) => (
+                          <React.Fragment key={`${step}-${i}`}>
+                            {i > 0 && <ArrowRight size={11} style={{ color: "var(--text-muted)" }} />}
+                            <span
+                              className={`pp-chip ${i === displayChain.length - 1 ? "pp-chip-scene" : ""}`}
+                            >
+                              {step}
+                            </span>
+                          </React.Fragment>
+                        ))}
+                      </div>
+                      {meta.isConditional && precedingSummary && (
+                        <div
+                          className="rounded-lg px-3 py-2 flex items-start gap-2 text-[11px]"
+                          style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                        >
+                          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                          <span className="min-w-0 break-words">{precedingSummary}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ color: "var(--text-secondary)" }}>
+                    {normalizeMatchDetailText(simResult.match_detail)}
+                    {meta.isNonPanelMatch && guidance.shortHint && `（${guidance.shortHint}）`}
+                  </div>
+
+                  {clients && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(["singbox", "clash", "surge"] as const).map((k) => {
+                        const c = clients[k];
+                        const label =
+                          k === "singbox" ? "sing-box" : k === "clash" ? "Clash / Mihomo" : "Surge";
+                        const exitText =
+                          c.exit ||
+                          c.target ||
+                          (k === "singbox" && meta.isUncertain ? "无法确定" : "—");
+                        const detailNote = c.note || (k === "singbox" ? clients.singbox.warn : "");
+                        const borderColor =
+                          c.status === "error"
+                            ? "var(--critical)"
+                            : c.status === "warn"
+                              ? "var(--warning)"
+                              : "var(--border)";
+                        const exitColor =
+                          c.status === "error"
+                            ? "var(--critical-ink)"
+                            : c.status === "warn"
+                              ? "var(--warning-ink)"
+                              : "var(--accent)";
+                        return (
+                          <div
+                            key={k}
+                            className="p-2.5 rounded-lg space-y-1"
+                            style={{ background: "var(--surface-2)", border: `1px solid ${borderColor}` }}
+                          >
+                            <div className="font-semibold">{label}</div>
+                            <div className="mono text-[11px]" style={{ color: exitColor }}>
+                              {exitText}
+                            </div>
+                            {detailNote && (
+                              <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                {detailNote}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div
+                    className="flex justify-end gap-2 pt-2"
+                    style={{ borderTop: "1px solid var(--grid)" }}
                   >
-                    <Plus size={12} /> 加规则
-                  </button>
-                </div>
-              </>
-            )
+                    <button type="button" className="pp-btn" onClick={() => setSimModalOpen(false)}>
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      className={meta.canAdjustPanel ? "pp-btn pp-btn-primary" : "pp-btn"}
+                      onClick={() => {
+                        setSimModalOpen(false);
+                        onAddRule(simResult.domain);
+                      }}
+                    >
+                      {meta.canAdjustPanel ? (
+                        <>
+                          <Plus size={12} /> 加规则
+                        </>
+                      ) : (
+                        <>
+                          <Code2 size={12} /> {guidance.dnsActionLabel}
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </>
+              );
+            })()
           )}
         </div>
       </Modal>

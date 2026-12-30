@@ -134,6 +134,13 @@ export interface PolicySettings {
   [k: string]: unknown;
 }
 
+export interface PolicyRouteConfig {
+  rules?: Record<string, unknown>[];
+  rule_set?: Record<string, unknown>[];
+  final?: string;
+  [k: string]: unknown;
+}
+
 export interface PolicyDocument {
   version?: number;
   settings?: PolicySettings;
@@ -151,6 +158,7 @@ export interface PolicyDocument {
   };
   scenes: SceneConfig[];
   routes: RouteRule[];
+  route?: PolicyRouteConfig;
   client_routes?: ClientRouteRule[];
   final: string;
   dns?: PolicyDnsConfig;
@@ -209,11 +217,46 @@ export interface PolicyResponse {
   rename?: GroupRenameSummary;
 }
 
+export type RuleSource = "panel" | "native" | "overlay" | "builtin";
+export type DomainTestDecision = "matched" | "conditional" | "uncertain" | "final";
+
+export interface DomainMatch {
+  index: number;
+  source?: RuleSource;
+  source_index?: number;
+  kind: string;
+  ident: string;
+  to: string;
+  why: string;
+  type?: string;
+  value?: string;
+  note?: string;
+}
+
+export interface PrecedingConditions {
+  count: number;
+  first_source: RuleSource | "";
+  first_source_index: number;
+  first_reason: string;
+  reasons: string[];
+}
+
 export interface ClientRouteResolution {
+  target?: string;
   exit: string;
   chain: string[];
   status: "ok" | "warn" | "error";
   note: string;
+}
+
+export interface SingboxClientRouteResolution extends ClientRouteResolution {
+  warn?: string;
+}
+
+export interface DomainTestClients {
+  singbox: SingboxClientRouteResolution;
+  clash: ClientRouteResolution;
+  surge: ClientRouteResolution;
 }
 
 export interface MatchingRulesetItem {
@@ -238,15 +281,24 @@ interface DiagnosticStep {
   skipped_reason?: string;
 }
 
+export type DiagnosticsPolicy =
+  | (Partial<DomainTestResponse> & {
+      error?: undefined;
+      live_group_now?: string;
+      live_exit_node?: string;
+      live_exit_delay_ms?: number | null;
+    })
+  | {
+      error: string;
+      live_group_now?: string;
+      live_exit_node?: string;
+      live_exit_delay_ms?: number | null;
+    };
+
 export interface DomainDiagnostics {
   domain: string;
   port: number;
-  policy: Partial<DomainTestResponse> & {
-    error?: string;
-    live_group_now?: string;
-    live_exit_node?: string;
-    live_exit_delay_ms?: number | null;
-  };
+  policy: DiagnosticsPolicy;
   dns: DiagnosticStep & {
     resolver: string;
     rcode: string;
@@ -267,26 +319,30 @@ export interface DomainDiagnostics {
 
 export interface DomainTestResponse {
   query: string;
+  host?: string;
   domain: string;
-  index_backed?: boolean;
-  is_final_fallback: boolean;
-  match_confidence: "exact" | "geosite_exact" | "geosite_known" | "geosite_heuristic" | "final";
-  match_detail: string;
-  matched_rule: {
-    index: number;
-    ident: string;
-    kind: string;
-    to: string;
-    why: string;
-  } | null;
+  assumptions?: string;
+  decision?: DomainTestDecision;
+  matched_rule: DomainMatch | null;
   target: string;
   chain: string[];
   default_exit: string;
-  per_client: {
-    singbox: ClientRouteResolution;
-    clash: ClientRouteResolution;
-    surge: ClientRouteResolution;
-  };
+  is_final_fallback: boolean;
+  possible_final?: string;
+  possible_final_chain?: string[];
+  preceding_conditions?: PrecedingConditions;
+  match_confidence:
+    | "exact"
+    | "geosite_exact"
+    | "geosite_known"
+    | "geosite_heuristic"
+    | "unknown"
+    | "final";
+  match_detail: string;
+  index_backed?: boolean;
+  index_ready?: boolean;
+  clients?: DomainTestClients;
+  per_client: DomainTestClients;
   available_inline_groups: {
     tag: string;
     to: string;

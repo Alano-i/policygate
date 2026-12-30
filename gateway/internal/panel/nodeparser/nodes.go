@@ -58,9 +58,17 @@ func ReadList(root, file, key string) ([]api.M, error) {
 }
 
 func manual(s *api.State) ([]api.M, error) {
+	a, upgrade, e := readManual(s)
+	if upgrade {
+		e = save(s, a)
+	}
+	return a, e
+}
+
+func readManual(s *api.State) ([]api.M, bool, error) {
 	a, e := ReadList(s.SecretsDir, "nodes.json", "nodes")
 	if e != nil {
-		return nil, e
+		return nil, false, e
 	}
 	upgrade := false
 	for i, n := range a {
@@ -69,10 +77,7 @@ func manual(s *api.State) ([]api.M, error) {
 			upgrade = true
 		}
 	}
-	if upgrade {
-		e = save(s, a)
-	}
-	return a, e
+	return a, upgrade, nil
 }
 
 func save(s *api.State, a []api.M) error {
@@ -114,6 +119,17 @@ func Snapshot(s *api.State) ([]api.M, error) {
 type Inventory struct {
 	Nodes      []api.M
 	Subscribed map[string]bool
+}
+
+// SnapshotReadOnly normalizes legacy nodes without persisting the migration.
+func SnapshotReadOnly(s *api.State) (Inventory, error) {
+	s.Nodes.RLock()
+	defer s.Nodes.RUnlock()
+	a, _, err := readManual(s)
+	if err != nil {
+		return Inventory{}, err
+	}
+	return merge(s, a)
 }
 
 func SnapshotWithSources(s *api.State) (Inventory, error) {

@@ -133,11 +133,23 @@ func (k *Resolver) CachedFeature(id string) bool {
 	return api.Obj(k.snapshot(false, true)["effective_map"])[id] == true
 }
 
+// CachedCompat reads only saved settings and the last confirmed capability
+// record. An independent resolver never waits for an in-flight live probe.
+func CachedCompat(s *api.State) api.M {
+	k := Resolver{State: s, Drivers: &gwdriver.Manager{State: s}}
+	return Compat(k.snapshot(false, true))
+}
+
 func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	rt := k.Runtime()
 	key := k.key(rt)
+	// The draft resolver has no live server handle. Use the same endpoint
+	// identity as the embedded driver when reading its persisted record.
+	if cachedOnly && k.Config.Embedded && rt.GatewayDriver == "native_agent" && rt.GatewayCtlURL == "" && rt.DeploymentMode != "client_only" {
+		key = "native_agent::in-process"
+	}
 	var p api.M
 	// Older panel builds accidentally persisted their own binary as a
 	// gateway probe. Never promote those records or local compilation tags.

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -744,6 +745,116 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 			t.Fatalf("unexpected synthetic-tun rule ordering:\n%s", pretty(newObj("rules", rules)))
 		}
 	})
+}
+
+func TestSingboxRoutePreviewMatchesRender(t *testing.T) {
+	type dict = map[string]any
+	input := dict{
+		"compat": "1.14",
+		"overlay": dict{
+			"inbounds": []dict{{"type": "mixed", "tag": "entry", "sniff": true}},
+			"route_prepend_rules": []dict{
+				{"domain": "example.org", "outbound": "absent"},
+				{"domain": "example.org", "outbound": direct},
+				{"action": "hijack-dns", "protocol": "dns"},
+			},
+		},
+		"config": dict{
+			"settings": dict{"bittorrent_direct": true, "block_quic": true},
+			"route": dict{"final": direct, "rules": []dict{
+				{"outbound": "absent", "domain": "example.org"},
+				{"domain": "example.org", "action": "reject"},
+				{"ip_is_private": true, "outbound": direct},
+			}},
+			"client_routes": []dict{{"match": dict{"source_hostname": []string{"fixture"}}, "to": "REJECT"}},
+			"rules": []dict{
+				{"type": "geosite", "category": "sample", "outbound": "absent"},
+				{"type": "inline", "tag": "docs", "domain": []string{"example.org"}, "outbound": "REJECT"},
+			},
+			"final": "GLOBAL",
+		},
+		"remote_access": dict{"enabled": true, "cert_chain_path": "fixture", "cert_key_path": "fixture", "endpoints": []dict{
+			{"protocol": "trojan", "tag": "ra-fixture", "bind_address": "192.0.2.1", "listen_port": 443, "users": []dict{{"name": "fixture", "secret": "fixture"}}},
+		}},
+	}
+	check := func() SingboxRoutePreview {
+		t.Helper()
+		raw, _ := json.Marshal(input)
+		got, err := BuildSingboxRoutePreview(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := json.Marshal(input); !bytes.Equal(raw, after) {
+			t.Fatal("preview mutated input")
+		}
+		published, err := Render(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct{ Content string }
+		var doc struct {
+			Route struct {
+				Rules []dict
+				Sets  []dict `json:"rule_set"`
+				Final string
+			}
+		}
+		if json.Unmarshal(published, &result) != nil || json.Unmarshal([]byte(result.Content), &doc) != nil {
+			t.Fatal("invalid render")
+		}
+		if got.Final != "GLOBAL" || got.Final != doc.Route.Final || len(got.Rules) != len(doc.Route.Rules) || len(got.RuleSets) != len(doc.Route.Sets) || got.Geosite["geosite-sample"] != "sample" {
+			t.Fatal(got)
+		}
+		for i, rule := range doc.Route.Rules {
+			if !reflect.DeepEqual(rule, got.Rules[i].Rule) {
+				t.Fatalf("rule %d differs", i)
+			}
+		}
+		for _, def := range doc.Route.Sets {
+			if !reflect.DeepEqual(def, got.RuleSets[def["tag"].(string)]) {
+				t.Fatal("definition differs")
+			}
+		}
+		return got
+	}
+	got := check()
+	kinds := strings.Fields("remote_access_acl remote_access_acl remote_access_acl overlay_prepend native_route builtin_sniff builtin_private builtin_clash_mode builtin_clash_mode builtin_bt overlay_prepend native_route builtin_quic builtin_quic client_route panel_route")
+	if len(got.Rules) != len(kinds) {
+		t.Fatal(got.Rules)
+	}
+	for i, r := range got.Rules {
+		source, index := "builtin", -1
+		switch i {
+		case 3:
+			source, index = "overlay", 2
+		case 4:
+			source, index = "native", 2
+		case 10:
+			source, index = "overlay", 1
+		case 11:
+			source, index = "native", 1
+		case 15:
+			source, index = "panel", 1
+		}
+		if r.Kind != kinds[i] || r.Source != source || r.SourceIndex != index {
+			t.Fatal(i, r)
+		}
+	}
+	if got.Rules[15].Rule["action"] != "reject" {
+		t.Fatal("missing panel reject normalization")
+	}
+	delete(input, "remote_access")
+	delete(input["config"].(dict), "settings")
+	// Legacy inbound adaptation inserts sniff after the DNS guard.
+	if got := check(); got.Rules[1].Kind != "builtin_sniff" {
+		t.Fatal(got.Rules)
+	}
+	input["compat"] = "1.12"
+	for _, r := range check().Rules {
+		if r.Kind == "client_route" || r.Kind == "builtin_sniff" {
+			t.Fatal("unexpected legacy rule", r)
+		}
+	}
 }
 
 func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {

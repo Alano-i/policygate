@@ -1,7 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Globe, HelpCircle, Moon, Route, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
+import { AlertTriangle, Code2, Globe, HelpCircle, Moon, Route, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
 import { api } from "../api/client";
 import type { DomainTestResponse } from "../types";
+import {
+  areClientsConsistent,
+  formatPrecedingSummary,
+  getClientsMap,
+  getDecisionMeta,
+  getDisplayChain,
+  getGuardedSourceGuidance,
+  normalizeMatchDetailText,
+} from "../utils/domainTest";
 import { normalizeTraceTarget } from "../utils/traceTarget";
 import { BrandLogo } from "./BrandLogo";
 import { Modal } from "./Modal";
@@ -348,61 +357,208 @@ export function Topbar({
                     </button>
                   </div>
                 ) : result ? (
-                  <div className="p-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="mono font-semibold truncate">{result.domain}</span>
-                      <button
-                        type="button"
-                        className="pg-inline-action pg-inline-action-muted text-xs cursor-pointer shrink-0"
-                        style={{ color: "var(--text-muted)" }}
-                        onClick={closePopover}
-                      >
-                        收起
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="pp-chip">{result.matched_rule?.ident || "兜底"}</span>
-                      <ArrowRight size={12} style={{ color: "var(--text-muted)" }} />
-                      {result.chain.map((c, i) => (
-                        <React.Fragment key={i}>
-                          {i > 0 && <ArrowRight size={11} style={{ color: "var(--text-muted)" }} />}
-                          <span className={`pp-chip ${i === result.chain.length - 1 ? "pp-chip-scene" : ""}`}>
-                            {c}
-                          </span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-2 pt-1.5"
-                      style={{ borderTop: "1px solid var(--grid)" }}
-                    >
-                      <span className="min-w-0 truncate" style={{ color: "var(--text-secondary)" }}>
-                        {result.match_detail}
-                      </span>
-                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                        {routeTraceEnabled && (
+                  (() => {
+                    const meta = getDecisionMeta(result);
+                    const displayChain = getDisplayChain(result);
+                    const precedingSummary = formatPrecedingSummary(result);
+                    const clients = getClientsMap(result);
+                    const showClients =
+                      Boolean(clients) &&
+                      (!areClientsConsistent(result) ||
+                        meta.source === "native" ||
+                        meta.isConditional ||
+                        meta.isUncertain);
+                    const badgeStyle =
+                      meta.tone === "good"
+                        ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                        : { background: "var(--warning-soft)", color: "var(--warning-ink)" };
+                    return (
+                      <div className="p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                            <span className="mono font-semibold truncate">{result.domain}</span>
+                            <span
+                              className="px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0"
+                              style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+                            >
+                              草稿静态模拟 · 规则模式
+                            </span>
+                            <span
+                              className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                              style={badgeStyle}
+                            >
+                              {meta.label}
+                            </span>
+                          </div>
                           <button
                             type="button"
-                            className="pp-btn !py-1 !px-2 text-xs"
-                            data-testid="topbar-dropdown-trace-btn"
-                            onClick={() => openTraceModal(result.domain)}
+                            className="pg-inline-action pg-inline-action-muted text-xs cursor-pointer shrink-0"
+                            style={{ color: "var(--text-muted)" }}
+                            onClick={closePopover}
                           >
-                            <Route size={12} /> 追踪去程
+                            收起
                           </button>
+                        </div>
+
+                        {meta.isUncertain ? (
+                          <div className="space-y-1.5">
+                            <div
+                              className="rounded-lg px-2.5 py-1.5 flex items-start gap-1.5 text-[11px]"
+                              style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                            >
+                              <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                              <span className="min-w-0 break-words">{precedingSummary}</span>
+                            </div>
+                            {meta.possibleFinal && (
+                              <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                                若前置条件均未命中，预计兜底走{" "}
+                                <span className="mono font-semibold" style={{ color: "var(--text-primary)" }}>
+                                  {meta.possibleFinalChain.length > 0
+                                    ? meta.possibleFinalChain.join(" → ")
+                                    : meta.possibleFinal}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {meta.sourceBadge && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                                  style={{
+                                    background:
+                                      meta.source === "native" ? "var(--accent-soft)" : "var(--surface-2)",
+                                    color:
+                                      meta.source === "native" ? "var(--accent)" : "var(--text-secondary)",
+                                  }}
+                                >
+                                  {meta.sourceBadge}
+                                </span>
+                              )}
+                              <span className="pp-chip">
+                                {result.matched_rule?.ident || "兜底 FINAL"}
+                              </span>
+                              <ArrowRight size={12} style={{ color: "var(--text-muted)" }} />
+                              <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                预计出口
+                              </span>
+                              {displayChain.map((c, i) => (
+                                <React.Fragment key={`${c}-${i}`}>
+                                  {i > 0 && <ArrowRight size={11} style={{ color: "var(--text-muted)" }} />}
+                                  <span
+                                    className={`pp-chip ${i === displayChain.length - 1 ? "pp-chip-scene" : ""}`}
+                                  >
+                                    {c}
+                                  </span>
+                                </React.Fragment>
+                              ))}
+                            </div>
+                            {meta.isConditional && precedingSummary && (
+                              <div
+                                className="rounded-lg px-2.5 py-1.5 flex items-start gap-1.5 text-[11px]"
+                                style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                              >
+                                <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                                <span className="min-w-0 break-words">{precedingSummary}</span>
+                              </div>
+                            )}
+                          </div>
                         )}
-                        <button
-                          type="button"
-                          className="pp-btn pp-btn-primary !py-1 !px-2.5 text-xs"
-                          onClick={() => {
-                            onJumpQuickAdd(result.domain);
-                            closePopover();
-                          }}
+
+                        {showClients && clients && (
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                { key: "singbox", label: "sing-box" },
+                                { key: "clash", label: "Clash" },
+                                { key: "surge", label: "Surge" },
+                              ] as const
+                            ).map(({ key, label }) => {
+                              const item = clients[key];
+                              const exitText =
+                                item.exit ||
+                                item.target ||
+                                (key === "singbox" && meta.isUncertain ? "无法确定" : "—");
+                              const color =
+                                item.status === "error"
+                                  ? "var(--critical-ink)"
+                                  : item.status === "warn"
+                                    ? "var(--warning-ink)"
+                                    : "var(--text-primary)";
+                              return (
+                                <div
+                                  key={key}
+                                  className="rounded-md px-2 py-1 min-w-0"
+                                  style={{ background: "var(--surface-2)" }}
+                                  title={item.note || (key === "singbox" ? clients.singbox.warn : "") || exitText}
+                                >
+                                  <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                    {label}
+                                  </div>
+                                  <div className="mono text-[11px] font-medium truncate" style={{ color }}>
+                                    {exitText}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 pt-1.5"
+                          style={{ borderTop: "1px solid var(--grid)" }}
                         >
-                          <Plus size={12} /> 加规则
-                        </button>
+                          {(() => {
+                            const guidance = getGuardedSourceGuidance(result);
+                            return (
+                              <>
+                                <span className="min-w-0 truncate" style={{ color: "var(--text-secondary)" }}>
+                                  {meta.isNonPanelMatch && guidance.shortHint
+                                    ? guidance.shortHint
+                                    : normalizeMatchDetailText(result.match_detail)}
+                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                                  {routeTraceEnabled && (
+                                    <button
+                                      type="button"
+                                      className="pp-btn !py-1 !px-2 text-xs"
+                                      data-testid="topbar-dropdown-trace-btn"
+                                      onClick={() => openTraceModal(result.domain)}
+                                    >
+                                      <Route size={12} /> 追踪去程
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className={
+                                      meta.canAdjustPanel
+                                        ? "pp-btn pp-btn-primary !py-1 !px-2.5 text-xs"
+                                        : "pp-btn !py-1 !px-2.5 text-xs"
+                                    }
+                                    onClick={() => {
+                                      onJumpQuickAdd(result.domain);
+                                      closePopover();
+                                    }}
+                                  >
+                                    {meta.canAdjustPanel ? (
+                                      <>
+                                        <Plus size={12} /> 加规则
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Code2 size={12} /> {guidance.topbarActionLabel}
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </>
+                            );
+                          })()}
+                        </div>
                       </div>
-                    </div>
-                  </div>
+                    );
+                  })()
                 ) : !trimmedQuery ? (
                   <div className="px-3 py-2.5 flex items-center justify-between gap-2">
                     <span className="min-w-0 truncate" style={{ color: "var(--text-secondary)" }}>

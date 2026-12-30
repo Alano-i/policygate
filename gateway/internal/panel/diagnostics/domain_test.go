@@ -285,6 +285,27 @@ func TestDomainDiagnostics(t *testing.T) {
 	if requests.Load() != before || heads.Load() != originRequests || api.Obj(out["policy"])["target"] != "web" || api.Obj(out["probe"])["available"] != false || api.S(api.Obj(out["dns"]), "skipped_reason") == "" {
 		t.Fatal(out)
 	}
+	for _, tc := range []struct{ decision, target, extra string }{
+		{"uncertain", "", ""},
+		{"conditional", "GLOBAL", ", {domain_suffix: example.test, outbound: GLOBAL}"},
+	} {
+		raw := "routes: []\nfinal: DIRECT\nroute:\n  rules: [{source_ip_cidr: 192.0.2.0/24, action: reject}" + tc.extra + "]"
+		if err := st.WritePolicy([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		p := api.Obj(run()["policy"])
+		if p["decision"] != tc.decision || p["target"] != tc.target || p["is_final_fallback"] != false ||
+			api.Int(api.Obj(p["preceding_conditions"])["count"]) != 1 || requests.Load() != before || heads.Load() != originRequests {
+			t.Fatal(p)
+		}
+		if tc.target == "" {
+			if p["matched_rule"] != nil || p["possible_final"] != "DIRECT" || p["live_exit_node"] != "" || p["live_exit_delay_ms"] != nil || len(api.Arr(p["chain"])) != 0 {
+				t.Fatal(p)
+			}
+		} else if r := api.Obj(p["matched_rule"]); r["source"] != "native" || api.Int(r["index"]) != -1 || api.Int(r["source_index"]) != 1 {
+			t.Fatal(p)
+		}
+	}
 }
 
 func TestDomainSafety(t *testing.T) {
