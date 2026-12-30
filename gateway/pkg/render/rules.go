@@ -68,8 +68,15 @@ func (j job) source(r obj) (obj, []string) {
 	case "custom":
 		urls := r.sub("urls")
 		raw := urls.s(j.target)
-		if raw == "" && j.target == "surge" {
-			raw = urls.s("clash")
+		if raw == "" && j.target == "surge" && !strings.EqualFold(r.s("format"), "mrs") {
+			cl := urls.s("clash")
+			clPath := cl
+			if qIdx := strings.IndexAny(clPath, "?#"); qIdx >= 0 {
+				clPath = clPath[:qIdx]
+			}
+			if !strings.HasSuffix(strings.ToLower(clPath), ".mrs") {
+				raw = cl
+			}
 		}
 		if raw != "" {
 			return nil, []string{raw}

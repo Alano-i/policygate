@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"net/url"
 	"path"
 	"reflect"
 	"regexp"
@@ -32,6 +33,45 @@ var positive = regexp.MustCompile("[1-9]")
 var mac = regexp.MustCompile("^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$")
 var hostname = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,251}[a-zA-Z0-9])?$")
 var lease = regexp.MustCompile("^/[a-zA-Z0-9_./-]+$")
+
+func validCustomRulesetURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == ',' || r == '"' || r == '\'' || r == '`' {
+			return "", false
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func isMrsRuleset(customObj, urlsObj api.M) bool {
+	if strings.EqualFold(strings.TrimSpace(api.S(customObj, "format")), "mrs") {
+		return true
+	}
+	cl := strings.TrimSpace(api.S(urlsObj, "clash"))
+	if cl == "" {
+		return false
+	}
+	if u, err := url.Parse(cl); err == nil {
+		return strings.HasSuffix(strings.ToLower(u.Path), ".mrs")
+	}
+	return strings.HasSuffix(strings.ToLower(cl), ".mrs")
+}
+
+func validCustomFormat(s string) bool {
+	return s == "yaml" || s == "mrs" || s == "text"
+}
+
+func validCustomBehavior(s string) bool {
+	return s == "domain" || s == "ipcidr" || s == "classical"
+}
 
 func norm(t string) string {
 	if t == "DIRECT" {
@@ -533,8 +573,39 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			}
 			r["tag"] = tag
 			r["type"] = k
-			if api.S(api.Obj(r["urls"]), "singbox") == "" {
+			uObj := c.object(r, "urls")
+			r["urls"] = uObj
+			if strings.TrimSpace(api.S(uObj, "singbox")) == "" {
 				c.bad("rule_set 缺少有效定义：%s", tag)
+			} else if cleanSB, ok := validCustomRulesetURL(api.S(uObj, "singbox")); !ok {
+				c.bad("routes[%d] custom.urls.singbox 必须是有效的 HTTP(S) URL", i)
+			} else {
+				uObj["singbox"] = cleanSB
+			}
+			for _, cli := range []string{"clash", "surge"} {
+				if rawVal := strings.TrimSpace(api.S(uObj, cli)); rawVal != "" {
+					if cleanVal, ok := validCustomRulesetURL(rawVal); !ok {
+						c.bad("routes[%d] custom.urls.%s 必须是有效的 HTTP(S) URL", i, cli)
+					} else {
+						uObj[cli] = cleanVal
+					}
+				} else {
+					delete(uObj, cli)
+				}
+			}
+			if rawFmt := strings.ToLower(strings.TrimSpace(api.S(r, "format"))); rawFmt != "" {
+				if !validCustomFormat(rawFmt) {
+					c.bad("routes[%d] custom.format 仅支持 yaml、mrs 或 text", i)
+				} else {
+					r["format"] = rawFmt
+				}
+			}
+			if rawBeh := strings.ToLower(strings.TrimSpace(api.S(r, "behavior"))); rawBeh != "" {
+				if !validCustomBehavior(rawBeh) {
+					c.bad("routes[%d] custom.behavior 仅支持 domain、ipcidr 或 classical", i)
+				} else {
+					r["behavior"] = rawBeh
+				}
 			}
 		case "inline":
 			r["tag"] = tag
