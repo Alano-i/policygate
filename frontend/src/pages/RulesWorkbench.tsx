@@ -1757,6 +1757,8 @@ export function RulesWorkbench({
     </div>
   );
 
+  const editingRoute = editIdx !== null ? policy.routes[editIdx] : undefined;
+
   return (
     <div className="space-y-3 sm:space-y-4">
       {/* Page Header */}
@@ -4191,14 +4193,14 @@ export function RulesWorkbench({
       </Modal>
 
       <Modal
-        open={editIdx !== null && editDraft !== null}
-        title={editIdx !== null ? `编辑规则 #${editIdx + 1} · ${getRuleLabel(policy.routes[editIdx])}` : ""}
+        open={Boolean(editingRoute && editDraft)}
+        title={editingRoute && editIdx !== null ? `编辑规则 #${editIdx + 1} · ${getRuleLabel(editingRoute)}` : ""}
         onClose={() => {
           setEditIdx(null);
           setEditDraft(null);
         }}
       >
-        {editIdx !== null && policy.routes[editIdx] && editDraft && (
+        {editingRoute && editDraft && (
           <div className="space-y-3 text-xs">
             <div>
               <label className="block mb-1 font-medium">出口目标 (to)</label>
@@ -4223,7 +4225,7 @@ export function RulesWorkbench({
               />
             </div>
 
-            {getRuleKind(policy.routes[editIdx]) === "inline" ? (
+            {getRuleKind(editingRoute) === "inline" ? (
               <>
                 <div>
                   <label className="block mb-1 font-medium">标签 (tag)</label>
@@ -4259,7 +4261,7 @@ export function RulesWorkbench({
                   />
                 </div>
               </>
-            ) : getRuleKind(policy.routes[editIdx]) === "custom" ? (
+            ) : getRuleKind(editingRoute) === "custom" ? (
               <>
                 <div>
                   <label className="block mb-1 font-medium">规则标签 (tag)</label>
@@ -4358,7 +4360,7 @@ export function RulesWorkbench({
                   />
                 </div>
               </>
-            ) : getRuleKind(policy.routes[editIdx]) === "advanced" ? null : (
+            ) : getRuleKind(editingRoute) === "advanced" ? null : (
               <div>
                 <label className="block mb-1 font-medium">Surge blackmatrix7 列表名（逗号分隔，留空使用默认映射）</label>
                 <input
@@ -4370,7 +4372,7 @@ export function RulesWorkbench({
               </div>
             )}
 
-            <details open={conditionLabels(policy.routes[editIdx]).length > 0}>
+            <details open={conditionLabels(editingRoute).length > 0}>
               <summary className="cursor-pointer mb-2 font-medium" style={{ color: "var(--accent)" }}>高级匹配</summary>
               <RouteConditions value={editConditions} onChange={setEditConditions} />
             </details>

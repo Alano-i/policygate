@@ -45,10 +45,22 @@ func validCustomRulesetURL(raw string) (string, bool) {
 		}
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return "", false
 	}
 	return s, true
+}
+
+func optionalStringField(m api.M, key string) (val string, present, ok bool) {
+	if m == nil {
+		return "", false, true
+	}
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return "", false, true
+	}
+	s, isStr := raw.(string)
+	return s, true, isStr
 }
 
 func isMrsRuleset(customObj, urlsObj api.M) bool {
@@ -575,16 +587,26 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			r["type"] = k
 			uObj := c.object(r, "urls")
 			r["urls"] = uObj
-			if strings.TrimSpace(api.S(uObj, "singbox")) == "" {
+			if sbRaw, sbPresent, sbIsStr := optionalStringField(uObj, "singbox"); sbPresent && !sbIsStr {
+				c.bad("routes[%d] custom.urls.singbox 必须是字符串", i)
+			} else if strings.TrimSpace(sbRaw) == "" {
 				c.bad("rule_set 缺少有效定义：%s", tag)
-			} else if cleanSB, ok := validCustomRulesetURL(api.S(uObj, "singbox")); !ok {
+			} else if cleanSB, ok := validCustomRulesetURL(sbRaw); !ok {
 				c.bad("routes[%d] custom.urls.singbox 必须是有效的 HTTP(S) URL", i)
 			} else {
 				uObj["singbox"] = cleanSB
 			}
 			for _, cli := range []string{"clash", "surge"} {
-				if rawVal := strings.TrimSpace(api.S(uObj, cli)); rawVal != "" {
-					if cleanVal, ok := validCustomRulesetURL(rawVal); !ok {
+				rawVal, present, isStr := optionalStringField(uObj, cli)
+				if !present {
+					continue
+				}
+				if !isStr {
+					c.bad("routes[%d] custom.urls.%s 必须是字符串", i, cli)
+					continue
+				}
+				if trimmedVal := strings.TrimSpace(rawVal); trimmedVal != "" {
+					if cleanVal, ok := validCustomRulesetURL(trimmedVal); !ok {
 						c.bad("routes[%d] custom.urls.%s 必须是有效的 HTTP(S) URL", i, cli)
 					} else {
 						uObj[cli] = cleanVal
@@ -593,18 +615,30 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 					delete(uObj, cli)
 				}
 			}
-			if rawFmt := strings.ToLower(strings.TrimSpace(api.S(r, "format"))); rawFmt != "" {
-				if !validCustomFormat(rawFmt) {
-					c.bad("routes[%d] custom.format 仅支持 yaml、mrs 或 text", i)
+			if rawFmt, present, isStr := optionalStringField(r, "format"); present {
+				if !isStr {
+					c.bad("routes[%d] custom.format 必须是字符串", i)
+				} else if lowerFmt := strings.ToLower(strings.TrimSpace(rawFmt)); lowerFmt != "" {
+					if !validCustomFormat(lowerFmt) {
+						c.bad("routes[%d] custom.format 仅支持 yaml、mrs 或 text", i)
+					} else {
+						r["format"] = lowerFmt
+					}
 				} else {
-					r["format"] = rawFmt
+					delete(r, "format")
 				}
 			}
-			if rawBeh := strings.ToLower(strings.TrimSpace(api.S(r, "behavior"))); rawBeh != "" {
-				if !validCustomBehavior(rawBeh) {
-					c.bad("routes[%d] custom.behavior 仅支持 domain、ipcidr 或 classical", i)
+			if rawBeh, present, isStr := optionalStringField(r, "behavior"); present {
+				if !isStr {
+					c.bad("routes[%d] custom.behavior 必须是字符串", i)
+				} else if lowerBeh := strings.ToLower(strings.TrimSpace(rawBeh)); lowerBeh != "" {
+					if !validCustomBehavior(lowerBeh) {
+						c.bad("routes[%d] custom.behavior 仅支持 domain、ipcidr 或 classical", i)
+					} else {
+						r["behavior"] = lowerBeh
+					}
 				} else {
-					r["behavior"] = rawBeh
+					delete(r, "behavior")
 				}
 			}
 		case "inline":

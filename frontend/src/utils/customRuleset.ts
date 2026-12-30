@@ -180,11 +180,14 @@ interface GroupBucket {
 }
 
 function formatGroupPath(g: GroupBucket): string {
-  if (!g.metas[0].hasFile || g.exts.length <= 1) {
+  if (!g.metas[0].hasFile) {
     return g.metas[0].shortDisplay;
   }
   const distinctDirs = new Set(g.metas.map((m) => m.dirKey));
   const useEllipsis = g.metas.some((m) => m.hasDeepPath) || distinctDirs.size > 1;
+  if (g.exts.length <= 1) {
+    return useEllipsis ? `${g.repoOrHost}/…/${g.metas[0].fileName}` : g.metas[0].shortDisplay;
+  }
   const sep = useEllipsis ? "/…/" : "/";
   return `${g.repoOrHost}${sep}${g.stem}.{${g.exts.join(",")}}`;
 }
@@ -192,7 +195,7 @@ function formatGroupPath(g: GroupBucket): string {
 /**
  * 为规则列表生成直观的 custom 远程规则集摘要：
  * - 同仓库且同文件基名的多端链接自动聚合（如 MetaCubeX/meta-rules-dat/…/anthropic.{srs,yaml}）
- * - 不同来源仓库的端清晰标注客户端前缀（如 sing-box/Clash: ... · Surge: Alano-i/Script/…/claude.list）
+ * - 不同来源仓库的端清晰标注客户端前缀（如 sing-box/Clash: ... · Surge: example/rules/…/stream.list）
  */
 export function summarizeCustomRuleUrls(custom?: CustomRuleConfig): string {
   const urls = custom?.urls;
@@ -387,9 +390,7 @@ export function validateAndBuildCustomConfig(
   };
 
   if (clash && isMrsUrl(clash)) {
-    if (!nextCustom.format) {
-      nextCustom.format = "mrs";
-    }
+    nextCustom.format = "mrs";
   } else if (options?.baseCustom?.format === "mrs" && (!clash || !isMrsUrl(clash))) {
     delete nextCustom.format;
   }

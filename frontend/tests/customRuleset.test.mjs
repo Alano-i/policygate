@@ -30,7 +30,7 @@ test("summarizeCustomRuleUrls aggregates same-repo stems, handles malformed perc
     "QuixoticHeart/rule-set/…/apns.{srs,yaml,list}",
   );
 
-  // 同仓库 4 段路径但位于不同分支（sing vs meta），应包含 /…/ 省略提示并标注已配置端
+  // 同仓库 4 段路径但位于不同分支（sing vs meta），无论多扩展名还是单扩展名均应显示 /…/ 省略提示
   assert.equal(
     summarizeCustomRuleUrls({
       urls: {
@@ -39,6 +39,15 @@ test("summarizeCustomRuleUrls aggregates same-repo stems, handles malformed perc
       },
     }),
     "sing-box/Clash: Owner/Repo/…/apns.{srs,yaml}",
+  );
+  assert.equal(
+    summarizeCustomRuleUrls({
+      urls: {
+        clash: "https://raw.githubusercontent.com/Owner/Repo/clash/apns.list",
+        surge: "https://raw.githubusercontent.com/Owner/Repo/surge/apns.list",
+      },
+    }),
+    "Clash/Surge: Owner/Repo/…/apns.list",
   );
 
   // singbox/clash 来自 MetaCubeX，surge 来自个人仓库
@@ -70,14 +79,14 @@ test("URL security validation rejects commas, spaces, embedded credentials, and 
   const custom = {
     urls: {
       singbox: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/anthropic.srs",
-      surge: "https://raw.githubusercontent.com/Alano-i/Script/refs/heads/main/net/claude.list",
+      surge: "https://raw.githubusercontent.com/example/rules/refs/heads/main/net/stream.list",
     },
   };
   assert.equal(
     formatCustomRuleTooltip(custom),
-    "sing-box: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/anthropic.srs\nSurge: https://raw.githubusercontent.com/Alano-i/Script/refs/heads/main/net/claude.list",
+    "sing-box: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/anthropic.srs\nSurge: https://raw.githubusercontent.com/example/rules/refs/heads/main/net/stream.list",
   );
-  assert.match(formatCustomRuleSearchText(custom), /Alano-i\/Script/);
+  assert.match(formatCustomRuleSearchText(custom), /example\/rules/);
   assert.equal(
     deriveClashUrlFromSingbox(custom.urls.singbox),
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/anthropic.yaml",
@@ -108,7 +117,7 @@ test("validateAndBuildCustomConfig enforces required singbox URL, reserved tags,
     false,
   );
 
-  // 编辑自身（excludeIndex=0）允许保持原 tag，且 .mrs 链接自动设置 format: "mrs" 并保留原 behavior
+  // 编辑自身（excludeIndex=0）允许保持原 tag，且即使原规则为 format: "yaml"，将 Clash 改为 .mrs 链接也会强制同步为 format: "mrs"
   const editedMrs = validateAndBuildCustomConfig(
     {
       tag: "apple-ai",
@@ -117,7 +126,7 @@ test("validateAndBuildCustomConfig enforces required singbox URL, reserved tags,
       surge: "",
     },
     existing,
-    { excludeIndex: 0, baseCustom: { behavior: "domain" } },
+    { excludeIndex: 0, baseCustom: { behavior: "domain", format: "yaml" } },
   );
   assert.equal(editedMrs.ok, true);
   if (editedMrs.ok) {
@@ -160,13 +169,13 @@ test("RulesWorkbench replaces static custom placeholder and wires custom add & e
   assert.equal(src.includes('"custom remote ruleset"'), false, "static placeholder must be removed");
   assert.equal(src.includes('mode: "new_custom"'), true, "standalone add must support new_custom mode");
   assert.equal(
-    src.includes('getRuleKind(policy.routes[editIdx]) === "custom"'),
+    src.includes('getRuleKind(editingRoute) === "custom"'),
     true,
     "edit modal must handle custom rules separately from geosite",
   );
   assert.equal(
-    src.includes("editIdx !== null && policy.routes[editIdx] && editDraft"),
+    src.includes("editingRoute && editIdx !== null") && src.includes("open={Boolean(editingRoute && editDraft)}"),
     true,
-    "edit modal must guard against concurrent route removal",
+    "edit modal open/title/children must all guard against concurrent route removal via editingRoute",
   );
 });

@@ -533,18 +533,40 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 			}
 		}
 	case "new_custom":
-		customIn := api.Obj(b["custom"])
-		urlsIn := api.Obj(customIn["urls"])
-		if urlsIn == nil {
-			urlsIn = api.Obj(b["urls"])
+		if b["custom"] != nil && api.Obj(b["custom"]) == nil {
+			return api.Bad("custom 必须是对象")
 		}
-		sbURL, ok := validCustomRulesetURL(api.S(urlsIn, "singbox"))
+		customIn := api.Obj(b["custom"])
+		var urlsIn api.M
+		if customIn != nil && customIn["urls"] != nil {
+			urlsIn = api.Obj(customIn["urls"])
+			if urlsIn == nil {
+				return api.Bad("custom.urls 必须是对象")
+			}
+		} else if b["urls"] != nil {
+			urlsIn = api.Obj(b["urls"])
+			if urlsIn == nil {
+				return api.Bad("urls 必须是对象")
+			}
+		}
+		sbRaw, _, sbIsStr := optionalStringField(urlsIn, "singbox")
+		if !sbIsStr {
+			return api.Bad("singbox 规则集 URL 必须是字符串")
+		}
+		sbURL, ok := validCustomRulesetURL(sbRaw)
 		if !ok {
 			return api.Bad("必须提供有效的 sing-box 远程规则集 HTTP(S) URL（禁止空格、逗号与内嵌凭据）")
 		}
 		urlsOut := api.M{"singbox": sbURL}
 		for _, cli := range []string{"clash", "surge"} {
-			if raw := strings.TrimSpace(api.S(urlsIn, cli)); raw != "" {
+			rawVal, present, isStr := optionalStringField(urlsIn, cli)
+			if !present {
+				continue
+			}
+			if !isStr {
+				return api.Bad(fmt.Sprintf("%s 规则集 URL 必须是字符串", cli))
+			}
+			if raw := strings.TrimSpace(rawVal); raw != "" {
 				val, valid := validCustomRulesetURL(raw)
 				if !valid {
 					return api.Bad(fmt.Sprintf("%s 规则集 URL 格式无效（禁止空格、逗号与内嵌凭据）", cli))
@@ -569,7 +591,11 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 				return false
 			})
 		}
-		tag := strings.TrimSpace(api.S(b, "tag"))
+		rawTag, tagPresent, tagIsStr := optionalStringField(b, "tag")
+		if tagPresent && !tagIsStr {
+			return api.Bad("规则标签 (tag) 必须是字符串")
+		}
+		tag := strings.TrimSpace(rawTag)
 		if tag == "" {
 			u, _ := url.Parse(sbURL)
 			baseName := path.Base(u.Path)
@@ -594,7 +620,11 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 			}
 		}
 		customOut := api.M{"urls": urlsOut}
-		if fmtVal := strings.ToLower(strings.TrimSpace(api.S(customIn, "format"))); fmtVal != "" {
+		rawFmt, fmtPresent, fmtIsStr := optionalStringField(customIn, "format")
+		if fmtPresent && !fmtIsStr {
+			return api.Bad("custom.format 必须是字符串")
+		}
+		if fmtVal := strings.ToLower(strings.TrimSpace(rawFmt)); fmtVal != "" {
 			if !validCustomFormat(fmtVal) {
 				return api.Bad("custom.format 仅支持 yaml、mrs 或 text")
 			}
@@ -602,7 +632,11 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 		} else if isMrsRuleset(nil, urlsOut) {
 			customOut["format"] = "mrs"
 		}
-		if beh := strings.ToLower(strings.TrimSpace(api.S(customIn, "behavior"))); beh != "" {
+		rawBeh, behPresent, behIsStr := optionalStringField(customIn, "behavior")
+		if behPresent && !behIsStr {
+			return api.Bad("custom.behavior 必须是字符串")
+		}
+		if beh := strings.ToLower(strings.TrimSpace(rawBeh)); beh != "" {
 			if !validCustomBehavior(beh) {
 				return api.Bad("custom.behavior 仅支持 domain、ipcidr 或 classical")
 			}

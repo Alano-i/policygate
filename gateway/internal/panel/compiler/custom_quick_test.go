@@ -67,11 +67,16 @@ final: 漏网之鱼
 		return w.Code, out
 	}
 
-	// 1) 拒绝伪协议、含逗号（防 Surge 配置注入）、含内嵌凭据、非法 format/behavior 与保留标签 geoip-cn
+	// 1) 拒绝伪协议、无主机名端口 URL、含逗号（防 Surge 配置注入）、含内嵌凭据、非字符串字段、非法 format/behavior 与保留标签 geoip-cn
 	badPayloads := []api.M{
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "javascript:alert(1)"}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://:443/r.srs"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org/a.srs", "surge": "https://example.org/a,DIRECT/b.list"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://user:pass@example.org/a.srs"}}},
+		{"mode": "new_custom", "tag": 123, "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org/a.srs"}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org/a.srs", "clash": 123}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"format": true, "urls": api.M{"singbox": "https://example.org/a.srs"}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"behavior": []any{"domain"}, "urls": api.M{"singbox": "https://example.org/a.srs"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"format": "exe", "urls": api.M{"singbox": "https://example.org/a.srs"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"behavior": "bad", "urls": api.M{"singbox": "https://example.org/a.srs"}}},
 		{"mode": "new_custom", "tag": "geoip-cn", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org/a.srs"}}},
@@ -137,14 +142,7 @@ final: 漏网之鱼
 		t.Fatalf("binary .mrs URL must not leak into Surge RULE-SET:\n%s", api.S(renderOut, "content"))
 	}
 
-	// 4) YAML / PUT /api/policy 全量编译侧同样拦截含逗号或伪协议的 custom.urls
-	badPolicy := api.Obj(res["policy"])
-	api.Obj(api.Obj(api.Obj(api.Arr(badPolicy["routes"])[1])["custom"])["urls"])["surge"] = "https://example.org/inject,DIRECT.list"
-	if resBad := Compile(badPolicy); resBad.OK {
-		t.Fatal("Compile must reject comma in custom.urls.surge")
-	}
-
-	// 5) 显式传入重名 tag 必须被拦截
+	// 4) 显式传入重名 tag 必须被拦截
 	if dupCode, _ := callJSON(http.MethodPost, "/api/policy/quick-add", api.M{
 		"mode": "new_custom",
 		"tag":  "apple-intelligence",
@@ -154,5 +152,25 @@ final: 漏网之鱼
 		},
 	}); dupCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for duplicate tag, got %d", dupCode)
+	}
+
+	// 5) 真实 PUT /api/policy (raw_yaml) 接口端到端校验拦截含逗号 URL、无主机名 URL 及非字符串可选字段
+	badYAML := strings.Replace(initialYAML, "  - geosite: cn\n", `  - tag: bad-custom
+    to: 苹果AI
+    custom:
+      format: 123
+      urls:
+        singbox: https://:443/bad.srs
+        surge: https://example.org/inject,DIRECT.list
+  - geosite: cn
+`, 1)
+	putCode, putOut := callJSON(http.MethodPut, "/api/policy", api.M{"raw_yaml": badYAML})
+	if putCode != http.StatusOK {
+		t.Fatalf("PUT /api/policy raw_yaml returned HTTP %d: %+v", putCode, putOut)
+	}
+	putComp := api.Obj(putOut["compile"])
+	putErrs := strings.Join(api.Strings(putComp["errors"]), " | ")
+	if putComp["ok"] != false || !strings.Contains(putErrs, "custom.urls.singbox") || !strings.Contains(putErrs, "custom.urls.surge") || !strings.Contains(putErrs, "custom.format 必须是字符串") {
+		t.Fatalf("expected PUT /api/policy compile errors for invalid custom fields, got: %+v", putComp)
 	}
 }
