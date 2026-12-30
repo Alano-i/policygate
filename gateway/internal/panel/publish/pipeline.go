@@ -50,8 +50,9 @@ type Service struct {
 	Features       func(context.Context) api.M
 	busy           *atomic.Bool
 	generation     uint64
-	target, driver string
-	keepalive      time.Duration
+	target, driver     string
+	keepalive          time.Duration
+	selectorRetryDelay time.Duration
 }
 type batch struct {
 	tailscale                        remoteaccess.Tailscale
@@ -370,6 +371,12 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		step(3, "ok", "校验通过")
 	}
 	step(4, "running", "正在计算差异")
+	var prevLiveRules api.M
+	if apply {
+		s.Live.RLock()
+		_ = store.ReadJSON(s.DataDir, "live/rules.json", &prevLiveRules)
+		s.Live.RUnlock()
+	}
 	manifest := s.Manifest()
 	delta := diff(s.State, j.raw, j.result.Rules, manifest, j.rendered, j.fp, j.fallbackSpec)
 	if j.compat["tailscale_fingerprint"] != api.Obj(manifest["singbox_compat"])["tailscale_fingerprint"] || j.plan != nil && j.plan.Changed(manifest) {
@@ -439,6 +446,12 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		maps.Copy(res, sync)
 		res["momo_reloaded"] = sync["gateway_synced"]
 		res["gateway_reloaded"] = sync["gateway_synced"]
+	}
+	if res["gateway_synced"] == true {
+		changes := detectChangedSelectorDefaults(prevLiveRules, j.result.Rules, j.rendered["singbox"])
+		if syncedGroups := s.syncSelectorDefaults(commitCtx, changes, log); len(syncedGroups) > 0 {
+			res["synced_selectors"] = syncedGroups
+		}
 	}
 	step(5, "ok", "已发布 "+api.S(m, "short_sha"))
 	return res

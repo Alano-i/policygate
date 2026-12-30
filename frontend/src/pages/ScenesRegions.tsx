@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, MoreHorizontal, Plus, Search, Star, X } from "lucide-react";
 import { api } from "../api/client";
 import { GroupIconsCard } from "../components/GroupIconsCard";
@@ -9,6 +9,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   BUILTIN_EXITS,
   candidateGroups,
+  computeSceneRowVisibleCount,
   enabledManualNodeTags,
   extractLeadingEmoji,
   preferredDefaultSceneTarget,
@@ -78,6 +79,9 @@ const AUTO_REGION_TYPE_OPTIONS: { value: AutoRegionGroupType; shortLabel: string
 ];
 
 const CARD_VISIBLE_OPTIONS = 4;
+const MAX_SCENE_MEASURE_OPTIONS = 16;
+const SCENE_ROW_GAP_PX = 6;
+const SCENE_DIVIDER_OUTER_PX = 5;
 const REGION_VISIBLE_NODES = 2;
 
 export function ScenesRegions({
@@ -152,6 +156,9 @@ export function ScenesRegions({
     rafId: number | null;
   } | null>(null);
   const pillRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
+  const sceneRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const sceneMeasureRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [sceneVisibleCounts, setSceneVisibleCounts] = useState<Record<string, number>>({});
 
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "scene"; idx: number; name: string; routeCount: number }
@@ -192,6 +199,80 @@ export function ScenesRegions({
     const scenes = (policy.scenes || []).map((s) => s.name);
     return [...regions, ...manualNodeTags, ...scenes, ...BUILTIN_EXITS];
   }, [policy, manualNodeTags]);
+
+  // 动态测量每张场景组卡片的单行可用宽度，保证绝不换行撑高卡片并在末尾精确显示 +N
+  useLayoutEffect(() => {
+    const draggingIdx = sceneDrag && !openTrayKey ? sceneDrag.sceneIdx : -1;
+
+    const measureAll = () => {
+      const nextCounts: Record<string, number> = {};
+      (policy.scenes || []).forEach((sc, idx) => {
+        if (idx === draggingIdx) return;
+        const total = sc.options.length;
+        if (total <= 1) {
+          nextCounts[sc.name] = total;
+          return;
+        }
+        const rowEl = sceneRowRefs.current.get(sc.name);
+        const measureEl = sceneMeasureRefs.current.get(sc.name);
+        if (!rowEl || !measureEl) return;
+        const containerWidth = Math.floor(rowEl.getBoundingClientRect().width);
+        if (containerWidth <= 0) return;
+
+        const pillNodes = measureEl.querySelectorAll<HTMLElement>("[data-measure-pill]");
+        const pillWidths: number[] = [];
+        pillNodes.forEach((node) => {
+          pillWidths.push(Math.ceil(node.getBoundingClientRect().width));
+        });
+        const plusEl = measureEl.querySelector<HTMLElement>("[data-measure-plus]");
+        const collapseEl = measureEl.querySelector<HTMLElement>("[data-measure-collapse]");
+        const reserveBadgeWidthPx = Math.max(
+          plusEl ? Math.ceil(plusEl.getBoundingClientRect().width) : 42,
+          collapseEl ? Math.ceil(collapseEl.getBoundingClientRect().width) : 44
+        );
+        const isUrlTest = normalizeSceneType(sc.type) === "urltest";
+        nextCounts[sc.name] = computeSceneRowVisibleCount(total, pillWidths, containerWidth, {
+          gapPx: SCENE_ROW_GAP_PX,
+          hasDivider: !isUrlTest,
+          dividerOuterWidthPx: SCENE_DIVIDER_OUTER_PX,
+          reserveBadgeWidthPx,
+          fallbackVisible: CARD_VISIBLE_OPTIONS,
+        });
+      });
+
+      setSceneVisibleCounts((prev) => {
+        let changed = false;
+        const merged: Record<string, number> = draggingIdx >= 0 ? { ...prev } : {};
+        for (const [k, v] of Object.entries(nextCounts)) {
+          merged[k] = v;
+          if (prev[k] !== v) changed = true;
+        }
+        if (!changed && Object.keys(prev).length === Object.keys(merged).length) {
+          return prev;
+        }
+        return merged;
+      });
+    };
+
+    measureAll();
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) measureAll();
+      });
+    }
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const ro = new ResizeObserver(() => measureAll());
+    sceneRowRefs.current.forEach((el) => ro.observe(el));
+    return () => {
+      cancelled = true;
+      ro.disconnect();
+    };
+  }, [policy.scenes, sceneQuery, sceneDrag, openTrayKey]);
 
   const retryReloadNodes = async () => {
     setReloadingNodes(true);
@@ -732,7 +813,13 @@ export function ScenesRegions({
                       setSceneDefault(sIdx, opt);
                     }
                   }}
-                  className={`inline-flex items-center gap-1.5 max-w-full rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none select-none transition-[background-color,color,opacity,transform] duration-150 motion-reduce:transition-none ${
+                  className={`inline-flex items-center gap-1.5 rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none select-none transition-[background-color,color,opacity,transform] duration-150 motion-reduce:transition-none ${
+                    inTray
+                      ? "max-w-full"
+                      : oIdx === shownOptions.length - 1
+                        ? "min-w-0 max-w-full"
+                        : "shrink-0 max-w-full"
+                  } ${
                     isPrimary
                       ? "bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
                       : "bg-[var(--chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:brightness-110"
@@ -784,13 +871,17 @@ export function ScenesRegions({
               );
             };
 
-            const shownOptions = activeOptions.slice(0, CARD_VISIBLE_OPTIONS);
-            const hiddenCount = Math.max(0, activeOptions.length - CARD_VISIBLE_OPTIONS);
+            const visibleLimit = Math.min(
+              activeOptions.length,
+              Math.max(1, sceneVisibleCounts[scene.name] ?? Math.min(activeOptions.length, CARD_VISIBLE_OPTIONS))
+            );
+            const shownOptions = activeOptions.slice(0, visibleLimit);
+            const hiddenCount = Math.max(0, activeOptions.length - shownOptions.length);
             const keepDragSourceMounted =
               isDraggingScene &&
               !isTrayOpen &&
               !shownOptions.includes(sceneDrag.draggedOpt) &&
-              scene.options.indexOf(sceneDrag.draggedOpt) < CARD_VISIBLE_OPTIONS;
+              scene.options.indexOf(sceneDrag.draggedOpt) < visibleLimit;
 
             const hasSceneIcon = Boolean(
               iconStatus({ name: scene.name, kind: "service", icon: scene.icon, config: policy.group_icons }).url
@@ -1006,9 +1097,13 @@ export function ScenesRegions({
                   </div>
                 </div>
 
-                {/* 候选出口区：无描边、零宽度抖动、支持直接拖拽调序与悬浮全量展开 */}
+                {/* 候选出口区：严格单行不换行以保持整行卡片等高，超出项自动折叠至末尾 +N */}
                 <div
-                  className="flex flex-wrap items-center gap-1.5"
+                  ref={(el) => {
+                    if (el) sceneRowRefs.current.set(scene.name, el);
+                    else sceneRowRefs.current.delete(scene.name);
+                  }}
+                  className="relative flex flex-nowrap items-center gap-1.5 min-h-[24px] min-w-0 overflow-hidden"
                   onDragOver={(e) => {
                     if (sceneDragRef.current?.sceneIdx !== sIdx) return;
                     e.preventDefault();
@@ -1042,7 +1137,7 @@ export function ScenesRegions({
                         setOpenMenuKey(null);
                         setOpenTrayKey(isTrayOpen ? null : menuKey);
                       }}
-                      className="rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none cursor-pointer transition active:scale-95"
+                      className="shrink-0 whitespace-nowrap rounded-[8px] border-0 px-2.5 py-[6px] text-xs leading-none cursor-pointer transition active:scale-95"
                       style={
                         isTrayOpen
                           ? { background: "var(--accent-soft)", color: "var(--accent)", fontWeight: 600 }
@@ -1051,6 +1146,40 @@ export function ScenesRegions({
                     >
                       {isTrayOpen ? "收起" : `+${hiddenCount}`}
                     </button>
+                  )}
+
+                  {/* 零高度隐藏测量层：精确读取各候选胶囊与末尾 +N 按钮真实像素宽度 */}
+                  {scene.options.length > 1 && (
+                    <div
+                      ref={(el) => {
+                        if (el) sceneMeasureRefs.current.set(scene.name, el);
+                        else sceneMeasureRefs.current.delete(scene.name);
+                      }}
+                      aria-hidden="true"
+                      className="pointer-events-none invisible absolute left-0 top-0 h-0 w-max flex flex-nowrap items-center gap-1.5 whitespace-nowrap"
+                    >
+                      {scene.options.slice(0, MAX_SCENE_MEASURE_OPTIONS).map((opt, mIdx) => {
+                        const mPrimary = mIdx === 0 && !isUrlTest;
+                        return (
+                          <span
+                            key={`m-${opt}`}
+                            data-measure-pill
+                            className={`inline-flex items-center gap-1.5 shrink-0 px-2.5 py-[6px] text-xs leading-none ${
+                              mPrimary ? "font-semibold" : ""
+                            }`}
+                          >
+                            {mPrimary && <Star size={11} fill="currentColor" className="shrink-0" />}
+                            <span>{opt}</span>
+                          </span>
+                        );
+                      })}
+                      <span data-measure-plus className="shrink-0 px-2.5 py-[6px] text-xs leading-none">
+                        +{Math.max(1, scene.options.length - 1)}
+                      </span>
+                      <span data-measure-collapse className="shrink-0 px-2.5 py-[6px] text-xs leading-none font-semibold">
+                        收起
+                      </span>
+                    </div>
                   )}
                 </div>
 
