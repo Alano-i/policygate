@@ -1608,7 +1608,7 @@ export function ScenesRegions({
                 }}
               />
               <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-                支持 <span className="mono">(?i)</span> 忽略大小写，以及开头 <span className="mono">^(?!家宽|专线).*</span> 负向前瞻排除特定前缀或关键词（不会吞掉首字符）。
+                支持 <span className="mono">(?i)</span> 忽略大小写，以及 <span className="mono">^(?!.*(?:家宽|专线)).*</span> 负向前瞻排除任意位置关键词（或 <span className="mono">^(?!家宽|专线).*</span> 仅排除开头前缀）。
               </p>
             </div>
             <div>
@@ -1804,10 +1804,13 @@ export function ScenesRegions({
             <label className="block mb-1 font-medium">匹配正则</label>
             <input
               className="pp-input w-full mono"
-              placeholder="如 台|TW|Taiwan"
+              placeholder="如 (?i)🇹🇼|台湾|台北|(?:^|[^A-Za-z])TW(?:[^A-Za-z]|$)"
               value={newRegion.filter}
               onChange={(e) => setNewRegion({ ...newRegion, filter: e.target.value })}
             />
+            <p className="mt-1 mb-0 text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+              支持 <span className="mono">(?i)</span> 忽略大小写，以及 <span className="mono">^(?!.*(?:家宽|专线)).*</span> 负向前瞻排除任意位置关键词。
+            </p>
           </div>
           <div>
             <label className="block mb-1 font-medium">优先关键词</label>
