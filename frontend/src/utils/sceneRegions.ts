@@ -151,3 +151,64 @@ export function searchRegion(region: RegionConfig, nodes: string[], query: strin
   if (!hits.length && ![region.name, region.filter, region.prefer || ""].some(matches)) return null;
   return { nodes: hits.concat(others), hitCount: hits.length };
 }
+
+export interface SceneRowFitOptions {
+  /** flex gap 像素值（gap-1.5 为 6px） */
+  gapPx?: number;
+  /** 首选出口与第二项之间是否渲染竖线分隔符（selector / fallback 模式为 true，urltest 为 false） */
+  hasDivider?: boolean;
+  /** 竖线分隔符自身含左右 margin 的外围像素宽度（w-px + mx-0.5 为 5px） */
+  dividerOuterWidthPx?: number;
+  /** 末尾 +N / 收起 按钮所需预留像素宽度 */
+  reserveBadgeWidthPx: number;
+  /** 容器尚未完成首测时的回退展示数量 */
+  fallbackVisible?: number;
+}
+
+/**
+ * 计算场景组卡片单行（不换行）最多可完整放下的候选胶囊数量：
+ * - 若全部候选胶囊（含分隔线）可在一行内完整放下，直接返回 totalCount（不显示 +N）；
+ * - 否则在预留末尾 +N 按钮宽度后，返回能完整放下的最大胶囊数（至少保留第 1 个主胶囊）。
+ */
+export function computeSceneRowVisibleCount(
+  totalCount: number,
+  measuredPillWidths: readonly number[],
+  containerWidth: number,
+  opts: SceneRowFitOptions
+): number {
+  if (totalCount <= 1) return Math.max(0, totalCount);
+  const gapPx = opts.gapPx ?? 6;
+  const hasDivider = opts.hasDivider ?? true;
+  const dividerExtra = hasDivider ? gapPx + (opts.dividerOuterWidthPx ?? 5) : 0;
+  const fallback = Math.min(totalCount, Math.max(1, opts.fallbackVisible ?? 4));
+
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0 || measuredPillWidths.length === 0) {
+    return fallback;
+  }
+
+  const sumFirstK = (k: number): number => {
+    let sum = 0;
+    for (let i = 0; i < k; i++) {
+      sum += measuredPillWidths[i];
+    }
+    sum += (k - 1) * gapPx;
+    if (k > 1) sum += dividerExtra;
+    return sum;
+  };
+
+  // 1) 若已测得全部胶囊宽度且不带 +N 即可一行完整容纳，则全部显示
+  if (measuredPillWidths.length >= totalCount && sumFirstK(totalCount) <= containerWidth) {
+    return totalCount;
+  }
+
+  // 2) 需要显示末尾 +N 按钮：从大到小寻找可完整容纳的最大 k (1 <= k <= totalCount - 1)
+  const badgeReserve = gapPx + Math.max(0, opts.reserveBadgeWidthPx);
+  const maxCheck = Math.min(totalCount - 1, measuredPillWidths.length);
+  for (let k = maxCheck; k >= 1; k--) {
+    if (sumFirstK(k) + badgeReserve <= containerWidth) {
+      return k;
+    }
+  }
+
+  return 1;
+}
