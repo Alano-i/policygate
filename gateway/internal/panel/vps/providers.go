@@ -214,6 +214,15 @@ func fetch(ctx context.Context, m M) (M, error) {
 			return nil, errors.New("哪吒监控需要提供服务器 ID（数字）")
 		}
 		base, name, parse, q = "https://"+h+"/api/v1/service", "哪吒", nezha, nil
+	case dstatusProvider:
+		h := host(api.S(m, "api_host"))
+		if h == "" {
+			return nil, errors.New("DStatus 面板地址格式无效")
+		}
+		if !dstatusID.MatchString(id) {
+			return nil, errors.New("DStatus 监控需要提供有效的节点 ID")
+		}
+		base, name, parse, q = "https://"+h+"/api/allnode_status", "DStatus", dstatus, nil
 	case "kiwivm":
 		if key == "" || id == "" {
 			return nil, errors.New("KiwiVM 监控需要提供 VEID 与 API Key")
@@ -234,6 +243,9 @@ func fetch(ctx context.Context, m M) (M, error) {
 	if provider == nezhaProvider && key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
+	if provider == dstatusProvider {
+		req.Header.Set("Accept", "application/json")
+	}
 	resp, err := providerClient.Do(req)
 	if err != nil {
 		return nil, errors.New("请求 " + name + " 失败")
@@ -244,6 +256,11 @@ func fetch(ctx context.Context, m M) (M, error) {
 		// Alibaba Cloud reports credential and permission faults in 4xx bodies.
 		if provider == cdtProvider {
 			if e := cdtFault(data, m); e != nil {
+				return nil, e
+			}
+		}
+		if provider == dstatusProvider {
+			if e := dstatusFault(resp.StatusCode); e != nil {
 				return nil, e
 			}
 		}

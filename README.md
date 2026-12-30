@@ -197,7 +197,7 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
 - **规则集冷启动**：把与规则集标签同名的 `.srs` 二进制文件（如 `geosite-cn.srs`）放到网关持久卷 `/var/lib/policygate-gateway/rulesets/`，刷新内核探测并发布；`sing-box 1.14+` 会通过 `initial_path` 先读本地种子再在线更新。
 - **配置快照与可撤销登录态**：管理员可在「系统设置」导出 JSON 快照、校验并预览恢复范围（敏感凭据默认不打包，需单独勾选）；恢复时保留当前登录口令和订阅令牌，需另行预演发布。Web 面板支持 30 天持久化会话及全部会话强制下线。
 - **主动异常通知**：在「系统设置 → 主动异常通知」配置 Telegram、飞书、Bark 或通用 Webhook（Telegram 与 Webhook 可复用订阅代理，同类异常默认 30 分钟冷却，凭据单独保存在 `SECRETS_DIR/notifications.json`）。
-- **VPS 配额护航、哪吒探针与阿里云 CDT 熔断**：在「节点与订阅 → 自建节点」配置 VPS 监控（支持 KiwiVM、SolusVM、哪吒 v2 周期流量告警规则与阿里云 CDT）并绑定护航规则，默认 80% 预警、90% 自动降级、回落至 20% 以下恢复。阿里云 CDT 还支持可选的「超额自动熔断」（默认关闭，达阈值时向安全组写入高优先级拒绝规则并保留 SSH 22，月度重置后自动清理，支持演练与强制清除；请持久化 `DATA_DIR/cdt_fuse_state.json`、`DATA_DIR/quota_guard.json` 与 `DATA_DIR/quota_guard_state.json`）。
+- **VPS 配额护航、探针接入与阿里云 CDT 熔断**：在「节点与订阅 → 自建节点」配置 VPS 监控（支持 KiwiVM、SolusVM、哪吒 v2 周期流量告警规则、DStatus 公开接口周期流量与阿里云 CDT）并绑定护航规则，默认 80% 预警、90% 自动降级、回落至 20% 以下恢复。阿里云 CDT 还支持可选的「超额自动熔断」（默认关闭，达阈值时向安全组写入高优先级拒绝规则并保留 SSH 22，月度重置后自动清理，支持演练与强制清除；请持久化 `DATA_DIR/cdt_fuse_state.json`、`DATA_DIR/quota_guard.json` 与 `DATA_DIR/quota_guard_state.json`）。
 
 </details>
 

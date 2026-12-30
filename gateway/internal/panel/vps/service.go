@@ -296,6 +296,13 @@ func validate(m M) string {
 		if !nezhaID.MatchString(api.S(m, "veid")) {
 			return "哪吒监控必须填写服务器 ID（数字）"
 		}
+	} else if m["provider"] == dstatusProvider {
+		if host(api.S(m, "api_host")) == "" {
+			return "DStatus 面板地址格式无效"
+		}
+		if !dstatusID.MatchString(api.S(m, "veid")) {
+			return "DStatus 监控必须填写有效的节点 ID"
+		}
 	} else {
 		if api.S(m, "veid") == "" {
 			return "BandwagonHost KiwiVM 监控必须填写 VEID"
@@ -362,8 +369,8 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 	if !test && (create || b["node_name"] != nil) {
 		invalid.String(b, "node_name", false, 0, 0)
 	}
-	if value, present := b["provider"]; present && (create || test || value != nil) && value != "kiwivm" && value != "solusvm" && value != cdtProvider && value != nezhaProvider {
-		invalid.Add("literal_error", "Input should be 'kiwivm', 'solusvm', 'aliyun_cdt' or 'nezha'", "body", "provider")
+	if value, present := b["provider"]; present && (create || test || value != nil) && value != "kiwivm" && value != "solusvm" && value != cdtProvider && value != nezhaProvider && value != dstatusProvider {
+		invalid.Add("literal_error", "Input should be 'kiwivm', 'solusvm', 'aliyun_cdt', 'nezha' or 'dstatus'", "body", "provider")
 	}
 	if value := b["cdt_scope"]; value != nil && value != cdtOverseas && value != cdtMainland {
 		invalid.Add("literal_error", "Input should be 'overseas' or 'mainland'", "body", "cdt_scope")
@@ -398,7 +405,7 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		}
 	}
 	for _, k := range []string{"veid", "api_key", "api_hash", "api_host"} {
-		if create && k == "api_key" && b["provider"] != nezhaProvider {
+		if create && k == "api_key" && b["provider"] != nezhaProvider && b["provider"] != dstatusProvider {
 			invalid.String(b, k, true, 1, 0)
 		} else if create || test || b[k] != nil {
 			invalid.String(b, k, false, 0, 0)
@@ -452,8 +459,8 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		return M{"ok": true, "monitors": s.List()}, nil
 	}
 	id = api.S(rec, "id")
-	// Editing a CDT scope or a Nezha server drops the cached usage; fetch it again.
-	if (create || rec["provider"] == cdtProvider || rec["provider"] == nezhaProvider) && rec["enabled"] != false {
+	// Editing a CDT scope, a Nezha server, or a DStatus node drops the cached usage; fetch it again.
+	if (create || rec["provider"] == cdtProvider || rec["provider"] == nezhaProvider || rec["provider"] == dstatusProvider) && rec["enabled"] != false {
 		if s.Refresh(r.Context(), id, true) != nil {
 			return api.Fail(500, "刷新失败")
 		}
@@ -558,8 +565,12 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 	newProvider := api.S(m, "provider")
 	// KiwiVM always uses its fixed endpoint, regardless of a stale api_host.
 	changed := old != nil && (oldProvider != newProvider ||
-		(newProvider == "solusvm" || newProvider == nezhaProvider) && !strings.EqualFold(host(api.S(old, "api_host")), host(api.S(m, "api_host"))))
+		(newProvider == "solusvm" || newProvider == nezhaProvider || newProvider == dstatusProvider) && !strings.EqualFold(host(api.S(old, "api_host")), host(api.S(m, "api_host"))))
 	for _, k := range []string{"api_key", "api_hash"} {
+		if newProvider == dstatusProvider {
+			m[k] = ""
+			continue
+		}
 		if value := api.S(b, k); value != "" {
 			m[k] = value
 		} else if changed {

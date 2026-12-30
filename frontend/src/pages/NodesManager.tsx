@@ -1754,7 +1754,7 @@ export function NodesManager({
                 className="rounded-lg p-5 text-center text-xs space-y-2"
                 style={{ background: "var(--surface-2)", border: "1px dashed var(--border)", color: "var(--text-muted)" }}
               >
-                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API、阿里云 CDT（AccessKey）与哪吒探针。</div>
+                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API、阿里云 CDT（AccessKey）、哪吒探针与 DStatus 探针。</div>
               </div>
             ) : (
               <div
@@ -1864,8 +1864,10 @@ export function NodesManager({
                               ? `月额度 ${m.quota_gb} GB`
                               : m.provider === "nezha"
                               ? `${m.api_host} · 服务器 ${m.veid}`
+                              : m.provider === "dstatus"
+                              ? `${m.api_host} · 节点 ${m.veid}`
                               : m.api_host}{" "}
-                            · Key: {m.api_key_masked || "-"} · 告警阈值{" "}
+                            {m.provider !== "dstatus" && `· Key: ${m.api_key_masked || "-"} `}· 告警阈值{" "}
                             {m.warn_threshold_pct}%
                           </div>
                         </div>
@@ -2914,6 +2916,7 @@ export function NodesManager({
                 <option value="solusvm">SolusVM API</option>
                 <option value="aliyun_cdt">阿里云 CDT</option>
                 <option value="nezha">哪吒探针</option>
+                <option value="dstatus">DStatus 探针</option>
               </select>
             </div>
             <div>
@@ -3008,6 +3011,35 @@ export function NodesManager({
                 </div>
                 <p className="sm:col-span-2 m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
                   额度、用量和重置日取自哪吒的周期流量告警规则，请先在哪吒为该服务器添加；有多条时取额度最大的一条。统计的是网卡流量，可能与商家账单略有出入。
+                </p>
+              </>
+            ) : vpsForm.provider === "dstatus" ? (
+              <>
+                <div>
+                  <label className="block mb-1 font-medium">DStatus 面板地址（域名）</label>
+                  <input
+                    className="pp-input w-full mono"
+                    placeholder="例如：dstatus.example.com"
+                    value={vpsForm.api_host}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_host: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">节点 ID（SID）</label>
+                  <input
+                    className="pp-input w-full mono"
+                    maxLength={128}
+                    pattern="[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+                    title="DStatus 后台服务器列表速览中显示的节点 SID（最多 128 个字符）"
+                    placeholder="例如：node-a"
+                    value={vpsForm.veid}
+                    onChange={(e) => setVpsForm({ ...vpsForm, veid: e.target.value })}
+                    required
+                  />
+                </div>
+                <p className="sm:col-span-2 m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  额度、用量和重置日取自 DStatus 公开接口（/api/allnode_status），无需密钥；请保持面板为公开模式、该节点设为公开，并在「账单与流量」中配置周期流量上限。统计的是网卡流量，可能与商家账单略有出入。
                 </p>
               </>
             ) : vpsForm.provider === "aliyun_cdt" ? (
