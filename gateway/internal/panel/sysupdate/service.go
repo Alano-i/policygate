@@ -28,6 +28,7 @@ import (
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/fetchproxy"
 	"policygate/gateway/internal/panel/notify"
+	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
 )
 
@@ -40,11 +41,13 @@ const (
 	defaultDockerEnvPath    = "/.dockerenv"
 	dockerUpgradeCommand    = "docker compose pull && docker compose up -d"
 
-	maxArchiveDownloadBytes = 200 << 20 // 200 MiB 发行包大小上限
-	maxSumsDownloadBytes    = 256 << 10 // 256 KiB SHA256SUMS 上限
-	autoCheckInterval       = 12 * time.Hour
-	autoUpdateLocalHour     = 4 // 每天凌晨 04:00 执行自动更新
-	maxConfigBackupsKept    = 5
+	maxArchiveDownloadBytes    = 200 << 20 // 200 MiB 发行包大小上限
+	maxSumsDownloadBytes       = 256 << 10 // 256 KiB SHA256SUMS 上限
+	autoCheckInterval          = 12 * time.Hour
+	autoUpdateLocalHour        = 4 // 每天凌晨 04:00 执行自动更新
+	maxConfigBackupsKept       = 5
+	defaultTransientRetryDelay = time.Second
+	maxTransientRetries        = 1
 )
 
 var (
@@ -133,6 +136,7 @@ type Service struct {
 	ProxyURL             func() string
 	UpdaterWatcherActive func() bool
 	Now                  func() time.Time
+	retryDelay           time.Duration
 
 	mu            sync.Mutex
 	cfgMu         sync.Mutex
@@ -243,8 +247,15 @@ func (s *Service) proxyURL() string {
 	if s.ProxyURL != nil {
 		return strings.TrimSpace(s.ProxyURL())
 	}
-	if s.State != nil {
-		return strings.TrimSpace(s.State.Runtime().SubFetchProxy)
+	if s.State == nil {
+		return ""
+	}
+	rt := s.State.Runtime()
+	if via := strings.TrimSpace(rt.SubFetchProxy); via != "" {
+		return via
+	}
+	if u := rulesets.LocalFetchProxy(s.State, rt); u != nil {
+		return u.String()
 	}
 	return ""
 }
@@ -755,23 +766,131 @@ func (s *Service) isTrustedRedirectHost(target *url.URL) bool {
 	return false
 }
 
+func (s *Service) transientRetryDelay() time.Duration {
+	if s.retryDelay > 0 {
+		return s.retryDelay
+	}
+	return defaultTransientRetryDelay
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		522, // Connection Timed Out (CDN transient)
+		524: // A Timeout Occurred (CDN transient)
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var nonRetry *nonRetryableError
+	if errors.As(err, &nonRetry) {
+		return false
+	}
+	var proxyStatusErr *fetchproxy.ProxyStatusError
+	if errors.As(err, &proxyStatusErr) {
+		return isRetryableHTTPStatus(proxyStatusErr.StatusCode)
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return isRetryableHTTPStatus(statusErr.code)
+	}
+	return true
+}
+
+func shouldFallbackDirect(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var nonRetry *nonRetryableError
+	if errors.As(err, &nonRetry) {
+		return false
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return isRetryableHTTPStatus(statusErr.code)
+	}
+	return true
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func doWithTransientRetry[T any](ctx context.Context, delay time.Duration, fn func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	res, err := fn()
+	for attempt := 0; err != nil && attempt < maxTransientRetries; attempt++ {
+		if !isRetryableError(ctx, err) {
+			return zero, err
+		}
+		if !sleepContext(ctx, delay) {
+			return zero, ctx.Err()
+		}
+		res, err = fn()
+	}
+	if err != nil {
+		return zero, err
+	}
+	return res, nil
+}
+
+type nonRetryableWriter struct {
+	w io.Writer
+}
+
+func (w nonRetryableWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if err != nil {
+		return n, &nonRetryableError{err: err}
+	}
+	return n, nil
+}
+
 func (s *Service) httpClient(via string, timeout time.Duration) *http.Client {
+	respHeaderTimeout := 30 * time.Second
+	if timeout > 0 && timeout < respHeaderTimeout {
+		respHeaderTimeout = timeout
+	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return fetchproxy.Dial(ctx, addr, via)
 		},
+		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
 	}
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, viaReqs []*http.Request) error {
 			if len(viaReqs) >= 5 {
-				return errors.New("上游重定向次数过多")
+				return &nonRetryableError{err: errors.New("上游重定向次数过多")}
 			}
 			if !s.isTrustedRedirectHost(req.URL) {
-				return errors.New("已拦截重定向至非受信任的下载源")
+				return &nonRetryableError{err: errors.New("已拦截重定向至非受信任的下载源")}
 			}
 			return nil
 		},
@@ -782,18 +901,25 @@ func (s *Service) fetchReleasesWithFallback(ctx context.Context) ([]ReleaseInfo,
 	ua := "PolicyGate/" + s.currentVersion()
 	via := s.proxyURL()
 	if via != "" {
-		list, err := FetchStableReleases(ctx, s.httpClient(via, 20*time.Second), s.releasesAPIURL(), ua)
+		list, err := doWithTransientRetry(ctx, s.transientRetryDelay(), func() ([]ReleaseInfo, error) {
+			return FetchStableReleases(ctx, s.httpClient(via, 20*time.Second), s.releasesAPIURL(), ua)
+		})
 		if err == nil {
 			return list, nil
 		}
-		// 代理临时不可用时静默回退直连再试一次
+		if !shouldFallbackDirect(ctx, err) {
+			return nil, err
+		}
+		// 代理临时不可用或拒绝转发时静默回退直连再试一次
 		directList, directErr := FetchStableReleases(ctx, s.httpClient("", 15*time.Second), s.releasesAPIURL(), ua)
 		if directErr == nil {
 			return directList, nil
 		}
 		return nil, err
 	}
-	return FetchStableReleases(ctx, s.httpClient("", 20*time.Second), s.releasesAPIURL(), ua)
+	return doWithTransientRetry(ctx, s.transientRetryDelay(), func() ([]ReleaseInfo, error) {
+		return FetchStableReleases(ctx, s.httpClient("", 20*time.Second), s.releasesAPIURL(), ua)
+	})
 }
 
 // CheckNow 立即联网拉取上游 Releases、更新本地缓存并返回最新视图。
@@ -1263,45 +1389,53 @@ func (s *Service) downloadBytesWithFallback(ctx context.Context, rawURL string, 
 	do := func(via string) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, &nonRetryableError{err: err}
 		}
 		req.Header.Set("User-Agent", "PolicyGate/"+s.currentVersion())
-		resp, err := s.httpClient(via, 30*time.Second).Do(req)
+		resp, err := s.httpClient(via, 45*time.Second).Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+			return nil, &httpStatusError{code: resp.StatusCode, msg: fmt.Sprintf("HTTP %d", resp.StatusCode)}
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		if err != nil {
 			return nil, err
 		}
 		if int64(len(data)) > limit {
-			return nil, errors.New("校验文件超出大小限制")
+			return nil, &nonRetryableError{err: errors.New("校验文件超出大小限制")}
 		}
 		return data, nil
 	}
 	via := s.proxyURL()
 	if via != "" {
-		data, err := do(via)
+		data, err := doWithTransientRetry(ctx, s.transientRetryDelay(), func() ([]byte, error) {
+			return do(via)
+		})
 		if err == nil {
 			return data, nil
+		}
+		if !shouldFallbackDirect(ctx, err) {
+			return nil, err
 		}
 		if direct, directErr := do(""); directErr == nil {
 			return direct, nil
 		}
 		return nil, err
 	}
-	return do("")
+	return doWithTransientRetry(ctx, s.transientRetryDelay(), func() ([]byte, error) {
+		return do("")
+	})
 }
 
 func (s *Service) downloadFileWithFallback(ctx context.Context, rawURL, dstPath string, limit int64) (string, error) {
 	do := func(via string) (string, error) {
+		_ = os.Remove(dstPath)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return "", err
+			return "", &nonRetryableError{err: err}
 		}
 		req.Header.Set("User-Agent", "PolicyGate/"+s.currentVersion())
 		resp, err := s.httpClient(via, 4*time.Minute).Do(req)
@@ -1310,14 +1444,14 @@ func (s *Service) downloadFileWithFallback(ctx context.Context, rawURL, dstPath 
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+			return "", &httpStatusError{code: resp.StatusCode, msg: fmt.Sprintf("HTTP %d", resp.StatusCode)}
 		}
 		f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
-			return "", err
+			return "", &nonRetryableError{err: err}
 		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, limit+1))
+		n, copyErr := io.Copy(io.MultiWriter(nonRetryableWriter{w: f}, h), io.LimitReader(resp.Body, limit+1))
 		closeErr := f.Close()
 		if copyErr != nil {
 			_ = os.Remove(dstPath)
@@ -1325,26 +1459,33 @@ func (s *Service) downloadFileWithFallback(ctx context.Context, rawURL, dstPath 
 		}
 		if closeErr != nil {
 			_ = os.Remove(dstPath)
-			return "", closeErr
+			return "", &nonRetryableError{err: closeErr}
 		}
 		if n > limit {
 			_ = os.Remove(dstPath)
-			return "", errors.New("更新包超出大小限制")
+			return "", &nonRetryableError{err: errors.New("更新包超出大小限制")}
 		}
 		return hex.EncodeToString(h.Sum(nil)), nil
 	}
 	via := s.proxyURL()
 	if via != "" {
-		sum, err := do(via)
+		sum, err := doWithTransientRetry(ctx, s.transientRetryDelay(), func() (string, error) {
+			return do(via)
+		})
 		if err == nil {
 			return sum, nil
+		}
+		if !shouldFallbackDirect(ctx, err) {
+			return "", err
 		}
 		if direct, directErr := do(""); directErr == nil {
 			return direct, nil
 		}
 		return "", err
 	}
-	return do("")
+	return doWithTransientRetry(ctx, s.transientRetryDelay(), func() (string, error) {
+		return do("")
+	})
 }
 
 func parseSHA256ForFile(content, fileName string) (string, error) {

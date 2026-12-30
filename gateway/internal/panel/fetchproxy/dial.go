@@ -17,6 +17,15 @@ import (
 
 var rejected = errors.New("proxy connection failed")
 
+// ProxyStatusError reports a non-200 HTTP CONNECT response from a proxy
+// without exposing the proxy URL or credentials.
+type ProxyStatusError struct {
+	StatusCode int
+}
+
+func (e *ProxyStatusError) Error() string { return rejected.Error() }
+func (e *ProxyStatusError) Unwrap() error { return rejected }
+
 type bufferedConn struct {
 	net.Conn
 	br *bufio.Reader
@@ -81,9 +90,13 @@ func Dial(ctx context.Context, addr, via string) (net.Conn, error) {
 	}
 	br := bufio.NewReader(c)
 	resp, e := http.ReadResponse(br, req)
-	if e != nil || resp.StatusCode != 200 {
+	if e != nil {
 		c.Close()
 		return nil, rejected
+	}
+	if resp.StatusCode != http.StatusOK {
+		c.Close()
+		return nil, &ProxyStatusError{StatusCode: resp.StatusCode}
 	}
 	c.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {

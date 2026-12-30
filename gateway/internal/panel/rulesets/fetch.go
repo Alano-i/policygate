@@ -58,15 +58,13 @@ func ForPolicy(state *api.State, policy api.M) Fetcher {
 	if prefix := api.S(settings, "gh_proxy"); gwdriver.ValidURL(prefix) {
 		f.mirror = strings.TrimRight(prefix, "/") + "/"
 	}
-	if localGateway(state.Config.Embedded, rt) {
-		if u := localFetchProxy(state.Config.Embedded, rt, gatewayInbounds(state)); u != nil {
-			f.local = u.Host
-			f.proxy = &http.Transport{
-				Proxy:                  http.ProxyURL(u),
-				DialContext:            (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
-				DisableKeepAlives:      true,
-				MaxResponseHeaderBytes: 1 << 20,
-			}
+	if u := LocalFetchProxy(state, rt); u != nil {
+		f.local = u.Host
+		f.proxy = &http.Transport{
+			Proxy:                  http.ProxyURL(u),
+			DialContext:            (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 1 << 20,
 		}
 	}
 	return f

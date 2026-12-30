@@ -237,6 +237,20 @@ func ExtractReleaseMarkdown(rawBody string) string {
 	return strings.TrimSpace(strings.Join(blocks, "\n\n"))
 }
 
+type httpStatusError struct {
+	code int
+	msg  string
+}
+
+func (e *httpStatusError) Error() string { return e.msg }
+
+type nonRetryableError struct {
+	err error
+}
+
+func (e *nonRetryableError) Error() string { return e.err.Error() }
+func (e *nonRetryableError) Unwrap() error { return e.err }
+
 type ghRelease struct {
 	TagName     string `json:"tag_name"`
 	PublishedAt string `json:"published_at"`
@@ -276,11 +290,11 @@ func FetchStableReleases(ctx context.Context, client *http.Client, apiURL, userA
 	for page := 1; page <= maxReleasePages; page++ {
 		pageURL, err := buildReleasePageURL(apiURL, page, releasesPerPage)
 		if err != nil {
-			return nil, err
+			return nil, &nonRetryableError{err: err}
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, &nonRetryableError{err: err}
 		}
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("User-Agent", userAgent)
@@ -291,13 +305,14 @@ func FetchStableReleases(ctx context.Context, client *http.Client, apiURL, userA
 		}
 
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			code := resp.StatusCode
 			resp.Body.Close()
-			return nil, errors.New("GitHub API 请求频率受限，请稍后再试")
+			return nil, &httpStatusError{code: code, msg: "GitHub API 请求频率受限，请稍后再试"}
 		}
 		if resp.StatusCode != http.StatusOK {
 			code := resp.StatusCode
 			resp.Body.Close()
-			return nil, fmt.Errorf("检查更新失败（上游返回 HTTP %d）", code)
+			return nil, &httpStatusError{code: code, msg: fmt.Sprintf("检查更新失败（上游返回 HTTP %d）", code)}
 		}
 
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAPIBytes+1))
@@ -306,12 +321,12 @@ func FetchStableReleases(ctx context.Context, client *http.Client, apiURL, userA
 			return nil, err
 		}
 		if len(raw) > maxReleaseAPIBytes {
-			return nil, errors.New("上游更新清单响应超出限制")
+			return nil, &nonRetryableError{err: errors.New("上游更新清单响应超出限制")}
 		}
 
 		var list []ghRelease
 		if err := json.Unmarshal(raw, &list); err != nil {
-			return nil, fmt.Errorf("解析上游更新清单失败: %w", err)
+			return nil, &nonRetryableError{err: fmt.Errorf("解析上游更新清单失败: %w", err)}
 		}
 		if len(list) == 0 {
 			break

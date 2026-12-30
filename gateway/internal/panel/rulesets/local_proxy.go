@@ -163,6 +163,17 @@ func LocalInbounds(st *api.State, rt config.Runtime) (local bool, mixed *url.URL
 	return true, mixed, dns
 }
 
+// LocalFetchProxy resolves a reachable local gateway HTTP/mixed proxy URL
+// for panel background fetches. The returned URL may include Basic Auth
+// credentials and must only be passed to transport dialers (never logged,
+// returned in API responses, or embedded in error messages).
+func LocalFetchProxy(st *api.State, rt config.Runtime) *url.URL {
+	if st == nil || !localGateway(st.Config.Embedded, rt) {
+		return nil
+	}
+	return localFetchProxy(st.Config.Embedded, rt, gatewayInbounds(st))
+}
+
 // localFetchProxy resolves a reachable gateway HTTP/mixed proxy for automatic
 // ruleset fetches, reusing GatewayListenHost so bridge/LAN split panels never
 // mis-probe gateway-only loopback listeners.

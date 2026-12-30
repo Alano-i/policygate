@@ -389,3 +389,151 @@ func TestGatewayInboundPriority(t *testing.T) {
 	publish(`{}`)
 	check("")
 }
+
+func TestLocalFetchProxy(t *testing.T) {
+	if u := LocalFetchProxy(nil, config.Runtime{GatewayDriver: "native_agent"}); u != nil {
+		t.Fatalf("nil state must return nil, got %v", u)
+	}
+
+	// Empty DataDir (no live/overlay inbounds) must return nil and never synthesize 127.0.0.1:7890.
+	embeddedRT := config.Runtime{GatewayDriver: "native_agent"}
+	emptyEmbedded := fixture(t, config.Settings{Embedded: true, Runtime: embeddedRT}).s
+	if u := LocalFetchProxy(emptyEmbedded, embeddedRT); u != nil {
+		t.Fatalf("empty embedded state must return nil, got %v", u)
+	}
+	hostSplitRT := config.Runtime{
+		GatewayDriver:    "native_agent",
+		GatewayAPIURL:    "http://127.0.0.1:9095",
+		GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+	}
+	emptySplit := fixture(t, config.Settings{Embedded: false, Runtime: hostSplitRT}).s
+	if u := LocalFetchProxy(emptySplit, hostSplitRT); u != nil {
+		t.Fatalf("empty host-network split state must return nil, got %v", u)
+	}
+
+	// Embedded mode: http fallback, mixed precedence over http, TLS skip, and optional Basic Auth.
+	if err := emptyEmbedded.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": 8443, "tls": api.M{"enabled": true}},
+		api.M{"type": "http", "listen": "127.0.0.1", "listen_port": 7891, "users": []any{
+			api.M{"username": "u1", "password": "p1"},
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	u := LocalFetchProxy(emptyEmbedded, embeddedRT)
+	if u == nil || u.Scheme != "http" || u.Host != "127.0.0.1:7891" {
+		t.Fatalf("embedded http fallback mismatch: %v", u)
+	}
+	if pw, ok := u.User.Password(); !ok || u.User.Username() != "u1" || pw != "p1" {
+		t.Fatalf("embedded basic auth mismatch: %v", u.User)
+	}
+	if err := emptyEmbedded.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "http", "listen": "127.0.0.1", "listen_port": 7891},
+		api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": 7890},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if u := LocalFetchProxy(emptyEmbedded, embeddedRT); u == nil || u.Host != "127.0.0.1:7890" {
+		t.Fatalf("embedded should prefer mixed over http, got %v", u)
+	}
+
+	// Host-network split returns mixed (preferred) and falls back to http.
+	if err := emptySplit.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "http", "listen": "127.0.0.1", "listen_port": 7891},
+		api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": 7890},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if u := LocalFetchProxy(emptySplit, hostSplitRT); u == nil || u.Host != "127.0.0.1:7890" {
+		t.Fatalf("host-network split mixed mismatch: %v", u)
+	}
+	if err := emptySplit.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "http", "listen": "::1", "listen_port": 7892},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if u := LocalFetchProxy(emptySplit, hostSplitRT); u == nil || u.Host != "[::1]:7892" {
+		t.Fatalf("host-network split http mismatch: %v", u)
+	}
+
+	// client_only, legacy_ssh, and remote GatewayCtlURL overriding old UDS must return nil.
+	for _, tc := range []struct {
+		name     string
+		embedded bool
+		rt       config.Runtime
+	}{
+		{
+			name:     "client_only",
+			embedded: true,
+			rt: config.Runtime{
+				DeploymentMode:   "client_only",
+				GatewayDriver:    "native_agent",
+				GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+			},
+		},
+		{
+			name:     "legacy_ssh",
+			embedded: true,
+			rt: config.Runtime{
+				GatewayDriver:    "legacy_ssh",
+				GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+			},
+		},
+		{
+			name:     "remote_ctl_url_overrides_uds",
+			embedded: false,
+			rt: config.Runtime{
+				GatewayDriver:    "native_agent",
+				GatewayAPIURL:    "http://127.0.0.1:9095",
+				GatewayCtlURL:    "http://192.0.2.20:9876",
+				GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture(t, config.Settings{Embedded: tc.embedded, Runtime: tc.rt}).s
+			if err := s.SaveOverlay(api.M{"inbounds": []any{
+				api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": 7890},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if u := LocalFetchProxy(s, tc.rt); u != nil {
+				t.Fatalf("%s must return nil, got %v", tc.name, u)
+			}
+		})
+	}
+
+	// Bridge split (UDS + non-loopback GatewayAPIURL) skips 127.0.0.1/::1 and maps 0.0.0.0/:: to GatewayAPIURL host.
+	for _, apiURL := range []string{"http://192.0.2.10:9095", "http://gateway.example:9095"} {
+		wantHost := "192.0.2.10"
+		if strings.Contains(apiURL, "gateway.example") {
+			wantHost = "gateway.example"
+		}
+		bridgeRT := config.Runtime{
+			GatewayDriver:    "native_agent",
+			GatewayAPIURL:    apiURL,
+			GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+		}
+		s := fixture(t, config.Settings{Embedded: false, Runtime: bridgeRT}).s
+		for _, listen := range []string{"127.0.0.1", "::1"} {
+			if err := s.SaveOverlay(api.M{"inbounds": []any{
+				api.M{"type": "mixed", "listen": listen, "listen_port": 7890},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if u := LocalFetchProxy(s, bridgeRT); u != nil {
+				t.Fatalf("bridge split (%s) must skip %s loopback, got %v", apiURL, listen, u)
+			}
+		}
+		for _, listen := range []string{"0.0.0.0", "::"} {
+			if err := s.SaveOverlay(api.M{"inbounds": []any{
+				api.M{"type": "mixed", "listen": listen, "listen_port": 7890},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if u := LocalFetchProxy(s, bridgeRT); u == nil || u.Host != net.JoinHostPort(wantHost, "7890") {
+				t.Fatalf("bridge split (%s) listen=%s got %v, want %s:7890", apiURL, listen, u, wantHost)
+			}
+		}
+	}
+}
