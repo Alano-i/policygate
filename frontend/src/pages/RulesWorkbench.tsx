@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Code2,
   Database,
+  ExternalLink,
   Eye,
   GripVertical,
   Laptop,
@@ -59,6 +60,16 @@ import {
   summarizeDetourSaveResult,
   type RunPolicyMutation,
 } from "../utils/rulesetDownload";
+import {
+  deriveClashUrlFromSingbox,
+  formatCustomRuleSearchText,
+  formatCustomRuleTooltip,
+  getSafeExternalHref,
+  suggestCustomRuleTag,
+  summarizeCustomRuleUrls,
+  validateAndBuildCustomConfig,
+  type CustomRuleUrlsDraft,
+} from "../utils/customRuleset";
 import type {
   ConflictFinding,
   DomainTestResponse,
@@ -137,7 +148,10 @@ function getRuleDetail(r: RouteRule): string {
     const draft = conditionDraft(r);
     parts.push(...[draft.addresses, draft.ports, draft.protocols.join(", "), draft.network.toUpperCase()].filter(Boolean));
   }
-  if (r.custom?.urls) parts.push("custom remote ruleset");
+  if (r.custom) {
+    const summary = summarizeCustomRuleUrls(r.custom);
+    if (summary) parts.push(summary);
+  }
   if (r.surge?.list) {
     const l = Array.isArray(r.surge.list) ? r.surge.list.join(",") : r.surge.list;
     parts.push(`surge: ${l}`);
@@ -366,9 +380,15 @@ export function RulesWorkbench({
   const [advancedWhy, setAdvancedWhy] = useState("");
   const [newConditions, setNewConditions] = useState(conditionDraft());
   const [editConditions, setEditConditions] = useState(conditionDraft());
-  const [saMode, setSaMode] = useState<"geosite" | "domain">("geosite");
+  const [saMode, setSaMode] = useState<"geosite" | "domain" | "custom">("geosite");
   const [saGeosite, setSaGeosite] = useState("");
   const [saSurgeList, setSaSurgeList] = useState("");
+  const [saCustomDraft, setSaCustomDraft] = useState<CustomRuleUrlsDraft>({
+    tag: "",
+    singbox: "",
+    clash: "",
+    surge: "",
+  });
   const [saTarget, setSaTarget] = useState(() => pickSmartDefaultExit(data.policy));
   const [saWhy, setSaWhy] = useState("");
   const [saDomainInput, setSaDomainInput] = useState("");
@@ -435,6 +455,9 @@ export function RulesWorkbench({
     domain: string;
     domain_keyword: string;
     surge_list: string;
+    custom_singbox: string;
+    custom_clash: string;
+    custom_surge: string;
   } | null>(null);
 
   const policy = data.policy;
@@ -811,7 +834,7 @@ export function RulesWorkbench({
       if (filterKind === "constraint" && !regionNames.has(rule.to)) return false;
       if (filterKind === "conflict" && conflicts.length === 0) return false;
       if (!q) return true;
-      const hay = `${getRuleLabel(rule)} ${getRuleDetail(rule)} ${rule.to} ${rule.why || ""}`.toLowerCase();
+      const hay = `${getRuleLabel(rule)} ${getRuleDetail(rule)} ${formatCustomRuleSearchText(rule.custom)} ${rule.to} ${rule.why || ""}`.toLowerCase();
       return hay.includes(q);
     });
   }, [routeEntries, search, filterKind, regionNames, targetFilter]);
@@ -1301,7 +1324,7 @@ export function RulesWorkbench({
       flash("error", "请输入或选择一个 Geosite 合集");
       return;
     }
-    if (saMode !== "geosite" && !saDomainInput.trim()) {
+    if (saMode === "domain" && !saDomainInput.trim()) {
       flash("error", "请输入至少一个域名（多个可用逗号分隔）");
       return;
     }
@@ -1309,7 +1332,27 @@ export function RulesWorkbench({
       let requestFn: () => Promise<PolicyResponse>;
       let onSuccess: () => void;
 
-      if (saMode === "geosite") {
+      if (saMode === "custom") {
+        const checked = validateAndBuildCustomConfig(saCustomDraft, policy.routes, { allowAutoTag: true });
+        if (!checked.ok) {
+          flash("error", checked.error);
+          return;
+        }
+        const targetExit = saTarget;
+        requestFn = () =>
+          api.quickAdd({
+            mode: "new_custom",
+            tag: checked.tag,
+            custom: checked.custom,
+            to: targetExit,
+            why: saWhy.trim() || undefined,
+          });
+        onSuccess = () => {
+          flash("ok", `已添加远程规则集 ${checked.tag} → ${formatExitLabel(targetExit)} 到草稿`);
+          setSaCustomDraft({ tag: "", singbox: "", clash: "", surge: "" });
+          setSaWhy("");
+        };
+      } else if (saMode === "geosite") {
         const geositeCat = saGeosite.trim();
         const targetExit = saTarget;
         const payload: Record<string, unknown> = {
@@ -1475,12 +1518,20 @@ export function RulesWorkbench({
       domain: (r.domain || []).join(", "),
       domain_keyword: (r.domain_keyword || []).join(", "),
       surge_list: Array.isArray(sList) ? sList.join(", ") : sList || "",
+      custom_singbox: r.custom?.urls?.singbox || "",
+      custom_clash: r.custom?.urls?.clash || "",
+      custom_surge: r.custom?.urls?.surge || "",
     });
   };
 
   const saveEditModal = async () => {
     if (saving || editIdx === null || !editDraft) return;
     const orig = policy.routes[editIdx];
+    if (!orig) {
+      setEditIdx(null);
+      setEditDraft(null);
+      return;
+    }
     const kind = getRuleKind(orig);
     const updated: RouteRule = { ...orig, to: editDraft.to };
     if (editDraft.why.trim()) updated.why = editDraft.why.trim();
@@ -1498,6 +1549,23 @@ export function RulesWorkbench({
       else delete updated.domain;
       if (dk.length) updated.domain_keyword = dk;
       else delete updated.domain_keyword;
+    } else if (kind === "custom") {
+      const checked = validateAndBuildCustomConfig(
+        {
+          tag: editDraft.tag,
+          singbox: editDraft.custom_singbox,
+          clash: editDraft.custom_clash,
+          surge: editDraft.custom_surge,
+        },
+        policy.routes,
+        { excludeIndex: editIdx, baseCustom: orig.custom, allowAutoTag: false }
+      );
+      if (!checked.ok) {
+        flash("error", checked.error);
+        return;
+      }
+      updated.tag = checked.tag;
+      updated.custom = checked.custom;
     } else if (kind === "geosite" || kind === "geoip" || kind === "geoip-lite") {
       const sl = editDraft.surge_list.split(",").map((x) => x.trim()).filter(Boolean);
       if (sl.length > 0) {
@@ -1689,6 +1757,8 @@ export function RulesWorkbench({
     </div>
   );
 
+  const editingRoute = editIdx !== null ? policy.routes[editIdx] : undefined;
+
   return (
     <div className="space-y-3 sm:space-y-4">
       {/* Page Header */}
@@ -1819,6 +1889,18 @@ export function RulesWorkbench({
                   }}
                 >
                   按域名添加
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaMode("custom")}
+                  className="px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer transition"
+                  style={{
+                    background: saMode === "custom" ? "var(--accent-soft)" : "var(--surface-2)",
+                    color: saMode === "custom" ? "var(--accent)" : "var(--text-secondary)",
+                    border: `1px solid ${saMode === "custom" ? "var(--accent)" : "transparent"}`,
+                  }}
+                >
+                  远程规则集 (Custom)
                 </button>
                 <button type="button" className="pp-btn !py-1 !px-2.5 text-xs" disabled={yamlDirty || saving}
                   onClick={() => setAdvancedOpen(true)}>
@@ -2138,6 +2220,182 @@ export function RulesWorkbench({
                     type="submit"
                     className="pp-btn pp-btn-primary text-xs"
                     disabled={saving || !saGeosite.trim()}
+                  >
+                    <Plus size={13} /> 加入草稿
+                  </button>
+                </div>
+              </>
+            ) : saMode === "custom" ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                  <div className="sm:col-span-6 space-y-1">
+                    <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      规则标签 (tag，留空按 URL 自动生成)
+                    </label>
+                    <input
+                      className="pp-input w-full mono text-xs"
+                      placeholder={
+                        saCustomDraft.singbox.trim()
+                          ? suggestCustomRuleTag(saCustomDraft.singbox, policy.routes)
+                          : "如 apple-ai / custom-rules"
+                      }
+                      value={saCustomDraft.tag}
+                      onChange={(e) => setSaCustomDraft({ ...saCustomDraft, tag: e.target.value })}
+                    />
+                  </div>
+                  <div className="sm:col-span-6 space-y-1">
+                    <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      备注（可选）
+                    </label>
+                    <input
+                      className="pp-input w-full text-xs"
+                      placeholder="记录外部规则集来源或用途"
+                      value={saWhy}
+                      onChange={(e) => setSaWhy(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                        sing-box 规则集 URL（<span className="mono">.srs</span>，必填）
+                      </label>
+                      <div className="inline-flex items-center gap-2">
+                        {!saCustomDraft.clash.trim() && deriveClashUrlFromSingbox(saCustomDraft.singbox) && (
+                          <button
+                            type="button"
+                            className="pg-inline-action text-[11px] cursor-pointer"
+                            style={{ color: "var(--accent)" }}
+                            onClick={() => {
+                              const derived = deriveClashUrlFromSingbox(saCustomDraft.singbox);
+                              if (derived) setSaCustomDraft({ ...saCustomDraft, clash: derived });
+                            }}
+                          >
+                            自动推导 Clash 链接
+                          </button>
+                        )}
+                        {getSafeExternalHref(saCustomDraft.singbox) && (
+                          <a
+                            href={getSafeExternalHref(saCustomDraft.singbox)!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px]"
+                            style={{ color: "var(--accent)" }}
+                            title="在新标签页打开验证远程文件"
+                          >
+                            打开检查 <ExternalLink size={11} />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      className="pp-input w-full mono text-xs"
+                      placeholder="https://raw.githubusercontent.com/.../ruleset.srs"
+                      value={saCustomDraft.singbox}
+                      onChange={(e) => setSaCustomDraft({ ...saCustomDraft, singbox: e.target.value })}
+                      required
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          Clash / Mihomo 规则集 URL（<span className="mono">.yaml / .mrs</span>，可选）
+                        </label>
+                        {getSafeExternalHref(saCustomDraft.clash) && (
+                          <a
+                            href={getSafeExternalHref(saCustomDraft.clash)!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px]"
+                            style={{ color: "var(--accent)" }}
+                            title="在新标签页打开验证远程文件"
+                          >
+                            打开检查 <ExternalLink size={11} />
+                          </a>
+                        )}
+                      </div>
+                      <input
+                        className="pp-input w-full mono text-xs"
+                        placeholder="https://raw.githubusercontent.com/.../ruleset.yaml"
+                        value={saCustomDraft.clash}
+                        onChange={(e) => setSaCustomDraft({ ...saCustomDraft, clash: e.target.value })}
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          Surge 规则集 URL（<span className="mono">.list</span>，可选）
+                        </label>
+                        {getSafeExternalHref(saCustomDraft.surge) && (
+                          <a
+                            href={getSafeExternalHref(saCustomDraft.surge)!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px]"
+                            style={{ color: "var(--accent)" }}
+                            title="在新标签页打开验证远程文件"
+                          >
+                            打开检查 <ExternalLink size={11} />
+                          </a>
+                        )}
+                      </div>
+                      <input
+                        className="pp-input w-full mono text-xs"
+                        placeholder="https://raw.githubusercontent.com/.../ruleset.list"
+                        value={saCustomDraft.surge}
+                        onChange={(e) => setSaCustomDraft({ ...saCustomDraft, surge: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                    目标出口
+                  </div>
+                  {renderExitPills(saTarget, setSaTarget)}
+                </div>
+
+                {saTarget === "REJECT" && (
+                  <StatusBanner tone="critical" compact>
+                    当前目标为拦截（REJECT），命中该远程规则集的流量将无法访问，请确认后再保存。
+                  </StatusBanner>
+                )}
+
+                <div
+                  className="px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                >
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {saCustomDraft.singbox.trim() ? (
+                      <>
+                        将添加远程规则集{" "}
+                        <strong className="mono">
+                          {saCustomDraft.tag.trim() || suggestCustomRuleTag(saCustomDraft.singbox, policy.routes)}
+                        </strong>{" "}
+                        → <strong>{formatExitLabel(saTarget)}</strong>（
+                        {summarizeCustomRuleUrls({
+                          urls: {
+                            singbox: saCustomDraft.singbox,
+                            clash: saCustomDraft.clash || undefined,
+                            surge: saCustomDraft.surge || undefined,
+                          },
+                        })}
+                        ）
+                      </>
+                    ) : (
+                      "请填写 sing-box (.srs) 远程规则集链接并选择目标出口"
+                    )}
+                  </span>
+                  <button
+                    type="submit"
+                    className="pp-btn pp-btn-primary text-xs"
+                    disabled={saving || !saCustomDraft.singbox.trim()}
                   >
                     <Plus size={13} /> 加入草稿
                   </button>
@@ -3463,7 +3721,7 @@ export function RulesWorkbench({
                 <Search size={14} className="absolute left-2.5 top-2.5" style={{ color: "var(--text-muted)" }} />
                 <input
                   className="pp-input w-full !pl-8 text-xs"
-                  placeholder="筛选规则名、域名、出口或备注..."
+                  placeholder="筛选规则名、域名、远程链接、出口或备注..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -3689,7 +3947,11 @@ export function RulesWorkbench({
                           )}
                         </div>
                         {getRuleDetail(rule) && (
-                          <div className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md xl:max-w-xl 2xl:max-w-xl" title={getRuleDetail(rule)} style={{ color: "var(--text-secondary)" }}>
+                          <div
+                            className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md xl:max-w-xl 2xl:max-w-xl"
+                            title={rule.custom ? formatCustomRuleTooltip(rule.custom) || getRuleDetail(rule) : getRuleDetail(rule)}
+                            style={{ color: "var(--text-secondary)" }}
+                          >
                             {getRuleDetail(rule)}
                           </div>
                         )}
@@ -3931,14 +4193,14 @@ export function RulesWorkbench({
       </Modal>
 
       <Modal
-        open={editIdx !== null && editDraft !== null}
-        title={editIdx !== null ? `编辑规则 #${editIdx + 1} · ${getRuleLabel(policy.routes[editIdx])}` : ""}
+        open={Boolean(editingRoute && editDraft)}
+        title={editingRoute && editIdx !== null ? `编辑规则 #${editIdx + 1} · ${getRuleLabel(editingRoute)}` : ""}
         onClose={() => {
           setEditIdx(null);
           setEditDraft(null);
         }}
       >
-        {editIdx !== null && editDraft && (
+        {editingRoute && editDraft && (
           <div className="space-y-3 text-xs">
             <div>
               <label className="block mb-1 font-medium">出口目标 (to)</label>
@@ -3963,7 +4225,7 @@ export function RulesWorkbench({
               />
             </div>
 
-            {getRuleKind(policy.routes[editIdx]) === "inline" ? (
+            {getRuleKind(editingRoute) === "inline" ? (
               <>
                 <div>
                   <label className="block mb-1 font-medium">标签 (tag)</label>
@@ -3999,7 +4261,106 @@ export function RulesWorkbench({
                   />
                 </div>
               </>
-            ) : getRuleKind(policy.routes[editIdx]) === "advanced" ? null : (
+            ) : getRuleKind(editingRoute) === "custom" ? (
+              <>
+                <div>
+                  <label className="block mb-1 font-medium">规则标签 (tag)</label>
+                  <input
+                    className="pp-input w-full mono"
+                    placeholder="如 apple-ai"
+                    value={editDraft.tag}
+                    onChange={(e) => setEditDraft({ ...editDraft, tag: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="font-medium">
+                      sing-box 规则集 URL（<span className="mono">.srs</span>，必填）
+                    </label>
+                    <div className="inline-flex items-center gap-2 text-xs">
+                      {!editDraft.custom_clash.trim() && deriveClashUrlFromSingbox(editDraft.custom_singbox) && (
+                        <button
+                          type="button"
+                          className="pg-inline-action cursor-pointer"
+                          style={{ color: "var(--accent)" }}
+                          onClick={() => {
+                            const derived = deriveClashUrlFromSingbox(editDraft.custom_singbox);
+                            if (derived) setEditDraft({ ...editDraft, custom_clash: derived });
+                          }}
+                        >
+                          自动推导 Clash 链接
+                        </button>
+                      )}
+                      {getSafeExternalHref(editDraft.custom_singbox) && (
+                        <a
+                          href={getSafeExternalHref(editDraft.custom_singbox)!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-0.5"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          打开检查 <ExternalLink size={12} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    className="pp-input w-full mono text-xs"
+                    placeholder="https://raw.githubusercontent.com/.../ruleset.srs"
+                    value={editDraft.custom_singbox}
+                    onChange={(e) => setEditDraft({ ...editDraft, custom_singbox: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="font-medium">
+                      Clash / Mihomo 规则集 URL（<span className="mono">.yaml / .mrs</span>，可选）
+                    </label>
+                    {getSafeExternalHref(editDraft.custom_clash) && (
+                      <a
+                        href={getSafeExternalHref(editDraft.custom_clash)!}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-0.5 text-xs"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        打开检查 <ExternalLink size={12} />
+                      </a>
+                    )}
+                  </div>
+                  <input
+                    className="pp-input w-full mono text-xs"
+                    placeholder="https://raw.githubusercontent.com/.../ruleset.yaml"
+                    value={editDraft.custom_clash}
+                    onChange={(e) => setEditDraft({ ...editDraft, custom_clash: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="font-medium">
+                      Surge 规则集 URL（<span className="mono">.list</span>，可选）
+                    </label>
+                    {getSafeExternalHref(editDraft.custom_surge) && (
+                      <a
+                        href={getSafeExternalHref(editDraft.custom_surge)!}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-0.5 text-xs"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        打开检查 <ExternalLink size={12} />
+                      </a>
+                    )}
+                  </div>
+                  <input
+                    className="pp-input w-full mono text-xs"
+                    placeholder="https://raw.githubusercontent.com/.../ruleset.list"
+                    value={editDraft.custom_surge}
+                    onChange={(e) => setEditDraft({ ...editDraft, custom_surge: e.target.value })}
+                  />
+                </div>
+              </>
+            ) : getRuleKind(editingRoute) === "advanced" ? null : (
               <div>
                 <label className="block mb-1 font-medium">Surge blackmatrix7 列表名（逗号分隔，留空使用默认映射）</label>
                 <input
@@ -4011,7 +4372,7 @@ export function RulesWorkbench({
               </div>
             )}
 
-            <details open={conditionLabels(policy.routes[editIdx]).length > 0}>
+            <details open={conditionLabels(editingRoute).length > 0}>
               <summary className="cursor-pointer mb-2 font-medium" style={{ color: "var(--accent)" }}>高级匹配</summary>
               <RouteConditions value={editConditions} onChange={setEditConditions} />
             </details>

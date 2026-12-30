@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"net/url"
 	"path"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +34,66 @@ var positive = regexp.MustCompile("[1-9]")
 var mac = regexp.MustCompile("^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$")
 var hostname = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,251}[a-zA-Z0-9])?$")
 var lease = regexp.MustCompile("^/[a-zA-Z0-9_./-]+$")
+
+func validCustomRulesetURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == ',' || r == '"' || r == '\'' || r == '`' {
+			return "", false
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return "", false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	if p := u.Port(); p != "" {
+		portNum, err := strconv.Atoi(p)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+func optionalStringField(m api.M, key string) (val string, present, ok bool) {
+	if m == nil {
+		return "", false, true
+	}
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return "", false, true
+	}
+	s, isStr := raw.(string)
+	return s, true, isStr
+}
+
+func isMrsRuleset(customObj, urlsObj api.M) bool {
+	if strings.EqualFold(strings.TrimSpace(api.S(customObj, "format")), "mrs") {
+		return true
+	}
+	cl := strings.TrimSpace(api.S(urlsObj, "clash"))
+	if cl == "" {
+		return false
+	}
+	if u, err := url.Parse(cl); err == nil {
+		return strings.HasSuffix(strings.ToLower(u.Path), ".mrs")
+	}
+	return strings.HasSuffix(strings.ToLower(cl), ".mrs")
+}
+
+func validCustomFormat(s string) bool {
+	return s == "yaml" || s == "mrs" || s == "text"
+}
+
+func validCustomBehavior(s string) bool {
+	return s == "domain" || s == "ipcidr" || s == "classical"
+}
 
 func norm(t string) string {
 	if t == "DIRECT" {
@@ -533,8 +595,61 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			}
 			r["tag"] = tag
 			r["type"] = k
-			if api.S(api.Obj(r["urls"]), "singbox") == "" {
+			uObj := c.object(r, "urls")
+			r["urls"] = uObj
+			if sbRaw, sbPresent, sbIsStr := optionalStringField(uObj, "singbox"); sbPresent && !sbIsStr {
+				c.bad("routes[%d] custom.urls.singbox 必须是字符串", i)
+			} else if strings.TrimSpace(sbRaw) == "" {
 				c.bad("rule_set 缺少有效定义：%s", tag)
+			} else if cleanSB, ok := validCustomRulesetURL(sbRaw); !ok {
+				c.bad("routes[%d] custom.urls.singbox 必须是有效的 HTTP(S) URL", i)
+			} else {
+				uObj["singbox"] = cleanSB
+			}
+			for _, cli := range []string{"clash", "surge"} {
+				rawVal, present, isStr := optionalStringField(uObj, cli)
+				if !present {
+					continue
+				}
+				if !isStr {
+					c.bad("routes[%d] custom.urls.%s 必须是字符串", i, cli)
+					continue
+				}
+				if trimmedVal := strings.TrimSpace(rawVal); trimmedVal != "" {
+					if cleanVal, ok := validCustomRulesetURL(trimmedVal); !ok {
+						c.bad("routes[%d] custom.urls.%s 必须是有效的 HTTP(S) URL", i, cli)
+					} else {
+						uObj[cli] = cleanVal
+					}
+				} else {
+					delete(uObj, cli)
+				}
+			}
+			if rawFmt, present, isStr := optionalStringField(r, "format"); present {
+				if !isStr {
+					c.bad("routes[%d] custom.format 必须是字符串", i)
+				} else if lowerFmt := strings.ToLower(strings.TrimSpace(rawFmt)); lowerFmt != "" {
+					if !validCustomFormat(lowerFmt) {
+						c.bad("routes[%d] custom.format 仅支持 yaml、mrs 或 text", i)
+					} else {
+						r["format"] = lowerFmt
+					}
+				} else {
+					delete(r, "format")
+				}
+			}
+			if rawBeh, present, isStr := optionalStringField(r, "behavior"); present {
+				if !isStr {
+					c.bad("routes[%d] custom.behavior 必须是字符串", i)
+				} else if lowerBeh := strings.ToLower(strings.TrimSpace(rawBeh)); lowerBeh != "" {
+					if !validCustomBehavior(lowerBeh) {
+						c.bad("routes[%d] custom.behavior 仅支持 domain、ipcidr 或 classical", i)
+					} else {
+						r["behavior"] = lowerBeh
+					}
+				} else {
+					delete(r, "behavior")
+				}
 			}
 		case "inline":
 			r["tag"] = tag

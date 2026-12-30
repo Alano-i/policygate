@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -33,8 +35,15 @@ func coverage(r api.M) (bool, string) {
 	case "inline", "advanced":
 		return true, k
 	case "custom":
-		u := api.Obj(api.Obj(r["custom"])["urls"])
-		if api.S(u, "clash") != "" || api.S(u, "surge") != "" {
+		cObj := api.Obj(r["custom"])
+		u := api.Obj(cObj["urls"])
+		if api.S(u, "surge") != "" {
+			return true, k
+		}
+		if api.S(u, "clash") != "" {
+			if isMrsRuleset(cObj, u) {
+				return false, "custom 的 Clash 链接为 mrs 二进制格式，缺少 surge URL"
+			}
 			return true, k
 		}
 		return false, "custom 缺少 surge/clash URL"
@@ -448,7 +457,7 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 		return api.Bad("无效匹配类型")
 	}
 	ds := domains(append(api.Strings(b["domains"]), strings.Fields(strings.ReplaceAll(api.S(b, "domain"), ",", " "))...))
-	if mode != "new_geosite" && len(ds) == 0 {
+	if mode != "new_geosite" && mode != "new_custom" && len(ds) == 0 {
 		return api.Bad("请提供至少一个域名")
 	}
 	if mode == "merge_group" {
@@ -521,6 +530,127 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 			}
 			if catch(c) && idx == len(routes) {
 				idx = i
+			}
+		}
+	case "new_custom":
+		if b["custom"] != nil && api.Obj(b["custom"]) == nil {
+			return api.Bad("custom 必须是对象")
+		}
+		customIn := api.Obj(b["custom"])
+		var urlsIn api.M
+		if customIn != nil && customIn["urls"] != nil {
+			urlsIn = api.Obj(customIn["urls"])
+			if urlsIn == nil {
+				return api.Bad("custom.urls 必须是对象")
+			}
+		} else if b["urls"] != nil {
+			urlsIn = api.Obj(b["urls"])
+			if urlsIn == nil {
+				return api.Bad("urls 必须是对象")
+			}
+		}
+		sbRaw, _, sbIsStr := optionalStringField(urlsIn, "singbox")
+		if !sbIsStr {
+			return api.Bad("singbox 规则集 URL 必须是字符串")
+		}
+		sbURL, ok := validCustomRulesetURL(sbRaw)
+		if !ok {
+			return api.Bad("必须提供有效的 sing-box 远程规则集 HTTP(S) URL（禁止空格、逗号与内嵌凭据）")
+		}
+		urlsOut := api.M{"singbox": sbURL}
+		for _, cli := range []string{"clash", "surge"} {
+			rawVal, present, isStr := optionalStringField(urlsIn, cli)
+			if !present {
+				continue
+			}
+			if !isStr {
+				return api.Bad(fmt.Sprintf("%s 规则集 URL 必须是字符串", cli))
+			}
+			if raw := strings.TrimSpace(rawVal); raw != "" {
+				val, valid := validCustomRulesetURL(raw)
+				if !valid {
+					return api.Bad(fmt.Sprintf("%s 规则集 URL 格式无效（禁止空格、逗号与内嵌凭据）", cli))
+				}
+				urlsOut[cli] = val
+			}
+		}
+		takenTag := func(cand string) bool {
+			if cand == "geoip-cn" {
+				return true
+			}
+			return slices.ContainsFunc(routes, func(x any) bool {
+				rx := api.Obj(x)
+				if api.S(rx, "tag") == cand {
+					return true
+				}
+				for _, gk := range geo {
+					if gv := api.S(rx, gk); gv != "" && gk+"-"+gv == cand {
+						return true
+					}
+				}
+				return false
+			})
+		}
+		rawTag, tagPresent, tagIsStr := optionalStringField(b, "tag")
+		if tagPresent && !tagIsStr {
+			return api.Bad("规则标签 (tag) 必须是字符串")
+		}
+		tag := strings.TrimSpace(rawTag)
+		if tag == "" {
+			u, _ := url.Parse(sbURL)
+			baseName := path.Base(u.Path)
+			if dot := strings.LastIndex(baseName, "."); dot > 0 {
+				baseName = baseName[:dot]
+			}
+			slug := strings.Trim(regexp.MustCompile("[^a-z0-9-]+").ReplaceAllString(strings.ToLower(baseName), "-"), "-")
+			if slug == "" {
+				slug = "custom-ruleset"
+			}
+			tag = slug[:min(36, len(slug))]
+			base := tag
+			for i := 2; takenTag(tag); i++ {
+				tag = fmt.Sprintf("%s-%d", base, i)
+			}
+		} else {
+			if !regexp.MustCompile(`^[A-Za-z0-9._-]+$`).MatchString(tag) {
+				return api.Bad("规则标签 (tag) 仅支持字母、数字、连字符、下划线与点号")
+			}
+			if takenTag(tag) {
+				return api.Bad(fmt.Sprintf("规则标签 %s 已存在或为系统保留名", tag))
+			}
+		}
+		customOut := api.M{"urls": urlsOut}
+		rawFmt, fmtPresent, fmtIsStr := optionalStringField(customIn, "format")
+		if fmtPresent && !fmtIsStr {
+			return api.Bad("custom.format 必须是字符串")
+		}
+		if fmtVal := strings.ToLower(strings.TrimSpace(rawFmt)); fmtVal != "" {
+			if !validCustomFormat(fmtVal) {
+				return api.Bad("custom.format 仅支持 yaml、mrs 或 text")
+			}
+			customOut["format"] = fmtVal
+		} else if isMrsRuleset(nil, urlsOut) {
+			customOut["format"] = "mrs"
+		}
+		rawBeh, behPresent, behIsStr := optionalStringField(customIn, "behavior")
+		if behPresent && !behIsStr {
+			return api.Bad("custom.behavior 必须是字符串")
+		}
+		if beh := strings.ToLower(strings.TrimSpace(rawBeh)); beh != "" {
+			if !validCustomBehavior(beh) {
+				return api.Bad("custom.behavior 仅支持 domain、ipcidr 或 classical")
+			}
+			customOut["behavior"] = beh
+		}
+		r["tag"] = tag
+		r["custom"] = customOut
+		res["tag"] = tag
+		idx = len(routes)
+		for i, x := range routes {
+			rx := api.Obj(x)
+			if catch(api.S(rx, "geosite")) || catch(api.S(rx, "geoip")) || catch(api.S(rx, "geoip-lite")) {
+				idx = i
+				break
 			}
 		}
 	default:
