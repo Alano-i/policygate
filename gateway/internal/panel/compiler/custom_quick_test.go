@@ -71,6 +71,9 @@ final: 漏网之鱼
 	badPayloads := []api.M{
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "javascript:alert(1)"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://:443/r.srs"}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org:65536/r.srs"}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org:0/r.srs"}}},
+		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org:/r.srs"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org/a.srs", "surge": "https://example.org/a,DIRECT/b.list"}}},
 		{"mode": "new_custom", "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://user:pass@example.org/a.srs"}}},
 		{"mode": "new_custom", "tag": 123, "to": "苹果AI", "custom": api.M{"urls": api.M{"singbox": "https://example.org/a.srs"}}},

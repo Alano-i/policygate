@@ -25,6 +25,10 @@ export function isValidCustomRulesetUrl(raw: string): boolean {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     if (!parsed.hostname || parsed.username || parsed.password) return false;
+    if (parsed.port !== "") {
+      const portNum = Number(parsed.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+    }
     return true;
   } catch {
     return false;

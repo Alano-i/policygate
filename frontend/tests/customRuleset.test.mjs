@@ -73,6 +73,8 @@ test("URL security validation rejects commas, spaces, embedded credentials, and 
   assert.equal(isValidCustomRulesetUrl("https://example.org/a b.srs"), false);
   assert.equal(isValidCustomRulesetUrl("https://example.org/a,DIRECT/b.list"), false);
   assert.equal(isValidCustomRulesetUrl("https://user:pass@example.org/a.srs"), false);
+  assert.equal(isValidCustomRulesetUrl("https://example.org:65536/a.srs"), false);
+  assert.equal(isValidCustomRulesetUrl("https://example.org:0/a.srs"), false);
   assert.equal(getSafeExternalHref("https://example.org/a,DIRECT/b.list"), null);
   assert.equal(getSafeExternalHref(" https://example.org/ok.srs "), "https://example.org/ok.srs");
 
