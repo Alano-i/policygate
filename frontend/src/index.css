@@ -51,6 +51,10 @@
   --spotlight-bg: rgba(37, 125, 224, 0.072);
   --spotlight-border: rgba(37, 125, 224, 0.3);
   --glass-bg: rgba(255, 255, 255, 0.84);
+  --glass-bar-mobile-bg: rgba(255, 255, 255, 0.94);
+  --glass-bar-mobile-shadow-top: 0 -8px 24px -12px rgba(15, 23, 42, 0.16);
+  --glass-bar-mobile-shadow-bottom: 0 6px 20px -12px rgba(15, 23, 42, 0.14);
+  --pg-mobile-nav-height: 58px;
   --glass-surface: rgba(255, 255, 255, 0.91);
   --glass-backdrop: rgba(15, 23, 42, 0.34);
   --glass-rim: rgba(255, 255, 255, 0.85);
@@ -135,6 +139,9 @@
   --spotlight-bg: rgba(51, 140, 237, 0.09);
   --spotlight-border: rgba(88, 166, 255, 0.36);
   --glass-bg: rgba(23, 23, 25, 0.78);
+  --glass-bar-mobile-bg: rgba(22, 23, 27, 0.94);
+  --glass-bar-mobile-shadow-top: 0 -10px 28px -10px rgba(0, 0, 0, 0.62);
+  --glass-bar-mobile-shadow-bottom: 0 8px 24px -12px rgba(0, 0, 0, 0.52);
   --glass-surface: rgba(25, 26, 30, 0.88);
   --glass-backdrop: rgba(3, 5, 10, 0.62);
   --glass-rim: rgba(255, 255, 255, 0.08);
@@ -192,6 +199,18 @@ html {
   scrollbar-gutter: stable;
   background-color: var(--bg);
   color: var(--text-primary);
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  overflow-x: clip;
+}
+
+.pg-viewport-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 /* Full-viewport dashboard manages its own surface & theme without a reserved console gutter */
@@ -836,6 +855,54 @@ samp {
 
 .pg-sidebar-icon[data-active="true"] {
   animation: pg-nav-icon-pop 300ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.pg-topbar {
+  padding-top: env(safe-area-inset-top, 0px);
+  min-height: calc(3.5rem + env(safe-area-inset-top, 0px));
+}
+
+.pg-mobile-nav {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  max-width: 100%;
+  height: calc(var(--pg-mobile-nav-height) + env(safe-area-inset-bottom, 0px));
+  padding: 0 4px env(safe-area-inset-bottom, 0px);
+  background: var(--glass-bar-mobile-bg);
+  box-shadow: var(--glass-bar-mobile-shadow-top);
+}
+
+.pg-mobile-more-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 8px;
+  width: min(264px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - var(--pg-mobile-nav-height) - env(safe-area-inset-bottom, 0px) - 76px);
+  max-height: calc(100dvh - var(--pg-mobile-nav-height) - env(safe-area-inset-bottom, 0px) - 76px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 767px) {
+  .pg-topbar {
+    background: var(--glass-bar-mobile-bg);
+    box-shadow: var(--glass-bar-mobile-shadow-bottom);
+  }
+
+  .pg-dirty-draft-banner {
+    bottom: calc(var(--pg-mobile-nav-height) + env(safe-area-inset-bottom, 0px) + 8px);
+  }
+
+  .pg-main-mobile-pad {
+    padding-bottom: calc(var(--pg-mobile-nav-height) + env(safe-area-inset-bottom, 0px) + 20px);
+  }
+
+  .pg-main-mobile-pad-dirty {
+    padding-bottom: calc(var(--pg-mobile-nav-height) + env(safe-area-inset-bottom, 0px) + 76px);
+  }
 }
 
 .pg-mobile-nav-indicator {

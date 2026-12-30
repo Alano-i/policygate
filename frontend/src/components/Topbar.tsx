@@ -27,6 +27,8 @@ interface TopbarProps {
   dark: boolean;
   hideQuickSearch?: boolean;
   routeTraceEnabled?: boolean;
+  mobileActionsInBottomNav?: boolean;
+  externalTraceOpenKey?: number;
   onToggleTheme: () => void;
   onJumpQuickAdd: (domain: string) => void;
   onGoDashboard: () => void;
@@ -44,6 +46,8 @@ export function Topbar({
   dark,
   hideQuickSearch = false,
   routeTraceEnabled = false,
+  mobileActionsInBottomNav = false,
+  externalTraceOpenKey = 0,
   onToggleTheme,
   onJumpQuickAdd,
   onGoDashboard,
@@ -64,6 +68,7 @@ export function Topbar({
 
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const lastExternalTraceKeyRef = useRef(externalTraceOpenKey);
 
   const effectiveMode: TopbarSearchMode = routeTraceEnabled ? barMode : "domain";
   const trimmedQuery = query.trim();
@@ -136,6 +141,14 @@ export function Topbar({
     setTraceModalOpen(true);
   };
 
+  useEffect(() => {
+    if (externalTraceOpenKey === lastExternalTraceKeyRef.current) return;
+    lastExternalTraceKeyRef.current = externalTraceOpenKey;
+    if (routeTraceEnabled && externalTraceOpenKey > 0) {
+      openTraceModal("");
+    }
+  }, [externalTraceOpenKey, routeTraceEnabled]);
+
   const switchBarMode = (nextMode: TopbarSearchMode) => {
     setBarMode(nextMode);
     setErr("");
@@ -193,13 +206,15 @@ export function Topbar({
       ? "输入公网 IP 或域名追踪去程"
       : "测域名分流或追踪去程";
 
+  const mobileHiddenBtnClass = mobileActionsInBottomNav ? "!hidden md:!inline-flex" : "";
+
   return (
     <>
       <header
-        className="sticky top-0 z-30 flex items-center justify-between gap-3 px-4 max-[425px]:gap-1 max-[425px]:px-2 md:px-5 h-14 pg-glass-bar"
+        className="sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-5 w-full max-w-full pg-topbar pg-glass-bar"
         style={{ borderBottom: "1px solid var(--border)" }}
       >
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
           <BrandLogo size={22} />
           <span className="font-semibold text-[15px] tracking-tight whitespace-nowrap">PolicyGate</span>
           <span className="hidden xl:inline text-xs whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
@@ -683,9 +698,10 @@ export function Topbar({
         )}
 
         {/* Status pill & utility buttons */}
-        <div className="flex items-center gap-1.5 max-[425px]:gap-1 sm:gap-2 shrink-0 ml-auto md:ml-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 ml-auto md:ml-0">
           <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
           <button
+            type="button"
             onClick={onGoPublish}
             className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full text-xs cursor-pointer transition whitespace-nowrap"
             style={{
@@ -702,7 +718,7 @@ export function Topbar({
             <span className="hidden sm:inline">
               {!hasLive ? "尚未发布" : dirty ? "草稿有未发布改动" : `线上一致 ${liveShortSha ? `(${liveShortSha})` : ""}`}
             </span>
-            <span className="sm:hidden max-[380px]:sr-only">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
+            <span className="sm:hidden max-[360px]:sr-only">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
           </button>
 
           {routeTraceEnabled && (
@@ -719,7 +735,8 @@ export function Topbar({
           )}
 
           <button
-            className="pp-btn !px-1.5 sm:!px-2.5 !py-1 text-xs"
+            type="button"
+            className={`${mobileHiddenBtnClass} pp-btn !px-1.5 sm:!px-2.5 !py-1 text-xs`.trim()}
             onClick={onGoDashboard}
             data-testid="topbar-dashboard-btn"
             title="打开态势大屏 (/dashboard)"
@@ -728,11 +745,19 @@ export function Topbar({
             <Globe size={14} />
             <span className="hidden sm:inline">态势大屏</span>
           </button>
-          {onLogout && <button className="pp-btn !px-2 sm:!px-3 text-xs" onClick={onLogout}>退出</button>}
+          {onLogout && (
+            <button
+              type="button"
+              className={`${mobileHiddenBtnClass} pp-btn !px-2 sm:!px-3 text-xs`.trim()}
+              onClick={onLogout}
+            >
+              退出
+            </button>
+          )}
           {onOpenGuide && (
             <button
               type="button"
-              className="pp-btn !p-1.5"
+              className={`${mobileHiddenBtnClass} pp-btn !p-1.5`.trim()}
               onClick={onOpenGuide}
               title="组网与排障手册"
               aria-label="组网与排障手册"
@@ -743,7 +768,8 @@ export function Topbar({
           )}
           {onGoSettings && (
             <button
-              className="pp-btn !p-1.5"
+              type="button"
+              className={`${mobileHiddenBtnClass} pp-btn !p-1.5`.trim()}
               onClick={onGoSettings}
               title="系统设置"
               aria-label="系统设置"
@@ -753,6 +779,7 @@ export function Topbar({
           )}
 
           <button
+            type="button"
             className="pp-btn !p-1.5"
             onClick={onToggleTheme}
             title={dark ? "切换到浅色模式" : "切换到深色模式"}

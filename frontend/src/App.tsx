@@ -148,10 +148,10 @@ export function App() {
       delayedLoadingVisible: showAuthLoading,
     });
     if (authView === "blank") {
-      return <main className="min-h-screen pg-app-shell" aria-busy="true" />;
+      return <main className="min-h-screen pg-viewport-shell pg-app-shell" aria-busy="true" />;
     }
     return (
-      <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+      <main className="min-h-screen pg-viewport-shell grid place-items-center p-6 pg-app-shell">
         {authView === "error" ? (
           <div className="pp-card pg-page-enter p-6 text-center text-sm max-w-sm w-full">
             <div style={{ color: "var(--critical-ink)" }}>{error}</div>
@@ -253,6 +253,7 @@ function Panel({
   const [showWizardManual, setShowWizardManual] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideInitialTab, setGuideInitialTab] = useState<GuideTabId>("topology");
+  const [mobileTraceOpenSeq, setMobileTraceOpenSeq] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
   const showPanelLoading = useDelayedLoading(
@@ -564,7 +565,7 @@ function Panel({
       <React.Suspense
         fallback={
           <div
-            className="min-h-screen"
+            className="min-h-screen pg-viewport-shell"
             data-dashboard-theme={activeDashboardTheme}
             style={{
               background: DASHBOARD_BG_SURFACES[activeDashboardTheme],
@@ -582,12 +583,12 @@ function Panel({
   }
 
   if (panelView === "blank") {
-    return <div className="min-h-screen pg-app-shell" aria-busy="true" />;
+    return <div className="min-h-screen pg-viewport-shell pg-app-shell" aria-busy="true" />;
   }
 
   if (panelView === "loading") {
     return (
-      <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+      <main className="min-h-screen pg-viewport-shell grid place-items-center p-6 pg-app-shell">
         <div
           className={resolvePanelLoadingCardClassName(initialLoadingVisible)}
           style={{ color: "var(--text-secondary)" }}
@@ -610,7 +611,7 @@ function Panel({
       onCancel={() => setShowWizardManual(false)}
     />
   ) : (
-    <div className="min-h-screen flex flex-col pg-app-shell">
+    <div className="min-h-screen pg-viewport-shell flex flex-col pg-app-shell">
       <Topbar
         modeControl={modeControl}
         onLogout={onLogout}
@@ -619,6 +620,8 @@ function Panel({
         liveShortSha={status?.live?.short_sha}
         dark={dark}
         routeTraceEnabled={routeTraceEnabled}
+        mobileActionsInBottomNav
+        externalTraceOpenKey={mobileTraceOpenSeq}
         onToggleTheme={onToggleTheme}
         onJumpQuickAdd={jumpToRuleWithDomain}
         onGoDashboard={() => navigateTab("dashboard")}
@@ -656,8 +659,8 @@ function Panel({
 
         {/* Main View */}
         <main
-          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-6 xl:px-8 2xl:px-10 overflow-y-auto ${
-            showDirtyBanner ? "pb-36 md:pb-20" : "pb-24 md:pb-12"
+          className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-6 xl:px-8 2xl:px-10 overflow-y-auto overflow-x-clip ${
+            showDirtyBanner ? "pg-main-mobile-pad-dirty md:pb-20" : "pg-main-mobile-pad md:pb-12"
           }`}
         >
           <div className="w-full max-w-[2400px] mx-auto">
@@ -837,9 +840,18 @@ function Panel({
       {/* Mobile Bottom Navigation */}
       <MobileBottomNav
         tab={tab}
+        conflictCount={conflictCount}
         dirty={dirty}
         hasLive={hasLive}
+        routeTraceEnabled={routeTraceEnabled}
         onNavigateTab={navigateTab}
+        onGoDashboard={() => navigateTab("dashboard")}
+        onOpenGuide={() => {
+          setGuideInitialTab("topology");
+          setGuideOpen(true);
+        }}
+        onOpenTrace={() => setMobileTraceOpenSeq((prev) => prev + 1)}
+        onLogout={onLogout}
       />
     </div>
   );

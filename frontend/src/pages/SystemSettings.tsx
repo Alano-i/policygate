@@ -2042,14 +2042,14 @@ export function SystemSettings({
                     color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
                   }}
                 >
-                  <span>
+                  <span className="min-w-0 break-words">
                     {gatewayTestRes.ok
                       ? `实时监控通道正常 · ${gatewayTestRes.version} · 往返延迟 ${gatewayTestRes.latency_ms} ms`
                       : gatewayTestRes.error}
                   </span>
                   <button
                     type="button"
-                    className="pg-text-btn"
+                    className="pg-text-btn shrink-0"
                     style={{ color: "inherit" }}
                     onClick={() => setGatewayTestRes(null)}
                   >
@@ -3314,8 +3314,8 @@ export function SystemSettings({
 
         {/* CONN_AGENTS */}
         <SubSection variant="divider" className="!space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="text-xs font-semibold">Docker 容器归属探针（CONN_AGENTS）</span>
               <SourceBadge source={sources.conn_agents} />
             </div>

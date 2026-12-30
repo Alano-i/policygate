@@ -471,10 +471,13 @@ test("app version stays in desktop sidebar and SystemSettings without an extra m
   assert.doesNotMatch(mobileNavSource, /data-testid="mobile-nav-app-version"/);
   assert.match(
     mobileNavSource,
-    /<nav\s+className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"/
+    /className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-6 pg-glass-bar pg-mobile-nav"/
   );
-  assert.match(dirtyBannerSource, /className="fixed bottom-16 left-3 right-3 md:bottom-5/);
-  assert.match(appSource, /showDirtyBanner \? "pb-36 md:pb-20" : "pb-24 md:pb-12"/);
+  assert.match(dirtyBannerSource, /className="fixed pg-dirty-draft-banner left-3 right-3 md:bottom-5/);
+  assert.match(
+    appSource,
+    /showDirtyBanner \? "pg-main-mobile-pad-dirty md:pb-20" : "pg-main-mobile-pad md:pb-12"/
+  );
   assert.match(settingsSource, /displayVer\(sysUpdate\.current_version\)/);
 });
 
