@@ -1981,7 +1981,7 @@ export interface OpenWrtTestResponse {
 // ---------------- Managed Remote Access (Phase 1A/1B + Phase 2A/2B) ----------------
 
 export type RemoteAccessMode = "external" | "managed";
-export type RemoteAccessProtocol = "trojan" | "vmess" | "hysteria2";
+export type RemoteAccessProtocol = "trojan" | "vmess" | "hysteria2" | "anytls";
 export type RemoteAccessFamily = "ipv4" | "ipv6";
 export type RemoteAccessScope = "lan_only" | "lan_direct_exit";
 export type RemoteAccessTarget = "clash" | "surge";

@@ -95,6 +95,7 @@ import {
   reconcileDnsCredentialInputsOnProviderSync,
   reconcileDnsCredentialsOnRemoteRefresh,
   reconcilePostCheckState,
+  resolveAnyTLSCapability,
   resolvePolicyDeviceTargets,
   resolveQuicCapability,
   stateToRemoteAccessDraft,
@@ -441,6 +442,15 @@ export function RemoteAccessCard({
         kernelCaps,
       }),
     [freshCheckResult, state, kernelCaps]
+  );
+
+  const anytlsCap = useMemo(
+    () =>
+      resolveAnyTLSCapability({
+        preflight: freshCheckResult?.gateway_preflight,
+        kernelCaps,
+      }),
+    [freshCheckResult, kernelCaps]
   );
 
   const statusBadges = useMemo(
@@ -3573,7 +3583,7 @@ export function RemoteAccessCard({
                   入站端点与授权设备（{form.endpoints.length} 条）
                 </div>
                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  支持 Trojan + TLS、VMess + TLS 与 Hysteria2（Hysteria2 需网关支持 QUIC：{quicCap.supported ? "已就绪" : "当前不可用"}）。
+                  支持 Trojan + TLS、VMess + TLS、AnyTLS + TLS（需 sing-box 1.12+）与 Hysteria2（Hysteria2 需网关支持 QUIC：{quicCap.supported ? "已就绪" : "当前不可用"}）。
                 </div>
               </div>
               <button
@@ -3596,11 +3606,12 @@ export function RemoteAccessCard({
             ) : (
               <div className="space-y-3">
                 {form.endpoints.map((ep, idx) => {
-                  const protoOptions = getProtocolOptions(quicCap, ep.protocol);
+                  const protoOptions = getProtocolOptions(quicCap, ep.protocol, anytlsCap);
                   const epErrs = endpointErrors[idx] || [];
                   const advOpen = Boolean(advancedOpenByIdx[idx]);
                   const bindErrInline = ep.bind_address ? validateExplicitBindAddress(ep.bind_address, ep.family) : null;
                   const hy2Incompatible = ep.protocol === "hysteria2" && !quicCap.supported;
+                  const anytlsIncompatible = ep.protocol === "anytls" && !anytlsCap.supported;
 
                   return (
                     <div
@@ -3673,7 +3684,12 @@ export function RemoteAccessCard({
                           </select>
                           {hy2Incompatible && (
                             <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
-                              {quicCap.reason}，请切换为 Trojan 或 VMess。
+                              {quicCap.reason}，请切换为 {anytlsCap.supported ? "Trojan、VMess 或 AnyTLS" : "Trojan 或 VMess"}。
+                            </div>
+                          )}
+                          {anytlsIncompatible && (
+                            <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
+                              {anytlsCap.reason}，请升级 sing-box 至 1.12+ 或切换其他协议。
                             </div>
                           )}
                         </div>

@@ -87,7 +87,7 @@ func compatible(doc M, proto any) bool {
 	if proto == "vmess" {
 		return (str(doc, "protocol") == "" || doc["protocol"] == "vmess") && uuidRE.MatchString(raw)
 	}
-	return one(proto, "trojan", "hysteria2") && doc["protocol"] != "vmess" && len(raw) >= 16
+	return one(proto, "trojan", "hysteria2", "anytls") && doc["protocol"] != "vmess" && len(raw) >= 16
 }
 
 var legacyTag = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -221,7 +221,7 @@ func normalize(c, b, old M) bool {
 		port := num(ep["listen_port"])
 		key := fmt.Sprint(ep["family"], ":", ep["protocol"] == "hysteria2", ":", port)
 		if !endpointID.MatchString(id) || strings.HasPrefix(id, "ra-") || seen[id] || seen[key] ||
-			!one(ep["protocol"], "trojan", "vmess", "hysteria2") || !one(ep["scope"], "lan_only", "lan_direct_exit") ||
+			!one(ep["protocol"], "trojan", "vmess", "hysteria2", "anytls") || !one(ep["scope"], "lan_only", "lan_direct_exit") ||
 			!one(ep["family"], "ipv4", "ipv6") || len(families) > 0 && !slices.Contains(families, str(ep, "family")) || e != nil ||
 			bind.Zone() != "" || bind.Is4In6() || !bind.IsGlobalUnicast() || overlaps(netip.PrefixFrom(bind, bind.BitLen()), forbidden) ||
 			bind.Is4() != (ep["family"] == "ipv4") || !validPort(ep["listen_port"]) || port == 53 || port == 8080 {

@@ -55,7 +55,7 @@ func (j job) managedProxy(ep obj, host, name string) obj {
 	if !safeToken(secret) || strings.Contains(secret, "=") {
 		fail("受管客户端凭据包含非法字符")
 	}
-	if proto != "trojan" && proto != "vmess" && proto != "hysteria2" {
+	if proto != "trojan" && proto != "vmess" && proto != "hysteria2" && proto != "anytls" {
 		fail("不支持的受管客户端协议")
 	}
 	if port == 0 {

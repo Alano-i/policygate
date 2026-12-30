@@ -9,7 +9,7 @@ import (
 type compat struct {
 	version                                       string
 	seeds                                         obj
-	tailscale                                     bool
+	tailscale, anytls                             bool
 	modern, typed, resolver, tunArray             bool
 	removeInbound, removeOutbound                 bool
 	removeStrategy, removeDNSOutbound, removeRDRC bool
@@ -20,7 +20,47 @@ type compat struct {
 
 func (c compat) prefix() string { return "目标内核 sing-box " + c.version }
 
-var versionPattern = regexp.MustCompile(`(\d+)\.(\d+)(?:\.\d+)?`)
+var versionPattern = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?`)
+
+func anytlsPrereleaseSupported(pre string) bool {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(pre)), ".")
+	if len(parts) == 0 || parts[0] == "" {
+		return false
+	}
+	id0 := parts[0]
+	if _, err := strconv.Atoi(id0); err == nil {
+		return false
+	}
+	if id0 != "alpha" {
+		return id0 > "alpha"
+	}
+	if len(parts) < 2 {
+		return false
+	}
+	n, err := strconv.Atoi(parts[1])
+	return err == nil && n >= 10
+}
+
+func anytlsSupported(major, minor int, rawVersion string) bool {
+	if major != 1 {
+		return major > 1
+	}
+	if minor != 12 {
+		return minor > 12
+	}
+	m := versionPattern.FindStringSubmatch(strings.TrimSpace(rawVersion))
+	if len(m) < 5 || m[4] == "" {
+		return true
+	}
+	patch := 0
+	if m[3] != "" {
+		patch, _ = strconv.Atoi(m[3])
+	}
+	if patch > 0 {
+		return true
+	}
+	return anytlsPrereleaseSupported(m[4])
+}
 
 func compatibility(v any) compat {
 	input := asObj(v)
@@ -58,6 +98,12 @@ func compatibility(v any) compat {
 	for _, t := range input.list("tags") {
 		tags.add(strings.ToLower(strings.TrimSpace(t)))
 	}
+	rawVersion := input.trim("semver")
+	if s, ok := v.(string); ok {
+		rawVersion = s
+	} else if rawVersion == "" {
+		rawVersion = input.s("profile")
+	}
 	return compat{
 		version:           version,
 		modern:            ge(14),
@@ -75,6 +121,7 @@ func compatibility(v any) compat {
 		initialPath:       ge(14) && flag("ruleset_initial_path", true),
 		seeds:             input.sub("options").sub("ruleset_seeds"),
 		tailscale:         ge(12) && m != nil && tags["with_tailscale"] && flag("tailscale_endpoint", true),
+		anytls:            anytlsSupported(major, minor, rawVersion),
 		tags:              tags,
 		tagsKnown:         len(tags) > 0 || input.yes("tags_known"),
 	}

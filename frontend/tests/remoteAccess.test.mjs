@@ -45,6 +45,7 @@ import {
   reconcileDnsCredentialInputsOnProviderSync,
   reconcileDnsCredentialsOnRemoteRefresh,
   reconcilePostCheckState,
+  resolveAnyTLSCapability,
   resolveAuthoritativeDdnsTarget,
   resolveQuicCapability,
   scrubSubmittedSecrets,
@@ -352,6 +353,125 @@ test("Hysteria2 protocol gating strictly follows gateway with_quic build tag", (
   });
   assert.equal(withQuic.supported, true);
   assert.equal(getProtocolOptions(withQuic, "trojan").find((o) => o.value === "hysteria2")?.disabled, false);
+});
+
+test("AnyTLS protocol option, sing-box 1.12+ version gating, TCP collision and port guide", () => {
+  const withQuic = resolveQuicCapability({
+    preflight: { ok: true, quic_supported: true },
+  });
+
+  // Unknown version defaults to selectable (PolicyGate baseline is sing-box 1.12+)
+  const unknownCap = resolveAnyTLSCapability({});
+  assert.equal(unknownCap.known, false);
+  assert.equal(unknownCap.supported, true);
+
+  // sing-box < 1.12.0-alpha.10 (including 1.11.x and 1.12.0-alpha.1..9) disables AnyTLS for new selections
+  const oldCap = resolveAnyTLSCapability({
+    preflight: { ok: false, singbox_version: "1.11.15" },
+  });
+  assert.equal(oldCap.known, true);
+  assert.equal(oldCap.supported, false);
+  const alpha9Cap = resolveAnyTLSCapability({
+    preflight: { ok: false, singbox_version: "1.12.0-alpha.9" },
+  });
+  assert.equal(alpha9Cap.known, true);
+  assert.equal(alpha9Cap.supported, false);
+  const optsOld = getProtocolOptions(withQuic, "trojan", oldCap);
+  const anytlsOld = optsOld.find((o) => o.value === "anytls");
+  assert.equal(anytlsOld?.disabled, true);
+  assert.equal(anytlsOld?.transport, "TCP");
+  assert.equal(getProtocolOptions(withQuic, "anytls", oldCap).find((o) => o.value === "anytls")?.disabled, false);
+
+  // sing-box >= 1.12.0-alpha.10 enables AnyTLS
+  const alpha10Cap = resolveAnyTLSCapability({
+    preflight: { ok: true, singbox_version: "1.12.0-alpha.10" },
+  });
+  assert.equal(alpha10Cap.known, true);
+  assert.equal(alpha10Cap.supported, true);
+  const modernCap = resolveAnyTLSCapability({
+    kernelCaps: { detected_version: "1.12.25", effective_version: "1.12" },
+  });
+  assert.equal(modernCap.known, true);
+  assert.equal(modernCap.supported, true);
+  assert.equal(getProtocolOptions(withQuic, "trojan", modernCap).find((o) => o.value === "anytls")?.disabled, false);
+
+  // AnyTLS (TCP) collides with Trojan (TCP) on same family + port, but coexists with Hysteria2 (UDP)
+  const collideForm = {
+    enabled: true,
+    mode: "external",
+    fqdn: "home.example.test",
+    external_chain_relpath: "fullchain.pem",
+    external_key_relpath: "privkey.pem",
+    endpoints: [
+      {
+        id: "home-anytls",
+        protocol: "anytls",
+        bind_address: "192.0.2.10",
+        listen_port: 8443,
+        public_port: 8443,
+        separate_ports: false,
+        family: "ipv4",
+        scope: "lan_only",
+        lan_cidrs_text: "192.0.2.0/24",
+        allowed_ports_text: "",
+        selected_devices: ["iphone-pro"],
+      },
+      {
+        id: "home-trojan",
+        protocol: "trojan",
+        bind_address: "192.0.2.10",
+        listen_port: 8443,
+        public_port: 8443,
+        separate_ports: false,
+        family: "ipv4",
+        scope: "lan_only",
+        lan_cidrs_text: "192.0.2.0/24",
+        allowed_ports_text: "",
+        selected_devices: ["iphone-pro"],
+      },
+    ],
+    legacy_takeover: emptyLegacyTakeover(),
+    existing_grants: [],
+  };
+  const collideBuilt = buildRemoteAccessUpdatePayload(collideForm, 1, SAMPLE_DEVICES);
+  assert.equal(collideBuilt.ok, false);
+  if (!collideBuilt.ok) {
+    assert.ok(collideBuilt.errors.some((e) => e.includes("端口冲突")));
+  }
+
+  const coexistForm = {
+    ...collideForm,
+    endpoints: [
+      collideForm.endpoints[0],
+      { ...collideForm.endpoints[1], id: "home-hy2", protocol: "hysteria2" },
+    ],
+  };
+  const coexistBuilt = buildRemoteAccessUpdatePayload(coexistForm, 1, SAMPLE_DEVICES);
+  assert.equal(coexistBuilt.ok, true);
+
+  // Port forwarding guide treats AnyTLS as TCP
+  const guide = buildLocalPortForwardingGuide("home.example.test", [
+    {
+      id: "home-anytls",
+      protocol: "anytls",
+      bind_address: "192.0.2.10",
+      public_port: 9443,
+      listen_port: 8443,
+      separate_ports: true,
+      family: "ipv4",
+      scope: "lan_only",
+    },
+  ]);
+  assert.equal(guide.rules[0].rule_text, "TCP 9443 → 192.0.2.10:8443");
+
+  // Error code label is mapped cleanly
+  const parsedErr = parseRemoteAccessError({
+    status: 200,
+    code: "RA_ANYTLS_VERSION_UNSUPPORTED",
+    detail: "RA_ANYTLS_VERSION_UNSUPPORTED",
+  });
+  assert.ok(REMOTE_ACCESS_ERROR_LABELS.RA_ANYTLS_VERSION_UNSUPPORTED.includes("1.12.0"));
+  assert.ok(parsedErr.message.includes("1.12.0"));
 });
 
 test("legacy vmess-in takeover prefill handles isomorphic and parallel strategies without exposing secrets", () => {

@@ -133,7 +133,7 @@ func managedTag(t string) bool {
 
 func managedInbound(ep, ra obj) obj {
 	proto, tag, listen := ep.low("protocol"), ep.trim("tag"), ep.trim("bind_address")
-	if proto != "trojan" && proto != "vmess" && proto != "hysteria2" {
+	if proto != "trojan" && proto != "vmess" && proto != "hysteria2" && proto != "anytls" {
 		fail("不支持的受管远程接入协议")
 	}
 	if !managedTag(tag) {
@@ -209,6 +209,9 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		}
 		if ib.s("type") == "hysteria2" && c.tagsKnown && !c.tags["with_quic"] {
 			j.degrade("remote_access_hysteria2_quic", "block_with_warning", tag, "目标网关 sing-box 缺少编译标签 with_quic，禁止启用 Hysteria2 受管远程接入入站 ("+tag+")")
+		}
+		if ib.s("type") == "anytls" && !c.anytls {
+			j.degrade("remote_access_anytls_version", "block_with_warning", tag, c.prefix()+" 低于 1.12.0，不支持 AnyTLS 受管远程接入入站 ("+tag+")")
 		}
 		seen.add(tag)
 		managed = append(managed, tag)

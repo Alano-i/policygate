@@ -369,12 +369,80 @@ func TestIssuanceBackoffAndGuards(t *testing.T) {
 
 func TestCredentialCompatibility(t *testing.T) {
 	for _, raw := range []string{"short", "malformed,secret", "malformed=secret", "invalid\ncredential"} {
-		if compatible(M{"secret": raw}, "trojan") {
+		if compatible(M{"secret": raw}, "trojan") || compatible(M{"secret": raw}, "anytls") {
 			t.Fatal("unsafe credential accepted")
 		}
 	}
 	good := M{"secret": uuid(), "protocol": "vmess"}
-	if !compatible(good, "vmess") || compatible(good, "trojan") || compatible(M{"secret": strings.Repeat("0", 36)}, "vmess") {
+	if !compatible(good, "vmess") || compatible(good, "trojan") || compatible(good, "anytls") || compatible(M{"secret": strings.Repeat("0", 36)}, "vmess") {
 		t.Fatal("protocol mismatch")
+	}
+	anytlsDoc := M{"secret": secret(), "protocol": "anytls"}
+	if !compatible(anytlsDoc, "anytls") || compatible(anytlsDoc, "vmess") {
+		t.Fatal("anytls credential compatibility failed")
+	}
+}
+
+func TestAnyTLSEndpointNormalizationAndGuide(t *testing.T) {
+	base := func(eps []any) M {
+		return M{
+			"schema_version": float64(1),
+			"enabled":        true,
+			"mode":           "external",
+			"fqdn":           "home.example.test",
+			"families":       []any{"ipv4"},
+			"cert_source":    M{"external_chain_relpath": "chain.pem", "external_key_relpath": "key.pem"},
+			"endpoints":      eps,
+			"grants":         []any{},
+		}
+	}
+	epAnyTLS := M{
+		"id":           "home-anytls",
+		"protocol":     "anytls",
+		"bind_address": "192.0.2.10",
+		"listen_port":  float64(8443),
+		"public_port":  float64(9443),
+		"family":       "ipv4",
+		"scope":        "lan_only",
+		"lan_cidrs":    []any{"192.0.2.0/24"},
+	}
+
+	// Single AnyTLS endpoint normalizes cleanly and reports TCP port forwarding.
+	c := defaults()
+	if !normalize(c, base([]any{epAnyTLS}), defaults()) {
+		t.Fatal("expected anytls endpoint to normalize cleanly")
+	}
+	g := guide(c)
+	rules, _ := g["rules"].([]M)
+	if len(rules) != 1 || rules[0]["transport"] != "TCP" || rules[0]["protocol"] != "anytls" {
+		t.Fatalf("unexpected guide for anytls: %+v", g)
+	}
+
+	// AnyTLS (TCP) and Hysteria2 (UDP) may share the same listen_port on the same family.
+	epHy2 := M{
+		"id":           "home-hy2",
+		"protocol":     "hysteria2",
+		"bind_address": "192.0.2.10",
+		"listen_port":  float64(8443),
+		"family":       "ipv4",
+		"scope":        "lan_only",
+		"lan_cidrs":    []any{"192.0.2.0/24"},
+	}
+	if !normalize(defaults(), base([]any{epAnyTLS, epHy2}), defaults()) {
+		t.Fatal("expected anytls TCP and hysteria2 UDP to coexist on the same port")
+	}
+
+	// AnyTLS (TCP) and Trojan (TCP) MUST collide on the same family + listen_port.
+	epTrojan := M{
+		"id":           "home-trojan",
+		"protocol":     "trojan",
+		"bind_address": "192.0.2.10",
+		"listen_port":  float64(8443),
+		"family":       "ipv4",
+		"scope":        "lan_only",
+		"lan_cidrs":    []any{"192.0.2.0/24"},
+	}
+	if normalize(defaults(), base([]any{epAnyTLS, epTrojan}), defaults()) {
+		t.Fatal("expected anytls TCP and trojan TCP on same family+port to be rejected")
 	}
 }

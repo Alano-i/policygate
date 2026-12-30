@@ -281,6 +281,18 @@ func (s *Supervisor) ValidateConfigWithBinding(
 				return resp
 			}
 		}
+		if hasManagedAnyTLSInbound(parsed) {
+			s.mu.Lock()
+			verInfo := s.versionInfo
+			s.mu.Unlock()
+			if known, supported := singBoxSupportsAnyTLS(verInfo); known && !supported {
+				errMsg := "gateway sing-box version is below 1.12.0, which is required for AnyTLS"
+				resp.ErrorCode = "RA_ANYTLS_VERSION_UNSUPPORTED"
+				resp.Error = &errMsg
+				resp.DurationMS = time.Since(start).Milliseconds()
+				return resp
+			}
+		}
 	}
 
 	// Reject any config when revocations cannot be read (Fail-Closed) or if it contains revoked users.

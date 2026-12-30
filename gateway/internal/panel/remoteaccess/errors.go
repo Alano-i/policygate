@@ -77,6 +77,7 @@ var messages = map[string]string{
 	"GW_NOT_READY":                      "网关进程未运行或未就绪，已拒绝确认生效",
 	"REQUEST_VALIDATION_FAILED":         "请求参数校验未通过",
 	"RA_QUIC_TAG_MISSING":               "目标网关 sing-box 缺少 with_quic 编译标签，禁止启用 Hysteria2 远程接入",
+	"RA_ANYTLS_VERSION_UNSUPPORTED":     "目标网关 sing-box 版本低于 1.12.0，不支持 AnyTLS 远程接入",
 	"RA_CERT_MISSING":                   "受管远程接入 TLS 证书链或私钥文件缺失",
 	"RA_CERT_INVALID":                   "外部证书校验未通过（域名 SAN、扩展用途、证书链或有效期不符合要求）",
 	"RA_CERT_STAGED_MISMATCH":           "候选证书代与当前草稿域名或源路径不匹配，请重新预检后再发布",

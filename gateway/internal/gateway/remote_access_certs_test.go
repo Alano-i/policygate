@@ -3883,3 +3883,182 @@ func TestR3_Fix5_PendingInstallIntentBlocksInstallManagedRefreshOnceAndApplyUnde
 		t.Fatalf("expected converged status ready=true, got: %v", stFinal)
 	}
 }
+
+func TestAnyTLSVersionGate(t *testing.T) {
+	cases := []struct {
+		name          string
+		info          SingBoxVersionInfo
+		wantKnown     bool
+		wantSupported bool
+	}{
+		{
+			name:          "below 1.12 via parsed capabilities",
+			info:          ParseSingBoxVersionOutput("sing-box version 1.11.15\nTags: with_utls"),
+			wantKnown:     true,
+			wantSupported: false,
+		},
+		{
+			name:          "below 1.12 via raw version string",
+			info:          SingBoxVersionInfo{Version: "1.11.0"},
+			wantKnown:     true,
+			wantSupported: false,
+		},
+		{
+			name:          "1.12.0-alpha.1 rejected (before alpha.10)",
+			info:          ParseSingBoxVersionOutput("sing-box version 1.12.0-alpha.1\nTags: with_utls"),
+			wantKnown:     true,
+			wantSupported: false,
+		},
+		{
+			name:          "1.12.0-alpha.9 rejected via raw version",
+			info:          SingBoxVersionInfo{Version: "1.12.0-alpha.9"},
+			wantKnown:     true,
+			wantSupported: false,
+		},
+		{
+			name:          "1.12.0-alpha.10 supported",
+			info:          ParseSingBoxVersionOutput("sing-box version 1.12.0-alpha.10\nTags: with_utls"),
+			wantKnown:     true,
+			wantSupported: true,
+		},
+		{
+			name:          "1.12.0-beta.1 supported",
+			info:          ParseSingBoxVersionOutput("sing-box version 1.12.0-beta.1\nTags: with_utls"),
+			wantKnown:     true,
+			wantSupported: true,
+		},
+		{
+			name:          "1.12.1-alpha.1 supported",
+			info:          ParseSingBoxVersionOutput("sing-box version 1.12.1-alpha.1\nTags: with_utls"),
+			wantKnown:     true,
+			wantSupported: true,
+		},
+		{
+			name:          "1.12.25 supported",
+			info:          ParseSingBoxVersionOutput("sing-box version 1.12.25\nTags: with_utls"),
+			wantKnown:     true,
+			wantSupported: true,
+		},
+		{
+			name:          "unknown version defers to check",
+			info:          SingBoxVersionInfo{Version: "unknown"},
+			wantKnown:     false,
+			wantSupported: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			known, supported := singBoxSupportsAnyTLS(tc.info)
+			if known != tc.wantKnown || supported != tc.wantSupported {
+				t.Fatalf("singBoxSupportsAnyTLS(%+v) = (%v, %v), want (%v, %v)", tc.info, known, supported, tc.wantKnown, tc.wantSupported)
+			}
+		})
+	}
+
+	docManaged := map[string]any{
+		"inbounds": []any{
+			map[string]any{"type": "anytls", "tag": "ra-anytls"},
+		},
+	}
+	if !hasManagedAnyTLSInbound(docManaged) {
+		t.Fatal("expected hasManagedAnyTLSInbound=true for ra-anytls")
+	}
+	docNonManaged := map[string]any{
+		"inbounds": []any{
+			map[string]any{"type": "anytls", "tag": "custom-anytls"},
+			map[string]any{"type": "trojan", "tag": "ra-trojan"},
+		},
+	}
+	if hasManagedAnyTLSInbound(docNonManaged) {
+		t.Fatal("expected hasManagedAnyTLSInbound=false when no ra-* anytls inbound exists")
+	}
+
+	// End-to-end Preflight check on 1.11.15 vs 1.12.25
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "anytls-gate.example.test"
+	certSourceDir := filepath.Join(dir, "cert-source")
+	if err := os.MkdirAll(filepath.Join(certSourceDir, "home"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sup.cfg.CertSourceDir = certSourceDir
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+
+	cert := ca.issueLeaf(t, 201, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	writeTestFile(t, filepath.Join(certSourceDir, "home/fullchain.pem"), string(cert.chainPEM), 0o644)
+	writeTestFile(t, filepath.Join(certSourceDir, "home/privkey.pem"), string(cert.keyPEM), 0o600)
+
+	allocFreePort := func() int {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return port
+	}
+
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.11.15\nTags: with_utls")
+	sup.mu.Unlock()
+
+	resp, pfOld := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode":                   "external",
+		"fqdn":                   fqdn,
+		"external_chain_relpath": "home/fullchain.pem",
+		"external_key_relpath":   "home/privkey.pem",
+		"endpoints": []map[string]any{
+			{"id": "anytls", "protocol": "anytls", "bind_address": "127.0.0.1", "listen_port": allocFreePort(), "family": "ipv4"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK || pfOld["ok"] != false || pfOld["error_code"] != "RA_ANYTLS_VERSION_UNSUPPORTED" {
+		t.Fatalf("expected RA_ANYTLS_VERSION_UNSUPPORTED on 1.11.15, got (%d): %v", resp.StatusCode, pfOld)
+	}
+
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.12.0-alpha.9\nTags: with_utls")
+	sup.mu.Unlock()
+
+	resp, pfAlpha9 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode":                   "external",
+		"fqdn":                   fqdn,
+		"external_chain_relpath": "home/fullchain.pem",
+		"external_key_relpath":   "home/privkey.pem",
+		"endpoints": []map[string]any{
+			{"id": "anytls", "protocol": "anytls", "bind_address": "127.0.0.1", "listen_port": allocFreePort(), "family": "ipv4"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK || pfAlpha9["ok"] != false || pfAlpha9["error_code"] != "RA_ANYTLS_VERSION_UNSUPPORTED" {
+		t.Fatalf("expected RA_ANYTLS_VERSION_UNSUPPORTED on 1.12.0-alpha.9, got (%d): %v", resp.StatusCode, pfAlpha9)
+	}
+
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.12.25\nTags: with_utls")
+	sup.mu.Unlock()
+
+	var pfNew map[string]any
+	for attempt := 0; attempt < 5; attempt++ {
+		resp, pfNew = doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+			"mode":                   "external",
+			"fqdn":                   fqdn,
+			"external_chain_relpath": "home/fullchain.pem",
+			"external_key_relpath":   "home/privkey.pem",
+			"endpoints": []map[string]any{
+				{"id": "anytls", "protocol": "anytls", "bind_address": "127.0.0.1", "listen_port": allocFreePort(), "family": "ipv4"},
+			},
+		})
+		if resp.StatusCode == http.StatusOK && pfNew["ok"] == true {
+			break
+		}
+		if pfNew["error_code"] != "RA_PORT_UNAVAILABLE" {
+			break
+		}
+	}
+	if resp.StatusCode != http.StatusOK || pfNew["ok"] != true {
+		t.Fatalf("expected preflight ok on 1.12.25, got (%d): %v", resp.StatusCode, pfNew)
+	}
+}
