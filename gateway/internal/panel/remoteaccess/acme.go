@@ -64,17 +64,37 @@ func txtData(data string) string {
 	return b.String()
 }
 
+var (
+	acmeDoHEndpoints = []string{
+		"https://dns.alidns.com/resolve",
+		"https://doh.pub/resolve",
+		"https://cloudflare-dns.com/dns-query",
+		"https://dns.google/resolve",
+	}
+	acmeDoHRequestTimeout = 5 * time.Second
+)
+
 func (o *order) propagated(name, value string) bool {
-	for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"} {
-		req, _ := http.NewRequestWithContext(o.ctx, "GET", endpoint+"?name="+url.QueryEscape(name)+"&type=TXT", nil)
+	for _, endpoint := range acmeDoHEndpoints {
+		if o.ctx.Err() != nil {
+			return false
+		}
+		reqCtx, cancel := context.WithTimeout(o.ctx, acmeDoHRequestTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, "GET", endpoint+"?name="+url.QueryEscape(name)+"&type=TXT", nil)
+		if err != nil {
+			cancel()
+			continue
+		}
 		req.Header.Set("Accept", "application/dns-json")
 		resp, e := o.a.client.Do(req)
 		if e != nil {
+			cancel()
 			continue
 		}
 		var doc M
 		e = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&doc)
 		resp.Body.Close()
+		cancel()
 		if e == nil && resp.StatusCode == 200 && num(doc["Status"]) == 0 {
 			for _, v := range arr(doc["Answer"]) {
 				x := obj(v)

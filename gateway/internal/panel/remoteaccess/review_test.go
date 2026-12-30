@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,7 +192,7 @@ func TestTXTJournalMergeAndLockScope(t *testing.T) {
 		}
 		var result any = []M{}
 		switch {
-		case r.URL.Path == "/dns-query":
+		case r.URL.Path == "/dns-query" || r.URL.Path == "/resolve":
 			json.NewEncoder(w).Encode(M{"Status": 0, "Answer": []M{{"type": 16, "name": strings.ToUpper(name) + ".", "data": `"abc" "def"`}}})
 			return
 		case r.URL.Path == "/client/v4/zones":
@@ -341,5 +343,109 @@ func TestManagedCertificateAlerts(t *testing.T) {
 	}
 	if _, err := a.acme(context.Background(), M{}, true, false); err == nil || !failure {
 		t.Fatal("missing renewal failure notification")
+	}
+}
+
+func TestACMEPropagationDoHPriorityAndFallback(t *testing.T) {
+	const name = "_acme-challenge.service.example.org"
+	const want = "token-value-123"
+
+	cases := []struct {
+		name      string
+		succeedOn string
+		wantHosts []string
+	}{
+		{
+			name:      "domestic_alidns_first",
+			succeedOn: "dns.alidns.com",
+			wantHosts: []string{"dns.alidns.com"},
+		},
+		{
+			name:      "fallback_to_doh_pub",
+			succeedOn: "doh.pub",
+			wantHosts: []string{"dns.alidns.com", "doh.pub"},
+		},
+		{
+			name:      "fallback_to_cloudflare",
+			succeedOn: "cloudflare-dns.com",
+			wantHosts: []string{"dns.alidns.com", "doh.pub", "cloudflare-dns.com"},
+		},
+		{
+			name:      "fallback_to_google",
+			succeedOn: "dns.google",
+			wantHosts: []string{"dns.alidns.com", "doh.pub", "cloudflare-dns.com", "dns.google"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := service(t)
+			var mu sync.Mutex
+			var seen []string
+			offline(t, a, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				seen = append(seen, r.Host)
+				mu.Unlock()
+				if r.Host != tc.succeedOn {
+					http.Error(w, "upstream unavailable", http.StatusBadGateway)
+					return
+				}
+				json.NewEncoder(w).Encode(M{
+					"Status": 0,
+					"Answer": []M{{"type": 16, "name": name + ".", "data": `"` + want + `"`}},
+				})
+			})
+			o := order{provider: &provider{a: a, ctx: context.Background()}}
+			if !o.propagated(name, want) {
+				t.Fatalf("expected propagation check to succeed on %s", tc.succeedOn)
+			}
+			mu.Lock()
+			got := append([]string(nil), seen...)
+			mu.Unlock()
+			if !slices.Equal(got, tc.wantHosts) {
+				t.Fatalf("DoH query order = %v, want %v", got, tc.wantHosts)
+			}
+		})
+	}
+}
+
+func TestACMEPropagationPerEndpointTimeout(t *testing.T) {
+	prev := acmeDoHRequestTimeout
+	acmeDoHRequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { acmeDoHRequestTimeout = prev })
+
+	const name = "_acme-challenge.service.example.org"
+	const want = "timeout-fallback-token"
+
+	a := service(t)
+	var mu sync.Mutex
+	var seen []string
+	offline(t, a, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Host)
+		mu.Unlock()
+		if r.Host == "dns.alidns.com" {
+			<-r.Context().Done()
+			return
+		}
+		json.NewEncoder(w).Encode(M{
+			"Status": 0,
+			"Answer": []M{{"type": 16, "name": name + ".", "data": `"` + want + `"`}},
+		})
+	})
+
+	start := time.Now()
+	o := order{provider: &provider{a: a, ctx: context.Background()}}
+	if !o.propagated(name, want) {
+		t.Fatal("expected fallback DoH endpoint to succeed after first endpoint timed out")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("per-endpoint timeout did not isolate stalled DoH endpoint: elapsed=%v", elapsed)
+	}
+	mu.Lock()
+	got := append([]string(nil), seen...)
+	mu.Unlock()
+	if wantHosts := []string{"dns.alidns.com", "doh.pub"}; !slices.Equal(got, wantHosts) {
+		t.Fatalf("DoH query order = %v, want %v", got, wantHosts)
 	}
 }
