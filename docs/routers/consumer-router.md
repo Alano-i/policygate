@@ -109,6 +109,22 @@ curl -I --max-time 5 https://www.google.com
 
 ---
 
+## 华硕路由器只读设备名称同步（SSH / HTTP(S) WebUI 双模式）
+
+PolicyGate 原生内置华硕路由器只读设备名采集能力，无需在路由器安装任何插件，即可兼容 **ASUSWRT / ASUSWRT-Merlin / KoolShare / AiMesh** 固件，为「实时连接、流量大盘、DNS 查询日志、设备中心、客户端分流选择器」补充局域网设备名称、MAC、厂商、型号、有线/无线接口与在线状态：
+
+- **三种认证模式**：
+  - **SSH 私钥（推荐）**：支持直接粘贴无口令 OpenSSH / PEM 私钥、一键复用面板托管 SSH 密钥（`SECRETS_DIR/ssh/id_ed25519`），或指定容器内绝对路径（禁止符号链接）。首次连接采用 TOFU 将主机指纹写入 `SECRETS_DIR/asus_known_hosts`（`0600`），后续变更严格拦截。
+  - **SSH 密码**：填写华硕路由器 SSH 地址、端口（默认 `22`）、用户名（默认 `admin`）与密码，单次只读采集 `nvram`、`clientlist.json`、`nmp_cl_json.js`、DHCP 租约、`custom_clientlist`、`dhcp_staticlist`、`sdn_rl` 与 ARP 邻接表。
+  - **HTTP(S) WebUI（免开 SSH）**：无需开启路由器 SSH 服务，填写管理页地址（如 `http://192.168.1.1` 或 `https://192.168.1.1:8443`）、管理员用户名与密码（自签证书可按需关闭 `verify_ssl` 校验）；优先使用 DUTUtil App Token（`POST /login.cgi`），并按固件自动回退至 3006+ SHA-256 Nonce 挑战登录（`POST /get_Nonce.cgi` → `POST /login_v2.cgi` + 结束自动 `GET /Logout.asp`），若遇明确密码错误 / 验证码 / 锁定状态（含 `3xx` 跳转携带的 `error_status`）则立即停止而不重复试错，随后通过 `POST /appGet.cgi` 只读拉取设备表。
+- **网页热配入口**：登录面板后进入 `系统设置 → 外部订阅代理与可选集成 → 华硕路由器设备名称同步（asus.env）`（亦可在初始化引导第 3 步切换「华硕」配置）。点击 **「测试华硕路由器」** 预览最多 5 台示例设备，保存后立即触发首次同步并每 10 分钟自动刷新。
+- **多源解析优先级**：`手动别名 > UniFi > 爱快 > OpenWrt > 华硕 > WireGuard > 原始 IP`（仅在同步成功时更新缓存，失败时保留旧缓存不阻塞主链路）。
+- **安全边界与快照迁移**：
+  - 凭据以 `0600` 权限原子写入 `SECRETS_DIR/asus.env` 与 `SECRETS_DIR/asus_id`，纳入全局日志脱敏；出站连接统一拦截回环、未指定、组播、链路本地与云元数据地址（HTTP(S) 模式额外禁用代理与重定向，响应体上限 4 MiB）。
+  - 完整配置快照仅导出/恢复默认相对路径下的 `secrets/asus.env` 与粘贴私钥 `secrets/asus_id`（始终不导出 `asus_known_hosts`）；切换为非私钥模式或恢复无私钥快照时自动清理过期 `asus_id`。
+
+---
+
 ## 家用硬路由专属避坑提示
 
 1. **务必关闭硬路由 IPv6**：现代家用硬路由默认开启运营商 IPv6 下发。如果 PolicyGate 未配置 IPv6 代理（默认 `GATEWAY_ENABLE_IPV6=0`），手机/电脑会优先走硬路由下发的 IPv6 地址直连，造成海外网站超时或分流规则失效。

@@ -23,7 +23,7 @@ type Agent struct {
 
 type Settings struct {
 	Embedded                                                               bool
-	DataDir, SecretsDir, FrontendDistDir, AGHEnvPath, UnifiEnvPath, IkuaiEnvPath, OpenWrtEnvPath string
+	DataDir, SecretsDir, FrontendDistDir, AGHEnvPath, UnifiEnvPath, IkuaiEnvPath, OpenWrtEnvPath, ASUSEnvPath string
 	AdminToken, LegacySubPrefix, Listen                                    string
 	MihomoBin, SingBoxBin                                                  string
 	IPTVMSD, IPTVSourceURL, IPTVPlaylistName                               string
@@ -80,7 +80,7 @@ func Load() (Settings, error) {
 	var s Settings
 	for key, dst := range map[string]*string{
 		"DATA_DIR": &s.DataDir, "SECRETS_DIR": &s.SecretsDir, "FRONTEND_DIST_DIR": &s.FrontendDistDir,
-		"AGH_ENV_PATH": &s.AGHEnvPath, "UNIFI_ENV_PATH": &s.UnifiEnvPath, "IKUAI_ENV_PATH": &s.IkuaiEnvPath, "OPENWRT_ENV_PATH": &s.OpenWrtEnvPath,
+		"AGH_ENV_PATH": &s.AGHEnvPath, "UNIFI_ENV_PATH": &s.UnifiEnvPath, "IKUAI_ENV_PATH": &s.IkuaiEnvPath, "OPENWRT_ENV_PATH": &s.OpenWrtEnvPath, "ASUS_ENV_PATH": &s.ASUSEnvPath,
 	} {
 		if v := env(key); v != "" {
 			abs, err := filepath.Abs(v)
@@ -96,6 +96,7 @@ func Load() (Settings, error) {
 	s.UnifiEnvPath = fallback(s.UnifiEnvPath, filepath.Join(s.SecretsDir, "unifi.env"))
 	s.IkuaiEnvPath = fallback(s.IkuaiEnvPath, filepath.Join(s.SecretsDir, "ikuai.env"))
 	s.OpenWrtEnvPath = fallback(s.OpenWrtEnvPath, filepath.Join(s.SecretsDir, "openwrt.env"))
+	s.ASUSEnvPath = fallback(s.ASUSEnvPath, filepath.Join(s.SecretsDir, "asus.env"))
 	s.AGHEnvPath = fallback(s.AGHEnvPath, filepath.Join(s.SecretsDir, "agh.env"))
 	s.Listen = fallback(env("PANEL_LISTEN"), ":"+fallback(env("PORT"), "8080"))
 	s.AdminToken = fallback(env("ADMIN_TOKEN"), env("ADMIN_AUTH_TOKEN"))

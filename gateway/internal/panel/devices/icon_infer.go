@@ -283,9 +283,9 @@ func (s Snapshot) matchNameOrCatalog(raw string) string {
 	return ""
 }
 
-func (s Snapshot) aliasSynthesisModels(c, ik, ow M) []string {
+func (s Snapshot) aliasSynthesisModels(c, ik, ow, as M) []string {
 	var present []M
-	for _, rec := range []M{c, ik, ow} {
+	for _, rec := range []M{c, ik, ow, as} {
 		if len(rec) > 0 {
 			present = append(present, rec)
 		}
@@ -309,24 +309,28 @@ func (s Snapshot) aliasSynthesisModels(c, ik, ow M) []string {
 	if m := strings.TrimSpace(api.S(ik, "model")); m != "" {
 		out = append(out, m)
 	}
+	if m := strings.TrimSpace(api.S(as, "model")); m != "" {
+		out = append(out, m)
+	}
 	return out
 }
 
 // inferredIconURL 按分层优先级推断默认图标（不发起任何网络请求，且从不标记为自定义图标）：
 // 1) 按信号源优先级检查别名与同步名称/主机名（优先精确匹配 UniFi 具体硬件型号如 iPhone_18_pro，其次内置家族规则与应用图库精确匹配；若单名称未命中，仅与同源或 MAC 一致的底层 model 合成匹配具体代数，防止跨设备串台或被低优先级 dhcp_hostname=iPhone 截胡）；
-// 2) 路由器底层被动识别出的纯具体终端型号（如 UniFi model_name、爱快 client_model）；
+// 2) 路由器底层被动识别出的纯具体终端型号（如 UniFi model_name、爱快 client_model、华硕型号）；
 // 3) 底层专有厂商或虚拟化平台 OUI 保底（如无名 HomeAssistant、Proxmox、VMware、Apple 设备）。
 func (s Snapshot) inferredIconURL(ip string) string {
 	ip = clean(ip)
-	c, ik, ow := s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip]
+	c, ik, ow, as := s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip], s.asusClients[ip]
 	type scopedName struct {
 		name   string
 		models []string
 	}
 	cModels := []string{api.S(c, "model_name")}
 	ikModels := []string{api.S(ik, "model")}
+	asModels := []string{api.S(as, "model")}
 	candidates := []scopedName{
-		{api.S(s.aliases[ip], "alias"), s.aliasSynthesisModels(c, ik, ow)},
+		{api.S(s.aliases[ip], "alias"), s.aliasSynthesisModels(c, ik, ow, as)},
 		{api.S(c, "name"), cModels},
 		{api.S(c, "hostname"), cModels},
 		{api.S(ik, "name"), ikModels},
@@ -334,6 +338,8 @@ func (s Snapshot) inferredIconURL(ip string) string {
 		{api.S(ik, "dhcp_hostname"), ikModels},
 		{api.S(ow, "name"), nil},
 		{api.S(ow, "hostname"), nil},
+		{api.S(as, "name"), asModels},
+		{api.S(as, "hostname"), asModels},
 	}
 	for _, cand := range candidates {
 		if strings.TrimSpace(cand.name) == "" {
@@ -356,6 +362,7 @@ func (s Snapshot) inferredIconURL(ip string) string {
 	for _, model := range []string{
 		api.S(c, "model_name"),
 		api.S(ik, "model"),
+		api.S(as, "model"),
 	} {
 		if icon := s.matchNameOrCatalog(model); icon != "" {
 			return icon
@@ -364,6 +371,7 @@ func (s Snapshot) inferredIconURL(ip string) string {
 	for _, vendor := range []string{
 		api.S(c, "vendor"), api.S(c, "oui"),
 		api.S(ik, "vendor"),
+		api.S(as, "vendor"),
 	} {
 		if icon := inferVendorIconURL(vendor); icon != "" {
 			return icon

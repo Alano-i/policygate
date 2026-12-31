@@ -147,7 +147,7 @@ PolicyGate 原生内置纯 Go SSH 只读设备名采集能力，无需在 OpenWr
 - **网页热配入口**：登录面板后进入 `系统设置 → 外部订阅代理与可选集成 → OpenWrt 设备名称同步（openwrt.env）`（亦可在初始化引导第 3 步折叠区配置），填写参数后点击 **「测试 OpenWrt」** 可实时预览最多 5 台示例设备与三源命中情况，点击 **「保存 OpenWrt」** 即刻触发首次同步并热生效，之后每 10 分钟后台自动刷新，也可在 **「流量大盘」** 页面点击手动刷新按钮。
 - **远端只读采集路径与名称合并优先级**：
   - **远端单次会话采集路径**：每次同步仅在单次只读 SSH 会话内执行编译期固定命令（零参数拼接），按序读取 `/tmp/dhcp.leases`（dnsmasq / odhcpd 动态租约，支持 IPv4 与 IPv6）、`/proc/net/arp`（内核 ARP 表，补齐静态 IP、接口与在线状态）以及 `/etc/config/dhcp`（UCI `config host` 静态主机名，支持空格或逗号分隔多 MAC）。
-  - **设备名称合并优先级**：OpenWrt 内部合并按 **`/etc/config/dhcp` 静态主机名 > `/tmp/dhcp.leases` DHCP 租约主机名 > `/proc/net/arp` 兜底**（仅 ARP 且无静态名时不抢占其他来源名称）；全局多源解析优先级固定为：`手动别名 > UniFi > 爱快 > OpenWrt > WireGuard > 原始 IP`。
+  - **设备名称合并优先级**：OpenWrt 内部合并按 **`/etc/config/dhcp` 静态主机名 > `/tmp/dhcp.leases` DHCP 租约主机名 > `/proc/net/arp` 兜底**（仅 ARP 且无静态名时不抢占其他来源名称）；全局多源解析优先级固定为：`手动别名 > UniFi > 爱快 > OpenWrt > 华硕 > WireGuard > 原始 IP`。
   - 任意单个文件不存在或不可读时自动静默降级（例如旁路由场景无 `/tmp/dhcp.leases` 仍可正常同步 ARP 与静态主机名）；同步失败时保留旧内存缓存，绝不阻塞网关与面板主链路。
 - **安全边界与配置快照迁移范围**：
   - 凭据独立隔离存储于 `SECRETS_DIR/openwrt.env` 与 `SECRETS_DIR/openwrt_id`（权限均为 `0600`），并纳入全局日志脱敏；出站 SSH 目标自动拦截回环、未指定、组播、链路本地与云元数据地址。

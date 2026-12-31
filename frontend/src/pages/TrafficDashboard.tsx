@@ -376,6 +376,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   const [syncingUnifi, setSyncingUnifi] = useState(false);
   const [syncingIkuai, setSyncingIkuai] = useState(false);
   const [syncingOpenwrt, setSyncingOpenwrt] = useState(false);
+  const [syncingAsus, setSyncingAsus] = useState(false);
   const { flash } = useToast();
 
   // Alias modal state
@@ -532,6 +533,23 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSyncingOpenwrt(false);
+    }
+  };
+
+  const handleSyncAsus = async () => {
+    setSyncingAsus(true);
+    try {
+      const res = await api.syncAsusDevices();
+      if (res.ok) {
+        flash("ok", `华硕路由器设备名同步完成（共同步 ${res.synced_count} 条 IP 映射）`);
+        await refreshAll(true);
+      } else {
+        flash("error", res.error || "华硕路由器同步失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSyncingAsus(false);
     }
   };
 
@@ -1543,13 +1561,14 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </div>
       </div>
 
-      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai / OpenWrt configuration */}
+      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai / OpenWrt / ASUS configuration */}
       {(() => {
         const showAgents = Boolean(features?.conn_agents_configured || agents.length > 0);
         const showUnifi = Boolean(features?.unifi_configured || devicesInfo?.unifi_configured);
         const showIkuai = Boolean(features?.ikuai_configured || devicesInfo?.ikuai_configured);
         const showOpenwrt = Boolean(features?.openwrt_configured || devicesInfo?.openwrt_configured);
-        if (!showAgents && !showUnifi && !showIkuai && !showOpenwrt) return null;
+        const showAsus = Boolean(features?.asus_configured || devicesInfo?.asus_configured);
+        if (!showAgents && !showUnifi && !showIkuai && !showOpenwrt && !showAsus) return null;
         return (
           <div className="pp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
             {showAgents && (
@@ -1586,7 +1605,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               </div>
             )}
 
-            {(showUnifi || showIkuai || showOpenwrt) && (
+            {(showUnifi || showIkuai || showOpenwrt || showAsus) && (
               <div className="flex items-center gap-3 ml-auto flex-wrap">
                 {showUnifi && (
                   <div className="flex items-center gap-2">
@@ -1642,6 +1661,24 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     </button>
                   </div>
                 )}
+                {showAsus && (
+                  <div className="flex items-center gap-2">
+                    {devicesInfo && (
+                      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        华硕: 已缓存 {devicesInfo.asus_count ?? 0} 台
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pp-btn !py-1 !px-2.5 text-[11px]"
+                      disabled={syncingAsus}
+                      onClick={() => void handleSyncAsus()}
+                    >
+                      <RefreshCw size={11} className={syncingAsus ? "animate-spin" : ""} />
+                      {syncingAsus ? "同步中..." : "同步华硕设备名"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1657,7 +1694,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       >
         <form onSubmit={handleSaveAlias} className="space-y-3 text-xs">
           <div>
-            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / OpenWrt / WireGuard）</label>
+            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / OpenWrt / 华硕 / WireGuard）</label>
             <input
               className="pp-input w-full"
               placeholder="例如：客厅 Apple TV / 主控 Mac mini"

@@ -814,6 +814,7 @@ export interface FeatureFlags {
   unifi_configured: boolean;
   ikuai_configured?: boolean;
   openwrt_configured?: boolean;
+  asus_configured?: boolean;
   conn_agents_configured: boolean;
   conn_agents_count?: number;
   agh_configured: boolean;
@@ -1236,7 +1237,7 @@ export interface TrafficClientRow {
   container_name: string;
   display_name: string;
   device_name: string;
-  device_source: "container" | "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
+  device_source: "container" | "manual" | "unifi" | "ikuai" | "openwrt" | "asus" | "wireguard" | "ip";
   device_icon_url?: string;
   upload_bytes: number;
   download_bytes: number;
@@ -1400,7 +1401,7 @@ export interface QuotaForecastResponse {
 export interface TrafficDeviceItem {
   ip: string;
   display_name: string;
-  source: "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
+  source: "manual" | "unifi" | "ikuai" | "openwrt" | "asus" | "wireguard" | "ip";
   device_icon_url?: string;
   manual_alias: string;
   manual_note: string;
@@ -1411,6 +1412,10 @@ export interface TrafficDeviceItem {
   ikuai_hostname?: string;
   openwrt_name?: string;
   openwrt_hostname?: string;
+  asus_name?: string;
+  asus_hostname?: string;
+  asus_vendor?: string;
+  asus_network?: string;
   mac: string;
   wg_name: string;
 }
@@ -1429,6 +1434,10 @@ export interface TrafficDevicesResponse {
   openwrt_synced_at?: string | null;
   openwrt_count?: number;
   openwrt_last_error?: string | null;
+  asus_configured?: boolean;
+  asus_synced_at?: string | null;
+  asus_count?: number;
+  asus_last_error?: string | null;
 }
 
 export interface UniFiSyncResponse {
@@ -1454,6 +1463,17 @@ export interface OpenWrtSyncResponse {
   configured: boolean;
   cached?: boolean;
   synced_count: number;
+  updated_at: string | null;
+  error: string | null;
+}
+
+export interface ASUSSyncResponse {
+  ok: boolean;
+  configured: boolean;
+  cached?: boolean;
+  synced_count: number;
+  online_count?: number;
+  router_model?: string;
   updated_at: string | null;
   error: string | null;
 }
@@ -2031,6 +2051,65 @@ export interface OpenWrtTestResponse {
     uci_dhcp: boolean;
   };
   sample_devices: OpenWrtSampleDevice[];
+  error: string | null;
+}
+
+export type ASUSAuthMode = "key" | "password" | "http";
+export type ASUSKeySource = "pasted" | "managed" | "path";
+
+export interface ASUSSampleDevice {
+  ip: string;
+  name: string;
+  mac: string;
+  online: boolean;
+  source: string;
+  vendor?: string;
+  network?: string;
+}
+
+export interface ASUSSettingsResponse {
+  configured: boolean;
+  auth_mode: ASUSAuthMode;
+  host: string;
+  port: number;
+  username: string;
+  key_source: ASUSKeySource;
+  key_path: string;
+  has_private_key: boolean;
+  key_fingerprint: string;
+  has_password: boolean;
+  verify_ssl?: boolean;
+  host_key_trusted: boolean;
+  host_key_fingerprint: string;
+  router_model: string;
+  online_count: number;
+  synced_count: number;
+  synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface ASUSTestResponse {
+  ok: boolean;
+  auth_mode?: ASUSAuthMode;
+  device_count: number;
+  online_count: number;
+  named_count: number;
+  router_model: string;
+  latency_ms: number;
+  host_key_saved: boolean;
+  host_key_mismatch: boolean;
+  host_key_fingerprint: string;
+  old_host_key_fingerprint?: string;
+  sources_present: {
+    dhcp_leases: boolean;
+    arp: boolean;
+    clientlist: boolean;
+    wiredclientlist: boolean;
+    allwclientlist: boolean;
+    nmp_cl_json: boolean;
+    nvram: boolean;
+  };
+  sample_devices: ASUSSampleDevice[];
   error: string | null;
 }
 

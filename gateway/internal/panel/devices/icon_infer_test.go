@@ -408,6 +408,22 @@ func TestLayeredFingerprintCatalogAndContainerInference(t *testing.T) {
 		t.Fatalf("cross-collector mismatched MAC must not synthesize specific model icon, got %q", got)
 	}
 
+	// 验证华硕采集源也参与图标推断与 MAC 一致性保护
+	reg.asusClients = map[string]M{
+		"198.51.100.220": {"mac": "aa:bb:cc:00:22:01", "name": "PS5", "hostname": "PS5-1234", "vendor": "Sony"},
+		"198.51.100.221": {"mac": "aa:bb:cc:00:22:02", "name": "LivingRoom", "vendor": "Apple"},
+	}
+	reg.clients["198.51.100.221"] = M{"mac": "aa:bb:cc:00:22:99", "model_name": "iPhone"}
+	if got := reg.Snapshot().IconURL("198.51.100.220"); got != "/api/devices/icon/4454" {
+		t.Errorf("ASUS PS5 icon: got %q, want /api/devices/icon/4454", got)
+	}
+	reg.asusClients["198.51.100.222"] = M{"mac": "aa:bb:cc:00:22:03", "name": "13 mini", "vendor": "AzureWave"}
+	reg.clients["198.51.100.222"] = M{"mac": "aa:bb:cc:00:22:04", "model_name": "iPhone"}
+	reg.aliases["198.51.100.222"] = M{"alias": "13 mini"}
+	if got := reg.Snapshot().IconURL("198.51.100.222"); got == "/api/devices/icon/4626" {
+		t.Fatalf("ASUS mismatched MAC must not synthesize specific model icon, got %q", got)
+	}
+
 	// 验证 IconCatalog.Close 在请求确已进入服务端后可立即取消在途请求，且在超时保护内干净汇合后台加载协程
 	hang := make(chan struct{})
 	reqStarted := make(chan struct{}, 2)

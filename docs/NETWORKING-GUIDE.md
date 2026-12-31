@@ -52,7 +52,7 @@
 | **OpenWrt** | ✅ 完整支持（LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单） | ✅ **原生内置纯 Go SSH 只读设备同步**（零插件通吃 OpenWrt / ImmortalWrt / iStoreOS，采集 DHCP 租约/ARP/UCI 静态主机名，网页「系统设置」热配生效） | [docs/routers/openwrt.md](routers/openwrt.md) |
 | **MikroTik RouterOS（v7）** | ✅ 完整支持（DHCP 旁路由 · `/routing table` + LAN 入向 mangle PBR，含 FastTrack 排除） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/routeros.md](routers/routeros.md) |
 | **OPNsense / pfSense** | ✅ 完整支持（ISC/Kea DHCP 旁路由 · Gateways + 保隔离 LAN Policy Routing + Outbound NAT） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/opnsense.md](routers/opnsense.md) |
-| **普通家用硬路由（华硕 / TP-Link / 小米 / 华为等）** | ✅ 完整支持（单设备零影响灰度 · 华硕/梅林全屋旁路由 · 原厂锁机替代方案） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/consumer-router.md](routers/consumer-router.md) |
+| **普通家用硬路由（华硕 / TP-Link / 小米 / 华为等）** | ✅ 完整支持（单设备零影响灰度 · 华硕/梅林全屋旁路由 · 原厂锁机替代方案） | ✅ **华硕路由器（ASUSWRT / Merlin / KoolShare / AiMesh）原生内置只读设备同步**（支持纯 Go SSH 私钥/密码与 HTTP(S) WebUI 免开 SSH 双模式，网页「系统设置」热配生效）；其余家用硬路由使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/consumer-router.md](routers/consumer-router.md) |
 
 > **上线黄金法则（切忌一步全屋切流）**：无论采用哪种路由器，首次接管请务必先**备份路由器配置** → 仅对 **1 台测试终端**（如 `192.168.1.100`）配置旁路由或 PBR 与 DNS 灰度（暂不动全屋 DHCP Option 6） → 完成国内直连、海外出站与 DNS 三项验收 → 再放量至全屋。
 

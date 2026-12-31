@@ -24,6 +24,7 @@ const aliasesFile = "device_aliases.json"
 const clientsFile = "cache/unifi_clients.json"
 const ikuaiClientsFile = "cache/ikuai_clients.json"
 const openwrtClientsFile = "cache/openwrt_clients.json"
+const asusClientsFile = "cache/asus_clients.json"
 
 type DeviceRegistry struct {
 	*api.State
@@ -44,7 +45,14 @@ type DeviceRegistry struct {
 	openwrtTimestamp               float64
 	openwrtGeneration              uint64
 	// OpenWrtDialContext 仅用于测试注入本机 mock SSH 拨号器，生产路径恒为 nil。
-	OpenWrtDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	OpenWrtDialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	asusClients              map[string]M
+	asusUpdated, asusLastErr any
+	asusTimestamp            float64
+	asusGeneration           uint64
+	asusRouterModel          string
+	// ASUSDialContext 仅用于测试注入本机 mock SSH 拨号器，生产路径恒为 nil。
+	ASUSDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func clean(ip string) string { v, _, _ := strings.Cut(ip, "/"); return strings.TrimSpace(v) }
@@ -79,6 +87,26 @@ func (d *DeviceRegistry) openwrtSecretsDir() string {
 	return ""
 }
 
+func (d *DeviceRegistry) asusEnvPath() string {
+	if d.Config.ASUSEnvPath != "" {
+		return d.Config.ASUSEnvPath
+	}
+	if d.SecretsDir != "" {
+		return filepath.Join(d.SecretsDir, "asus.env")
+	}
+	return ""
+}
+
+func (d *DeviceRegistry) asusSecretsDir() string {
+	if d.SecretsDir != "" {
+		return d.SecretsDir
+	}
+	if p := d.asusEnvPath(); p != "" {
+		return filepath.Dir(p)
+	}
+	return ""
+}
+
 // iconProxy reads the live setting so a panel change applies without restart.
 func (d *DeviceRegistry) iconProxy() string {
 	if d.Settings == nil {
@@ -97,6 +125,7 @@ func New(s *api.State) *DeviceRegistry {
 		iconOverrides:  map[string]string{},
 		ikuaiClients:   map[string]M{},
 		openwrtClients: map[string]M{},
+		asusClients:    map[string]M{},
 	}
 	d.icons.fetcher.proxyFunc = d.iconProxy
 	d.icons.customImportClient = newCustomImportClient(d.iconProxy)
@@ -158,6 +187,31 @@ func New(s *api.State) *DeviceRegistry {
 			}
 		}
 	}
+	as := LoadASUS(d.asusEnvPath(), d.asusSecretsDir())
+	if as.Configured() {
+		var asCache M
+		if store.ReadJSON(s.DataDir, asusClientsFile, &asCache) == nil {
+			d.asusUpdated = asCache["updated_at"]
+			d.asusTimestamp, _ = asCache["updated_at_ts"].(float64)
+			d.asusRouterModel = as.text(api.S(asCache, "router_model"))
+			for ip, v := range api.Obj(asCache["clients"]) {
+				if clean(ip) != "" && api.Obj(v) != nil {
+					cleaned := api.Obj(api.Redact(v, as.Password))
+					if cleaned != nil {
+						for _, field := range []string{"name", "hostname", "vendor", "network", "model"} {
+							if sv := api.S(cleaned, field); sv != "" {
+								cleaned[field] = as.text(sv)
+							}
+						}
+						if d.asusRouterModel == "" && api.S(cleaned, "source") == "asus-router" {
+							d.asusRouterModel = api.S(cleaned, "model")
+						}
+						d.asusClients[clean(as.text(ip))] = cleaned
+					}
+				}
+			}
+		}
+	}
 	return d
 }
 
@@ -185,15 +239,17 @@ func (d *DeviceRegistry) Set(ip, alias, note string, remove bool) *api.Failure {
 }
 
 type Snapshot struct {
-	aliases, clients, ikuaiClients, openwrtClients map[string]M
-	iconOverrides                                  map[string]string
-	catalog                                        *IconCatalog
-	wg                                             map[string]string
-	updated, lastError                             any
-	ikuaiUpdated, ikuaiLastError                   any
-	ikuaiTimestamp                                 float64
-	openwrtUpdated, openwrtLastError               any
-	openwrtTimestamp                               float64
+	aliases, clients, ikuaiClients, openwrtClients, asusClients map[string]M
+	iconOverrides                                               map[string]string
+	catalog                                                     *IconCatalog
+	wg                                                          map[string]string
+	updated, lastError                                          any
+	ikuaiUpdated, ikuaiLastError                                any
+	ikuaiTimestamp                                              float64
+	openwrtUpdated, openwrtLastError                            any
+	openwrtTimestamp                                            float64
+	asusUpdated, asusLastError                                  any
+	asusTimestamp                                               float64
 }
 
 // ikuaiOnlineFresh 仅当最近一次爱快同步成功且仍在 25 分钟新鲜窗口内时，才信任缓存的在线标记。
@@ -214,6 +270,15 @@ func (s Snapshot) openwrtOnlineFresh(now time.Time) bool {
 	return now.Sub(syncedAt) < 25*time.Minute
 }
 
+// asusOnlineFresh 仅当最近一次华硕路由器同步成功且仍在 25 分钟新鲜窗口内时，才信任缓存的在线标记。
+func (s Snapshot) asusOnlineFresh(now time.Time) bool {
+	if s.asusLastError != nil || s.asusTimestamp <= 0 {
+		return false
+	}
+	syncedAt := time.UnixMicro(int64(s.asusTimestamp * 1e6))
+	return now.Sub(syncedAt) < 25*time.Minute
+}
+
 func (d *DeviceRegistry) Snapshot() Snapshot {
 	d.mu.RLock()
 	s := Snapshot{
@@ -223,6 +288,7 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 		catalog:          d.catalog,
 		ikuaiClients:     d.ikuaiClients,
 		openwrtClients:   d.openwrtClients,
+		asusClients:      d.asusClients,
 		wg:               map[string]string{},
 		updated:          d.updated,
 		lastError:        d.lastError,
@@ -232,6 +298,9 @@ func (d *DeviceRegistry) Snapshot() Snapshot {
 		openwrtUpdated:   d.openwrtUpdated,
 		openwrtLastError: d.openwrtLastErr,
 		openwrtTimestamp: d.openwrtTimestamp,
+		asusUpdated:      d.asusUpdated,
+		asusLastError:    d.asusLastErr,
+		asusTimestamp:    d.asusTimestamp,
 	}
 	d.mu.RUnlock()
 	var wg M
@@ -335,6 +404,10 @@ func (s Snapshot) Resolve(ip string) (string, string) {
 	if v := api.Or(api.S(ow, "name"), api.S(ow, "hostname")); v != "" {
 		return v, "openwrt"
 	}
+	as := s.asusClients[ip]
+	if v := api.Or(api.S(as, "name"), api.S(as, "hostname")); v != "" {
+		return v, "asus"
+	}
 	if v := s.wg[ip]; v != "" {
 		return v, "wireguard"
 	}
@@ -354,6 +427,9 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 		ips[ip] = true
 	}
 	for ip := range s.openwrtClients {
+		ips[ip] = true
+	}
+	for ip := range s.asusClients {
 		ips[ip] = true
 	}
 	for ip := range s.wg {
@@ -377,13 +453,17 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 		"openwrt_synced_at":  s.openwrtUpdated,
 		"openwrt_count":      len(s.openwrtClients),
 		"openwrt_last_error": s.openwrtLastError,
+		"asus_configured":    LoadASUS(d.asusEnvPath(), d.asusSecretsDir()).Configured(),
+		"asus_synced_at":     s.asusUpdated,
+		"asus_count":         len(s.asusClients),
+		"asus_last_error":    s.asusLastError,
 	}
 	items := []M{}
 	for _, ip := range slices.Sorted(maps.Keys(ips)) {
 		name, src := s.Resolve(ip)
 		iconURL := s.IconURL(ip)
 		iconCustom := s.HasCustomIcon(ip)
-		a, c, ik, ow := s.aliases[ip], s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip]
+		a, c, ik, ow, as := s.aliases[ip], s.clients[ip], s.ikuaiClients[ip], s.openwrtClients[ip], s.asusClients[ip]
 		if ip == clean(selected) {
 			out["device"] = M{"ip": ip, "display_name": name, "source": src, "note": a["note"], "device_icon_url": iconURL, "icon_custom": iconCustom}
 		}
@@ -402,7 +482,11 @@ func (d *DeviceRegistry) List(observed []string, selected string) M {
 			"ikuai_hostname":   api.S(ik, "hostname"),
 			"openwrt_name":     api.S(ow, "name"),
 			"openwrt_hostname": api.S(ow, "hostname"),
-			"mac":              api.Or(api.S(c, "mac"), api.S(ik, "mac"), api.S(ow, "mac")),
+			"asus_name":        api.S(as, "name"),
+			"asus_hostname":    api.S(as, "hostname"),
+			"asus_vendor":      api.S(as, "vendor"),
+			"asus_network":     api.S(as, "network"),
+			"mac":              api.Or(api.S(c, "mac"), api.S(ik, "mac"), api.S(ow, "mac"), api.S(as, "mac")),
 			"wg_name":          s.wg[ip],
 		})
 	}
@@ -677,5 +761,122 @@ func (d *DeviceRegistry) SyncOpenWrt(ctx context.Context, force bool) M {
 	result["cached"] = false
 	result["updated_at"] = now
 	result["synced_count"] = len(clients)
+	return result
+}
+
+func (d *DeviceRegistry) ClearASUS() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.asusGeneration++
+	d.asusClients = map[string]M{}
+	d.asusUpdated = nil
+	d.asusTimestamp = 0
+	d.asusLastErr = nil
+	d.asusRouterModel = ""
+	os.Remove(filepath.Join(d.DataDir, asusClientsFile))
+}
+
+func (d *DeviceRegistry) ASUSView() M {
+	as := LoadASUS(d.asusEnvPath(), d.asusSecretsDir())
+	hostTrusted, hostFP := as.HostKeyStatus()
+	keyFP := as.KeyFingerprint()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	authMode := as.EffectiveAuthMode()
+	if !as.Configured() {
+		if m := NormalizeASUSAuthMode(as.AuthMode); m != "" {
+			authMode = m
+		} else {
+			authMode = ASUSAuthModeKey
+		}
+	}
+	keySource := as.EffectiveKeySource()
+	if !as.Configured() {
+		if ks := NormalizeASUSKeySource(as.KeySource); ks != "" {
+			keySource = ks
+		} else {
+			keySource = ASUSKeySourcePasted
+		}
+	}
+	onlineCount := 0
+	for _, c := range d.asusClients {
+		if c["online"] == true {
+			onlineCount++
+		}
+	}
+	return M{
+		"configured":           as.Configured(),
+		"auth_mode":            authMode,
+		"host":                 as.Host,
+		"port":                 as.EffectivePort(),
+		"username":             as.EffectiveUsername(),
+		"key_source":           keySource,
+		"key_path":             as.KeyPath,
+		"has_private_key":      authMode == ASUSAuthModeKey && keyFP != "",
+		"key_fingerprint":      keyFP,
+		"has_password":         as.Password != "",
+		"verify_ssl":           as.VerifySSL,
+		"host_key_trusted":     hostTrusted,
+		"host_key_fingerprint": hostFP,
+		"router_model":         d.asusRouterModel,
+		"online_count":         onlineCount,
+		"synced_count":         len(d.asusClients),
+		"synced_at":            d.asusUpdated,
+		"last_error":           d.asusLastErr,
+	}
+}
+
+func (d *DeviceRegistry) SyncASUS(ctx context.Context, force bool) M {
+	as := LoadASUS(d.asusEnvPath(), d.asusSecretsDir())
+	as.DialContext = d.ASUSDialContext
+	d.mu.Lock()
+	result := M{"ok": false, "configured": as.Configured(), "synced_count": len(d.asusClients), "updated_at": d.asusUpdated, "error": nil}
+	if !as.Configured() {
+		d.mu.Unlock()
+		result["error"] = "未配置 SECRETS_DIR/asus.env（华硕路由器地址与认证凭据）"
+		return result
+	}
+	if !force && float64(time.Now().Unix())-d.asusTimestamp < 600 {
+		d.mu.Unlock()
+		result["cached"] = true
+		result["ok"] = true
+		return result
+	}
+	d.asusGeneration++
+	gen := d.asusGeneration
+	d.mu.Unlock()
+	probeRes, err := as.Probe(ctx, ASUSProbeOptions{TrustUnknown: true})
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if gen != d.asusGeneration || !as.SameConfig(LoadASUS(d.asusEnvPath(), d.asusSecretsDir())) {
+		result["error"] = "配置已更改"
+		return result
+	}
+	now := api.Now()
+	ts := float64(time.Now().UnixMicro()) / 1e6
+	if err == nil && store.WriteJSON(filepath.Join(d.DataDir, asusClientsFile), M{
+		"updated_at":    now,
+		"updated_at_ts": ts,
+		"router_model":  probeRes.RouterModel,
+		"clients":       probeRes.Clients,
+	}) != nil {
+		err = errors.New("写入失败")
+	}
+	if err != nil {
+		d.asusLastErr = err.Error()
+		result["error"] = d.asusLastErr
+		return result
+	}
+	d.asusClients = probeRes.Clients
+	d.asusUpdated = now
+	d.asusTimestamp = ts
+	d.asusLastErr = nil
+	d.asusRouterModel = probeRes.RouterModel
+	result["ok"] = true
+	result["cached"] = false
+	result["updated_at"] = now
+	result["router_model"] = probeRes.RouterModel
+	result["online_count"] = probeRes.OnlineCount
+	result["synced_count"] = len(probeRes.Clients)
 	return result
 }

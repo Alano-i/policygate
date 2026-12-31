@@ -182,6 +182,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 			registry.Clear()
 			registry.ClearIkuai()
 			registry.ClearOpenWrt()
+			registry.ClearASUS()
 		},
 	}
 	snapshots.Register(m)
@@ -258,6 +259,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 				func(c context.Context) { registry.Sync(c, false) },
 				func(c context.Context) { registry.SyncIkuai(c, false) },
 				func(c context.Context) { registry.SyncOpenWrt(c, false) },
+				func(c context.Context) { registry.SyncASUS(c, false) },
 			} {
 				syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
 				fn(syncCtx)

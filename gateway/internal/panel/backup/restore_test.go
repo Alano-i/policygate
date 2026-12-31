@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +137,9 @@ func TestRouterSecretsSnapshotExportValidateAndRestore(t *testing.T) {
 	writeSec("openwrt.env", "OPENWRT_AUTH_MODE=key\nOPENWRT_HOST=192.0.2.3\nOPENWRT_PORT=22\nOPENWRT_USERNAME=root\nOPENWRT_KEY_SOURCE=pasted\n")
 	writeSec("openwrt_id", privPEM)
 	writeSec("openwrt_known_hosts", "192.0.2.3 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
+	writeSec("asus.env", "ASUS_AUTH_MODE=key\nASUS_HOST=192.0.2.4\nASUS_PORT=22\nASUS_USERNAME=admin\nASUS_KEY_SOURCE=pasted\n")
+	writeSec("asus_id", privPEM)
+	writeSec("asus_known_hosts", "192.0.2.4 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
 
 	cfg := config.Settings{SecretsDir: st.SecretsDir, Runtime: config.Runtime{DNSProvider: "auto"}}
 	state := &api.State{PolicyStore: st, Settings: config.NewRuntimeSettingsStore(cfg, st)}
@@ -146,7 +150,7 @@ func TestRouterSecretsSnapshotExportValidateAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id", "secrets/openwrt_known_hosts"} {
+	for _, forbidden := range []string{"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id", "secrets/openwrt_known_hosts", "secrets/asus.env", "secrets/asus_id", "secrets/asus_known_hosts"} {
 		if _, ok := pubBundle.Files[forbidden]; ok {
 			t.Fatalf("public export leaked %s", forbidden)
 		}
@@ -157,13 +161,15 @@ func TestRouterSecretsSnapshotExportValidateAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id"} {
+	for _, expected := range []string{"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id", "secrets/asus.env", "secrets/asus_id"} {
 		if _, ok := secBundle.Files[expected]; !ok {
 			t.Fatalf("secret export missing %s", expected)
 		}
 	}
-	if _, ok := secBundle.Files["secrets/openwrt_known_hosts"]; ok {
-		t.Fatal("openwrt_known_hosts must never be exported in snapshots")
+	for _, excluded := range []string{"secrets/openwrt_known_hosts", "secrets/asus_known_hosts"} {
+		if _, ok := secBundle.Files[excluded]; ok {
+			t.Fatalf("%s must never be exported in snapshots", excluded)
+		}
 	}
 	if _, err := s.validate(secBundle); err != nil {
 		t.Fatalf("exported secret bundle failed validate: %v", err)
@@ -189,7 +195,7 @@ func TestRouterSecretsSnapshotExportValidateAndRestore(t *testing.T) {
 	if !cleared {
 		t.Fatal("expected ClearDevices callback to be invoked after restoring router credentials")
 	}
-	for _, rel := range []string{"unifi.env", "ikuai.env", "openwrt.env", "openwrt_id"} {
+	for _, rel := range []string{"unifi.env", "ikuai.env", "openwrt.env", "openwrt_id", "asus.env", "asus_id"} {
 		fi, err := os.Stat(filepath.Join(st2.SecretsDir, rel))
 		if err != nil || fi.Mode().Perm() != 0600 {
 			t.Fatalf("expected 0600 restored file %s, err=%v mode=%v", rel, err, fi.Mode())
@@ -204,6 +210,9 @@ func TestRouterSecretsSnapshotExportValidateAndRestore(t *testing.T) {
 		{"secrets/openwrt.env", "OPENWRT_HOST=192.0.2.3\x00evil\n"},
 		{"secrets/openwrt.env", "OPENWRT_HOST=192.0.2.3\x1b[31m\n"},
 		{"secrets/openwrt_id", "not a valid ssh private key\n"},
+		{"secrets/asus.env", "EVIL_KEY=1\n"},
+		{"secrets/asus.env", "ASUS_HOST=192.0.2.4\x00evil\n"},
+		{"secrets/asus_id", "not a valid ssh private key\n"},
 	}
 	for _, tc := range tamperCases {
 		bad := secBundle
@@ -392,5 +401,104 @@ func TestRestoreOpenWrtWithoutKeyDeletesStaleKeyAndRollsBack(t *testing.T) {
 	gotKey, rerr := os.ReadFile(keyPath4)
 	if err != nil || rerr != nil || fi.Mode().Perm() != 0600 || string(gotKey) != privBPEM {
 		t.Fatalf("openwrt_id not cleanly rolled back after mid-restore failure: statErr=%v readErr=%v mode=%v", err, rerr, fi.Mode())
+	}
+}
+
+func TestRestoreASUSWithoutKeyDeletesStaleKeyAndRollsBack(t *testing.T) {
+	_, privB, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blkB, err := ssh.MarshalPrivateKey(privB, "asus-host-b-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privBPEM := string(pem.EncodeToMemory(blkB))
+
+	makeTargetWithHostB := func(t *testing.T) (*store.PolicyStore, Service) {
+		t.Helper()
+		st, err := store.New(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AtomicWrite(filepath.Join(st.SecretsDir, "asus.env"), []byte(
+			"ASUS_AUTH_MODE=key\nASUS_HOST=10.0.0.99\nASUS_PORT=22\nASUS_USERNAME=admin\nASUS_KEY_SOURCE=pasted\n",
+		)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AtomicWrite(filepath.Join(st.SecretsDir, "asus_id"), []byte(privBPEM)); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Settings{SecretsDir: st.SecretsDir, ASUSEnvPath: filepath.Join(st.SecretsDir, "asus.env"), Runtime: config.Runtime{DNSProvider: "auto"}}
+		state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+		return st, Service{State: state, Version: "test", write: store.AtomicWriteMode}
+	}
+
+	st1, svc1 := makeTargetWithHostB(t)
+	pwBundle := Bundle{
+		Schema: 1, Product: "policygate", Version: "test", Exported: time.Now().UTC(), Secrets: true,
+		Files: map[string]string{
+			"data/policy.yaml": "version: 1\n",
+			"secrets/asus.env": "ASUS_AUTH_MODE=password\nASUS_HOST=10.0.0.1\nASUS_PORT=22\nASUS_USERNAME=admin\nASUS_PASSWORD=host-a-pass\n",
+		},
+	}
+	pwBundle.Hash = checksum(pwBundle.Files)
+	if _, err := svc1.validate(pwBundle); err != nil {
+		t.Fatalf("password bundle should validate: %v", err)
+	}
+	if _, err := svc1.restore(pwBundle, true, true); err != nil {
+		t.Fatalf("restore password bundle failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st1.SecretsDir, "asus_id")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale asus_id deleted after password restore, err=%v", err)
+	}
+	st2, svc2 := makeTargetWithHostB(t)
+	failBundle := Bundle{
+		Schema: 1, Product: "policygate", Version: "test", Exported: time.Now().UTC(), Secrets: true,
+		Files: map[string]string{
+			"data/policy.yaml":  "version: 1\n",
+			"secrets/asus.env":  "ASUS_AUTH_MODE=password\nASUS_HOST=10.0.0.1\nASUS_PORT=22\nASUS_USERNAME=admin\nASUS_PASSWORD=host-a-pass\n",
+			"secrets/unifi.env": "UNIFI_HOST=https://192.0.2.1\nUNIFI_API_KEY=k\n",
+		},
+	}
+	failBundle.Hash = checksum(failBundle.Files)
+	svc2.write = func(path string, raw []byte, mode fs.FileMode) error {
+		if filepath.Base(path) == "unifi.env" {
+			return fs.ErrPermission
+		}
+		return store.AtomicWriteMode(path, raw, mode)
+	}
+	if _, err := svc2.restore(failBundle, true, true); err == nil {
+		t.Fatal("expected mid-restore failure on secrets/unifi.env")
+	}
+	keyPath := filepath.Join(st2.SecretsDir, "asus_id")
+	fi, err := os.Stat(keyPath)
+	gotKey, rerr := os.ReadFile(keyPath)
+	if err != nil || rerr != nil || fi.Mode().Perm() != 0600 || string(gotKey) != privBPEM {
+		t.Fatalf("asus_id not rolled back cleanly: statErr=%v readErr=%v mode=%v", err, rerr, fi.Mode())
+	}
+
+	// HTTP(S) WebUI mode bundle with ASUS_VERIFY_SSL passes validation, restores cleanly, and removes stale asus_id
+	st3, svc3 := makeTargetWithHostB(t)
+	httpBundle := Bundle{
+		Schema: 1, Product: "policygate", Version: "test", Exported: time.Now().UTC(), Secrets: true,
+		Files: map[string]string{
+			"data/policy.yaml": "version: 1\n",
+			"secrets/asus.env": "ASUS_AUTH_MODE=http\nASUS_HOST=https://10.0.0.1:8443\nASUS_USERNAME=admin\nASUS_PASSWORD=host-a-web\nASUS_VERIFY_SSL=false\n",
+		},
+	}
+	httpBundle.Hash = checksum(httpBundle.Files)
+	if _, err := svc3.validate(httpBundle); err != nil {
+		t.Fatalf("http asus bundle should validate: %v", err)
+	}
+	if _, err := svc3.restore(httpBundle, true, true); err != nil {
+		t.Fatalf("restore http asus bundle failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st3.SecretsDir, "asus_id")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale asus_id deleted after http asus restore, err=%v", err)
+	}
+	gotEnv, err := os.ReadFile(filepath.Join(st3.SecretsDir, "asus.env"))
+	if err != nil || !strings.Contains(string(gotEnv), "ASUS_AUTH_MODE=http") || !strings.Contains(string(gotEnv), "ASUS_VERIFY_SSL=false") {
+		t.Fatalf("restored http asus.env unexpected: err=%v body=%q", err, string(gotEnv))
 	}
 }

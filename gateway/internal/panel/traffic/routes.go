@@ -24,6 +24,7 @@ func (c *TrafficCollector) Register(m *http.ServeMux) {
 		"POST /api/traffic/devices/sync-unifi",
 		"POST /api/traffic/devices/sync-ikuai",
 		"POST /api/traffic/devices/sync-openwrt",
+		"POST /api/traffic/devices/sync-asus",
 		"GET /api/traffic/agents",
 		"POST /api/traffic/enrich-connections",
 	} {
@@ -87,6 +88,11 @@ func (c *TrafficCollector) handle(r *http.Request, b M) (M, *api.Failure) {
 			return api.Fail(405, "Method Not Allowed")
 		}
 		return c.devices.SyncOpenWrt(r.Context(), true), nil
+	case "/api/traffic/devices/sync-asus":
+		if r.Method != "POST" {
+			return api.Fail(405, "Method Not Allowed")
+		}
+		return c.devices.SyncASUS(r.Context(), true), nil
 	}
 	ip := r.PathValue("ip")
 	if r.Method != "GET" {

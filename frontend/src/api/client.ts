@@ -114,6 +114,11 @@ import type {
   OpenWrtSettingsResponse,
   OpenWrtSyncResponse,
   OpenWrtTestResponse,
+  ASUSAuthMode,
+  ASUSKeySource,
+  ASUSSettingsResponse,
+  ASUSSyncResponse,
+  ASUSTestResponse,
   VPSMonitor,
   VPSMonitorsResponse,
   VPSTestResponse,
@@ -670,6 +675,7 @@ export const api = {
   syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
   syncIkuaiDevices: () => req<IkuaiSyncResponse>("/api/traffic/devices/sync-ikuai", { method: "POST" }),
   syncOpenwrtDevices: () => req<OpenWrtSyncResponse>("/api/traffic/devices/sync-openwrt", { method: "POST" }),
+  syncAsusDevices: () => req<ASUSSyncResponse>("/api/traffic/devices/sync-asus", { method: "POST" }),
   getDeviceIconCatalog: (params?: { source?: DeviceIconCatalogSource; q?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.source) qs.set("source", params.source);
@@ -1040,6 +1046,50 @@ export const api = {
     expected_host_key_fingerprint?: string;
   }) =>
     req<OpenWrtTestResponse>("/api/settings/openwrt/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getAsusSettings: () => req<ASUSSettingsResponse>("/api/settings/asus"),
+  saveAsusSettings: (payload: {
+    auth_mode?: ASUSAuthMode;
+    host: string;
+    port?: number;
+    username?: string;
+    key_source?: ASUSKeySource;
+    private_key?: string;
+    key_path?: string;
+    clear_private_key?: boolean;
+    password?: string;
+    clear_password?: boolean;
+    verify_ssl?: boolean;
+    reset_host_key?: boolean;
+    expected_host_key_fingerprint?: string;
+  }) =>
+    req<ASUSSettingsResponse>("/api/settings/asus", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteAsusSettings: () =>
+    req<ASUSSettingsResponse & { ok: boolean; deleted: boolean }>("/api/settings/asus", {
+      method: "DELETE",
+    }),
+  testAsusSettings: (payload: {
+    auth_mode?: ASUSAuthMode;
+    host?: string;
+    port?: number;
+    username?: string;
+    key_source?: ASUSKeySource;
+    private_key?: string;
+    key_path?: string;
+    use_saved_private_key?: boolean;
+    password?: string;
+    use_saved_password?: boolean;
+    verify_ssl?: boolean;
+    trust_host_key?: boolean;
+    reset_host_key?: boolean;
+    expected_host_key_fingerprint?: string;
+  }) =>
+    req<ASUSTestResponse>("/api/settings/asus/test", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

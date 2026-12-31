@@ -971,3 +971,480 @@ func (s *Service) openwrt(r *http.Request, b api.M) (api.M, *api.Failure) {
 	})
 	return buildOpenWrtTestResponse(devices.OpenWrtAuthModePassword, start, probeRes, probeErr), nil
 }
+
+func buildASUSTestResponse(authMode string, start time.Time, probeRes devices.ASUSProbeResult, probeErr error) api.M {
+	out := api.M{
+		"ok":                       probeErr == nil,
+		"auth_mode":                authMode,
+		"device_count":             len(probeRes.Clients),
+		"online_count":             probeRes.OnlineCount,
+		"named_count":              probeRes.NamedCount,
+		"router_model":             probeRes.RouterModel,
+		"latency_ms":               time.Since(start).Milliseconds(),
+		"host_key_saved":           probeRes.HostKeySaved,
+		"host_key_mismatch":        probeRes.HostKeyMismatch,
+		"host_key_fingerprint":     probeRes.HostKeyFingerprint,
+		"old_host_key_fingerprint": probeRes.OldHostKeyFingerprint,
+		"sources_present":          probeRes.SourcesPresent,
+		"sample_devices":           probeRes.SampleDevices,
+		"error":                    nil,
+	}
+	if probeErr != nil {
+		out["error"] = probeErr.Error()
+	}
+	return out
+}
+
+func (s *Service) asus(r *http.Request, b api.M) (api.M, *api.Failure) {
+	envPath := s.Config.ASUSEnvPath
+	if envPath == "" && s.SecretsDir != "" {
+		envPath = filepath.Join(s.SecretsDir, "asus.env")
+	}
+	keyDir := s.SecretsDir
+	if keyDir == "" && envPath != "" {
+		keyDir = filepath.Dir(envPath)
+	}
+	keyFile := ""
+	knownHostsPath := ""
+	if keyDir != "" {
+		keyFile = filepath.Join(keyDir, "asus_id")
+		knownHostsPath = filepath.Join(keyDir, "asus_known_hosts")
+	}
+
+	if r.Method != "POST" {
+		s.ConfigWrite.Lock()
+		defer s.ConfigWrite.Unlock()
+	}
+	if r.Method == "GET" {
+		return s.Devices.ASUSView(), nil
+	}
+	if r.Method == "DELETE" {
+		existed := false
+		if envPath != "" {
+			if _, stErr := os.Lstat(envPath); stErr == nil {
+				existed = true
+			}
+			if e := os.Remove(envPath); e != nil && !os.IsNotExist(e) {
+				return api.Fail(500, "删除失败")
+			}
+		}
+		if keyFile != "" {
+			if _, stErr := os.Lstat(keyFile); stErr == nil {
+				existed = true
+			}
+			if e := os.Remove(keyFile); e != nil && !os.IsNotExist(e) {
+				return api.Fail(500, "删除 SSH 私钥文件失败")
+			}
+		}
+		// 若删除文件后环境变量 ASUS_* 仍会触发自动生效，写入 0600 空屏蔽文件防止复活。
+		if envPath != "" && devices.LoadASUS(envPath, s.SecretsDir).Configured() {
+			if config.WriteEnv(envPath,
+				"ASUS_AUTH_MODE=",
+				"ASUS_HOST=",
+				"ASUS_PORT=",
+				"ASUS_USERNAME=",
+				"ASUS_PASSWORD=",
+				"ASUS_KEY_SOURCE=",
+				"ASUS_KEY_PATH=",
+				"ASUS_VERIFY_SSL=",
+			) != nil {
+				return api.Fail(500, "清除环境变量回退失败")
+			}
+			existed = true
+		}
+		s.Devices.ClearASUS()
+		out := s.Devices.ASUSView()
+		out["ok"] = true
+		out["deleted"] = existed
+		return out, nil
+	}
+
+	// private_key 为合法多行 PEM/OpenSSH，单独校验；其余字段严格走 config.Unsafe。
+	checked := maps.Clone(b)
+	delete(checked, "private_key")
+	if config.Unsafe(checked) {
+		return api.Bad("参数包含非法控制字符")
+	}
+	rawPrivateKey := ""
+	if v, ok := b["private_key"]; ok && v != nil {
+		str, ok := v.(string)
+		if !ok {
+			return api.Bad("SSH 私钥格式无效")
+		}
+		rawPrivateKey = str
+	}
+
+	resetHostKey := b["reset_host_key"] == true
+	expectedHostKeyFP := strings.TrimSpace(api.S(b, "expected_host_key_fingerprint"))
+
+	saved := devices.LoadASUS(envPath, s.SecretsDir)
+	oldMode := saved.EffectiveAuthMode()
+
+	rawMode := strings.TrimSpace(api.S(b, "auth_mode"))
+	mode := devices.NormalizeASUSAuthMode(rawMode)
+	if rawMode != "" && mode == "" {
+		return api.Bad("不支持的华硕路由器认证模式")
+	}
+	rawHostInput := strings.TrimSpace(api.S(b, "host"))
+	rawHostLower := strings.ToLower(rawHostInput)
+	if mode == "" {
+		switch {
+		case strings.HasPrefix(rawHostLower, "http://") || strings.HasPrefix(rawHostLower, "https://"):
+			mode = devices.ASUSAuthModeHTTP
+		case strings.TrimSpace(rawPrivateKey) != "" || api.S(b, "key_source") != "" || api.S(b, "key_path") != "" || b["use_saved_private_key"] == true || b["clear_private_key"] == true:
+			mode = devices.ASUSAuthModeKey
+		case b["verify_ssl"] != nil:
+			mode = devices.ASUSAuthModeHTTP
+		case api.S(b, "password") != "" || b["use_saved_password"] == true || b["clear_password"] == true:
+			if saved.Configured() && oldMode == devices.ASUSAuthModeHTTP {
+				mode = devices.ASUSAuthModeHTTP
+			} else {
+				mode = devices.ASUSAuthModePassword
+			}
+		case saved.Configured():
+			mode = oldMode
+		default:
+			mode = devices.ASUSAuthModeKey
+		}
+	}
+
+	if mode == devices.ASUSAuthModeHTTP {
+		rawHost := rawHostInput
+		rawUser := strings.TrimSpace(api.S(b, "username"))
+		if r.Method == "POST" {
+			if rawHost == "" && oldMode == devices.ASUSAuthModeHTTP {
+				rawHost = saved.Host
+			} else if rawHost == "" && saved.Host != "" {
+				rawHost = saved.Host
+			}
+			if rawUser == "" {
+				rawUser = saved.Username
+			}
+		}
+		if rawHost == "" {
+			return api.Fail(422, "请填写华硕路由器 WebUI 地址")
+		}
+		hostURL, username, err := devices.ParseASUSHTTPURL(rawHost, rawUser)
+		if err != nil {
+			return api.Bad(err.Error())
+		}
+		verifySSL := b["verify_ssl"] == true
+		if r.Method == "POST" && b["verify_ssl"] == nil && oldMode == devices.ASUSAuthModeHTTP {
+			verifySSL = saved.VerifySSL
+		}
+		sameTarget := saved.Host != "" &&
+			hostURL == saved.Host &&
+			username == saved.EffectiveUsername() &&
+			oldMode == devices.ASUSAuthModeHTTP
+
+		password := api.S(b, "password")
+		clearPassword := b["clear_password"] == true
+		if clearPassword {
+			password = ""
+		} else if password == "" && b["use_saved_password"] != false && (saved.Password != "" || b["use_saved_password"] == true) {
+			if !sameTarget {
+				return api.Bad("更换华硕路由器地址、用户名或认证模式时需显式输入 WebUI 密码")
+			}
+			if saved.Password == "" {
+				if r.Method == "PUT" {
+					return api.Fail(422, "请填写华硕路由器 WebUI 密码")
+				}
+				return api.Bad("请先填写华硕路由器 WebUI 密码")
+			}
+			password = saved.Password
+		}
+
+		candidate := devices.ASUS{
+			Host:           hostURL,
+			Port:           devices.DefaultASUSPort,
+			Username:       username,
+			AuthMode:       devices.ASUSAuthModeHTTP,
+			Password:       password,
+			VerifySSL:      verifySSL,
+			SecretsDir:     keyDir,
+			KnownHostsPath: knownHostsPath,
+			DialContext:    s.asusDialContext,
+		}
+
+		if r.Method == "PUT" {
+			if password == "" && !clearPassword {
+				return api.Fail(422, "请填写华硕路由器 WebUI 密码")
+			}
+			envLines := []string{
+				"ASUS_AUTH_MODE=" + devices.ASUSAuthModeHTTP,
+				"ASUS_HOST=" + hostURL,
+				"ASUS_USERNAME=" + username,
+				"ASUS_PASSWORD=" + password,
+				"ASUS_VERIFY_SSL=" + strconv.FormatBool(verifySSL),
+			}
+			if fail := saveOpenWrtFiles(envPath, keyFile, envLines, "", false); fail != nil {
+				return nil, fail
+			}
+			if !sameTarget || clearPassword || password == "" || saved.Password != password || saved.VerifySSL != verifySSL {
+				s.Devices.ClearASUS()
+			}
+			return s.Devices.ASUSView(), nil
+		}
+
+		if password == "" {
+			return api.Bad("请先填写华硕路由器 WebUI 密码")
+		}
+		start := time.Now()
+		probeRes, probeErr := candidate.Probe(r.Context(), devices.ASUSProbeOptions{})
+		return buildASUSTestResponse(devices.ASUSAuthModeHTTP, start, probeRes, probeErr), nil
+	}
+
+	if resetHostKey && expectedHostKeyFP == "" {
+		return api.Bad("重新信任主机指纹前，请先执行「测试华硕路由器」确认新的 SSH 主机指纹")
+	}
+
+	rawPort, portOK := parseOpenWrtPort(b["port"])
+	if !portOK {
+		return api.Bad("SSH 端口必须在 1 到 65535 之间")
+	}
+	rawHost := rawHostInput
+	rawUser := strings.TrimSpace(api.S(b, "username"))
+	if r.Method == "POST" {
+		if rawHost == "" && oldMode != devices.ASUSAuthModeHTTP {
+			rawHost = saved.Host
+		}
+		if rawPort == 0 && oldMode != devices.ASUSAuthModeHTTP && rawHost == saved.Host && saved.Port > 0 {
+			rawPort = saved.Port
+		}
+		if rawUser == "" {
+			rawUser = saved.Username
+		}
+	} else if rawHost == "" {
+		return api.Fail(422, "请填写华硕路由器地址")
+	}
+	if rawHost == "" {
+		return api.Fail(422, "请填写华硕路由器地址")
+	}
+
+	host, port, username, err := devices.ParseASUSEndpoint(rawHost, rawPort, rawUser)
+	if err != nil {
+		return api.Bad(err.Error())
+	}
+
+	sameTarget := saved.Host != "" &&
+		host == saved.Host &&
+		port == saved.EffectivePort() &&
+		username == saved.EffectiveUsername() &&
+		mode == oldMode
+
+	verifyRetrust := func(candidate devices.ASUS) *api.Failure {
+		probeRes, probeErr := candidate.Probe(r.Context(), devices.ASUSProbeOptions{
+			TrustUnknown:               true,
+			ResetHostKey:               true,
+			ExpectedHostKeyFingerprint: expectedHostKeyFP,
+		})
+		if probeErr != nil {
+			if probeRes.HostKeyMismatch {
+				return &api.Failure{Status: 409, Detail: probeErr.Error()}
+			}
+			return &api.Failure{Status: 400, Detail: probeErr.Error()}
+		}
+		return nil
+	}
+
+	if mode == devices.ASUSAuthModeKey {
+		rawKS := strings.TrimSpace(api.S(b, "key_source"))
+		keySource := devices.NormalizeASUSKeySource(rawKS)
+		if rawKS != "" && keySource == "" {
+			return api.Bad("不支持的 SSH 私钥来源")
+		}
+		if keySource == "" {
+			switch {
+			case api.S(b, "key_path") != "":
+				keySource = devices.ASUSKeySourcePath
+			case strings.TrimSpace(rawPrivateKey) != "":
+				keySource = devices.ASUSKeySourcePasted
+			case oldMode == devices.ASUSAuthModeKey && saved.EffectiveKeySource() != "":
+				keySource = saved.EffectiveKeySource()
+			default:
+				keySource = devices.ASUSKeySourcePasted
+			}
+		}
+
+		privKey := ""
+		keyPath := ""
+		clearKey := b["clear_private_key"] == true
+
+		switch keySource {
+		case devices.ASUSKeySourcePasted:
+			savedPastedKey := ""
+			if oldMode == devices.ASUSAuthModeKey && saved.EffectiveKeySource() == devices.ASUSKeySourcePasted {
+				savedPastedKey = saved.PrivateKey
+			}
+			privKey = rawPrivateKey
+			if clearKey {
+				privKey = ""
+			} else if strings.TrimSpace(privKey) == "" && b["use_saved_private_key"] != false && (savedPastedKey != "" || b["use_saved_private_key"] == true) {
+				if !sameTarget {
+					return api.Bad("更换华硕路由器主机、端口、用户名或认证模式时需重新输入 SSH 私钥")
+				}
+				if savedPastedKey == "" {
+					if r.Method == "PUT" {
+						return api.Fail(422, "请粘贴华硕路由器 SSH 私钥")
+					}
+					return api.Bad("请先粘贴华硕路由器 SSH 私钥")
+				}
+				privKey = savedPastedKey
+			}
+			if strings.TrimSpace(privKey) != "" {
+				if _, _, err := devices.ValidateASUSPrivateKey(privKey); err != nil {
+					return api.Bad(err.Error())
+				}
+			}
+		case devices.ASUSKeySourceManaged:
+			k, err := devices.LoadManagedASUSKey(keyDir)
+			if err != nil {
+				return api.Fail(422, err.Error())
+			}
+			if _, _, err := devices.ValidateASUSPrivateKey(k); err != nil {
+				return api.Bad(err.Error())
+			}
+			privKey = k
+		case devices.ASUSKeySourcePath:
+			keyPath = strings.TrimSpace(api.S(b, "key_path"))
+			if keyPath == "" && r.Method == "POST" && sameTarget && saved.EffectiveKeySource() == devices.ASUSKeySourcePath {
+				keyPath = saved.KeyPath
+			}
+			if keyPath == "" {
+				return api.Fail(422, "请填写华硕路由器 SSH 私钥文件路径")
+			}
+			if devices.IsReservedASUSKeyPath(keyPath, keyDir) {
+				return api.Bad("该路径为系统托管粘贴密钥路径，请直接使用「粘贴私钥」模式，或选择其他独立私钥文件路径")
+			}
+			k, _, _, err := devices.ReadAndValidateASUSKeyPath(keyPath)
+			if err != nil {
+				return api.Bad(err.Error())
+			}
+			privKey = k
+		}
+
+		candidate := devices.ASUS{
+			Host:           host,
+			Port:           port,
+			Username:       username,
+			AuthMode:       devices.ASUSAuthModeKey,
+			KeySource:      keySource,
+			KeyPath:        keyPath,
+			PrivateKey:     privKey,
+			SecretsDir:     keyDir,
+			KnownHostsPath: knownHostsPath,
+			DialContext:    s.asusDialContext,
+		}
+
+		if r.Method == "PUT" {
+			if keySource == devices.ASUSKeySourcePasted && strings.TrimSpace(privKey) == "" && !clearKey {
+				return api.Fail(422, "请粘贴华硕路由器 SSH 私钥")
+			}
+			if resetHostKey {
+				if clearKey || strings.TrimSpace(privKey) == "" {
+					return api.Bad("清空凭据时无法同时重新信任主机指纹")
+				}
+				if fail := verifyRetrust(candidate); fail != nil {
+					return nil, fail
+				}
+			}
+			envLines := []string{
+				"ASUS_AUTH_MODE=" + devices.ASUSAuthModeKey,
+				"ASUS_HOST=" + host,
+				"ASUS_PORT=" + strconv.Itoa(port),
+				"ASUS_USERNAME=" + username,
+				"ASUS_KEY_SOURCE=" + keySource,
+			}
+			if keySource == devices.ASUSKeySourcePath {
+				envLines = append(envLines, "ASUS_KEY_PATH="+keyPath)
+			}
+			writePasted := keySource == devices.ASUSKeySourcePasted && !clearKey
+			if fail := saveOpenWrtFiles(envPath, keyFile, envLines, privKey, writePasted); fail != nil {
+				return nil, fail
+			}
+			if !sameTarget || clearKey || saved.EffectiveKeySource() != keySource || saved.KeyPath != keyPath || saved.PrivateKey != privKey {
+				s.Devices.ClearASUS()
+			}
+			return s.Devices.ASUSView(), nil
+		}
+
+		if strings.TrimSpace(privKey) == "" {
+			return api.Bad("请先提供有效的 SSH 私钥")
+		}
+		start := time.Now()
+		probeRes, probeErr := candidate.Probe(r.Context(), devices.ASUSProbeOptions{
+			TrustUnknown:               b["trust_host_key"] != false,
+			ResetHostKey:               resetHostKey,
+			ExpectedHostKeyFingerprint: expectedHostKeyFP,
+		})
+		return buildASUSTestResponse(devices.ASUSAuthModeKey, start, probeRes, probeErr), nil
+	}
+
+	// password 模式
+	password := api.S(b, "password")
+	clearPassword := b["clear_password"] == true
+	if clearPassword {
+		password = ""
+	} else if password == "" && b["use_saved_password"] != false && (saved.Password != "" || b["use_saved_password"] == true) {
+		if !sameTarget {
+			return api.Bad("更换华硕路由器主机、端口、用户名或认证模式时需显式输入 SSH 密码")
+		}
+		if saved.Password == "" {
+			if r.Method == "PUT" {
+				return api.Fail(422, "请填写华硕路由器 SSH 密码")
+			}
+			return api.Bad("请先填写华硕路由器 SSH 密码")
+		}
+		password = saved.Password
+	}
+
+	candidate := devices.ASUS{
+		Host:           host,
+		Port:           port,
+		Username:       username,
+		AuthMode:       devices.ASUSAuthModePassword,
+		Password:       password,
+		SecretsDir:     keyDir,
+		KnownHostsPath: knownHostsPath,
+		DialContext:    s.asusDialContext,
+	}
+
+	if r.Method == "PUT" {
+		if password == "" && !clearPassword {
+			return api.Fail(422, "请填写华硕路由器 SSH 密码")
+		}
+		if resetHostKey {
+			if clearPassword || password == "" {
+				return api.Bad("清空凭据时无法同时重新信任主机指纹")
+			}
+			if fail := verifyRetrust(candidate); fail != nil {
+				return nil, fail
+			}
+		}
+		envLines := []string{
+			"ASUS_AUTH_MODE=" + devices.ASUSAuthModePassword,
+			"ASUS_HOST=" + host,
+			"ASUS_PORT=" + strconv.Itoa(port),
+			"ASUS_USERNAME=" + username,
+			"ASUS_PASSWORD=" + password,
+		}
+		if fail := saveOpenWrtFiles(envPath, keyFile, envLines, "", false); fail != nil {
+			return nil, fail
+		}
+		if !sameTarget || clearPassword || password == "" || saved.Password != password {
+			s.Devices.ClearASUS()
+		}
+		return s.Devices.ASUSView(), nil
+	}
+
+	if password == "" {
+		return api.Bad("请先填写华硕路由器 SSH 密码")
+	}
+	start := time.Now()
+	probeRes, probeErr := candidate.Probe(r.Context(), devices.ASUSProbeOptions{
+		TrustUnknown:               b["trust_host_key"] != false,
+		ResetHostKey:               resetHostKey,
+		ExpectedHostKeyFingerprint: expectedHostKeyFP,
+	})
+	return buildASUSTestResponse(devices.ASUSAuthModePassword, start, probeRes, probeErr), nil
+}

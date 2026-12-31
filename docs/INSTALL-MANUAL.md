@@ -238,7 +238,7 @@ curl -fsS "http://127.0.0.1:${PORT##*:}/health"
 2. **第 2 步 · 代理网关对接（纯客户端模式自动跳过）**：
    - 选择 **外部 OpenWrt `momo`（SSH 兼容模式）** 或 **外部通用 Linux `sing-box`（SSH 兼容模式）**，填入网关 IP（如 `192.168.1.2`）。
    - 点击 **「一键生成 SSH 密钥」**（`0600` 落盘于 `./secrets/ssh/id_ed25519`），复制 Dropbear / OpenSSH 单行授权命令在网关执行，点击 **「一键检测并自动匹配」** 写入 `known_hosts` 并读取真实端口与缓存路径，保存并下一步。
-3. **第 3 步 · DNS 与可选集成（全部可选）**：按需配置 AdGuard Home、外部订阅拉取代理（`SUB_FETCH_PROXY`）、UniFi / OpenWrt 设备名同步与 `conn-agent`。
+3. **第 3 步 · DNS 与可选集成（全部可选）**：按需配置 AdGuard Home、外部订阅拉取代理（`SUB_FETCH_PROXY`）、UniFi / 爱快 / OpenWrt / 华硕路由器（SSH / HTTP(S) WebUI 双模式）设备名同步与 `conn-agent`。
 4. **第 4 步 · 添加首个外部订阅并进入面板**：粘贴外部订阅地址拉取并保存，完成向导。
 
 #### 第 3 步：首次预演发布与外部网关两步切管

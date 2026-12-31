@@ -444,6 +444,7 @@ test("utility helpers normalize IPs, aggregate speeds, classify protocol, format
   assert.equal(formatDeviceSourceLabel("unifi"), "UniFi");
   assert.equal(formatDeviceSourceLabel("ikuai"), "爱快");
   assert.equal(formatDeviceSourceLabel("openwrt"), "OpenWrt");
+  assert.equal(formatDeviceSourceLabel("asus"), "华硕");
   assert.equal(formatDeviceSourceLabel("wireguard"), "WireGuard");
   assert.equal(formatDeviceSourceLabel("ip"), "");
 

@@ -99,6 +99,7 @@ function sourceLabel(src: string): string {
   if (src === "unifi") return "UniFi";
   if (src === "ikuai") return "爱快";
   if (src === "openwrt") return "OpenWrt";
+  if (src === "asus") return "华硕";
   if (src === "wireguard") return "WG";
   return "";
 }

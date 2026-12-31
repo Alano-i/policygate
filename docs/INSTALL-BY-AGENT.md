@@ -35,7 +35,7 @@ v2.0 的三个镜像共用 Go 程序 `policygate`。默认不包含 Python、Nod
 - **`[NEED_HUMAN]`**：Agent **必须在此暂停**，向用户输出清晰的问题清单、浏览器操作指引或精确的变更方案与回滚命令，**等待用户明确回复确认后**才能继续下一步。
 
 ### 五条不可逾越的安全与工程红线
-1. **绝不在聊天中收集敏感凭据**：**禁止**要求用户在对话中粘贴外部订阅 URL、AdGuard Home 账号密码、`clash_api.secret`、UniFi API Key、爱快（iKuai）账号密码/令牌、OpenWrt SSH 密码或私钥、`ADMIN_TOKEN`、`ADMIN_AUTH_TOKEN` 或 SSH 私钥原文。管理员令牌由用户在宿主机私有环境文件中设置，其他凭据由用户在网页端直接填写。
+1. **绝不在聊天中收集敏感凭据**：**禁止**要求用户在对话中粘贴外部订阅 URL、AdGuard Home 账号密码、`clash_api.secret`、UniFi API Key、爱快（iKuai）账号密码/令牌、OpenWrt SSH 密码或私钥、华硕路由器 SSH 凭据/私钥或 WebUI 密码、`ADMIN_TOKEN`、`ADMIN_AUTH_TOKEN` 或 SSH 私钥原文。管理员令牌由用户在宿主机私有环境文件中设置，其他凭据由用户在网页端直接填写。
 2. **绝不泄露或提交机密文件**：**禁止**在终端输出、日志、`echo`、`cat` 回显或 `git add` 中包含 `secrets/` 目录下的任何文件（含 `secrets/gateway-ctl.token`）、`.env`、`.env.aio` 或 `.env.stack` 的敏感内容。
 3. **绝不修改受 Git 追踪的 Compose 文件**：**禁止**修改 `docker-compose.yml`、`docker-compose.aio.yml` 或 `docker-compose.stack.yml`。如需自定义端口映射、额外网络或挂载卷，**必须**通过未追踪的 `.env` / `.env.aio` / `.env.stack` 或 `docker-compose.override.yml` 实现，保持仓库工作区干净。
 4. **网络/路由变更前必须先展示方案并获确认**：在对宿主机 `sysctl`、路由器 PBR/Exclude NAT、`extras/pbr-return` 或任何防火墙规则执行写入前，**必须**先展示完整配置内容以及**精确回滚命令**，取得用户明确同意后方可执行。

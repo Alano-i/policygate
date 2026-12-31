@@ -31,11 +31,13 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 			values = append(values, v)
 		}
 	}
-	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY"), env("IKUAI_PASSWORD"), env("IKUAI_API_TOKEN"), env("IKUAI_TOKEN"), env("OPENWRT_PASSWORD"), env("OPENWRT_PRIVATE_KEY")} {
+	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY"), env("IKUAI_PASSWORD"), env("IKUAI_API_TOKEN"), env("IKUAI_TOKEN"), env("OPENWRT_PASSWORD"), env("OPENWRT_PRIVATE_KEY"), env("ASUS_PASSWORD"), env("ASUS_PRIVATE_KEY")} {
 		add(v)
 	}
-	if envKey := env("OPENWRT_PRIVATE_KEY"); envKey != "" {
-		addPrivateKeyFragments(envKey, add)
+	for _, envKey := range []string{env("OPENWRT_PRIVATE_KEY"), env("ASUS_PRIVATE_KEY")} {
+		if envKey != "" {
+			addPrivateKeyFragments(envKey, add)
+		}
 	}
 	var visit func(string, any)
 	visit = func(key string, v any) {
@@ -130,9 +132,16 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 			}
 		}
 	}
+	if s.ASUSEnvPath != "" {
+		if dir := filepath.Dir(s.ASUSEnvPath); dir != "" && dir != s.SecretsDir {
+			if raw, err := store.ReadFile(dir, "asus_id"); err == nil {
+				addPrivateKeyFragments(string(raw), add)
+			}
+		}
+	}
 	emergency, _ := store.ReadFile(s.SecretsDir, "remote-access/emergency_disable.token")
 	add(strings.TrimSpace(string(emergency)))
-	for _, path := range []string{s.UnifiEnvPath, s.IkuaiEnvPath, s.OpenWrtEnvPath, s.AGHEnvPath} {
+	for _, path := range []string{s.UnifiEnvPath, s.IkuaiEnvPath, s.OpenWrtEnvPath, s.ASUSEnvPath, s.AGHEnvPath} {
 		data, _ := store.ReadFile(filepath.Dir(path), filepath.Base(path))
 		for _, line := range strings.Split(string(data), "\n") {
 			k, v, _ := strings.Cut(line, "=")
@@ -194,6 +203,7 @@ func collectPrivateKeys(root string, add func(string)) {
 	}
 	collect("ssh/id_ed25519")
 	collect("openwrt_id")
+	collect("asus_id")
 	for _, env := range []string{"staging", "production"} {
 		base := filepath.Join("remote-access/acme", env)
 		collect(filepath.Join(base, "account_key.pem"))

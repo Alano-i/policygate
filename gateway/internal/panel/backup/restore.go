@@ -52,6 +52,7 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	routerCreds := false
 	written := 0
 	_, hasOpenWrtKey := b.Files["secrets/openwrt_id"]
+	_, hasASUSKey := b.Files["secrets/asus_id"]
 	for _, name := range slices.Sorted(maps.Keys(b.Files)) {
 		if secret(name) && !withSecrets || preserveAuth && name == tokens {
 			continue
@@ -64,18 +65,24 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 		changes = append(changes, change{path: filepath.Join(root, rel), original: raw, mode: mode, existed: err == nil, next: []byte(b.Files[name]), secret: secret(name)})
 		written++
 		notifications = notifications || name == "secrets/notifications.json"
-		if name == "secrets/unifi.env" || name == "secrets/ikuai.env" || name == "secrets/openwrt.env" || name == "secrets/openwrt_id" {
+		if name == "secrets/unifi.env" || name == "secrets/ikuai.env" || name == "secrets/openwrt.env" || name == "secrets/openwrt_id" || name == "secrets/asus.env" || name == "secrets/asus_id" {
 			routerCreds = true
 		}
-		// 恢复含 secrets/openwrt.env 但未携带 secrets/openwrt_id 的凭据快照时，
-		// 将清理目标机遗留 openwrt_id 纳入同一事务变更与回滚列表。
+		// 恢复含路由器 env 但未携带对应私钥文件的凭据快照时，
+		// 将清理目标机遗留私钥文件纳入同一事务变更与回滚列表。
+		staleKey := ""
 		if withSecrets && name == "secrets/openwrt.env" && !hasOpenWrtKey {
-			keyRaw, keyMode, keyErr := s.read("secrets/openwrt_id")
+			staleKey = "secrets/openwrt_id"
+		} else if withSecrets && name == "secrets/asus.env" && !hasASUSKey {
+			staleKey = "secrets/asus_id"
+		}
+		if staleKey != "" {
+			keyRaw, keyMode, keyErr := s.read(staleKey)
 			if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
 				return 0, keyErr
 			}
 			if keyErr == nil {
-				keyRoot, keyRel := s.location("secrets/openwrt_id")
+				keyRoot, keyRel := s.location(staleKey)
 				if keyMode == 0 {
 					keyMode = 0600
 				}

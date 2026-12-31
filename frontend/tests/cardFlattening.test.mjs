@@ -185,7 +185,7 @@ test("SecretInput supports controlled visibility and every SystemSettings usage 
   }
   visit(sf);
 
-  assert.equal(secretInputNodes.length, 5, "Expected 5 SecretInput usages in SystemSettings.tsx");
+  assert.equal(secretInputNodes.length, 6, "Expected 6 SecretInput usages in SystemSettings.tsx");
   for (const node of secretInputNodes) {
     assert.ok(node.propNames.has("visible"), `SecretInput at L${node.line} must bind controlled visible prop`);
     assert.ok(
