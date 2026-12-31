@@ -808,7 +808,7 @@ fetch_official_sums() {
     local proxy
     proxy=$(resolve_fetch_proxy)
     if [[ -n $proxy ]]; then
-        if printf 'proxy = "%s"\n' "$proxy" | curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 -K - "$url" -o "$dst"; then
+        if printf 'proxy = "%s"\n' "$proxy" | curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 -K - "$url" -o "$dst" 2>/dev/null; then
             return 0
         fi
     fi
@@ -822,7 +822,7 @@ fetch_official_singbox_release() {
     proxy=$(resolve_fetch_proxy)
     if [[ -n $proxy ]]; then
         if printf 'proxy = "%s"\n' "$proxy" | curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 \
-            -H 'Accept: application/vnd.github+json' -H 'User-Agent: PolicyGate-Updater' -K - "$url" -o "$dst"; then
+            -H 'Accept: application/vnd.github+json' -H 'User-Agent: PolicyGate-Updater' -K - "$url" -o "$dst" 2>/dev/null; then
             return 0
         fi
     fi
