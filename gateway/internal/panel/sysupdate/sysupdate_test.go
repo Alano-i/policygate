@@ -108,7 +108,10 @@ func newTestService(t *testing.T, systemdReady bool) (*Service, string) {
 
 	if systemdReady {
 		relDir := filepath.Join(root, "opt", "release.abc123")
-		if err := os.MkdirAll(relDir, 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(relDir, "scripts"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "scripts", "policygate-updater.sh"), []byte("#!/usr/bin/env bash\n# POLICYGATE_UPDATER_CAPABILITIES=app,kernel_v1\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(relDir, svc.LiveLinkPath); err != nil {

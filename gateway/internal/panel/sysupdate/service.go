@@ -27,6 +27,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/fetchproxy"
+	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/notify"
 	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
@@ -118,31 +119,43 @@ type EnvInfo struct {
 
 // Service 提供系统更新视图、手动/自动升级与历史槽位回退能力。
 type Service struct {
-	State          *api.State
-	CurrentVersion string
-	Arch           string
-	Alerts         *notify.Engine
-	ExportBackup   func(withSecrets bool) ([]byte, error)
+	State           *api.State
+	CurrentVersion  string
+	Arch            string
+	Alerts          *notify.Engine
+	ExportBackup    func(withSecrets bool) ([]byte, error)
+	Kernel          *kernelcaps.Resolver
+	OnKernelChanged func()
 
 	// 以下字段支持在单元测试中覆盖，生产环境自动使用默认值。
-	SystemBackupsDir     string
-	LiveLinkPath         string
-	ModeFilePath         string
-	UpdaterPathUnit      string
-	ManageBinPath        string
-	DockerEnvPath        string
-	ReleasesAPIURL       string
-	DownloadBaseURL      string
-	ProxyURL             func() string
-	UpdaterWatcherActive func() bool
-	Now                  func() time.Time
-	retryDelay           time.Duration
+	SystemBackupsDir      string
+	LiveLinkPath          string
+	ModeFilePath          string
+	UpdaterPathUnit       string
+	UpdaterScriptPath     string
+	ManageBinPath         string
+	DockerEnvPath         string
+	ReleasesAPIURL        string
+	DownloadBaseURL       string
+	KernelDir             string
+	SingBoxReleasesAPIURL string
+	KernelEnabled         *bool
+	ExpectedSlotUID       *uint32
+	KernelVersionFn       func() string
+	FreeSpaceFn           func(path string) (uint64, error)
+	BootstrapConfigPath   string
+	GatewayConfigPath     string
+	ProxyURL              func() string
+	UpdaterWatcherActive  func() bool
+	Now                   func() time.Time
+	retryDelay            time.Duration
 
-	mu            sync.Mutex
-	cfgMu         sync.Mutex
-	inFlightCheck *checkCall
-	inFlight      *TaskStatus
-	manifestCache map[string]manifestVerdict
+	mu                  sync.Mutex
+	cfgMu               sync.Mutex
+	inFlightCheck       *checkCall
+	inFlightKernelCheck *checkCall
+	inFlight            *TaskStatus
+	manifestCache       map[string]manifestVerdict
 }
 
 func (s *Service) now() time.Time {
@@ -414,6 +427,7 @@ func (s *Service) reconcileDiskStatus(disk *TaskStatus) {
 
 	shouldEmitRollback := false
 	shouldEmitAutoSuccess := false
+	shouldRefreshKernel := false
 	if err := s.updateConfig(func(cfg *Config) bool {
 		if cfg.HandledStatusKey == statusKey {
 			return false
@@ -429,12 +443,19 @@ func (s *Service) reconcileDiskStatus(disk *TaskStatus) {
 			if disk.Source == "auto" {
 				shouldEmitAutoSuccess = true
 			}
+		} else if (disk.Action == "kernel_upgrade" || disk.Action == "kernel_rollback") &&
+			(disk.State == "succeeded" || disk.RolledBack) {
+			shouldRefreshKernel = true
 		}
 		return true
 	}); err != nil {
 		// 写盘失败时不得误发可能重复的告警通知，交由下次状态同步或磁盘恢复后处理
 		log.Printf("sysupdate: 持久化任务消费状态失败: %v", err)
 		return
+	}
+
+	if shouldRefreshKernel {
+		s.notifyKernelChanged()
 	}
 
 	if shouldEmitRollback && s.Alerts != nil {
@@ -755,7 +776,7 @@ func (s *Service) isTrustedRedirectHost(target *url.URL) bool {
 		}
 	}
 	// 仅在测试注入自定义基址时允许同源跳转
-	for _, base := range []string{s.ReleasesAPIURL, s.DownloadBaseURL} {
+	for _, base := range []string{s.ReleasesAPIURL, s.DownloadBaseURL, s.SingBoxReleasesAPIURL} {
 		if base == "" {
 			continue
 		}
@@ -1045,6 +1066,7 @@ func (s *Service) View() api.M {
 		"skipped_version":    cfg.SkippedVersion,
 		"task":               task,
 		"previous_backup":    backupInfo,
+		"kernel":             s.KernelView(),
 	}
 	return res
 }
@@ -1530,6 +1552,9 @@ func (s *Service) RunTick(ctx context.Context) {
 			return
 		}
 	}
+
+	// 按 12 小时节律刷新 sing-box 内核版本缓存；内核升级始终仅人工触发，绝不无人值守自动替换。
+	s.refreshKernelCacheIfDue(ctx, now)
 
 	if !isAutoWindow {
 		return

@@ -22,16 +22,17 @@ type Agent struct {
 }
 
 type Settings struct {
-	Embedded                                                               bool
+	Embedded                                                                                                  bool
 	DataDir, SecretsDir, FrontendDistDir, AGHEnvPath, UnifiEnvPath, IkuaiEnvPath, OpenWrtEnvPath, ASUSEnvPath string
-	AdminToken, LegacySubPrefix, Listen                                    string
-	MihomoBin, SingBoxBin                                                  string
-	IPTVMSD, IPTVSourceURL, IPTVPlaylistName                               string
-	AutoWarmupRulesets, RulesetAutoRefresh, VPSAutoRefresh, SubAutoRefresh bool
-	DDNSAutoSync, ACMEAutoRenew, TrafficCollectorEnabled                   bool
-	RulesetRefreshTime, GithubProxyPrefix                                  string
-	SubscriptionAllowPrivateCIDRs                                          []netip.Prefix
-	GatewayCtlTokenFile, MomoAPIURL                                        string
+	AdminToken, LegacySubPrefix, Listen                                                                       string
+	MihomoBin, SingBoxBin                                                                                     string
+	IPTVMSD, IPTVSourceURL, IPTVPlaylistName                                                                  string
+	AutoWarmupRulesets, RulesetAutoRefresh, VPSAutoRefresh, SubAutoRefresh                                    bool
+	DDNSAutoSync, ACMEAutoRenew, TrafficCollectorEnabled                                                      bool
+	SysUpdateKernelEnabled                                                                                    bool
+	RulesetRefreshTime, GithubProxyPrefix                                                                     string
+	SubscriptionAllowPrivateCIDRs                                                                             []netip.Prefix
+	GatewayCtlTokenFile, MomoAPIURL                                                                           string
 	Runtime
 }
 
@@ -114,6 +115,7 @@ func Load() (Settings, error) {
 	s.DDNSAutoSync = enabled("DDNS_AUTO_SYNC")
 	s.ACMEAutoRenew = enabled("ACME_AUTO_RENEW")
 	s.TrafficCollectorEnabled = enabled("TRAFFIC_COLLECTOR_ENABLED")
+	s.SysUpdateKernelEnabled = enabled("SYSUPDATE_KERNEL_ENABLED")
 	s.GithubProxyPrefix = env("GITHUB_PROXY_PREFIX")
 	s.GatewayCtlTokenFile = fallback(env("GATEWAY_CTL_TOKEN_FILE"), "/run/secrets/gateway-ctl/token")
 	s.MomoAPIURL = baseURL(fallback(env("MOMO_API_URL"), env("GATEWAY_API_URL")))

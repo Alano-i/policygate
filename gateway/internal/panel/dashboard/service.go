@@ -396,6 +396,7 @@ func (s *Service) summary(parent, panel context.Context) api.M {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	gen := s.Settings.Generation()
+	epoch := s.Kernel.ProbeEpoch()
 	rt := s.Runtime()
 	configured := gwdriver.ValidURL(rt.GatewayAPIURL)
 	active := configured && rt.DeploymentMode != "client_only"
@@ -445,7 +446,7 @@ func (s *Service) summary(parent, panel context.Context) api.M {
 						if path == "info" && s.Kernel != nil && v["nexttrace"] != nil {
 							available := api.Obj(v["nexttrace"])["available"] == true
 							if s.Kernel.Network() == nil || s.Kernel.NextTraceAvailable() != available {
-								s.Kernel.RecordInfo(gen, v, rt.GatewayDriver)
+								s.Kernel.RecordInfoAt(gen, epoch, v, rt.GatewayDriver)
 							}
 						}
 						return v

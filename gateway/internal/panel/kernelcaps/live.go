@@ -34,11 +34,18 @@ func (k *Resolver) key(rt config.Runtime) string {
 }
 
 func (k *Resolver) RecordClash(gen uint64, raw string) {
+	k.RecordClashAt(gen, k.ProbeEpoch(), raw)
+}
+
+func (k *Resolver) RecordClashAt(gen, epoch uint64, raw string) {
+	if k == nil {
+		return
+	}
 	match := clashVersion.FindStringSubmatch(raw)
 	if match == nil {
 		return
 	}
-	k.record(gen, api.M{"source": "clash_api_version", "detected_version": match[1], "tags_known": false, "tags": []string{}})
+	k.recordAt(gen, epoch, api.M{"source": "clash_api_version", "detected_version": match[1], "tags_known": false, "tags": []string{}})
 }
 
 // Network returns only a recent native probe for the current settings. Keep
@@ -54,7 +61,7 @@ func (k *Resolver) Network() api.M {
 
 // Caller holds k.mu.
 func (k *Resolver) networkFresh() bool {
-	return k.networkGeneration == k.Settings.Generation() && time.Now().Before(k.networkUntil)
+	return k.networkGeneration == k.Settings.Generation() && k.networkEpoch == k.probeEpoch && time.Now().Before(k.networkUntil)
 }
 
 func (k *Resolver) NextTraceAvailable() bool {
@@ -71,23 +78,31 @@ func (k *Resolver) NextTraceAvailable() bool {
 		cached["nexttrace_available"] == true
 }
 
-func (k *Resolver) clearNetwork(gen uint64) {
+func (k *Resolver) clearNetworkAt(gen, epoch uint64) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if gen == k.networkGeneration {
+	if gen == k.networkGeneration && epoch == k.probeEpoch {
 		k.network = nil
 		k.nextTrace = false
 	}
 }
 
 func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
+	k.RecordInfoAt(gen, k.ProbeEpoch(), info, driver)
+}
+
+func (k *Resolver) RecordInfoAt(gen, epoch uint64, info api.M, driver string) {
+	if k == nil {
+		return
+	}
 	available := driver == "native_agent" && api.Obj(info["nexttrace"])["available"] == true
 	if driver == "native_agent" {
 		k.mu.Lock()
-		if gen == k.Settings.Generation() {
+		if gen == k.Settings.Generation() && epoch == k.probeEpoch {
 			k.network = api.Copy(api.Obj(info["network_topology"]), "network_mode", "lan_iface", "lan_ip", "lan_subnet", "lan_gateway_ip", "transit_iface", "transit_ip", "transit_subnet", "pbr_gw")
 			k.nextTrace = available
 			k.networkGeneration = gen
+			k.networkEpoch = epoch
 			k.networkUntil = time.Now().Add(time.Minute)
 		}
 		k.mu.Unlock()
@@ -100,10 +115,10 @@ func (k *Resolver) RecordInfo(gen uint64, info api.M, driver string) {
 	p["tags"] = api.Strings(v["tags"])
 	p["tags_known"] = driver == "native_agent" || v["tags"] != nil && v["tags_known"] != false
 	p["runtime_hints"] = api.Copy(api.Obj(api.Default(v["runtime"], info["runtime"])), "ruleset_seeds", "lan_prefix", "dhcp_lease_files_ready", "has_libcronet", "kernel_tls_module", "os_kernel")
-	k.record(gen, p)
+	k.recordAt(gen, epoch, p)
 }
 
-func (k *Resolver) record(gen uint64, p api.M) {
+func (k *Resolver) recordAt(gen, epoch uint64, p api.M) {
 	ver, _ := version(api.S(p, "detected_version"))
 	if ver == "" {
 		return
@@ -111,7 +126,7 @@ func (k *Resolver) record(gen uint64, p api.M) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	rt := k.Runtime()
-	if gen != k.Settings.Generation() || rt.DeploymentMode == "client_only" {
+	if gen != k.Settings.Generation() || epoch != k.probeEpoch || rt.DeploymentMode == "client_only" {
 		return
 	}
 	key := k.key(rt)
@@ -158,11 +173,12 @@ func (k *Resolver) live(refresh, allowProbe bool) {
 		return
 	}
 	gen := k.Settings.Generation()
+	epoch := k.ProbeEpoch()
 	rt := k.Runtime()
 	d := k.Drivers.ForCurrent(rt)
 	if rt.DeploymentMode == "client_only" || !allowProbe && !fastLocal(d) {
 		if rt.GatewayDriver == "native_agent" && rt.GatewayCtlSocket != "" {
-			k.clearNetwork(gen)
+			k.clearNetworkAt(gen, epoch)
 		}
 		return
 	}
@@ -175,12 +191,12 @@ func (k *Resolver) live(refresh, allowProbe bool) {
 	defer cancel()
 	if d.Metadata()["control_available"] == true {
 		if info, e := d.Call(ctx, "GET", "/v1/info", nil); e == nil && (rt.GatewayDriver == "native_agent" || api.S(api.Obj(info["singbox"]), "version") != "") {
-			k.RecordInfo(gen, info, rt.GatewayDriver)
+			k.RecordInfoAt(gen, epoch, info, rt.GatewayDriver)
 			return
 		}
 	}
 	if rt.GatewayDriver == "native_agent" {
-		k.clearNetwork(gen)
+		k.clearNetworkAt(gen, epoch)
 	}
 	if allowProbe && rt.GatewayDriver == "legacy_ssh" && gwdriver.ValidURL(rt.GatewayAPIURL) {
 		r, e := http.NewRequestWithContext(ctx, "GET", rt.GatewayAPIURL+"/version", nil)
@@ -190,7 +206,7 @@ func (k *Resolver) live(refresh, allowProbe bool) {
 		r.Header = gwdriver.Bearer(rt.GatewayAPISecret)
 		var data api.M
 		if gwdriver.JSON(gwdriver.Client(2500*time.Millisecond), r, &data) == nil {
-			k.RecordClash(gen, api.S(data, "version"))
+			k.RecordClashAt(gen, epoch, api.S(data, "version"))
 		}
 	}
 }

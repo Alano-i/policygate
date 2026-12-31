@@ -259,6 +259,73 @@ func TestWebSocketCrossOriginRequiresExplicitAuth(t *testing.T) {
 	}
 }
 
+func TestSystemKernelAndUpdateAdminAuthAndCSRF(t *testing.T) {
+	paths := []string{
+		"/api/system/kernel/check",
+		"/api/system/kernel/apply",
+		"/api/system/kernel/rollback",
+		"/api/system/update/check",
+		"/api/system/update/apply",
+		"/api/system/update/rollback",
+	}
+
+	buildMux := func(cfg config.Settings) http.Handler {
+		a := &Auth{Config: cfg}
+		m := http.NewServeMux()
+		a.Register(m)
+		for _, p := range paths {
+			m.HandleFunc("POST "+p, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		}
+		m.HandleFunc("GET /api/system/update", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		return a.Middleware(m)
+	}
+
+	// 1. 未配置管理员令牌：所有 /api/system/kernel/* 与 /api/system/update* 均返回 401
+	noTokenHandler := buildMux(config.Settings{SecretsDir: t.TempDir()})
+	request(t, noTokenHandler, "GET", "/api/system/update", "", "", 401)
+	for _, p := range paths {
+		request(t, noTokenHandler, "POST", p, "{}", "", 401)
+	}
+
+	// 2. 已配置管理员令牌：未认证 401；带会话 Cookie 缺 CSRF/Origin 403；跨源 401；合法同源/CSRF/令牌放行 204
+	cfg := config.Settings{SecretsDir: t.TempDir(), AdminToken: "unit-admin"}
+	h := buildMux(cfg)
+	sessionCookie := expectCookie(t, request(t, h, "POST", loginPath, loginBody, "", 200), 2592000)
+
+	for _, p := range paths {
+		// 未携带任何凭据 -> 401
+		request(t, h, "POST", p, "{}", "", 401)
+
+		// 携带合法会话 Cookie 但无 Origin/Referer 且无 CSRF 头 -> 403 RA_CSRF_REJECTED
+		rNoCSRF := httptest.NewRequest("POST", "http://example.test"+p, strings.NewReader("{}"))
+		rNoCSRF.AddCookie(&http.Cookie{Name: cookieName, Value: sessionCookie})
+		wNoCSRF := httptest.NewRecorder()
+		h.ServeHTTP(wNoCSRF, rNoCSRF)
+		if wNoCSRF.Code != 403 || !strings.Contains(wNoCSRF.Body.String(), "RA_CSRF_REJECTED") {
+			t.Fatalf("POST %s without CSRF header: got %d %s, want 403 RA_CSRF_REJECTED", p, wNoCSRF.Code, wNoCSRF.Body.String())
+		}
+
+		// 跨源 Origin + 会话 Cookie -> 拒绝
+		request(t, h, "POST", p, "{}", sessionCookie, 401, "Origin", "https://evil.invalid")
+
+		// 合法同源 Origin + 会话 Cookie -> 放行 204
+		rSameOrigin := httptest.NewRequest("POST", "http://example.test"+p, strings.NewReader("{}"))
+		rSameOrigin.AddCookie(&http.Cookie{Name: cookieName, Value: sessionCookie})
+		rSameOrigin.Header.Set("Origin", "http://example.test")
+		wSameOrigin := httptest.NewRecorder()
+		h.ServeHTTP(wSameOrigin, rSameOrigin)
+		if wSameOrigin.Code != 204 {
+			t.Fatalf("POST %s with same-origin cookie: got %d, want 204", p, wSameOrigin.Code)
+		}
+
+		// 会话 Cookie + X-PolicyGate-CSRF -> 放行 204
+		request(t, h, "POST", p, "{}", sessionCookie, 204, "X-PolicyGate-CSRF", "1")
+
+		// 显式管理员令牌头 -> 放行 204
+		request(t, h, "POST", p, "{}", "", 204, "X-Admin-Token", cfg.AdminToken)
+	}
+}
+
 func TestGateRejectsUnreadableState(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "remote-access")

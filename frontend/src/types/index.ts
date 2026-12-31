@@ -2988,9 +2988,42 @@ export interface SystemUpdateReleaseNotes {
   body: string;
 }
 
+export type KernelUpdateSpan = "patch" | "minor" | "major" | "";
+
+export interface KernelSlotInfo {
+  version: string;
+  active: boolean;
+  installed_at: string;
+  last_used_at: string;
+  sha256_prefix?: string;
+  tags?: string[];
+}
+
+export interface KernelUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  update_span: KernelUpdateSpan;
+  asset_ready: boolean;
+  can_update: boolean;
+  readonly_reason?: string;
+  upgrade_cmd?: string;
+  asset_digests?: Record<string, string>;
+  mode: "native_systemd" | "docker" | "remote_gateway" | "disabled" | "unsupported";
+  runtime_topology?: "stack" | "aio" | "docker_stack" | "docker_aio" | "remote_gateway" | "disabled" | "unsupported" | string;
+  restarts_panel?: boolean;
+  enabled: boolean;
+  checked_at: string;
+  check_error?: string;
+  release_notes: SystemUpdateReleaseNotes | null;
+  max_slots: number;
+  slots: KernelSlotInfo[];
+}
+
 export interface SystemUpdateTask {
   id: string;
-  action: "upgrade" | "rollback" | "";
+  action: "upgrade" | "rollback" | "kernel_upgrade" | "kernel_rollback" | "";
   state: "idle" | "running" | "succeeded" | "failed";
   target: string;
   progress: number;
@@ -3025,4 +3058,5 @@ export interface SystemUpdateStatusResponse {
   skipped_version?: string;
   task: SystemUpdateTask;
   previous_backup: SystemUpdateBackupSlot | null;
+  kernel?: KernelUpdateInfo;
 }

@@ -84,6 +84,11 @@ func tracePath(path string) bool {
 	return path == "/api/nodes/trace" || path == "/api/diagnostics/trace"
 }
 
+func systemAdminPath(path string) bool {
+	return path == "/api/system/update" || strings.HasPrefix(path, "/api/system/update/") ||
+		path == "/api/system/kernel" || strings.HasPrefix(path, "/api/system/kernel/")
+}
+
 func allowWrite(r *http.Request) bool {
 	switch r.Method {
 	case "POST", "PUT", "PATCH", "DELETE":
@@ -93,7 +98,7 @@ func allowWrite(r *http.Request) bool {
 	if r.Header.Get("Origin") != "" || r.Referer() != "" {
 		return sameOrigin(r)
 	}
-	return (!tracePath(r.URL.Path) && !strings.HasPrefix(r.URL.Path, "/api/remote-access") && !strings.HasPrefix(r.URL.Path, "/api/backup/") && !strings.HasPrefix(r.URL.Path, "/api/system/update")) || header(r) != "" ||
+	return (!tracePath(r.URL.Path) && !strings.HasPrefix(r.URL.Path, "/api/remote-access") && !strings.HasPrefix(r.URL.Path, "/api/backup/") && !systemAdminPath(r.URL.Path)) || header(r) != "" ||
 		strings.TrimSpace(r.Header.Get("X-PolicyGate-CSRF")) != "" || strings.TrimSpace(r.Header.Get("X-Requested-With")) != ""
 }
 
@@ -116,7 +121,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {
-				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || strings.HasPrefix(path, "/api/system/update") || path == "/api/remote-access/tailscale"
+				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || systemAdminPath(path) || path == "/api/remote-access/tailscale"
 				if !a.authenticated(w, r) || adminOnly && a.Config.AdminToken == "" {
 					unauthorized(w)
 					return

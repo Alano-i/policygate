@@ -96,7 +96,7 @@ jobs:
       - name: Check distribution scripts
         run: |
           if command -v shellcheck >/dev/null; then
-            shellcheck scripts/{package-release,smoke-release,policygate-systemd}.sh gateway/scripts/{fetch-singbox,fetch-nexttrace,policygate-dataplane}.sh
+            shellcheck scripts/{package-release,smoke-release,policygate-systemd,policygate-updater}.sh gateway/scripts/{fetch-singbox,fetch-nexttrace,policygate-dataplane}.sh
           fi
       - run: scripts/package-release.sh
       - run: scripts/smoke-release.sh

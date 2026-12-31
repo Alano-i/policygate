@@ -1237,6 +1237,27 @@ export const api = {
       body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
     }),
 
+  checkKernelUpdate: () =>
+    req<SystemUpdateStatusResponse>("/api/system/kernel/check", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({}),
+    }),
+
+  applyKernelUpdate: (version?: string) =>
+    req<SystemUpdateStatusResponse>("/api/system/kernel/apply", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(version ? { version } : {}),
+    }),
+
+  rollbackKernelUpdate: (version: string) =>
+    req<SystemUpdateStatusResponse>("/api/system/kernel/rollback", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({ version }),
+    }),
+
   resumeFallbackGroup: (group?: string) =>
     req<{ ok: boolean; resumed: number }>("/api/runtime/fallback/resume", {
       method: "POST",

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -75,6 +77,8 @@ type Resolver struct {
 	network           api.M
 	nextTrace         bool
 	networkGeneration uint64
+	networkEpoch      uint64
+	probeEpoch        uint64
 	networkUntil      time.Time
 }
 
@@ -125,6 +129,34 @@ func (k *Resolver) topology(deployment string, p api.M) (string, string) {
 func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 	k.live(refresh, allowProbe)
 	return k.snapshot(refresh, false)
+}
+
+// ProbeEpoch returns the monotonic probe epoch incremented on every kernel
+// cache invalidation so in-flight probes started before a kernel swap cannot
+// overwrite freshly probed state.
+func (k *Resolver) ProbeEpoch() uint64 {
+	if k == nil {
+		return 0
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.probeEpoch
+}
+
+// InvalidateAndRefresh clears both in-memory and on-disk kernel probe caches,
+// advances the probe epoch to reject stale in-flight probes, and immediately
+// re-probes the live gateway and local sing-box binary.
+func (k *Resolver) InvalidateAndRefresh() api.M {
+	k.mu.Lock()
+	k.probeEpoch++
+	k.checked = false
+	k.local = nil
+	k.network = nil
+	k.nextTrace = false
+	k.networkUntil = time.Time{}
+	_ = os.Remove(filepath.Join(k.DataDir, file))
+	k.mu.Unlock()
+	return k.Resolve(true, true)
 }
 
 // CachedFeature compares drafts with the last confirmed target state. Expiry

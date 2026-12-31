@@ -187,10 +187,12 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	}
 	snapshots.Register(m)
 	updater := &sysupdate.Service{
-		State:          state,
-		CurrentVersion: gateway.Version,
-		Alerts:         alerts,
-		ExportBackup:   snapshots.ExportSnapshot,
+		State:           state,
+		CurrentVersion:  gateway.Version,
+		Alerts:          alerts,
+		ExportBackup:    snapshots.ExportSnapshot,
+		Kernel:          kernel,
+		OnKernelChanged: func() { _ = kernel.InvalidateAndRefresh() },
 	}
 	updater.Register(m)
 	monitors.Alerts = alerts

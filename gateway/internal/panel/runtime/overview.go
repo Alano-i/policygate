@@ -275,6 +275,7 @@ func alive(p api.M, delay any) bool {
 
 func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	gen := s.Settings.Generation()
+	epoch := s.Kernel.ProbeEpoch()
 	rt := s.Runtime()
 	out := api.M{
 		"online":               false,
@@ -330,7 +331,7 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	proxies := api.Obj(data[1]["proxies"])
 	if data[0] != nil {
 		out["version"] = api.S(data[0], "version")
-		s.Kernel.RecordClash(gen, api.S(data[0], "version"))
+		s.Kernel.RecordClashAt(gen, epoch, api.S(data[0], "version"))
 	}
 	out["online"] = data[0] != nil || proxies != nil
 	if out["online"] == false {

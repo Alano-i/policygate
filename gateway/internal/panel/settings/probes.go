@@ -22,6 +22,7 @@ import (
 
 func (s *Service) ssh(r *http.Request, b api.M) (api.M, *api.Failure) {
 	gen := s.Settings.Generation()
+	epoch := s.Kernel.ProbeEpoch()
 	saved := s.Runtime()
 	d := &gwdriver.LegacySSHDriver{Runtime: saved, Root: s.SecretsDir}
 	switch r.URL.Path {
@@ -36,7 +37,7 @@ func (s *Service) ssh(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		result := d.Probe(r.Context(), b["scan_host_key"] != false)
 		if saved.GatewayDriver == "legacy_ssh" && saved.RouterSSH == d.Runtime.RouterSSH && result["ok"] == true {
-			s.Kernel.RecordInfo(gen, api.M{"singbox": api.M{"version": result["singbox_semver"], "tags": result["singbox_tags"], "tags_known": result["tags_known"]}}, "legacy_ssh")
+			s.Kernel.RecordInfoAt(gen, epoch, api.M{"singbox": api.M{"version": result["singbox_semver"], "tags": result["singbox_tags"], "tags_known": result["tags_known"]}}, "legacy_ssh")
 		}
 		return result, nil
 	}
@@ -51,6 +52,7 @@ func (s *Service) test(r *http.Request, b api.M) (api.M, *api.Failure) {
 	defer cancel()
 	start := time.Now()
 	gen := s.Settings.Generation()
+	epoch := s.Kernel.ProbeEpoch()
 	rt := s.Runtime()
 	detect := strings.HasSuffix(r.URL.Path, "/detect")
 	driver := api.S(b, "gateway_driver")
@@ -93,7 +95,7 @@ func (s *Service) test(r *http.Request, b api.M) (api.M, *api.Failure) {
 			out["version"] = api.Redact(ver, secret)
 			out["error"] = nil
 			if target == rt.GatewayAPIURL {
-				s.Kernel.RecordClash(gen, ver)
+				s.Kernel.RecordClashAt(gen, epoch, ver)
 			}
 		}
 		out["latency_ms"] = time.Since(start).Milliseconds()
@@ -172,7 +174,7 @@ func (s *Service) test(r *http.Request, b api.M) (api.M, *api.Failure) {
 		health, _ := d.Call(ctx, "GET", "/v1/healthz", nil)
 		out["health"] = api.Copy(health, "ok", "status", "dataplane_ready", "singbox", "last_apply", "error")
 		if driver == rt.GatewayDriver && v.GatewayCtlSocket == rt.GatewayCtlSocket && v.GatewayCtlURL == rt.GatewayCtlURL {
-			s.Kernel.RecordInfo(gen, info, driver)
+			s.Kernel.RecordInfoAt(gen, epoch, info, driver)
 		}
 	}
 	out["status_code"] = 200

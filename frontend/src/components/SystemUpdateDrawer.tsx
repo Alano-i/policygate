@@ -8,8 +8,14 @@ import { copyToClipboard } from "../utils/settingsMeta";
 import {
   displayVer,
   formatBackupTime,
+  formatKernelRestartHint,
+  formatKernelTaskStartToast,
+  formatKernelUpgradeConfirm,
   formatShortTime,
+  isKernelTask,
   parseMarkdownBlocks,
+  resolveKernelSpanBadge,
+  resolveKernelUpdateBadge,
   resolveUpdateBadge,
 } from "../utils/systemUpdate";
 
@@ -21,6 +27,7 @@ interface SystemUpdateDrawerProps {
   onRetry?: () => void;
   onClose: () => void;
   onUpdated: (next: SystemUpdateStatusResponse) => void;
+  onKernelChanged?: () => void;
 }
 
 /** 渲染单行行内 Markdown（仅支持行内代码与加粗，原样保留 @作者 与 #编号，绝不改写文案也不渲染外链）。 */
@@ -61,12 +68,19 @@ export function SystemUpdateDrawer({
   onRetry,
   onClose,
   onUpdated,
+  onKernelChanged,
 }: SystemUpdateDrawerProps) {
   const { flash } = useToast();
   const [checking, setChecking] = useState(false);
+  const [checkingKernel, setCheckingKernel] = useState(false);
   const [savingAuto, setSavingAuto] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submittingKernel, setSubmittingKernel] = useState(false);
   const [confirmRollback, setConfirmRollback] = useState(false);
+  const [confirmKernelUpgrade, setConfirmKernelUpgrade] = useState(false);
+  const [confirmKernelRollbackVer, setConfirmKernelRollbackVer] = useState<string>("");
+  const [kernelActionError, setKernelActionError] = useState<string>("");
+  const [kernelNotesExpanded, setKernelNotesExpanded] = useState(false);
   const [notesExpanded, setNotesExpanded] = useState(false);
   const [notesOverflow, setNotesOverflow] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -74,22 +88,37 @@ export function SystemUpdateDrawer({
   const lastTerminalKeyRef = useRef<string>("");
   const onUpdatedRef = useRef(onUpdated);
   onUpdatedRef.current = onUpdated;
+  const onKernelChangedRef = useRef(onKernelChanged);
+  onKernelChangedRef.current = onKernelChanged;
 
   const isRunning = data?.task?.state === "running";
+  const taskIsKernel = isKernelTask(data?.task);
   const hasUpdate = Boolean(data?.has_update);
   const isDocker = data?.deployment_kind === "docker";
+  const kernel = data?.kernel || null;
+  const kernelRestartsPanel = Boolean(kernel?.restarts_panel);
   const releaseNotes = data?.release_notes || null;
   const effectiveNotesBody = (releaseNotes?.body || "").trim();
   const markdownBlocks = effectiveNotesBody ? parseMarkdownBlocks(effectiveNotesBody) : [];
   const releaseDate = releaseNotes?.published_at ? releaseNotes.published_at.slice(0, 10) : "";
+  const kernelNotesBody = (kernel?.release_notes?.body || "").trim();
+  const kernelMarkdownBlocks = kernelNotesBody ? parseMarkdownBlocks(kernelNotesBody) : [];
+  const kernelReleaseDate = kernel?.release_notes?.published_at
+    ? kernel.release_notes.published_at.slice(0, 10)
+    : "";
 
   // 仅在抽屉打开瞬间刷新一次最新状态（通过 ref 调用 onUpdated，避免父组件重渲染触发死循环）
   useEffect(() => {
     if (!open) {
       setConfirmRollback(false);
+      setConfirmKernelUpgrade(false);
+      setConfirmKernelRollbackVer("");
+      setKernelActionError("");
+      setKernelNotesExpanded(false);
       return;
     }
     setNotesExpanded(false);
+    setKernelNotesExpanded(false);
     let alive = true;
     void api
       .getSystemUpdate()
@@ -144,15 +173,31 @@ export function SystemUpdateDrawer({
           const terminalKey = `${st.id}:${st.state}:${st.updated_at || ""}`;
           if (lastTerminalKeyRef.current !== terminalKey) {
             lastTerminalKeyRef.current = terminalKey;
+            const completedKernel = isKernelTask(st);
             if (st.state === "succeeded") {
-              flash(
-                "ok",
-                st.action === "rollback"
-                  ? `已无损回退至 ${displayVer(latest.current_version)}`
-                  : `已成功更新至 ${displayVer(latest.current_version)}`
-              );
+              if (st.action === "kernel_upgrade") {
+                flash(
+                  "ok",
+                  `sing-box 内核已更新至 ${displayVer(latest.kernel?.current_version || st.target)}`
+                );
+              } else if (st.action === "kernel_rollback") {
+                flash(
+                  "ok",
+                  `sing-box 内核已回滚至 ${displayVer(latest.kernel?.current_version || st.target)}`
+                );
+              } else {
+                flash(
+                  "ok",
+                  st.action === "rollback"
+                    ? `已无损回退至 ${displayVer(latest.current_version)}`
+                    : `已成功更新至 ${displayVer(latest.current_version)}`
+                );
+              }
             } else if (st.state === "failed") {
               flash("error", st.message || st.error || "更新执行失败");
+            }
+            if (completedKernel) {
+              onKernelChangedRef.current?.();
             }
           }
         }
@@ -244,6 +289,90 @@ export function SystemUpdateDrawer({
     }
   };
 
+  const handleCheckKernel = useCallback(async () => {
+    setCheckingKernel(true);
+    setKernelActionError("");
+    try {
+      const res = await api.checkKernelUpdate();
+      onUpdatedRef.current(res);
+      const k = res.kernel;
+      if (k?.has_update && k.latest_tag) {
+        flash("ok", `发现 sing-box 新稳定版 ${k.latest_tag}`);
+      } else if (k?.latest_tag) {
+        flash("ok", `sing-box 已是最新稳定版 ${k.latest_tag}`);
+      } else {
+        flash("ok", "已完成 sing-box 内核检查");
+      }
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setKernelActionError(msg);
+      flash("error", msg);
+    } finally {
+      setCheckingKernel(false);
+    }
+  }, [flash]);
+
+  const handleConfirmKernelUpgrade = async () => {
+    if (!kernel?.latest_version || submittingKernel || isRunning) return;
+    setSubmittingKernel(true);
+    setKernelActionError("");
+    try {
+      const res = await api.applyKernelUpdate(kernel.latest_version);
+      setConfirmKernelUpgrade(false);
+      onUpdatedRef.current(res);
+      flash(
+        "ok",
+        formatKernelTaskStartToast(
+          "kernel_upgrade",
+          kernel.latest_version,
+          Boolean(res.kernel?.restarts_panel ?? kernelRestartsPanel)
+        )
+      );
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setKernelActionError(msg);
+      flash("error", msg);
+    } finally {
+      setSubmittingKernel(false);
+    }
+  };
+
+  const handleConfirmKernelRollback = async (version: string) => {
+    if (!version || submittingKernel || isRunning) return;
+    setSubmittingKernel(true);
+    setKernelActionError("");
+    try {
+      const res = await api.rollbackKernelUpdate(version);
+      setConfirmKernelRollbackVer("");
+      onUpdatedRef.current(res);
+      flash(
+        "ok",
+        formatKernelTaskStartToast(
+          "kernel_rollback",
+          version,
+          Boolean(res.kernel?.restarts_panel ?? kernelRestartsPanel)
+        )
+      );
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setKernelActionError(msg);
+      flash("error", msg);
+    } finally {
+      setSubmittingKernel(false);
+    }
+  };
+
+  const handleCopyKernelReadonlyCmd = async () => {
+    const cmd = kernel?.upgrade_cmd || "";
+    if (!cmd) return;
+    try {
+      const copied = await copyToClipboard(cmd);
+      flash(copied ? "ok" : "error", copied ? "已复制网关镜像升级命令" : "复制失败，请手动复制");
+    } catch {
+      flash("error", "复制失败，请手动复制");
+    }
+  };
+
   if (!open) return null;
 
   const autoHourStr = `${String(data?.auto_update_hour ?? 4).padStart(2, "0")}:00`;
@@ -252,9 +381,21 @@ export function SystemUpdateDrawer({
     ? "面板与网关正在平滑重启（网络可能短暂中断数秒），等待自动重连..."
     : data?.task?.message || "正在执行更新...";
   const badge = data ? resolveUpdateBadge(data) : null;
+  const kernelBadge = resolveKernelUpdateBadge(kernel);
+  const kernelSpanBadge = resolveKernelSpanBadge(kernel?.update_span);
+  const kernelConfirmInfo = formatKernelUpgradeConfirm(
+    kernel?.current_version,
+    kernel?.latest_tag || kernel?.latest_version,
+    kernel?.update_span,
+    kernelRestartsPanel
+  );
 
+  const showAppTaskProgress = (isRunning || reconnecting) && !taskIsKernel;
+  const showKernelTaskProgress = (isRunning || reconnecting) && taskIsKernel;
   const showTaskError =
-    data?.task?.state === "failed" && (data.task.message || data.task.error);
+    data?.task?.state === "failed" && !taskIsKernel && (data.task.message || data.task.error);
+  const showKernelTaskError =
+    data?.task?.state === "failed" && taskIsKernel && (data.task.message || data.task.error);
 
   return (
     <Drawer
@@ -457,7 +598,7 @@ export function SystemUpdateDrawer({
                 )}
 
                 {/* 升级 / 回退进度条 */}
-                {(isRunning || reconnecting) && (
+                {showAppTaskProgress && (
                   <div className="space-y-1.5 pt-1">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-medium truncate" style={{ color: "var(--accent)" }}>
@@ -557,7 +698,398 @@ export function SystemUpdateDrawer({
                 )}
               </section>
 
-              {/* 第二块：自动更新（仅二进制版显示，明确写清每天凌晨 04:00） */}
+              {/* 第二块：sing-box 内核独立更新与 5 版本回滚 */}
+              {kernel && (
+                <section
+                  className="rounded-xl p-4 space-y-3"
+                  style={{
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[13px] font-semibold">sing-box 内核</span>
+                        <span
+                          className="text-[10.5px] px-2 py-0.5 rounded-full font-medium"
+                          style={
+                            kernelBadge.tone === "good"
+                              ? {
+                                  background: "var(--good-soft)",
+                                  color: "var(--good-ink)",
+                                  border: "1px solid color-mix(in srgb, var(--good) 35%, transparent)",
+                                }
+                              : kernelBadge.tone === "warning"
+                                ? { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                                : { background: "var(--chip)", color: "var(--text-secondary)" }
+                          }
+                        >
+                          {kernelBadge.label}
+                        </span>
+                        {kernel.has_update && kernelSpanBadge && (
+                          <span
+                            className="text-[10.5px] px-2 py-0.5 rounded-full font-medium"
+                            style={
+                              kernelSpanBadge.tone === "good"
+                                ? { background: "var(--good-soft)", color: "var(--good-ink)" }
+                                : { background: "var(--warning-soft)", color: "var(--warning-ink)" }
+                            }
+                          >
+                            {kernelSpanBadge.label}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mono text-base font-bold mt-1 flex items-baseline gap-1.5 flex-wrap">
+                        <span>{displayVer(kernel.current_version) || "未检测到"}</span>
+                        {kernel.has_update && kernel.latest_tag && (
+                          <>
+                            <span className="text-sm font-normal" style={{ color: "var(--text-muted)" }}>
+                              →
+                            </span>
+                            <span style={{ color: "var(--good-ink)" }}>{kernel.latest_tag}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-[11px] mt-0.5" style={{ color: "var(--text-muted)" }}>
+                        定期检查，仅手动安装 · 最后检查 {formatShortTime(kernel.checked_at)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="pp-btn text-xs shrink-0"
+                      disabled={!kernel.enabled || checkingKernel || isRunning}
+                      onClick={() => void handleCheckKernel()}
+                    >
+                      {checkingKernel ? <Loader2 size={12} className="animate-spin" /> : null}
+                      检查内核
+                    </button>
+                  </div>
+
+                  {/* 内核发行说明（可展开，零外链） */}
+                  {kernel.release_notes && kernelMarkdownBlocks.length > 0 && (
+                    <div className="space-y-1">
+                      <div
+                        className="flex items-center justify-between gap-2 text-[11.5px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <span>
+                          {kernel.release_notes.tag} 发行说明
+                          {kernelReleaseDate ? ` · ${kernelReleaseDate}` : ""}
+                        </span>
+                        <button
+                          type="button"
+                          className="pg-inline-action bg-transparent border-0 text-[11.5px] font-medium cursor-pointer"
+                          style={{ color: "var(--accent)" }}
+                          onClick={() => setKernelNotesExpanded((v) => !v)}
+                        >
+                          {kernelNotesExpanded ? "收起" : "展开"}
+                        </button>
+                      </div>
+                      {kernelNotesExpanded && (
+                        <div
+                          className="text-xs break-words space-y-1.5 max-h-52 overflow-y-auto pr-1"
+                          style={{ color: "var(--text-secondary)", lineHeight: "19px" }}
+                        >
+                          {kernelMarkdownBlocks.map((block, bIdx) => {
+                            if (block.kind === "heading") {
+                              return (
+                                <div
+                                  key={`kn-h-${bIdx}`}
+                                  className="font-semibold"
+                                  style={{ color: "var(--text-primary)" }}
+                                >
+                                  {renderInlineMarkdown(block.text)}
+                                </div>
+                              );
+                            }
+                            if (block.kind === "list") {
+                              return (
+                                <ul key={`kn-ul-${bIdx}`} className="m-0 pl-4 list-disc">
+                                  {block.items.map((item, idx) => (
+                                    <li key={`kn-li-${bIdx}-${idx}`}>{renderInlineMarkdown(item)}</li>
+                                  ))}
+                                </ul>
+                              );
+                            }
+                            return (
+                              <p key={`kn-p-${bIdx}`} className="m-0">
+                                {renderInlineMarkdown(block.text)}
+                              </p>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {kernel.check_error && !kernel.latest_tag && (
+                    <div className="text-[11.5px]" style={{ color: "var(--warning-ink)" }}>
+                      内核版本检查失败：{kernel.check_error}
+                    </div>
+                  )}
+
+                  {/* 内核更新 / 回滚进度条 */}
+                  {showKernelTaskProgress && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium truncate" style={{ color: "var(--accent)" }}>
+                          {reconnecting
+                            ? kernelRestartsPanel
+                              ? "AIO 一体化服务正在重启，等待面板自动重连..."
+                              : "正在等待服务恢复连接..."
+                            : data?.task?.message ||
+                              (kernelRestartsPanel
+                                ? "正在更新 sing-box 内核（AIO 模式将短暂重启一体化服务）..."
+                                : "正在更新 sing-box 内核（仅重启网关，面板保持在线）...")}
+                        </span>
+                        <span className="mono text-[11px] shrink-0" style={{ color: "var(--text-secondary)" }}>
+                          {progress}%
+                        </span>
+                      </div>
+                      <div
+                        className="h-1.5 rounded-full overflow-hidden"
+                        style={{ background: "var(--surface-3, var(--border))" }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${Math.max(8, progress)}%`,
+                            background: "var(--accent)",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 内核任务失败 / 自动回滚提示或单次请求错误（如 sing-box check 预检失败） */}
+                  {(showKernelTaskError || kernelActionError) && !showKernelTaskProgress && (
+                    <div
+                      className="rounded-lg px-2.5 py-2 text-[11.5px] leading-relaxed"
+                      style={{
+                        background:
+                          showKernelTaskError && data?.task?.rolled_back
+                            ? "var(--warning-soft)"
+                            : "var(--critical-soft)",
+                        color:
+                          showKernelTaskError && data?.task?.rolled_back
+                            ? "var(--warning-ink)"
+                            : "var(--critical-ink)",
+                      }}
+                    >
+                      <div className="font-medium">
+                        {kernelActionError || data?.task?.message || "sing-box 内核操作失败"}
+                      </div>
+                      {!kernelActionError &&
+                        data?.task?.error &&
+                        data.task.error !== data.task.message && (
+                          <div className="mono text-[10.5px] mt-0.5 opacity-90 break-all">
+                            {data.task.error}
+                          </div>
+                        )}
+                    </div>
+                  )}
+
+                  {/* 原生 systemd 一键更新及二次确认 */}
+                  {kernel.can_update ? (
+                    <>
+                      {kernel.has_update && !isRunning && kernel.latest_tag && (
+                        kernel.asset_ready ? (
+                          confirmKernelUpgrade ? (
+                            <div
+                              className="rounded-lg p-3 space-y-2 text-[11.5px] leading-relaxed"
+                              style={{
+                                background: "var(--surface-1)",
+                                border: "1px solid var(--border)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                                确认更新 sing-box 内核至 {kernel.latest_tag}
+                              </div>
+                              <div>{kernelConfirmInfo.summary}</div>
+                              {kernelConfirmInfo.caution && (
+                                <div style={{ color: "var(--warning-ink)" }}>
+                                  {kernelConfirmInfo.caution}
+                                </div>
+                              )}
+                              <div className="flex items-center justify-end gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  className="pp-btn text-[11.5px] !py-1 !px-2.5"
+                                  disabled={submittingKernel}
+                                  onClick={() => setConfirmKernelUpgrade(false)}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  className="pp-btn pp-btn-primary text-[11.5px] !py-1 !px-3"
+                                  disabled={submittingKernel || isRunning}
+                                  onClick={() => void handleConfirmKernelUpgrade()}
+                                >
+                                  {submittingKernel ? <Loader2 size={12} className="animate-spin" /> : null}
+                                  确认更新
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <button
+                                type="button"
+                                className="pp-btn pp-btn-primary w-full !py-2 text-xs"
+                                disabled={submittingKernel || isRunning}
+                                onClick={() => {
+                                  setKernelActionError("");
+                                  setConfirmKernelUpgrade(true);
+                                }}
+                              >
+                                更新 sing-box 至 {kernel.latest_tag}
+                              </button>
+                              <div className="text-[11px] text-center" style={{ color: "var(--text-muted)" }}>
+                                {formatKernelRestartHint(kernelRestartsPanel)}
+                              </div>
+                            </div>
+                          )
+                        ) : (
+                          <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                            上游 {kernel.latest_tag} 尚未提供完整静态 musl 资产或官方 SHA256 摘要，暂不允许一键安装。
+                          </div>
+                        )
+                      )}
+
+                      {/* 最近 5 个去重历史版本槽位与任选回滚 */}
+                      {kernel.slots && kernel.slots.length > 0 && (
+                        <div className="pt-2 space-y-1.5" style={{ borderTop: "1px solid var(--border)" }}>
+                          <div className="text-[11.5px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                            已保留历史版本（最多 {kernel.max_slots || 5} 个）
+                          </div>
+                          <div>
+                            {kernel.slots.map((slot, idx) => {
+                              const confirmingThis = confirmKernelRollbackVer === slot.version;
+                              return (
+                                <div
+                                  key={slot.version}
+                                  className="py-2 space-y-1.5"
+                                  style={idx > 0 ? { borderTop: "1px solid var(--border)" } : undefined}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="mono text-xs font-semibold">
+                                          {displayVer(slot.version)}
+                                        </span>
+                                        {slot.active && (
+                                          <span
+                                            className="text-[10px] px-1.5 py-px rounded-full font-medium"
+                                            style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
+                                          >
+                                            当前运行
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-[10.5px] mt-0.5 flex items-center gap-2 flex-wrap" style={{ color: "var(--text-muted)" }}>
+                                        {slot.last_used_at && <span>使用于 {formatBackupTime(slot.last_used_at)}</span>}
+                                        {slot.sha256_prefix && <span className="mono">#{slot.sha256_prefix}</span>}
+                                      </div>
+                                    </div>
+
+                                    {!slot.active && (
+                                      confirmingThis ? (
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            className="pp-btn !px-2.5 !py-1 text-[11px] font-semibold"
+                                            style={{
+                                              background: "var(--warning)",
+                                              borderColor: "var(--warning)",
+                                              color: "#1c1400",
+                                            }}
+                                            disabled={submittingKernel || isRunning}
+                                            onClick={() => void handleConfirmKernelRollback(slot.version)}
+                                          >
+                                            确认回滚
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="pp-btn !px-2 !py-1 text-[11px]"
+                                            disabled={submittingKernel}
+                                            onClick={() => setConfirmKernelRollbackVer("")}
+                                          >
+                                            取消
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="pp-btn text-[11.5px] !px-2.5 !py-1 shrink-0"
+                                          disabled={submittingKernel || isRunning}
+                                          onClick={() => {
+                                            setKernelActionError("");
+                                            setConfirmKernelRollbackVer(slot.version);
+                                          }}
+                                        >
+                                          回滚
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
+                                  {!slot.active && confirmingThis && (
+                                    <div
+                                      className="rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
+                                      style={{
+                                        background: kernelRestartsPanel ? "var(--warning-soft)" : "var(--surface-1)",
+                                        border: kernelRestartsPanel
+                                          ? "1px solid color-mix(in srgb, var(--warning) 42%, transparent)"
+                                          : "1px solid var(--border)",
+                                        color: kernelRestartsPanel ? "var(--warning-ink)" : "var(--text-secondary)",
+                                      }}
+                                    >
+                                      {formatKernelRestartHint(kernelRestartsPanel)}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    /* Docker / 远端分离网关 / 禁用模式只读边界提示与可复制宿主机命令 */
+                    <div className="pt-2 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
+                      <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                        {kernel.readonly_reason || "当前部署环境对 sing-box 内核保持只读边界。"}
+                      </div>
+                      {kernel.upgrade_cmd && (
+                        <div
+                          className="rounded-lg px-2.5 py-2 flex items-start justify-between gap-2"
+                          style={{
+                            background: "var(--surface-1)",
+                            border: "1px solid var(--border)",
+                          }}
+                        >
+                          <pre
+                            className="mono text-[11px] leading-relaxed whitespace-pre-wrap break-all m-0 flex-1 min-w-0"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            {kernel.upgrade_cmd}
+                          </pre>
+                          <button
+                            type="button"
+                            className="pp-btn pp-btn-primary !px-2.5 !py-1 text-[11px] shrink-0"
+                            onClick={() => void handleCopyKernelReadonlyCmd()}
+                          >
+                            复制
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* 第三块：自动更新（仅二进制版显示，明确写清每天凌晨 04:00 且不含 sing-box 内核） */}
               {!isDocker && (
                 <section
                   className="rounded-xl p-4"
@@ -577,7 +1109,7 @@ export function SystemUpdateDrawer({
                         <span className="mono font-semibold" style={{ color: "var(--text-primary)" }}>
                           {autoHourStr}
                         </span>{" "}
-                        自动检查并备份更新同主版本稳定版，异常自动回退。
+                        自动检查并备份更新同主版本稳定版，异常自动回退。sing-box 内核始终仅支持手动更新。
                       </div>
                     </div>
                     <button
@@ -648,7 +1180,7 @@ export function SystemUpdateDrawer({
                             style={{
                               background: "var(--warning)",
                               borderColor: "var(--warning)",
-                              color: "#ffffff",
+                              color: "#1c1400",
                             }}
                             disabled={submitting || isRunning}
                             onClick={() => void handleConfirmRollback()}

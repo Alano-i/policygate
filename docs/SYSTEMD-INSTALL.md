@@ -52,7 +52,8 @@ sudo bash scripts/policygate-systemd.sh install --mode stack --package "$pkg" \
 
 | 路径 | 用途 |
 | --- | --- |
-| `/opt/policygate/current` | 当前程序、前端、数据面脚本和 unit 模板。由管理命令原子切换 |
+| `/opt/policygate/current` | 当前程序、前端、数据面脚本和 unit 模板。由管理命令原子切换；`bin/sing-box` 为薄 exec 包装脚本，转发至独立内核目录 |
+| `/opt/policygate/kernel` | 独立存放 `sing-box` 历史版本目录 `v<X.Y.Z>/`（含 `sing-box` 与 `meta.json`）及原子软链 `current`，与 PolicyGate 主程序解耦，最多保留去重后的最近 5 个版本 |
 | `/etc/policygate/policygate.env` | 服务共用配置。每行一个不加引号的 `KEY=value`，升级保留 |
 | `/etc/policygate/panel.env`、`/etc/policygate/gateway-ctl.token` | 独立随机管理员令牌与控制令牌，root 所有、0600。服务启动前校验 |
 | `/var/lib/policygate/data`、`/var/lib/policygate/secrets` | 面板策略与私密文件，私密目录 0700、文件 0600 |
@@ -70,6 +71,8 @@ sudo bash scripts/policygate-systemd.sh install --mode stack --package "$pkg" \
 sudo policygate-manage upgrade --panel-only --version latest
 sudo policygate-manage upgrade --full --package "$pkg"
 sudo policygate-manage upgrade --full --singbox-version 1.14.9
+sudo policygate-manage kernel-list
+sudo policygate-manage kernel-rollback --version 1.14.9
 sudo ls /var/lib/policygate/backups
 sudo policygate-manage rollback
 # 或指定上面列出的目录名
@@ -77,8 +80,9 @@ sudo policygate-manage rollback --to "$backup"
 ```
 
 - `--panel-only` 仅限分离模式。只替换面板程序和前端、重启面板，保留原网关程序与依赖，下次开机也沿用原版本。面板和网关的版本可以不同。
-- 默认 `--full`，重启整个栈，安排维护窗口。默认保留已安装的 sing-box 与 nexttrace。显式升级内核只接受校验表已有版本。离线升级可同时指定本地包和依赖。新包校验和 `sing-box check` 在切换前完成，失败时原服务继续运行。
-- 切换前将程序、前端、依赖、unit 和版本信息保存到 `/var/lib/policygate/backups/<UTC时间戳>`。若重启或健康检查失败，脚本切回原版本，按本次范围重启并再次探活。手动回滚校验快照后恢复全栈，默认选最近一次快照。程序回滚保留当前策略、令牌和运行配置，操作前另行备份业务数据并确认磁盘空间。
-- **Web 面板在线更新与自动更新**：安装或执行 `policygate-manage upgrade --full` 后，会安装并自动启用按需触发的 `policygate-updater.path`，独立的 `policygate-updater.service` 由该 path 按需启动（零常驻内存，与 `policygate-panel` / `policygate-gateway` 进程组隔离）。`v2.1.0` 存量 systemd 实例首次升级至 `v2.2.0` 时，建议使用新版 `policygate-systemd.sh` 执行 `upgrade --full`，或升级后再执行一次新版 `policygate-manage upgrade --full --version v2.2.0` 以安装并启用 `policygate-updater.path`。管理员可在 Web 面板「系统设置」页右上角打开「系统更新」抽屉，查看上游稳定版更新日志、手动一键原子升级（`upgrade --full`，面板与网关会平滑重启数秒）、一键回退至上一完好快照，或开启「每天凌晨 04:00 同主版本稳定版自动更新」（升级前自动归档轻量策略配置备份，未显式配置 `sub_fetch_proxy` 时面板更新检查与发行包下载会自动复用可达的本地网关 HTTP/Mixed 入站并在瞬态故障时有界重试或回退直连，root 侧独立向官方 Releases 拉取 `SHA256SUMS` 校验更新包，异常自动回退并跳过故障版本）。对应受管理员鉴权与同源/CSRF 保护的接口为 `GET /api/system/update`、`POST /api/system/update/check`、`PUT /api/system/update/settings`、`POST /api/system/update/apply` 与 `POST /api/system/update/rollback`。
+- 默认 `--full`，重启整个栈，安排维护窗口。默认保留已安装的 sing-box 与 nexttrace，且不会覆写 `/opt/policygate/kernel/current`；存量实例升级时若 `/opt/policygate/current/bin/sing-box` 仍为真实二进制，脚本会自动迁移至 `/opt/policygate/kernel/v<ver>/` 并保留薄 exec 包装脚本兼容旧版 `SINGBOX_BIN`。显式升级内核可传 `--singbox-version` 或 `--singbox-archive`。离线升级可同时指定本地包和依赖。新包校验和 `sing-box check` 在切换前完成，失败时原服务继续运行。
+- 切换前将程序、前端、依赖、unit 和版本信息保存到 `/var/lib/policygate/backups/<UTC时间戳>`。若重启或健康检查失败，脚本切回原版本，按本次范围重启并再次探活。手动回滚校验快照后恢复全栈，默认选最近一次快照，且不会静默降级已单独升级的 `/opt/policygate/kernel/current`。程序回滚保留当前策略、令牌和运行配置，操作前另行备份业务数据并确认磁盘空间。
+- **sing-box 独立内核一键更新与 5 版本回滚（仅限原生 systemd）**：新安装默认在 `/etc/policygate/policygate.env` 中使用 `SINGBOX_BIN=/opt/policygate/kernel/current/sing-box`，并可通过 `SYSUPDATE_KERNEL_ENABLED=0` 禁用在线内核检测与更新。存量实例若仅执行过 `--panel-only` 升级，旧版执行器尚未包含独立内核更新能力标记，面板将保持内核只读并提示先执行 `sudo policygate-manage upgrade --full` 启用。管理员可在 Web 面板「系统设置 → 系统更新」抽屉的「sing-box 内核」分区手动检查 `SagerNet/sing-box` 官方稳定版、查看语义化跨度（补丁 / 次版本 / 大版本）、经二次确认后一键原地更新，或在保留的最近 5 个去重历史版本中任选版本回滚（也可通过 `policygate-manage kernel-list` / `kernel-install` / `kernel-rollback` 执行；宿主机须安装 `binutils` 以提供 `readelf`，缺失时 `kernel-install` / `kernel-rollback` 将按 fail-closed 原则拒绝切换）。内核更新**始终仅支持手动触发**，不会随凌晨 04:00 的 PolicyGate 自动更新执行。切换前，面板与 root 侧独立守护进程 `policygate-updater.sh` 会在 `/opt/policygate` 同卷私有临时目录中强制完成官方 `asset.digest`（SHA256）校验、归档安全解包、静态 musl ELF 与架构校验、版本与 7 个必需构建标签校验，以及 `sing-box check` 现网配置预检；历史槽位回滚在执行二进制前同样校验文件属主与 `meta.json` 记录的 SHA256，并在验活成功后再刷新 `last_used_at`。`stack` 模式下仅重启 `policygate-gateway.service`（面板保持在线），`aio` 一体化模式下会重启 `policygate-aio.service`（面板将短暂断连数秒后自动恢复），就绪探活失败时自动回滚至原内核。对应受管理员鉴权与 CSRF 保护的接口为 `POST /api/system/kernel/check`、`POST /api/system/kernel/apply` 与 `POST /api/system/kernel/rollback`。Docker 容器与远端分离网关模式对内核严格保持只读边界，仅在抽屉内提供版本检测与宿主机镜像升级指引（不在按钮上显示内核红绿点打扰，且支持在 `.env` 通过 `SYSUPDATE_KERNEL_ENABLED=0` 透传关闭联网检测）。
+- **Web 面板在线更新与自动更新**：安装或执行 `policygate-manage upgrade --full` 后，会安装并自动启用按需触发的 `policygate-updater.path`，独立的 `policygate-updater.service` 由该 path 按需启动（零常驻内存，与 `policygate-panel` / `policygate-gateway` 进程组隔离）。`v2.1.0` 存量 systemd 实例首次升级至 `v2.2.0` 时，建议使用新版 `policygate-systemd.sh` 执行 `upgrade --full`，或升级后再执行一次新版 `policygate-manage upgrade --full --version v2.2.0` 以安装并启用 `policygate-updater.path`。管理员可在 Web 面板「系统设置」页右上角打开「系统更新」抽屉，查看上游稳定版更新日志、手动一键原子升级（`upgrade --full`，面板与网关会平滑重启数秒）、一键回退至上一完好快照，或开启「每天凌晨 04:00 同主版本稳定版自动更新」（升级前自动归档轻量策略配置备份，未显式配置 `sub_fetch_proxy` 时面板更新检查与发行包下载会自动复用可达的本地网关 HTTP/Mixed 入站并在瞬态故障时有界重试或回退直连；root 侧独立执行器 `policygate-updater.sh` 按 `SUB_FETCH_PROXY` / `runtime_settings.json` 的 `sub_fetch_proxy` → `GATEWAY_PROXY_URL` → 受控本地回环网关 `mixed`/`http` 入站（依次读取现行已发布产物 `DATA_DIR/live/rendered/singbox.json`、`SECRETS_DIR` 策略 overlay 及 `GATEWAY_CONFIG_PATH` 有效网关配置）的顺序解析代理，经代理失败后回退直连，并始终向官方 HTTPS 源独立核验 `SHA256SUMS` 或 `asset.digest` 与完整 TLS 证书，异常自动回退并跳过故障版本）。对应受管理员鉴权与同源/CSRF 保护的接口为 `GET /api/system/update`、`POST /api/system/update/check`、`PUT /api/system/update/settings`、`POST /api/system/update/apply` 与 `POST /api/system/update/rollback`。
 - 卸载前撤回路由器上的 PBR、默认网关和 DHCP DNS 引流。执行 `sudo policygate-manage uninstall --keep-data`（默认）停用服务（含 `policygate-updater.path` / `.service`）、清理数据面规则、移除程序及管理命令，保留配置、状态和快照。重新安装会复用原模式和环境。若提示规则残留，恢复原网络参数和权限后重试，切勿清空整张路由表或防火墙。
 - 确定永久删除时改用 `sudo policygate-manage uninstall --purge`，在终端输入 `PURGE`。无人值守删除须显式传 `--purge --yes`。此操作会删除 `/var/lib/policygate`、`/var/lib/policygate-gateway` 和 `/etc/policygate`，包含密钥与备份。
