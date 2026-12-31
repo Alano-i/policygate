@@ -41,6 +41,53 @@ export function resolvePanelLoadingCardClassName(initialLoadingVisible: boolean)
     : "pp-card pg-page-enter px-8 py-6 text-center text-sm";
 }
 
+export interface MainEntranceState {
+  initialTab: string | null;
+  hasSwitched: boolean;
+}
+
+export function createMainEntranceState(): MainEntranceState {
+  return { initialTab: null, hasSwitched: false };
+}
+
+/**
+ * Distinguishes the initial main-shell mount from subsequent user tab switches.
+ * The first tab rendered inside the main shell stays non-animated across all
+ * same-tab re-renders (so late state updates never retroactively apply opacity-0
+ * entrance animations). Once the user navigates to another tab, all subsequent
+ * tab renders—including returning to the initial tab—animate normally.
+ */
+export function resolveMainEntranceAnimation(
+  state: MainEntranceState,
+  tab: string,
+  mainShellVisible: boolean
+): boolean {
+  if (!mainShellVisible) return false;
+  if (state.initialTab === null) {
+    state.initialTab = tab;
+    return false;
+  }
+  if (state.hasSwitched) {
+    return true;
+  }
+  if (tab !== state.initialTab) {
+    state.hasSwitched = true;
+    return true;
+  }
+  return false;
+}
+
+export function resolveMainContentClassName(animateEntrance: boolean): string | undefined {
+  return animateEntrance ? "pg-page-enter" : undefined;
+}
+
+export function resolveOverviewKpiCardClassName(
+  baseClassName: string,
+  animateEntrance: boolean
+): string {
+  return animateEntrance ? `${baseClassName} pg-kpi-stagger` : baseClassName;
+}
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem?(key: string, value: string): void;

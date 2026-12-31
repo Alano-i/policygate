@@ -860,6 +860,43 @@ samp {
 .pg-topbar {
   padding-top: env(safe-area-inset-top, 0px);
   min-height: calc(3.5rem + env(safe-area-inset-top, 0px));
+  --pg-topbar-search-max: 18rem;
+}
+
+@media (min-width: 1024px) {
+  .pg-topbar {
+    --pg-topbar-search-max: 18.5rem;
+  }
+}
+
+@media (min-width: 1280px) {
+  .pg-topbar {
+    --pg-topbar-search-max: 19rem;
+  }
+}
+
+@media (min-width: 1536px) {
+  .pg-topbar {
+    --pg-topbar-search-max: 22rem;
+  }
+}
+
+@media (min-width: 1720px) {
+  .pg-topbar {
+    --pg-topbar-search-max: 32rem;
+  }
+}
+
+@media (min-width: 1920px) {
+  .pg-topbar {
+    --pg-topbar-search-max: 40rem;
+  }
+}
+
+@media (min-width: 2100px) {
+  .pg-topbar {
+    --pg-topbar-search-max: 42rem;
+  }
 }
 
 .pg-mobile-nav {

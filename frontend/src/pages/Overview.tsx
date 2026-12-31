@@ -64,9 +64,13 @@ import {
   isGatewayWarnOrError,
   summarizeLatencyBuckets,
 } from "../utils/uiHelpers";
+import { resolveOverviewKpiCardClassName } from "../utils/startup";
+import type { InitialOverviewHandoff } from "../utils/runtimePrewarm";
 
 interface OverviewProps {
   modeControl: ModeControl;
+  animateEntrance?: boolean;
+  initialOverviewHandoff?: InitialOverviewHandoff | null;
   features?: FeatureFlags;
   onFeaturesRefreshed?: (features: FeatureFlags) => void;
   onGoConnections: () => void;
@@ -256,6 +260,8 @@ function TrafficSparkline({ samples }: { samples: ClashTrafficFrame[] }) {
 
 export function Overview({
   modeControl,
+  animateEntrance = true,
+  initialOverviewHandoff = null,
   features,
   onFeaturesRefreshed,
   onGoConnections,
@@ -266,7 +272,9 @@ export function Overview({
   onGoVpsConfig,
 }: OverviewProps) {
   const [subView, setSubView] = useState<"overview" | "logs">("overview");
-  const [overview, setOverview] = useState<RuntimeOverview | null>(null);
+  const [overview, setOverview] = useState<RuntimeOverview | null>(() =>
+    initialOverviewHandoff?.status === "ready" ? initialOverviewHandoff.data : null
+  );
   const [dnsStatus, setDnsStatus] = useState<DnsStatusResponse | null>(null);
   const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
@@ -274,7 +282,9 @@ export function Overview({
   const [diagRunning, setDiagRunning] = useState(false);
   const [diagResult, setDiagResult] = useState<DiagnosticsRunResponse | null>(null);
   const [diagError, setDiagError] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() =>
+    initialOverviewHandoff ? initialOverviewHandoff.status === "pending" : true
+  );
   const [refreshingOverview, setRefreshingOverview] = useState(false);
   const [refreshingVpsId, setRefreshingVpsId] = useState<string | null>(null);
   const [refreshingAllVps, setRefreshingAllVps] = useState(false);
@@ -297,10 +307,15 @@ export function Overview({
   const [trafficHistory, setTrafficHistory] = useState<ClashTrafficFrame[]>(() =>
     Array.from({ length: HISTORY_POINTS }, () => ({ up: 0, down: 0 }))
   );
-  const [memoryBytes, setMemoryBytes] = useState<number>(0);
+  const [memoryBytes, setMemoryBytes] = useState<number>(() =>
+    initialOverviewHandoff?.status === "ready" && initialOverviewHandoff.data.memory_bytes > 0
+      ? initialOverviewHandoff.data.memory_bytes
+      : 0
+  );
   const [wsLive, setWsLive] = useState<boolean>(false);
 
   const mountedRef = useRef(true);
+  const initialOverviewHandoffRef = useRef(initialOverviewHandoff);
   const vpsBoardRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     mountedRef.current = true;
@@ -312,6 +327,24 @@ export function Overview({
   const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
   const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
+  const refreshGatewayKernel = useCallback(
+    (generation: number) => {
+      void api.getFeatures()
+        .then((latest) => {
+          if (mountedRef.current && generation === overviewGeneration.current) {
+            setGatewayKernel(latest.gateway_kernel ?? null);
+            onFeaturesRefreshed?.(latest);
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current && generation === overviewGeneration.current) {
+            setGatewayKernel((prev) => prev && { ...prev, stale: true });
+          }
+        });
+    },
+    [onFeaturesRefreshed]
+  );
+
   const fetchOverview = useCallback(async (silent = false) => {
     const generation = ++overviewGeneration.current;
     if (!silent) setRefreshingOverview(true);
@@ -328,21 +361,12 @@ export function Overview({
       }
     } finally {
       if (mountedRef.current && generation === overviewGeneration.current) {
-        void api.getFeatures().then((latest) => {
-          if (mountedRef.current && generation === overviewGeneration.current) {
-            setGatewayKernel(latest.gateway_kernel ?? null);
-            onFeaturesRefreshed?.(latest);
-          }
-        }).catch(() => {
-          if (mountedRef.current && generation === overviewGeneration.current) {
-            setGatewayKernel((prev) => prev && { ...prev, stale: true });
-          }
-        });
+        refreshGatewayKernel(generation);
         setRefreshingOverview(false);
         setLoading(false);
       }
     }
-  }, [loadOverview, flash, onFeaturesRefreshed]);
+  }, [loadOverview, flash, refreshGatewayKernel]);
 
   const fetchVps = useCallback(async () => {
     try {
@@ -383,12 +407,48 @@ export function Overview({
   }, []);
 
   useEffect(() => {
-    void Promise.all([fetchOverview(false), fetchVps(), fetchDns()]);
+    const handoff = initialOverviewHandoffRef.current;
+    if (handoff) {
+      const generation = ++overviewGeneration.current;
+      if (handoff.status === "ready") {
+        setOverview(handoff.data);
+        if (handoff.data.memory_bytes > 0) {
+          setMemoryBytes((prev) => (prev > 0 ? prev : handoff.data.memory_bytes));
+        }
+        setLoading(false);
+        refreshGatewayKernel(generation);
+      } else if (handoff.status === "error") {
+        setLoading(false);
+        refreshGatewayKernel(generation);
+      } else {
+        void handoff.promise
+          .then((ov) => {
+            if (!mountedRef.current || generation !== overviewGeneration.current) return;
+            setOverview(ov);
+            if (ov.memory_bytes > 0) {
+              setMemoryBytes((prev) => (prev > 0 ? prev : ov.memory_bytes));
+            }
+          })
+          .catch(() => {
+            // Degrade smoothly to offline state if the initial prewarm request fails.
+          })
+          .finally(() => {
+            if (mountedRef.current && generation === overviewGeneration.current) {
+              refreshGatewayKernel(generation);
+              setRefreshingOverview(false);
+              setLoading(false);
+            }
+          });
+      }
+      void Promise.all([fetchVps(), fetchDns()]);
+    } else {
+      void Promise.all([fetchOverview(false), fetchVps(), fetchDns()]);
+    }
     const poll = window.setInterval(() => {
       void fetchOverview(true);
     }, 15000);
     return () => window.clearInterval(poll);
-  }, [fetchOverview, fetchVps, fetchDns]);
+  }, [fetchOverview, fetchVps, fetchDns, refreshGatewayKernel]);
 
   const isClientOnly =
     features?.deployment_mode === "client_only" || overview?.deployment_mode === "client_only";
@@ -1196,7 +1256,10 @@ export function Overview({
         {/* Tile 1: Proxy Core Status */}
         <div
           {...spotlightCardHandlers}
-          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-2"
+          className={resolveOverviewKpiCardClassName(
+            "pp-card pg-spotlight-card p-3.5 flex flex-col justify-between gap-2",
+            animateEntrance
+          )}
           style={{ "--stagger-idx": 0 } as React.CSSProperties}
         >
           <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -1299,7 +1362,10 @@ export function Overview({
         {/* Tile 2: Live Throughput + Sparkline */}
         <div
           {...spotlightCardHandlers}
-          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-1.5"
+          className={resolveOverviewKpiCardClassName(
+            "pp-card pg-spotlight-card p-3.5 flex flex-col justify-between gap-1.5",
+            animateEntrance
+          )}
           style={{ "--stagger-idx": 1 } as React.CSSProperties}
         >
           <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -1334,7 +1400,10 @@ export function Overview({
         {/* Tile 3: Active Connections & Session Traffic */}
         <div
           {...spotlightCardHandlers}
-          className="pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-2 cursor-pointer"
+          className={resolveOverviewKpiCardClassName(
+            "pp-card pg-spotlight-card p-3.5 flex flex-col justify-between gap-2 cursor-pointer",
+            animateEntrance
+          )}
           style={{ "--stagger-idx": 2 } as React.CSSProperties}
           onClick={onGoConnections}
           role="button"
@@ -1365,9 +1434,12 @@ export function Overview({
         {/* Tile 4: VPS Quota Summary */}
         <div
           {...spotlightCardHandlers}
-          className={`pp-card pg-spotlight-card pg-kpi-stagger p-3.5 flex flex-col justify-between gap-2 ${
-            vpsSummary ? "cursor-pointer" : ""
-          }`}
+          className={resolveOverviewKpiCardClassName(
+            `pp-card pg-spotlight-card p-3.5 flex flex-col justify-between gap-2 ${
+              vpsSummary ? "cursor-pointer" : ""
+            }`,
+            animateEntrance
+          )}
           style={{ "--stagger-idx": 3 } as React.CSSProperties}
           onClick={vpsSummary ? scrollToVpsBoard : undefined}
           role={vpsSummary ? "button" : undefined}

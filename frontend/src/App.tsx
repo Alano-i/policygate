@@ -36,17 +36,27 @@ import {
 } from "./utils/router";
 import {
   createDelayedLoadingController,
+  createMainEntranceState,
   DASHBOARD_BG_SURFACES,
   LOADING_REVEAL_DELAY_MS,
   persistAppTheme,
   readDashboardTheme,
   readInitialDarkTheme,
+  resolveMainContentClassName,
+  resolveMainEntranceAnimation,
   resolvePanelLoadingCardClassName,
   resolveStartupViewState,
   syncDashboardDocumentTheme,
   syncPanelDocumentTheme,
   THEME_BG_COLORS,
 } from "./utils/startup";
+import {
+  awaitPrewarmWithinBudget,
+  canApplyRuntimePrewarm,
+  resolveInitialRuntimePrewarmKind,
+  RUNTIME_PREWARM_WAIT_MS,
+  type InitialOverviewHandoff,
+} from "./utils/runtimePrewarm";
 import { displayVer } from "./utils/systemUpdate";
 
 function useDelayedLoading(
@@ -262,14 +272,44 @@ function Panel({
     initialLoadingVisible
   );
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
+  const [initialOverviewHandoff, setInitialOverviewHandoff] = useState<InitialOverviewHandoff | null>(null);
   const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const hasPolicyDataRef = useRef(false);
+  const panelMountedRef = useRef(true);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const showWizardManualRef = useRef(showWizardManual);
+  showWizardManualRef.current = showWizardManual;
+  const mainEntranceRef = useRef(createMainEntranceState());
+  const overviewHandoffIdRef = useRef(0);
   const [policyRevision, setPolicyRevision] = useState(0);
   const [policyBusy, setPolicyBusy] = useState(false);
   const [draftStale, setDraftStale] = useState(false);
   const [detourOptionsStale, setDetourOptionsStale] = useState(false);
   const [syncingPolicy, setSyncingPolicy] = useState(false);
   const [policySyncError, setPolicySyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    panelMountedRef.current = true;
+    return () => {
+      panelMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "overview" && initialOverviewHandoff !== null) {
+      setInitialOverviewHandoff(null);
+    }
+  }, [tab, initialOverviewHandoff]);
+
+  const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
+  const modeControl = useRuntimeMode(
+    !showWizard && !loading && !loadErr &&
+      status?.features?.deployment_mode !== "client_only" &&
+      status?.features?.gateway_configured !== false,
+    tab === "overview" || onDashboard
+  );
+  const { prewarmOverview, prewarmMode, cancelPrewarm } = modeControl;
 
   const navigate = useCallback(
     (next: RouteState, options?: { replace?: boolean }) => {
@@ -447,6 +487,15 @@ function Panel({
       return;
     }
     setSyncingPolicy(coordinator.isSyncingRead());
+
+    const isInitialLoad = !hasPolicyDataRef.current;
+    const prewarmKind = isInitialLoad ? resolveInitialRuntimePrewarmKind(tabRef.current) : "none";
+    const overviewPrewarmPromise = prewarmKind === "overview" ? prewarmOverview() : null;
+    const modePrewarmPromise = prewarmKind === "mode" ? prewarmMode() : null;
+    if (overviewPrewarmPromise) {
+      void overviewPrewarmPromise.catch(() => {});
+    }
+
     try {
       const [p, n, s, setup] = await Promise.all([
         api.getPolicy(),
@@ -454,14 +503,63 @@ function Panel({
         api.getStatus(),
         api.getSetupStatus(),
       ]);
+
+      const prewarmAllowed =
+        prewarmKind !== "none" &&
+        canApplyRuntimePrewarm({
+          needsSetup: setup?.needs_setup,
+          deploymentMode: s?.features?.deployment_mode,
+          gatewayConfigured: s?.features?.gateway_configured,
+          showWizardManual: showWizardManualRef.current,
+        });
+
+      let nextOverviewHandoff: InitialOverviewHandoff | null = null;
+      if (prewarmKind !== "none" && !prewarmAllowed) {
+        cancelPrewarm();
+      } else if (overviewPrewarmPromise) {
+        const waited = await awaitPrewarmWithinBudget(
+          overviewPrewarmPromise,
+          RUNTIME_PREWARM_WAIT_MS
+        );
+        if (tabRef.current === "overview") {
+          const handoffId = ++overviewHandoffIdRef.current;
+          if (waited.status === "ok") {
+            nextOverviewHandoff = { id: handoffId, status: "ready", data: waited.value };
+          } else if (waited.status === "error") {
+            nextOverviewHandoff = { id: handoffId, status: "error", error: waited.error };
+          } else {
+            nextOverviewHandoff = {
+              id: handoffId,
+              status: "pending",
+              promise: overviewPrewarmPromise,
+            };
+          }
+        } else if (tabRef.current === "dashboard") {
+          cancelPrewarm();
+        }
+      } else if (modePrewarmPromise) {
+        if (tabRef.current === "dashboard") {
+          cancelPrewarm();
+        } else {
+          await awaitPrewarmWithinBudget(modePrewarmPromise, RUNTIME_PREWARM_WAIT_MS);
+        }
+      }
+
+      if (!panelMountedRef.current) return;
+
       coordinator.acceptRead(readToken, () => {
         applyPolicyResponse(p, s);
         setPolicySyncError(null);
       });
       setNodesData(n);
       setSetupStatus(setup);
+      setInitialOverviewHandoff(nextOverviewHandoff);
       setLoadErr("");
     } catch (ex) {
+      if (prewarmKind !== "none") {
+        cancelPrewarm();
+      }
+      if (!panelMountedRef.current) return;
       const msg = ex instanceof Error ? ex.message : String(ex);
       if (coordinator.isLatestRead(readToken)) {
         setPolicySyncError(msg);
@@ -469,10 +567,12 @@ function Panel({
       setLoadErr((prev) => (hasPolicyDataRef.current ? prev : msg));
     } finally {
       coordinator.settleRead(readToken);
-      setLoading(false);
-      syncCoordinatorFlags();
+      if (panelMountedRef.current) {
+        setLoading(false);
+        syncCoordinatorFlags();
+      }
     }
-  }, [applyPolicyResponse, syncCoordinatorFlags]);
+  }, [applyPolicyResponse, cancelPrewarm, prewarmMode, prewarmOverview, syncCoordinatorFlags]);
 
   useEffect(() => {
     void refreshAll();
@@ -542,15 +642,14 @@ function Panel({
   const appVersionLabel = displayVer(appVersionRaw);
   const conflictCount = policyData?.conflicts?.length ?? 0;
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
-  const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
   const routeTraceEnabled =
     status?.features?.deployment_mode !== "client_only" &&
     status?.features?.nexttrace_available === true;
-  const modeControl = useRuntimeMode(
-    !showWizard && !loading && !loadErr &&
-      status?.features?.deployment_mode !== "client_only" &&
-      status?.features?.gateway_configured !== false,
-    tab === "overview" || onDashboard
+  const mainShellVisible = !showWizard && !loading && !loadErr && !onDashboard;
+  const animateMainEntrance = resolveMainEntranceAnimation(
+    mainEntranceRef.current,
+    tab,
+    mainShellVisible
   );
 
   const panelView = resolveStartupViewState({
@@ -711,10 +810,12 @@ function Panel({
                     </button>
                   </div>
                 )}
-                <div key={tab} className="pg-page-enter">
+                <div key={tab} className={resolveMainContentClassName(animateMainEntrance)}>
                 {tab === "overview" && (
                   <Overview
                     modeControl={modeControl}
+                    animateEntrance={animateMainEntrance}
+                    initialOverviewHandoff={initialOverviewHandoff}
                     features={status?.features}
                     onFeaturesRefreshed={handleFeaturesRefreshed}
                     onGoConnections={() => navigateTab("connections")}

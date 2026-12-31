@@ -211,10 +211,10 @@ export function Topbar({
   return (
     <>
       <header
-        className="sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-5 w-full max-w-full pg-topbar pg-glass-bar"
+        className="sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-2.5 2xl:gap-3 px-3 sm:px-4 2xl:px-5 w-full max-w-full md:grid md:grid-cols-[minmax(max-content,1fr)_minmax(0,var(--pg-topbar-search-max,18rem))_minmax(max-content,1fr)] pg-topbar pg-glass-bar"
         style={{ borderBottom: "1px solid var(--border)" }}
       >
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 shrink-0 md:col-start-1 md:justify-self-start">
           <BrandLogo size={22} />
           <span className="font-semibold text-[15px] tracking-tight whitespace-nowrap">PolicyGate</span>
           <span className="hidden xl:inline text-xs whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
@@ -222,11 +222,11 @@ export function Topbar({
           </span>
         </div>
 
-        {/* Desktop quick tester: clean single pp-input at rest; spotlight mode popover on focus */}
+        {/* Desktop quick tester: centered in symmetric 3-column grid so right-toolbar width changes never shift it */}
         {!hideQuickSearch && (
           <div
             ref={searchBoxRef}
-            className="hidden md:flex min-w-0 relative flex-1 max-w-md xl:max-w-lg 2xl:max-w-2xl mx-auto"
+            className="hidden md:flex md:col-start-2 md:justify-self-center min-w-0 relative w-full max-w-md xl:max-w-lg 2xl:max-w-2xl"
           >
             <form
               onSubmit={handleSubmit}
@@ -698,12 +698,12 @@ export function Topbar({
         )}
 
         {/* Status pill & utility buttons */}
-        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 ml-auto md:ml-0">
+        <div className="flex items-center gap-1.5 2xl:gap-2 min-w-0 shrink-0 ml-auto md:ml-0 md:col-start-3 md:justify-self-end">
           <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
           <button
             type="button"
             onClick={onGoPublish}
-            className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full text-xs cursor-pointer transition whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2 2xl:px-2.5 py-1 rounded-full text-xs cursor-pointer transition whitespace-nowrap"
             style={{
               background: "var(--surface-2)",
               border: "1px solid var(--border)",
@@ -736,7 +736,7 @@ export function Topbar({
 
           <button
             type="button"
-            className={`${mobileHiddenBtnClass} pp-btn !px-1.5 sm:!px-2.5 !py-1 text-xs`.trim()}
+            className={`${mobileHiddenBtnClass} pp-btn !px-1.5 sm:!px-2 2xl:!px-2.5 !py-1 text-xs`.trim()}
             onClick={onGoDashboard}
             data-testid="topbar-dashboard-btn"
             title="打开态势大屏 (/dashboard)"
@@ -748,7 +748,7 @@ export function Topbar({
           {onLogout && (
             <button
               type="button"
-              className={`${mobileHiddenBtnClass} pp-btn !px-2 sm:!px-3 text-xs`.trim()}
+              className={`${mobileHiddenBtnClass} pp-btn !px-2 sm:!px-2.5 2xl:!px-3 text-xs`.trim()}
               onClick={onLogout}
             >
               退出
