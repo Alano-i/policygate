@@ -3,6 +3,7 @@
 package backup
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -242,6 +243,11 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 		if err != nil {
 			return err
 		}
+		if name == "data/policy.yaml" {
+			if canonical, cerr := store.CanonicalYAML(raw); cerr == nil {
+				raw = canonical
+			}
+		}
 		remaining -= len(raw)
 		if remaining < 0 || !utf8.Valid(raw) {
 			return invalid
@@ -276,13 +282,26 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 	return b, nil
 }
 
+// marshalSnapshotJSON serializes a backup bundle with readable 2-space
+// indentation and unescaped HTML characters so embedded YAML and regexes stay legible.
+func marshalSnapshotJSON(b Bundle) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(b); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // ExportSnapshot 导出序列化后的策略配置快照，供系统升级前自动归档复用。
 func (s *Service) ExportSnapshot(withSecrets bool) ([]byte, error) {
 	b, err := s.export(withSecrets)
 	if err != nil {
 		return nil, err
 	}
-	return json.MarshalIndent(b, "", "  ")
+	return marshalSnapshotJSON(b)
 }
 
 func (s *Service) validate(b Bundle) (api.M, error) {

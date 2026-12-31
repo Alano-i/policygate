@@ -189,54 +189,15 @@ func appendYAMLComment(head, addition string) string {
 	return head + "\n" + addition
 }
 
-// sanitizeFlowCollectionComments migrates trailing line comments off flow-style
-// mappings/sequences onto their parent key's head comment before clearing FlowStyle.
-// Otherwise yaml.v3 drops or misattaches the comment onto the next sibling node when
-// store.CanonicalYAML converts the tree to block style, which can corrupt following YAML.
+// sanitizeFlowCollectionComments delegates to store.SanitizeFlowCollectionComments
+// so compiler and backup/store share identical flow-comment protection.
 func sanitizeFlowCollectionComments(root *yaml.Node) bool {
-	changed := false
-	var walk func(*yaml.Node)
-	walk = func(n *yaml.Node) {
-		if n == nil {
-			return
-		}
-		if n.Kind == yaml.MappingNode {
-			for i := 0; i+1 < len(n.Content); i += 2 {
-				k, v := n.Content[i], n.Content[i+1]
-				if (v.Kind == yaml.MappingNode || v.Kind == yaml.SequenceNode) &&
-					v.Style&yaml.FlowStyle != 0 && v.LineComment != "" {
-					k.HeadComment = appendYAMLComment(k.HeadComment, v.LineComment)
-					v.LineComment = ""
-					v.Style &^= yaml.FlowStyle
-					changed = true
-				}
-				walk(v)
-			}
-			return
-		}
-		if n.Kind == yaml.SequenceNode {
-			for _, child := range n.Content {
-				if (child.Kind == yaml.MappingNode || child.Kind == yaml.SequenceNode) &&
-					child.Style&yaml.FlowStyle != 0 && child.LineComment != "" {
-					child.HeadComment = appendYAMLComment(child.HeadComment, child.LineComment)
-					child.LineComment = ""
-					child.Style &^= yaml.FlowStyle
-					changed = true
-				}
-				walk(child)
-			}
-			return
-		}
-		for _, child := range n.Content {
-			walk(child)
-		}
-	}
-	walk(root)
-	return changed
+	return store.SanitizeFlowCollectionComments(root)
 }
 
 // canonicalizeAndVerifyPolicy converts raw YAML through store.CanonicalYAML and
-// verifies the exact output bytes parse back cleanly as a single YAML mapping.
+// verifies the exact output bytes parse back cleanly as a semantically identical
+// single YAML mapping.
 func canonicalizeAndVerifyPolicy(raw []byte) ([]byte, error) {
 	canonical, err := store.CanonicalYAML(raw)
 	if err != nil {
@@ -248,6 +209,11 @@ func canonicalizeAndVerifyPolicy(raw []byte) ([]byte, error) {
 	if dec.Decode(&verifyDoc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
 		verifyDoc.Decode(&verifyMap) != nil || verifyMap == nil {
 		return nil, errors.New("canonical YAML round-trip verification failed")
+	}
+	var origVal, verifyVal any
+	if yaml.Unmarshal(raw, &origVal) != nil || verifyDoc.Decode(&verifyVal) != nil ||
+		!store.YAMLValuesEqual(origVal, verifyVal) {
+		return nil, errors.New("canonical YAML semantic verification failed")
 	}
 	return canonical, nil
 }
@@ -364,12 +330,14 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 				} else {
 					var raw []byte
 					var e error
+					isReset := false
 					switch {
 					case r.Method == "PUT":
 						if v, ok := b["raw_yaml"].(string); ok {
 							raw = []byte(v)
 						} else if api.Obj(b["policy"]) != nil {
-							raw, e = marshalPolicy(api.Obj(b["policy"]))
+							existingRaw, _ := s.ReadPolicy()
+							raw, e = marshalPolicyPreservingComments(existingRaw, api.Obj(b["policy"]))
 						} else {
 							return api.Bad("请提供 policy 或 raw_yaml")
 						}
@@ -377,9 +345,10 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 						if err != nil {
 							return api.Bad("尚无已发布版本，无法重置草稿")
 						}
+						isReset = true
 						raw = live
 					default:
-						p, _, err := s.Policy()
+						p, existingRaw, err := s.Policy()
 						if err != nil || p == nil {
 							return api.Bad("草稿无效")
 						}
@@ -388,31 +357,40 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 							return nil, fail
 						}
 						res["quick_add"] = q
-						raw, e = marshalPolicy(p)
+						raw, e = marshalPolicyPreservingComments([]byte(existingRaw), p)
 					}
 					var doc yaml.Node
 					var valid api.M
 					dec := yaml.NewDecoder(bytes.NewReader(raw))
-					if e != nil || dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+					if e != nil || dec.Decode(&doc) != nil || len(doc.Content) != 1 ||
+						doc.Content[0].Kind != yaml.MappingNode || dec.Decode(new(yaml.Node)) != io.EOF ||
 						doc.Decode(&valid) != nil || valid == nil {
 						return api.Bad("YAML 解析或写入失败")
 					}
-					if r.Method == "PUT" {
-						if err := ValidateGroupIcons(valid); err != nil {
-							return api.Fail(http.StatusUnprocessableEntity, err.Error())
+					if isReset {
+						// Preserve exact live bytes on reset so legacy live/policy.yaml
+						// never triggers a false dirty state immediately after reset.
+						if store.AtomicWrite(filepath.Join(s.DataDir, "policy.yaml"), live) != nil {
+							return api.Bad("YAML 解析或写入失败")
 						}
-						if normalizeDraftIcons(doc.Content[0]) {
+					} else {
+						if r.Method == "PUT" {
+							if err := ValidateGroupIcons(valid); err != nil {
+								return api.Fail(http.StatusUnprocessableEntity, err.Error())
+							}
+							if normalizeDraftIcons(doc.Content[0]) {
+								raw, e = yaml.Marshal(&doc)
+							}
+						} else if sanitizeFlowCollectionComments(doc.Content[0]) {
 							raw, e = yaml.Marshal(&doc)
 						}
-					} else if sanitizeFlowCollectionComments(doc.Content[0]) {
-						raw, e = yaml.Marshal(&doc)
-					}
-					var canonical []byte
-					if e == nil {
-						canonical, e = canonicalizeAndVerifyPolicy(raw)
-					}
-					if e != nil || store.AtomicWrite(filepath.Join(s.DataDir, "policy.yaml"), canonical) != nil {
-						return api.Bad("YAML 解析或写入失败")
+						var canonical []byte
+						if e == nil {
+							canonical, e = canonicalizeAndVerifyPolicy(raw)
+						}
+						if e != nil || store.AtomicWrite(filepath.Join(s.DataDir, "policy.yaml"), canonical) != nil {
+							return api.Bad("YAML 解析或写入失败")
+						}
 					}
 				}
 			}

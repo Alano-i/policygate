@@ -51,7 +51,11 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 			fail(400, "当前配置未通过快照校验")
 			return
 		}
-		data, _ := json.Marshal(b)
+		data, err := marshalSnapshotJSON(b)
+		if err != nil {
+			fail(500, "快照序列化失败")
+			return
+		}
 		if len(data)+128 > limit {
 			fail(413, "配置快照过大")
 			return
