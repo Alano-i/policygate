@@ -31,6 +31,12 @@ func (j *job) resolveSingbox() map[string]string {
 			j.degrade("snell_outbound", "omit_safely", n.s("tag"), "sing-box 不支持 Surge Snell 协议，已跳过节点 "+n.s("tag"))
 			continue
 		}
+		if n.low("type") == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
+			if !SingboxShadowTLSCompatible(ParseShadowTLSPluginOpts(n.s("plugin_opts"))) {
+				j.degrade("shadowsocks_shadow_tls", "omit_safely", n.s("tag"), "节点 "+n.s("tag")+" 的 shadow-tls 插件配置无效或不完整，已在 sing-box 配置中安全跳过")
+				continue
+			}
+		}
 		n.del("_tls_pin_sha256")
 		active = append(active, n)
 	}
@@ -40,12 +46,7 @@ func (j *job) resolveSingbox() map[string]string {
 		if n.trim("detour") != "" {
 			// The upstream outbound owns the socket and DNS lookup. Remove
 			// direct dial options before adapting legacy resolver settings.
-			n.del("domain_resolver", "default_domain_resolver", "domain_strategy",
-				"bind_interface", "inet4_bind_address", "inet6_bind_address",
-				"bind_address_no_port", "routing_mark", "reuse_addr", "netns",
-				"connect_timeout", "tcp_fast_open", "tcp_multi_path",
-				"disable_tcp_keep_alive", "tcp_keep_alive", "tcp_keep_alive_interval",
-				"udp_fragment", "network_strategy", "network_type", "fallback_network_type", "fallback_delay")
+			stripDialOptions(n)
 		}
 	}
 	return problems
@@ -98,7 +99,18 @@ func (j job) outbounds() []obj {
 	if len(j.nodes) == 0 {
 		out = append(out, newObj("type", "direct", "tag", "COMPATIBLE"))
 	}
-	return append(out, j.nodes...)
+	used := names(tags(out)...)
+	used.add(tags(j.nodes)...)
+	used.add("direct", "block", "dns-out")
+	for _, n := range j.nodes {
+		if n.low("type") == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
+			ssOut, stlsOut := expandShadowTLSOutbound(n, used)
+			out = append(out, ssOut, stlsOut)
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func (j job) definitions() []obj {

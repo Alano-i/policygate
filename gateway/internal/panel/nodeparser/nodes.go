@@ -371,8 +371,13 @@ func Compat(o api.M) api.M {
 	case "hysteria2":
 		surge = api.Obj(o["obfs"]) == nil
 	case "shadowsocks":
-		method := strings.ToLower(api.S(o, "method"))
-		surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+		if render.IsShadowTLSPlugin(api.S(o, "plugin")) {
+			spec := render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts"))
+			surge = render.SurgeShadowTLSCompatible(spec, api.S(o, "tag"), api.S(o, "server"), o["server_port"], api.S(o, "method"), api.S(o, "password"))
+		} else {
+			method := strings.ToLower(api.S(o, "method"))
+			surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+		}
 	case "socks":
 		surge = render.SurgeSOCKS5Compatible(socks5SpecFromMap(o))
 	case "snell":
@@ -383,11 +388,18 @@ func Compat(o api.M) api.M {
 		clash = render.ClashSOCKS5Compatible(socks5SpecFromMap(o))
 	} else if t == "snell" {
 		clash = render.ClashSnellCompatible(snellSpecFromMap(o))
+	} else if t == "shadowsocks" && render.IsShadowTLSPlugin(api.S(o, "plugin")) {
+		port := api.Int(o["server_port"])
+		clash = strings.TrimSpace(api.S(o, "server")) != "" && port > 0 && port <= 65535 &&
+			render.ClashShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
 	}
 	pin := api.S(o, "_tls_pin_sha256") != ""
 	singboxOK := (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||
 		(t == "socks" && api.Obj(o["tls"])["enabled"] != true)) &&
 		(!pin || api.Obj(o["tls"])["insecure"] == true)
+	if t == "shadowsocks" && render.IsShadowTLSPlugin(api.S(o, "plugin")) {
+		singboxOK = singboxOK && render.SingboxShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
+	}
 	return api.M{"singbox": singboxOK, "clash": clash, "surge": surge && !pin}
 }
 

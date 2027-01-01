@@ -39,6 +39,29 @@ func TestConfig(t *testing.T) {
 	}
 }
 
+func TestShadowTLSChainValidation(t *testing.T) {
+	ss := map[string]any{"tag": "hk-stls", "type": "shadowsocks", "method": "aes-256-gcm", "password": "pw", "detour": "hk-stls__shadowtls"}
+	stls := map[string]any{"tag": "hk-stls__shadowtls", "type": "shadowtls", "server": "198.51.100.10", "server_port": 443, "version": 3, "password": "secret", "detour": "relay"}
+	relay := map[string]any{"tag": "relay", "type": "socks", "server": "198.51.100.11", "server_port": 1080}
+
+	req := Request{TargetTag: "hk-stls", Outbounds: []map[string]any{relay, stls, ss}}
+	chain, err := req.chain()
+	if err != nil || len(chain) != 3 || chain[0]["tag"] != "hk-stls" || chain[1]["tag"] != "hk-stls__shadowtls" || chain[2]["tag"] != "relay" {
+		t.Fatalf("unexpected shadowtls chain: len=%d err=%v chain=%+v", len(chain), err, chain)
+	}
+
+	// Reject targeting shadowtls directly.
+	if _, err := (Request{TargetTag: "hk-stls__shadowtls", Outbounds: []map[string]any{stls, relay}}).chain(); err == nil {
+		t.Error("expected shadowtls target tag to be rejected")
+	}
+
+	// Reject shadowsocks without server/server_port when detoured to a non-shadowtls outbound.
+	badSS := map[string]any{"tag": "bad-ss", "type": "shadowsocks", "method": "aes-256-gcm", "password": "pw", "detour": "relay"}
+	if _, err := (Request{TargetTag: "bad-ss", Outbounds: []map[string]any{badSS, relay}}).chain(); err == nil {
+		t.Error("expected endpointless shadowsocks detoured to non-shadowtls to be rejected")
+	}
+}
+
 func TestSOCKSConnect(t *testing.T) {
 	for _, host := range []string{"example.invalid", "1.1.1.1"} {
 		client, server := net.Pipe()

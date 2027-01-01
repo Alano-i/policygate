@@ -40,6 +40,23 @@ func plugin(n obj) (string, obj) {
 			o.set("skip-cert-verify", true)
 		}
 		return name, o
+	case "shadow-tls", "shadowtls":
+		spec := ParseShadowTLSPluginOpts(n.s("plugin_opts"))
+		o := newObj()
+		if spec.Host != "" {
+			o.set("host", spec.Host)
+		}
+		if spec.Version >= 2 && spec.Password != "" {
+			o.set("password", spec.Password)
+		}
+		o.set("version", spec.Version)
+		if len(spec.ALPN) > 0 {
+			o.set("alpn", spec.ALPN)
+		}
+		if spec.SkipCertVerify {
+			o.set("skip-cert-verify", true)
+		}
+		return "shadow-tls", o
 	}
 	return name, kv
 }
@@ -344,6 +361,9 @@ func clashCompatible(n obj) bool {
 	if t == "snell" {
 		return ClashSnellCompatible(snellSpecFromObj(n))
 	}
+	if t == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
+		return n.truth("server") && portNumber(n.get("server_port")) > 0 && ClashShadowTLSCompatible(ParseShadowTLSPluginOpts(n.s("plugin_opts")))
+	}
 	return clashTypes[t] && n.truth("server") && n.truth("server_port")
 }
 
@@ -357,6 +377,11 @@ func clashProxy(n obj) obj {
 			p.set("plugin", name)
 			if len(opts.keys) > 0 {
 				p.set("plugin-opts", opts)
+			}
+			if name == "shadow-tls" {
+				if fp := ParseShadowTLSPluginOpts(n.s("plugin_opts")).ClientFingerprint; fp != "" {
+					p.set("client-fingerprint", fp)
+				}
 			}
 		}
 	case "vmess":
@@ -580,6 +605,16 @@ func surgeCompatible(n obj) bool {
 			GRPCServiceName: tr.s("service_name"),
 		})
 	case "shadowsocks":
+		if IsShadowTLSPlugin(n.s("plugin")) {
+			return !n.truth("_tls_pin_sha256") && SurgeShadowTLSCompatible(
+				ParseShadowTLSPluginOpts(n.s("plugin_opts")),
+				n.s("tag"),
+				n.s("server"),
+				n.get("server_port"),
+				n.s("method"),
+				n.s("password"),
+			)
+		}
 		m := n.low("method")
 		if strings.HasPrefix(m, "2022-") && m != "2022-blake3-aes-128-gcm" && m != "2022-blake3-aes-256-gcm" {
 			return false
@@ -619,6 +654,13 @@ func surgeProxy(n obj) string {
 			}
 			if o.truth("host") {
 				add("obfs-host=" + o.s("host"))
+			}
+		} else if name == "shadow-tls" {
+			spec := ParseShadowTLSPluginOpts(n.s("plugin_opts"))
+			add("shadow-tls-password=" + spec.Password)
+			add("shadow-tls-version=" + strconv.Itoa(spec.Version))
+			if spec.Host != "" {
+				add("shadow-tls-sni=" + spec.Host)
 			}
 		}
 	case "vmess":

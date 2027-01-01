@@ -63,6 +63,7 @@ type Runner struct {
 // outbounds, dangling references, or a caller-supplied bypass of the node.
 func (r Request) chain() ([]map[string]any, error) {
 	byTag := make(map[string]map[string]any)
+	needsShadowTLSDetour := make(map[string]string)
 	for _, o := range r.Outbounds {
 		tag, _ := o["tag"].(string)
 		server, _ := o["server"].(string)
@@ -70,20 +71,42 @@ func (r Request) chain() ([]map[string]any, error) {
 		if n, isInt := o["server_port"].(int); isInt {
 			port, ok = float64(n), true
 		}
-		if strings.TrimSpace(tag) == "" || tag == "direct" || byTag[tag] != nil || strings.TrimSpace(server) == "" || !ok || port < 1 || port > 65535 || float64(int(port)) != port {
+		if strings.TrimSpace(tag) == "" || tag == "direct" || byTag[tag] != nil {
 			return nil, ErrInvalid
 		}
-		switch o["type"] {
-		case "shadowsocks", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls", "http", "socks":
+		typ, _ := o["type"].(string)
+		switch typ {
+		case "shadowsocks", "shadowtls", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls", "http", "socks":
 		default:
 			return nil, ErrInvalid
 		}
-		if via, ok := o["detour"]; ok {
-			if name, ok := via.(string); !ok || strings.TrimSpace(name) == "" {
+		viaName := ""
+		if via, hasDetour := o["detour"]; hasDetour {
+			name, ok := via.(string)
+			if !ok || strings.TrimSpace(name) == "" {
+				return nil, ErrInvalid
+			}
+			viaName = name
+		}
+		hasEndpoint := strings.TrimSpace(server) != "" && ok && port >= 1 && port <= 65535 && float64(int(port)) == port
+		if !hasEndpoint {
+			// sing-box shadowsocks + shadowtls omits server/server_port on the
+			// shadowsocks outbound and delegates dialing to its shadowtls detour.
+			if typ == "shadowsocks" && viaName != "" && o["server"] == nil && o["server_port"] == nil {
+				needsShadowTLSDetour[tag] = viaName
+			} else {
 				return nil, ErrInvalid
 			}
 		}
 		byTag[tag] = o
+	}
+	for _, via := range needsShadowTLSDetour {
+		if target := byTag[via]; target == nil || target["type"] != "shadowtls" {
+			return nil, ErrInvalid
+		}
+	}
+	if first := byTag[r.TargetTag]; first == nil || first["type"] == "shadowtls" {
+		return nil, ErrInvalid
 	}
 	var chain []map[string]any
 	for tag := r.TargetTag; tag != ""; {
@@ -196,6 +219,9 @@ func (runner Runner) Run(parent context.Context, r Request) (Result, error) {
 		return Result{}, err
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
+		if chain[i]["type"] == "shadowtls" {
+			continue
+		}
 		result.Path = append(result.Path, chain[i]["tag"].(string))
 	}
 	return result, nil

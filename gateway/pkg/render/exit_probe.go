@@ -67,6 +67,18 @@ func ExitOutbounds(config map[string]any, proxies []map[string]any, target, vers
 	if len(chain) == 0 {
 		return nil, invalid
 	}
+	used := names(tags(chain)...)
+	used.add("direct", "block", "dns-out")
+	var expanded []obj
+	for _, node := range chain {
+		if node.low("type") == "shadowsocks" && IsShadowTLSPlugin(node.s("plugin")) {
+			ssOut, stlsOut := expandShadowTLSOutbound(node, used)
+			expanded = append(expanded, ssOut, stlsOut)
+			continue
+		}
+		expanded = append(expanded, node)
+	}
+	chain = expanded
 	c := compatibility(version)
 	// All supported versions accept typed resolvers. Never refer to DNS
 	// tags owned by a live gateway or emit deprecated domain_strategy.
