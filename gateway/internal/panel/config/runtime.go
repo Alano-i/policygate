@@ -20,6 +20,8 @@ type RuntimeSettingsStore struct {
 	store      *store.PolicyStore
 	mu         sync.RWMutex
 	generation uint64
+	// MirrorPrimary is installed before serving requests. Called under mu and ConfigWrite.
+	MirrorPrimary func(Runtime) error
 }
 
 func NewRuntimeSettingsStore(base Settings, s *store.PolicyStore) *RuntimeSettingsStore {
@@ -43,10 +45,25 @@ func (r *RuntimeSettingsStore) LoadPanelData() map[string]any {
 }
 
 func (r *RuntimeSettingsStore) SavePanelData(panel map[string]any) error {
+	return r.SaveWithMirror(panel, r.MirrorPrimary)
+}
+
+// SaveWithMirror rolls back settings if the corresponding pool write fails.
+func (r *RuntimeSettingsStore) SaveWithMirror(panel map[string]any, mirror func(Runtime) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	old := r.LoadPanelData()
 	if err := store.WriteJSON(filepath.Join(r.base.SecretsDir, runtimeFile), panel); err != nil {
 		return err
+	}
+	if mirror != nil {
+		rt, err := r.Preview(panel)
+		if err == nil {
+			err = mirror(rt)
+		}
+		if err != nil {
+			return errors.Join(err, store.WriteJSON(filepath.Join(r.base.SecretsDir, runtimeFile), old))
+		}
 	}
 	r.generation++
 	return nil

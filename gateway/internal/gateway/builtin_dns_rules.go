@@ -131,23 +131,37 @@ var errDNSPersist = errors.New("cannot persist DNS rewrites")
 func (s *dnsRuleStore) change(target, update *dnsRewrite) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	items := slices.Clone(s.current.Load().list)
+	items, err := EditDNSRewrites(s.current.Load().list, target, update)
+	if err != nil {
+		return err
+	}
+	return s.replace(items)
+}
+
+// EditDNSRewrites applies an edit to a copy of a validated snapshot.
+func EditDNSRewrites(current []DNSRewrite, target, update *DNSRewrite) ([]DNSRewrite, error) {
+	items := slices.Clone(current)
 	if target != nil {
 		if _, err := target.normalize(); err != nil {
-			return err
+			return nil, err
 		}
 		i := slices.Index(items, *target)
 		if i < 0 {
-			return errors.New("DNS rewrite not found")
+			return nil, errors.New("DNS rewrite not found")
 		}
 		items = slices.Delete(items, i, i+1)
 	}
 	if update != nil {
 		if _, err := update.normalize(); err != nil {
-			return err
+			return nil, err
 		}
 		items = append(items, *update)
 	}
+	return items, ValidateDNSRewrites(items)
+}
+
+// Caller holds writer.
+func (s *dnsRuleStore) replace(items []dnsRewrite) error {
 	rules, err := compileDNSRules(items)
 	if err != nil {
 		return err

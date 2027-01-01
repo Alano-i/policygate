@@ -32,7 +32,7 @@ import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
 import { RuntimeLogsPanel } from "../components/RuntimeLogsPanel";
 import { SmoothCollapse } from "../components/SmoothCollapse";
 import { useToast } from "../components/ToastProvider";
-import { StatusBanner } from "../components/ui";
+import { StatusBanner, SegmentedControl } from "../components/ui";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
 import type {
   ClashMemoryFrame,
@@ -41,11 +41,18 @@ import type {
   DnsConfigResponse,
   DnsStatusResponse,
   FeatureFlags,
+  GatewayPoolResponse,
   RuntimeFallbackState,
   RuntimeGroup,
   RuntimeOverview,
   VPSMonitor,
 } from "../types";
+import {
+  PRIMARY_GATEWAY_ID,
+  isGatewayRuntimeWsEligible,
+  isMultiGatewayPool,
+  maskGatewayControlEndpoint,
+} from "../utils/gatewayPool";
 import { formatLatencyMs, resolveDnsViewMode } from "../utils/dnsMode";
 import { formatGroupDisplayName, stripLeadingGroupEmoji, systemGroups, type GroupKind } from "../utils/groupIcons";
 import {
@@ -67,6 +74,7 @@ import {
 import { resolveOverviewKpiCardClassName } from "../utils/startup";
 
 interface OverviewProps {
+  admin?: boolean;
   modeControl: ModeControl;
   animateEntrance?: boolean;
   features?: FeatureFlags;
@@ -257,6 +265,7 @@ function TrafficSparkline({ samples }: { samples: ClashTrafficFrame[] }) {
 }
 
 export function Overview({
+  admin = true,
   modeControl,
   animateEntrance = true,
   features,
@@ -274,10 +283,12 @@ export function Overview({
   const [dnsStatus, setDnsStatus] = useState<DnsStatusResponse | null>(null);
   const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
+  const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [selectedGatewayId, setSelectedGatewayId] = useState<string>("");
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagRunning, setDiagRunning] = useState(false);
-  const [diagResult, setDiagResult] = useState<DiagnosticsRunResponse | null>(null);
-  const [diagError, setDiagError] = useState("");
+  const [diagResultsByGw, setDiagResultsByGw] = useState<Record<string, DiagnosticsRunResponse>>({});
+  const [diagErrorsByGw, setDiagErrorsByGw] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [refreshingOverview, setRefreshingOverview] = useState(false);
   const [refreshingVpsId, setRefreshingVpsId] = useState<string | null>(null);
@@ -316,6 +327,29 @@ export function Overview({
   const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
   const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
+  const dnsGeneration = useRef(0);
+  const diagGenerationByGw = useRef<Record<string, number>>({});
+  const selectedGatewayIdRef = useRef(selectedGatewayId);
+  selectedGatewayIdRef.current = selectedGatewayId;
+
+  const multiGateway = isMultiGatewayPool(gatewayPool);
+  const activePoolGatewayId = useMemo(() => {
+    if (!multiGateway || !gatewayPool) return "";
+    if (selectedGatewayId && gatewayPool.gateways.some((g) => g.id === selectedGatewayId)) {
+      return selectedGatewayId;
+    }
+    return gatewayPool.active_gateway_id || gatewayPool.gateways[0]?.id || PRIMARY_GATEWAY_ID;
+  }, [multiGateway, gatewayPool, selectedGatewayId]);
+  const selectedGateway = useMemo(
+    () => (activePoolGatewayId ? gatewayPool?.gateways.find((g) => g.id === activePoolGatewayId) ?? null : null),
+    [activePoolGatewayId, gatewayPool]
+  );
+  const isInspectingStandby = Boolean(multiGateway && selectedGateway && selectedGateway.role === "standby");
+  const scopedGatewayParam = multiGateway && selectedGatewayId ? selectedGatewayId : undefined;
+  const diagKey = activePoolGatewayId || PRIMARY_GATEWAY_ID;
+  const diagResult = diagResultsByGw[diagKey] ?? null;
+  const diagError = diagErrorsByGw[diagKey] ?? "";
+
   const refreshGatewayKernel = useCallback(
     (generation: number) => {
       void api.getFeatures()
@@ -334,11 +368,12 @@ export function Overview({
     [onFeaturesRefreshed]
   );
 
-  const fetchOverview = useCallback(async (silent = false) => {
+  const fetchOverview = useCallback(async (silent = false, explicitGatewayId?: string) => {
     const generation = ++overviewGeneration.current;
+    const gwId = explicitGatewayId !== undefined ? explicitGatewayId : selectedGatewayIdRef.current;
     if (!silent) setRefreshingOverview(true);
     try {
-      const ov = await loadOverview();
+      const ov = gwId ? await api.getRuntimeOverview(gwId) : await loadOverview();
       if (!mountedRef.current || generation !== overviewGeneration.current) return;
       setOverview(ov);
       setLoadError("");
@@ -370,54 +405,130 @@ export function Overview({
     }
   }, []);
 
-  const fetchDns = useCallback(async () => {
+  const fetchDns = useCallback(async (explicitGatewayId?: string) => {
+    const gen = ++dnsGeneration.current;
+    const gwId = explicitGatewayId !== undefined ? explicitGatewayId : selectedGatewayIdRef.current;
     try {
-      const [res, cfg] = await Promise.all([api.getDnsStatus(), api.getDnsConfig()]);
-      if (mountedRef.current) {
-        setDnsStatus(res);
-        setDnsConfig(cfg);
-      }
+      const [res, cfg] = await Promise.all([
+        api.getDnsStatus(gwId || undefined),
+        api.getDnsConfig(),
+      ]);
+      if (!mountedRef.current || gen !== dnsGeneration.current) return;
+      setDnsStatus(res);
+      setDnsConfig(cfg);
     } catch {
-      // ignore initial DNS load error
+      if (!mountedRef.current || gen !== dnsGeneration.current) return;
+      setDnsStatus(null);
     }
   }, []);
 
+  const fetchGatewayPool = useCallback(async () => {
+    if (!admin) return;
+    try {
+      const pool = await api.getGateways();
+      if (!mountedRef.current) return;
+      setGatewayPool(pool);
+      if (
+        selectedGatewayIdRef.current &&
+        !pool.gateways.some((g) => g.id === selectedGatewayIdRef.current)
+      ) {
+        overviewGeneration.current += 1;
+        dnsGeneration.current += 1;
+        selectedGatewayIdRef.current = "";
+        setSelectedGatewayId("");
+        setOverview(null);
+        setLoadError("");
+        setDnsStatus(null);
+        setTraffic({ up: 0, down: 0 });
+        setTrafficHistory(Array.from({ length: HISTORY_POINTS }, () => ({ up: 0, down: 0 })));
+        setMemoryBytes(0);
+        setWsLive(false);
+        setLoading(true);
+        void Promise.all([fetchOverview(false, ""), fetchDns("")]);
+      }
+    } catch {
+      // ignore pool read errors on overview boot
+    }
+  }, [admin, fetchOverview, fetchDns]);
+
+  const handleSelectGateway = useCallback((nextId: string) => {
+    if (!nextId || nextId === activePoolGatewayId) return;
+    overviewGeneration.current += 1;
+    dnsGeneration.current += 1;
+    selectedGatewayIdRef.current = nextId;
+    setSelectedGatewayId(nextId);
+    setOverview(null);
+    setLoadError("");
+    setDnsStatus(null);
+    setTraffic({ up: 0, down: 0 });
+    setTrafficHistory(Array.from({ length: HISTORY_POINTS }, () => ({ up: 0, down: 0 })));
+    setMemoryBytes(0);
+    setWsLive(false);
+    setLoading(true);
+    void Promise.all([fetchOverview(false, nextId), fetchDns(nextId)]);
+  }, [activePoolGatewayId, fetchOverview, fetchDns]);
+
   const handleRunDiagnostics = useCallback(async () => {
+    const targetId = multiGateway ? activePoolGatewayId : undefined;
+    const resultKey = targetId || PRIMARY_GATEWAY_ID;
+    const gen = (diagGenerationByGw.current[resultKey] || 0) + 1;
+    diagGenerationByGw.current[resultKey] = gen;
     setSubView("overview");
     setShowDiagnostics(true);
     setDiagRunning(true);
-    setDiagError("");
+    setDiagErrorsByGw((prev) => ({ ...prev, [resultKey]: "" }));
     try {
-      const res = await api.runDiagnostics();
-      if (mountedRef.current) setDiagResult(res);
+      const res = await api.runDiagnostics(targetId);
+      if (mountedRef.current && diagGenerationByGw.current[resultKey] === gen) {
+        setDiagResultsByGw((prev) => ({ ...prev, [resultKey]: res }));
+      }
     } catch (ex) {
-      if (mountedRef.current) {
-        setDiagError(ex instanceof Error ? ex.message : String(ex));
+      if (mountedRef.current && diagGenerationByGw.current[resultKey] === gen) {
+        setDiagErrorsByGw((prev) => ({
+          ...prev,
+          [resultKey]: ex instanceof Error ? ex.message : String(ex),
+        }));
       }
     } finally {
-      if (mountedRef.current) setDiagRunning(false);
+      if (mountedRef.current && diagGenerationByGw.current[resultKey] === gen) {
+        setDiagRunning(false);
+      }
     }
-  }, []);
+  }, [multiGateway, activePoolGatewayId]);
 
   useEffect(() => {
     void Promise.all([fetchOverview(false), fetchVps(), fetchDns()]);
+    void fetchGatewayPool();
     const poll = window.setInterval(() => {
       void fetchOverview(true);
     }, 15000);
     return () => window.clearInterval(poll);
-  }, [fetchOverview, fetchVps, fetchDns]);
+  }, [fetchOverview, fetchVps, fetchDns, fetchGatewayPool]);
 
   const isClientOnly =
     features?.deployment_mode === "client_only" || overview?.deployment_mode === "client_only";
-  const gatewayConfigured =
+  const primaryGatewayConfigured =
     features?.gateway_configured ?? overview?.gateway_configured ?? Boolean(overview?.momo_api_url);
-  const gatewayActive = !isClientOnly && gatewayConfigured;
+  const gatewayConfigured =
+    multiGateway && selectedGateway
+      ? Boolean(selectedGateway.api_url.trim())
+      : primaryGatewayConfigured;
+  const gatewayActive = isGatewayRuntimeWsEligible({
+    isClientOnly,
+    multiGateway,
+    selectedGateway,
+    fallbackGatewayConfigured: primaryGatewayConfigured,
+  });
   const kernelHasNotice = Boolean(
     gatewayKernel && (gatewayKernel.stale || gatewayKernel.version_mismatch_with_local)
   );
   const kernelSourceBadge = gatewayKernel
     ? formatKernelSourceBadge(gatewayKernel.source, gatewayKernel.stale)
     : null;
+
+  const wsGatewayQuery = scopedGatewayParam
+    ? `gateway_id=${encodeURIComponent(scopedGatewayParam)}`
+    : "";
 
   // Connect /api/clash/traffic WebSocket for real-time speed + sparkline
   useEffect(() => {
@@ -432,7 +543,7 @@ export function Overview({
     const connect = () => {
       if (closedByCleanup) return;
       try {
-        ws = new WebSocket(buildClashWsUrl("traffic"));
+        ws = new WebSocket(buildClashWsUrl("traffic", wsGatewayQuery));
       } catch {
         return;
       }
@@ -467,7 +578,7 @@ export function Overview({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [gatewayActive]);
+  }, [gatewayActive, wsGatewayQuery]);
 
   // Connect /api/clash/memory WebSocket for live memory updates
   useEffect(() => {
@@ -479,7 +590,7 @@ export function Overview({
     const connect = () => {
       if (closedByCleanup) return;
       try {
-        ws = new WebSocket(buildClashWsUrl("memory"));
+        ws = new WebSocket(buildClashWsUrl("memory", wsGatewayQuery));
       } catch {
         return;
       }
@@ -511,7 +622,7 @@ export function Overview({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [gatewayActive]);
+  }, [gatewayActive, wsGatewayQuery]);
 
   const handleSelectMember = async (group: RuntimeGroup, target: string) => {
     if (!group.selectable || group.now === target) return;
@@ -545,7 +656,7 @@ export function Overview({
     if (names.length === 0) return;
     setTestingDelays((prev) => ({ ...prev, [group.name]: true }));
     try {
-      const res = await api.testProxyDelays(names);
+      const res = await api.testProxyDelays(names, undefined, undefined, scopedGatewayParam);
       const okCount = Object.values(res.results).filter((r) => r.delay_ms !== null).length;
       flash("ok", `「${formatOverviewTargetName(group.name)}」测速完成（${okCount}/${names.length} 可达）`);
       await fetchOverview(true);
@@ -570,7 +681,7 @@ export function Overview({
     if (leafNames.length === 0) return;
     setTestingAll(true);
     try {
-      const res = await api.testProxyDelays(leafNames);
+      const res = await api.testProxyDelays(leafNames, undefined, undefined, scopedGatewayParam);
       const okCount = Object.values(res.results).filter((r) => r.delay_ms !== null).length;
       flash("ok", `全量节点测速完成（${okCount}/${leafNames.length} 可达）`);
       await fetchOverview(true);
@@ -1182,6 +1293,31 @@ export function Overview({
               <Terminal size={12} /> 实时日志
             </button>
           </div>
+          {multiGateway && gatewayPool && subView === "overview" && (
+            <div data-testid="overview-gateway-selector">
+              <SegmentedControl<string>
+                ariaLabel="选择查看网关"
+                size="sm"
+                value={activePoolGatewayId}
+                onChange={handleSelectGateway}
+                options={gatewayPool.gateways.map((gw) => ({
+                  value: gw.id,
+                  label: gw.name,
+                  icon: (
+                    <span
+                      className={`pg-status-dot ${
+                        !gw.enabled || gw.maintenance
+                          ? "pg-status-dot-muted"
+                          : gw.status.reachable
+                          ? "pg-status-dot-good"
+                          : "pg-status-dot-error"
+                      }`}
+                    />
+                  ),
+                }))}
+              />
+            </div>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -1195,13 +1331,39 @@ export function Overview({
           </button>
           <button
             className="pp-btn text-xs"
-            onClick={() => void Promise.all([fetchOverview(false), fetchVps(), fetchDns()])}
+            onClick={() => void Promise.all([fetchOverview(false), fetchVps(), fetchDns(), fetchGatewayPool()])}
             disabled={refreshingOverview}
           >
             <RefreshCw size={13} className={refreshingOverview ? "animate-spin" : ""} /> 刷新
           </button>
         </div>
       </div>
+
+      {subView === "overview" && isInspectingStandby && selectedGateway && (
+        <div
+          className="rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+          data-testid="overview-standby-banner"
+          style={{
+            background: "var(--accent-soft)",
+            border: "1px solid color-mix(in srgb, var(--accent) 26%, transparent)",
+          }}
+        >
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <span
+              className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold shrink-0"
+              style={{ background: "var(--accent)", color: "#ffffff" }}
+            >
+              备用网关视图
+            </span>
+            <span className="font-medium truncate" style={{ color: "var(--text-primary)" }}>
+              正在查看「{selectedGateway.name}」（{maskGatewayControlEndpoint(selectedGateway.ctl_url, selectedGateway.transport)}）的实时状态、节点测速与独立链路体检
+            </span>
+          </div>
+          <span className="text-[11px] shrink-0" style={{ color: "var(--text-secondary)" }}>
+            运行模式与策略组节点切换仍同步应用至全部在线网关
+          </span>
+        </div>
+      )}
 
       {subView === "logs" ? (
         <RuntimeLogsPanel />
@@ -1530,6 +1692,7 @@ export function Overview({
           result={diagResult}
           running={diagRunning}
           error={diagError}
+          gatewayLabel={multiGateway && selectedGateway ? selectedGateway.name : undefined}
           onRerun={() => void handleRunDiagnostics()}
           onClose={() => setShowDiagnostics(false)}
         />
@@ -1659,7 +1822,8 @@ export function Overview({
           透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式。
         </StatusBanner>
       ) : !loading &&
-        (features?.gateway_configured === false ||
+        ((!multiGateway && features?.gateway_configured === false) ||
+          (multiGateway && selectedGateway && !selectedGateway.api_url.trim()) ||
           (!gatewayConfigured && !(overview === null && Boolean(loadError)))) ? (
         <StatusBanner
           tone="warning"
@@ -1683,7 +1847,9 @@ export function Overview({
             title={
               overview
                 ? `无法连接到网关 Clash API (${overview.momo_api_url})`
-                : "无法获取网关实时状态（网关离线或服务异常）"
+                : selectedGateway
+                  ? `读取「${selectedGateway.name}」实时状态失败`
+                  : "无法获取网关实时状态（网关离线或服务异常）"
             }
             actions={
               <>

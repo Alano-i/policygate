@@ -34,7 +34,11 @@ func Clash(ctx context.Context, v config.Runtime, path string, timeout time.Dura
 }
 
 func (s *Service) delay(r *http.Request, b api.M) (api.M, *api.Failure) {
-	rt := s.Runtime()
+	id := api.Or(r.URL.Query().Get("gateway_id"), s.ActiveID())
+	rt, found := s.Select(id)
+	if !found {
+		return api.Bad("未找到指定网关，请刷新列表")
+	}
 	target, typed := b["url"].(string)
 	if !typed && b["url"] != nil {
 		return api.Fail(422, "测速 URL 无效")
@@ -57,7 +61,7 @@ func (s *Service) delay(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		return target
 	})
-	if s.OnDelaySample != nil {
+	if s.OnDelaySample != nil && id == s.ActiveID() {
 		samples := map[string]*int{}
 		for name, result := range results {
 			if !Sampleable(name, api.Obj(proxies[name])) {
@@ -276,7 +280,11 @@ func alive(p api.M, delay any) bool {
 func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	gen := s.Settings.Generation()
 	epoch := s.Kernel.ProbeEpoch()
-	rt := s.Runtime()
+	id := api.Or(r.URL.Query().Get("gateway_id"), s.ActiveID())
+	rt, found := s.Select(id)
+	if !found {
+		return api.Bad("未找到指定网关，请刷新列表")
+	}
 	out := api.M{
 		"online":               false,
 		"clash_mode":           "",
@@ -331,7 +339,9 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 	proxies := api.Obj(data[1]["proxies"])
 	if data[0] != nil {
 		out["version"] = api.S(data[0], "version")
-		s.Kernel.RecordClashAt(gen, epoch, api.S(data[0], "version"))
+		if id == gwdriver.PrimaryID {
+			s.Kernel.RecordClashAt(gen, epoch, api.S(data[0], "version"))
+		}
 	}
 	out["online"] = data[0] != nil || proxies != nil
 	if out["online"] == false {
@@ -404,7 +414,11 @@ func (s *Service) overview(r *http.Request, _ api.M) (api.M, *api.Failure) {
 }
 
 func (s *Service) resumeFallback(r *http.Request, b api.M) (api.M, *api.Failure) {
-	rt := s.Runtime()
+	id := api.Or(r.URL.Query().Get("gateway_id"), s.ActiveID())
+	rt, found := s.Select(id)
+	if !found {
+		return api.Bad("未找到指定网关，请刷新列表")
+	}
 	if rt.DeploymentMode == "client_only" || rt.GatewayDriver == "legacy_ssh" {
 		return api.Fail(409, "当前网关模式不支持 sing-box 自动故障转移控制")
 	}
@@ -433,6 +447,12 @@ func (s *Service) resumeFallback(r *http.Request, b api.M) (api.M, *api.Failure)
 			return api.Fail(422, "故障转移策略组名称无效或当前未启用")
 		}
 		return api.Fail(502, "无法通知网关恢复自动故障转移")
+	}
+	if s.Replicate(r.Context(), id, func(c context.Context, v config.Runtime) error {
+		_, e := s.ForCurrent(v).Call(c, "POST", "/v1/fallback/resume", payload)
+		return e
+	}) != nil {
+		return api.Fail(502, "主网关恢复失败，请重试")
 	}
 	return out, nil
 }

@@ -59,6 +59,7 @@ func (s guardStates) get(id string) guardState {
 }
 
 type Guard struct {
+	Drivers  *gwdriver.Manager
 	monitors *Service
 	alerts   *notify.Engine
 	mu       sync.Mutex // serialize edits and switch sequences, including manual recovery
@@ -207,6 +208,9 @@ func (g *Guard) evaluate(ctx context.Context, id string, dry, manual bool) (M, *
 		}
 	}
 	rt := g.monitors.Runtime()
+	if g.Drivers != nil {
+		rt, _ = g.Drivers.Select("")
+	}
 	current, err := groups(ctx, rt)
 	if err != nil {
 		return skip("网关离线或无法读取策略组，已跳过", false)
@@ -265,7 +269,13 @@ func (g *Guard) evaluate(ctx context.Context, id string, dry, manual bool) (M, *
 					return api.Fail(500, "无法保存原出口，已中止切换")
 				}
 			}
-			if switchGroup(ctx, rt, group, api.S(step, "to")) != nil {
+			to := api.S(step, "to")
+			if switchGroup(ctx, rt, group, to) != nil || g.Drivers != nil && g.Drivers.Replicate(ctx, "", func(c context.Context, v config.Runtime) error {
+				if v.GatewayAPIURL == "" {
+					return nil
+				}
+				return switchGroup(c, v, group, to)
+			}) != nil {
 				return skip("切换失败，已保留原出口记录："+group, false)
 			}
 			step["applied"] = true

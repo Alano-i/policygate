@@ -165,15 +165,31 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
+    if (typeof document === "undefined" || !document.body) {
+      return false;
+    }
     const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
-    return ok;
+    let attached = false;
+    try {
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      attached = true;
+      ta.select();
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      ta.value = "";
+      if (attached) {
+        try {
+          document.body.removeChild(ta);
+        } catch {
+          // ignore cleanup failure if already detached
+        }
+      }
+    }
   }
 }
 

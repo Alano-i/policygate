@@ -34,7 +34,7 @@ usage() {
     cat <<'EOF'
 policygate-manage                     interactive menu (TTY)
   status | preflight [--disable-dns] [--gateway-network-mode MODE]
-  install [--mode stack|aio] [--panel-port PORT] [--disable-dns] [--skip-sysctl]
+  install [--mode stack|aio|gateway] [--panel-port PORT] [--disable-dns] [--skip-sysctl]
           [--gateway-network-mode none|pbr-return|side-router] [--pbr-gw IPv4]
   upgrade [--panel-only|--full]
   install / upgrade options:
@@ -482,6 +482,7 @@ check_kernel_binding_compat() {
 
 check_credentials() {
     local file role=${1-all}
+    if [[ $mode == gateway && $# == 0 ]]; then role=gateway; fi
     local files=("$token" "$envfile")
     case $role in
         gateway) ;;
@@ -507,6 +508,8 @@ check_credentials() {
 services() {
     if [[ $mode == stack ]]; then
         units=(policygate-gateway.service policygate-panel.service)
+    elif [[ $mode == gateway ]]; then
+        units=(policygate-gateway.service)
     else
         units=(policygate-aio.service)
     fi
@@ -515,7 +518,7 @@ services() {
 installed() {
     [[ -f $etc/mode && ! -L $etc/mode && ! -L $etc && ! -L $app && ! -L $data && ! -L $state ]] || fail "No managed installation. Run install first"
     mode=$(<"$etc/mode")
-    [[ $mode == stack || $mode == aio ]] || fail "Restore $etc/mode (stack or aio)"
+    [[ $mode == stack || $mode == aio || $mode == gateway ]] || fail "Restore $etc/mode (stack, aio or gateway)"
     services
     [[ -L $live && $(readlink "$live") =~ ^${app}/release\.[a-zA-Z0-9]+$ ]] ||
         fail "Missing managed release link $live. Check $backups before reinstalling"
@@ -575,8 +578,13 @@ preflight() {
             fi
         fi
     fi
-    busy=$(listeners "$port")
-    [[ -z $busy ]] || fail "Panel port in use: $busy. Choose --panel-port PORT or edit PANEL_LISTEN in the retained $envfile"
+    if [[ $mode == gateway ]]; then
+        busy=$(listeners 9096)
+        [[ -z $busy ]] || fail "Gateway control port 9096 in use"
+    else
+        busy=$(listeners "$port")
+        [[ -z $busy ]] || fail "Panel port in use: $busy. Choose --panel-port PORT or edit PANEL_LISTEN in the retained $envfile"
+    fi
     echo "Preflight OK (network=$network, built-in DNS=$dns)"
 }
 
@@ -699,6 +707,7 @@ check_units() {
         cmp -s "$live/systemd/$unit" "$unitdir/$unit" ||
             fail "Local change to $unitdir/$unit. Move overrides to systemctl edit $unit and restore the original from $live/systemd"
     done
+    [[ $mode != gateway ]] || return 0
     for unit in policygate-updater.service policygate-updater.path; do
         if [[ -f $unitdir/$unit ]]; then
             if [[ ! -f $live/systemd/$unit ]] || ! cmp -s "$live/systemd/$unit" "$unitdir/$unit"; then
@@ -721,7 +730,7 @@ validate_stage() {
         bash -n "$stage/scripts/policygate-updater.sh"
     fi
     sh -n "$stage/libexec/policygate-dataplane.sh"
-    "$stage/bin/policygate-panel" --version --role panel
+    [[ $mode == gateway ]] || "$stage/bin/policygate-panel" --version --role panel
     [[ $scope != panel ]] || return 0
     "$stage/bin/policygate" --version --role gateway
     "$sb_bin" check -c "$stage/etc/bootstrap-config.json" ||
@@ -775,7 +784,11 @@ configure() {
             -e "s/^GATEWAY_PBR_GW=.*/GATEWAY_PBR_GW=$peer/" \
             "$stage/etc/policygate.env.example" > "$envfile"
         random_token > "$token"
-        { printf 'ADMIN_TOKEN='; random_token; } > "$etc/panel.env"
+        if [[ $mode == gateway ]]; then
+            echo 'GATEWAY_CTL_LISTEN=0.0.0.0:9096' >> "$envfile"
+        else
+            { printf 'ADMIN_TOKEN='; random_token; } > "$etc/panel.env"
+        fi
         echo "$mode" > "$etc/mode"
     fi
     check_credentials
@@ -792,10 +805,13 @@ probe() {
 }
 
 status() {
-    local unit active health rc=0
+    local unit active health rc=0 status_port=$port
+    if [[ $mode == gateway ]]; then status_port=9096; fi
     check_credentials
     echo "Mode: $mode ($network)"
-    if [[ $mode == stack ]]; then
+    if [[ $mode == gateway ]]; then
+        "$live/bin/policygate" --version --role gateway
+    elif [[ $mode == stack ]]; then
         "$live/bin/policygate-panel" --version --role panel
         "$live/bin/policygate" --version --role gateway
     else
@@ -818,7 +834,7 @@ status() {
         echo "$unit $active $health"
     done
     if [[ -S $GATEWAY_CTL_SOCKET ]]; then echo "UDS $GATEWAY_CTL_SOCKET"; else echo "UDS missing"; fi
-    ss -Hlntup "sport = :$port or sport = :53 or sport = :1053 or sport = :7895"
+    ss -Hlntup "sport = :$status_port or sport = :53 or sport = :1053 or sport = :7895"
     return "$rc"
 }
 
@@ -882,7 +898,9 @@ activate() {
         for unit in "${units[@]}"; do
             install -m 644 "$live/systemd/$unit" "$unitdir/$unit"
         done
-        if [[ -f $live/systemd/policygate-updater.service && -f $live/systemd/policygate-updater.path && -x $live/scripts/policygate-updater.sh ]]; then
+        if [[ $mode == gateway ]]; then
+            : # Standbys have no panel updater.
+        elif [[ -f $live/systemd/policygate-updater.service && -f $live/systemd/policygate-updater.path && -x $live/scripts/policygate-updater.sh ]]; then
             install -m 644 "$live/systemd/policygate-updater.service" "$unitdir/policygate-updater.service"
             install -m 644 "$live/systemd/policygate-updater.path" "$unitdir/policygate-updater.path"
         else
@@ -890,7 +908,7 @@ activate() {
             rm -f "$unitdir/policygate-updater.path" "$unitdir/policygate-updater.service"
         fi
         systemctl daemon-reload
-        if [[ -f $unitdir/policygate-updater.path ]]; then
+        if [[ $mode != gateway && -f $unitdir/policygate-updater.path ]]; then
             systemctl enable --now policygate-updater.path
         fi
         if [[ $action == install ]]; then
@@ -1031,7 +1049,11 @@ deploy() {
         previous=
         rm -rf "$old"
     fi
-    echo "Ready at $PANEL_LISTEN. Admin credential: $etc/panel.env"
+    if [[ $mode == gateway ]]; then
+        echo "Gateway ready. Restrict TCP 9096 to the panel host. Join with GATEWAY_CTL_TOKEN_FILE=$token $live/bin/policygate gateway join --panel URL --token-stdin"
+    else
+        echo "Ready at $PANEL_LISTEN. Admin credential: $etc/panel.env"
+    fi
 }
 
 probe_kernel_unit() {
@@ -1074,7 +1096,7 @@ wait_kernel_ready() {
 }
 
 restart_kernel_unit() {
-    if [[ $mode == stack ]]; then
+    if [[ $mode != aio ]]; then
         systemctl reset-failed policygate-gateway.service || :
         systemctl restart policygate-gateway.service
     else
@@ -1105,7 +1127,7 @@ kernel_install() {
     [[ $kernel_target_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid kernel version: $kernel_target_ver"
     [[ -z $kernel_sha256 || $kernel_sha256 =~ ^[[:xdigit:]]{64}$ ]] || fail "Invalid --sha256 digest"
 
-    if [[ $mode == stack ]]; then
+    if [[ $mode != aio ]]; then
         check_credentials gateway
     else
         check_credentials all
@@ -1147,7 +1169,7 @@ kernel_rollback() {
     [[ -n $kernel_target_ver ]] || fail "Usage: policygate-manage kernel-rollback --version X.Y.Z"
     [[ $kernel_target_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "Invalid kernel version: $kernel_target_ver"
 
-    if [[ $mode == stack ]]; then
+    if [[ $mode != aio ]]; then
         check_credentials gateway
     else
         check_credentials all
@@ -1250,11 +1272,13 @@ uninstall() {
     fi
     check_units
     systemctl disable --now "${units[@]}"
-    systemctl disable --now policygate-updater.path 2>/dev/null || :
-    systemctl stop policygate-updater.service 2>/dev/null || :
+    if [[ $mode != gateway ]]; then
+        systemctl disable --now policygate-updater.path 2>/dev/null || :
+        systemctl stop policygate-updater.service 2>/dev/null || :
+    fi
     cleanup_network
     for unit in "${units[@]}"; do rm "$unitdir/$unit"; done
-    rm -f "$unitdir/policygate-updater.path" "$unitdir/policygate-updater.service"
+    [[ $mode == gateway ]] || rm -f "$unitdir/policygate-updater.path" "$unitdir/policygate-updater.service"
     systemctl daemon-reload
     if [[ ! -L $sysfile ]] && cmp -s "$sysfile" "$app/sysctl.conf"; then rm "$sysfile"; fi
     if [[ $(readlink "$link") == "$live/scripts/policygate-systemd.sh" ]]; then rm "$link"; fi
@@ -1306,7 +1330,7 @@ if [[ $action == check-credentials ]]; then
 fi
 while (($#)); do
     case $1 in
-        --mode) mode=${2:?expected stack or aio}; shift ;;
+        --mode) mode=${2:?expected stack, aio or gateway}; shift ;;
         --gateway-network-mode) network=${2:?expected mode}; network=${network//-/_}; shift ;;
         --pbr-gw) peer=${2:?expected IPv4}; shift ;;
         --panel-port) port=${2:?expected port}; shift ;;
@@ -1339,7 +1363,7 @@ while (($#)); do
     shift
 done
 scope=${scope:-full}
-[[ $mode == stack || $mode == aio ]] || fail "Use --mode stack or --mode aio"
+[[ $mode == stack || $mode == aio || $mode == gateway ]] || fail "Use --mode stack|aio|gateway"
 [[ $network == none || $network == pbr_return || $network == side_router ]] || fail "Use --gateway-network-mode none|pbr-return|side-router"
 [[ -z $peer || $peer =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Use --pbr-gw IPv4"
 [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -ge 1024 && $port -le 65535 ]] || fail "Use --panel-port 1024..65535 (panel has no low-port capability)"
@@ -1365,6 +1389,8 @@ case $action in
             settings
         elif [[ -f $etc/mode ]]; then
             [[ ! -L $etc && ! -L $etc/mode ]] || fail "Restore $etc/mode as a regular file"
+            mode=$(<"$etc/mode")
+            [[ $mode == stack || $mode == aio || $mode == gateway ]] || fail "Restore $etc/mode (stack, aio or gateway)"
             check_credentials
             settings
         fi
@@ -1375,7 +1401,7 @@ case $action in
             [[ ! -L $live ]] || fail "Already installed. Use policygate-manage upgrade"
             echo "Reusing existing mode, credentials and settings from $etc"
             mode=$(<"$etc/mode")
-            [[ $mode == stack || $mode == aio ]] || fail "Restore $etc/mode (stack or aio)"
+            [[ $mode == stack || $mode == aio || $mode == gateway ]] || fail "Restore $etc/mode (stack, aio or gateway)"
             check_credentials
             settings
         fi
@@ -1395,7 +1421,7 @@ case $action in
             upgrade|rollback)
                 check_credentials
                 [[ $scope == panel ]] || check_units
-                if [[ $scope == panel && $mode != stack ]]; then fail "AIO requires upgrade --full"; fi
+                if [[ $scope == panel && $mode != stack ]]; then fail "This mode requires upgrade --full"; fi
                 if [[ $action == upgrade ]]; then preflight; fi
                 deploy ;;
         esac ;;

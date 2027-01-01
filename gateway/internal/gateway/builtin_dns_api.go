@@ -26,9 +26,12 @@ func (s *Server) registerDNSRoutes() {
 		}
 		status["log_capacity"] = d.cfg.LogCapacity
 		status["cache_entries"] = d.cache.size()
+		status["upstreams_sha256"] = DNSDigest(snap)
+		status["rewrites_sha256"] = DNSDigest([]dnsRewrite{})
 		status["rewrites_count"] = 0
 		if rules := d.rules.current.Load(); rules != nil {
 			status["rewrites_count"] = len(rules.list)
+			status["rewrites_sha256"] = DNSDigest(rules.list)
 		}
 		writeJSON(w, 200, status)
 	})
@@ -73,6 +76,7 @@ func (s *Server) registerDNSRoutes() {
 		d.cache.clear()
 		writeJSON(w, 200, map[string]any{"ok": true})
 	}))
+	s.mux.HandleFunc("PUT /v1/dns/rewrites/sync", requireDNS(s.syncDNSRewrites))
 	s.mux.HandleFunc("PUT /v1/dns/upstreams", requireDNS(s.updateDNSUpstreams))
 	s.mux.HandleFunc("DELETE /v1/dns/upstreams", requireDNS(s.resetDNSUpstreams))
 }

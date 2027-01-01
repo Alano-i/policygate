@@ -430,6 +430,12 @@ exit 0
 	}
 	defer sup.Shutdown(context.Background())
 
+	// First execution of a new script can take hundreds of milliseconds on
+	// macOS. Exclude that one-time cost from the backoff measurement. The
+	// fixture records only "reconcile", so this cannot count as an attempt.
+	if err := hook.Run(context.Background(), "check"); err != nil {
+		t.Fatal(err)
+	}
 	initialPID := sup.CurrentPID()
 	start := time.Now()
 	sup.StartDataplaneWatcher()

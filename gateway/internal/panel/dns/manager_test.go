@@ -30,21 +30,21 @@ func TestBuiltinQuerylogFilterForwarding(t *testing.T) {
 				items = append(items, api.M{
 					"time": "2026-12-20T00:00:01Z", "client": "192.168.1.20",
 					"question": api.M{"name": "fb.example", "type": "A"},
-					"status": "forwarded", "rcode": "NOERROR", "reason": "Fallback",
+					"status":   "forwarded", "rcode": "NOERROR", "reason": "Fallback",
 					"upstream": "223.5.5.5:53", "cached": false, "answer": []any{},
 				})
 			case "rewrite", "rewritten":
 				items = append(items, api.M{
 					"time": "2026-12-20T00:00:02Z", "client": "192.168.1.21",
 					"question": api.M{"name": "nas.home.test", "type": "A"},
-					"status": "rewritten", "rcode": "NOERROR", "reason": "Rewrite",
+					"status":   "rewritten", "rcode": "NOERROR", "reason": "Rewrite",
 					"upstream": "rewrite", "cached": false, "answer": []any{},
 				})
 			case "error":
 				items = append(items, api.M{
 					"time": "2026-12-20T00:00:03Z", "client": "192.168.1.22",
 					"question": api.M{"name": "fail.example", "type": "A"},
-					"status": "servfail", "rcode": "SERVFAIL", "reason": "UpstreamError",
+					"status":   "servfail", "rcode": "SERVFAIL", "reason": "UpstreamError",
 					"upstream": "127.0.0.1:1053", "cached": false, "answer": []any{},
 				})
 			}
@@ -288,5 +288,52 @@ func TestDNSQuerylogAndTopClientsIncludeDeviceIconURL(t *testing.T) {
 				t.Errorf("top_clients[%d].%s = %v, want %v", i, key, got[key], value)
 			}
 		}
+	}
+}
+
+func TestStandbyDNSIsolation(t *testing.T) {
+	agent := func(enabled bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/dns/status" {
+				t.Error(r.URL.Path)
+			}
+			_ = json.NewEncoder(w).Encode(api.M{"enabled": enabled})
+		}))
+	}
+	primary, peer := agent(true), agent(false)
+	defer primary.Close()
+	defer peer.Close()
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, Runtime: config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlURL: primary.URL, GatewayCtlToken: "test-token"}}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	m := &Manager{Manager: &gwdriver.Manager{State: state}}
+	g := gwdriver.GatewayEntry{ID: "gw-peer", Driver: "native_agent", Enabled: true, CtlURL: peer.URL, CtlToken: "test-token"}
+	ctx := context.Background()
+	m.choose(ctx, false)
+	m.resolveRuntime(ctx, false, false, g.Runtime(m.Runtime()))
+	if m.EffectiveProvider(ctx) != "builtin" {
+		t.Fatal("standby displaced primary DNS status")
+	}
+	if m.SyncGateway(ctx, g) != errDisabled {
+		t.Fatal("missed disabled standby with built-in primary")
+	}
+	for _, provider := range []string{"disabled", "adguard"} {
+		if err := state.Settings.SavePanelData(api.M{"dns_provider": provider}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.SyncGateway(ctx, g); err != nil {
+			t.Fatal(provider, err)
+		}
+	}
+	mux := http.NewServeMux()
+	m.Register(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/dns/querylog?gateway_id=gw-primary", nil))
+	var out api.M
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out["configured"] != false || len(api.Arr(out["items"])) != 0 {
+		t.Fatal(w.Body)
 	}
 }

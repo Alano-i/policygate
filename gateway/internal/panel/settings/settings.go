@@ -210,6 +210,7 @@ func (s *Service) runtime(r *http.Request, b api.M) (api.M, *api.Failure) {
 		if fail := s.update(b); fail != nil {
 			return nil, fail
 		}
+		s.Refresh()
 		if s.Reconnect != nil {
 			s.Reconnect()
 		}

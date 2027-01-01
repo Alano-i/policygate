@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/runtime"
 )
 
@@ -122,6 +123,20 @@ func (e *Engine) Emit(id string, event Event, preview bool) bool {
 }
 
 func (e *Engine) CheckGateway(ctx context.Context) {
+	m := gwdriver.Manager{State: e.state}
+	if targets := m.Targets(false); len(targets) > 1 && !e.state.AdminLocked() {
+		gwdriver.Each(ctx, targets, 4*time.Second, func(ctx context.Context, g gwdriver.GatewayEntry) bool {
+			key := "gateway:" + g.ID
+			if g.Maintenance || g.APIURL == "" || !e.Emit(key, Event{Event: "gateway_health"}, true) {
+				return false
+			}
+			if _, err := runtime.Clash(ctx, g.Runtime(e.state.Runtime()), "version", 3*time.Second); err != nil && ctx.Err() == nil {
+				e.Emit(key, Event{Event: "gateway_health", Severity: "error", Title: "网关健康检查异常", Message: g.Name + " 无法连接网关核心，请检查运行状态与 API 配置后重试测试。", Details: M{"gateway_id": g.ID}}, false)
+			}
+			return true
+		})
+		return
+	}
 	if !e.Emit("gateway", Event{Event: "gateway_health"}, true) {
 		return
 	}

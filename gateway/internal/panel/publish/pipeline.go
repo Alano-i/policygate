@@ -31,6 +31,7 @@ type GatewayValidator = gwdriver.GatewayValidator
 type GatewayController interface {
 	Apply(context.Context, string, []byte) error
 }
+
 const commitTimeout = 90 * time.Second
 
 type RemoteAccessHook interface {
@@ -42,14 +43,18 @@ type RemoteAccessHook interface {
 }
 type Service struct {
 	*api.State
-	Kernel         *kernelcaps.Resolver
-	Validator      GatewayValidator
-	Controller     GatewayController
-	Remote         RemoteAccessHook
-	Drivers        *gwdriver.Manager
-	Features       func(context.Context) api.M
-	busy           *atomic.Bool
-	generation     uint64
+	Kernel             *kernelcaps.Resolver
+	Validator          GatewayValidator
+	Controller         GatewayController
+	Remote             RemoteAccessHook
+	Drivers            *gwdriver.Manager
+	Features           func(context.Context) api.M
+	peers              []gwdriver.GatewayEntry
+	unavailable        map[string]bool
+	appliedPeers       []gwdriver.GatewayEntry
+	poolError          error
+	busy               *atomic.Bool
+	generation         uint64
 	target, driver     string
 	keepalive          time.Duration
 	selectorRetryDelay time.Duration
@@ -89,7 +94,7 @@ func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
 		policy: p,
 		result: c,
 		compat: kernelcaps.Compat(snapshot),
-		kernel: api.Copy(snapshot, "driver", "effective_version", "effective_profile", "detected_version", "version_override", "source", "stale", "tags_known", "tags"),
+		kernel: api.Copy(snapshot, "driver", "effective_version", "effective_profile", "detected_version", "version_override", "source", "stale", "tags_known", "tags", "version_drift_warning"),
 	}
 }
 
@@ -247,6 +252,12 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		return res
 	}
 	step(1, "running", "正在编译 policy.yaml")
+	if s.poolError != nil {
+		return fail(1, s.poolError.Error())
+	}
+	if len(s.peers) > 0 && s.Validator == nil {
+		return fail(1, "请先配置可用的主网关控制端")
+	}
 	if s.AdminLocked() {
 		return fail(1, "RA_ADMIN_AUTH_MISSING")
 	}
@@ -259,8 +270,12 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		s.Kernel.Resolve(false, true)
 	}
 	j := compile()
+	if msg := api.S(j.kernel, "version_drift_warning"); msg != "" {
+		res["warnings"] = append(api.Strings(res["warnings"]), msg)
+		log(1, "warn", msg)
+	}
 	res["target_kernel"] = j.kernel
-	res["warnings"] = j.result.Warnings
+	res["warnings"] = append(api.Strings(res["warnings"]), j.result.Warnings...)
 	for _, w := range j.result.Warnings {
 		log(1, "warn", w)
 	}
@@ -344,7 +359,33 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 			}
 			raw = string(effective)
 		}
-		status := s.validate(ctx, target, raw, ip, j.compat, j.plan != nil || b["check_router"] != false)
+		var status string
+		if target == "singbox" && len(s.peers) > 0 {
+			checked := make(chan string, 1)
+			go func() {
+				checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				checked <- s.validate(checkCtx, target, raw, ip, j.compat, true)
+			}()
+			peers, why := s.standbys(ctx, "", []byte(raw), nil, true, j.plan != nil)
+			status = <-checked
+			res["gateway_syncs"] = peers
+			s.unavailable = map[string]bool{}
+
+			if why != "" {
+				failures = append(failures, why)
+			}
+			for id, v := range peers {
+				if api.Obj(v)["status"] == "pending_sync" {
+					s.unavailable[id] = true
+					msg := id + " " + api.S(api.Obj(v), "error")
+					log(3, "warn", msg)
+					res["warnings"] = append(api.Strings(res["warnings"]), msg)
+				}
+			}
+		} else {
+			status = s.validate(ctx, target, raw, ip, j.compat, j.plan != nil || b["check_router"] != false)
+		}
 		if status == "static-only" {
 			name := map[string]string{"singbox": "sing-box", "clash": "mihomo"}[target]
 			if !slices.Contains(missing, name) {
@@ -397,6 +438,9 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	}
 	res["no_changes"] = same
 	res["gateway_sync"] = manifest["gateway_sync"]
+	if manifest["gateway_syncs"] != nil {
+		res["gateway_syncs"] = manifest["gateway_syncs"]
+	}
 	res["gateway_out_of_sync"] = manifest != nil && s.Controller != nil && !s.synced(manifest)
 	if !apply || same {
 		res["passed"] = true
@@ -420,6 +464,17 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		if j.fallbackSpec != nil && len(j.fallbackSpec.Groups) > 0 {
 			i["fallback_spec"] = j.fallbackSpec
 		}
+		if len(s.peers) > 0 {
+			raw, err := devices.Overlay(s.State, []byte(j.rendered["singbox"]))
+			if err != nil {
+				return fail(5, "备用网关配置生成失败")
+			}
+			peers, why := s.standbys(commitCtx, digest(raw), raw, j.fallbackSpec, false, true)
+			res["gateway_syncs"], i["gateway_syncs"] = peers, peers
+			if why != "" {
+				return fail(5, why)
+			}
+		}
 		m, e = s.Remote.Publish(commitCtx, j.plan, i, j.rendered)
 		if e != nil {
 			if strings.HasPrefix(e.Error(), "RA_") {
@@ -428,6 +483,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 			return fail(5, "RA_PUBLISH_UNCERTAIN_LOCKED")
 		}
 		res["gateway_sync"] = m["gateway_sync"]
+		res["gateway_syncs"] = m["gateway_syncs"]
 		res["gateway_synced"] = true
 		res["gateway_out_of_sync"] = false
 		res["gateway_reloaded"] = true
@@ -446,11 +502,39 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		maps.Copy(res, sync)
 		res["momo_reloaded"] = sync["gateway_synced"]
 		res["gateway_reloaded"] = sync["gateway_synced"]
+		if why := api.S(sync, "standby_error"); why != "" {
+			res["passed"] = false
+			res["applied"] = false
+			return fail(5, why)
+		}
 	}
 	if res["gateway_synced"] == true {
+		for _, g := range s.peers {
+			rec := api.Obj(api.Obj(res["gateway_syncs"])[g.ID])
+			if rec["ok"] == true {
+				s.appliedPeers = append(s.appliedPeers, g)
+			} else {
+				msg := g.ID + " " + api.S(rec, "error")
+				if !slices.Contains(api.Strings(res["warnings"]), msg) {
+					res["warnings"] = append(api.Strings(res["warnings"]), msg)
+				}
+				log(5, "warn", msg)
+			}
+		}
 		changes := detectChangedSelectorDefaults(prevLiveRules, j.result.Rules, j.rendered["singbox"])
 		if syncedGroups := s.syncSelectorDefaults(commitCtx, changes, log); len(syncedGroups) > 0 {
 			res["synced_selectors"] = syncedGroups
+		}
+	}
+	if len(s.peers) > 0 {
+		defer s.Drivers.Refresh()
+		if s.Drivers.SyncDNS != nil {
+			failures := gwdriver.Each(commitCtx, s.appliedPeers, 8*time.Second, s.Drivers.SyncDNS)
+			for i, err := range failures {
+				if err != nil {
+					res["warnings"] = append(api.Strings(res["warnings"]), s.appliedPeers[i].Name+" 内置 DNS 未同步，请重试 DNS 同步")
+				}
+			}
 		}
 	}
 	step(5, "ok", "已发布 "+api.S(m, "short_sha"))
@@ -478,7 +562,12 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 	if err == nil && data != nil {
 		fbSpec = s.loadLiveFallbackSpec(data)
 	}
-	ok := err == nil && data != nil && s.Controller != nil && valid() && s.applyToGateway(ctx, sha, data, fbSpec) == nil
+	peers, why := api.M{}, ""
+	if err == nil && data != nil && valid() && len(s.peers) > 0 {
+		defer s.Drivers.Refresh()
+		peers, why = s.standbys(ctx, sha, data, fbSpec, false, false)
+	}
+	ok := why == "" && s.poolError == nil && err == nil && data != nil && s.Controller != nil && valid() && s.applyToGateway(ctx, sha, data, fbSpec) == nil
 	sync := api.M{"driver": api.Or(s.driver, s.Runtime().GatewayDriver), "endpoint": s.target, "sha": sha, "ok": ok, "applied_at": nil, "error": nil}
 	if ok {
 		sync["applied_at"] = api.Now()
@@ -486,6 +575,13 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 		sync["error"] = "网关同步失败"
 	}
 
+	if why != "" {
+		sync["error"] = why + "，主网关未更新"
+	}
+	if len(s.peers) > 0 {
+		sync["config_sha256"] = digest(data)
+		peers[gwdriver.PrimaryID] = sync
+	}
 	// Never attach a delayed controller response to a newer generation.
 	s.Live.Lock()
 	defer s.Live.Unlock()
@@ -494,6 +590,9 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 		ok = false
 	} else {
 		current["gateway_sync"] = sync
+		if len(s.peers) > 0 {
+			current["gateway_syncs"] = peers
+		}
 		if store.WriteJSON(filepath.Join(s.DataDir, "live/manifest.json"), current) != nil {
 			ok = false
 		}
@@ -501,7 +600,12 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 	if !ok && sync["ok"] == true {
 		sync["ok"], sync["error"] = false, "线上版本已变更或同步状态写入失败"
 	}
-	return api.M{"gateway_sync": sync, "gateway_synced": ok, "gateway_out_of_sync": !ok}
+	out := api.M{"gateway_sync": sync, "gateway_synced": ok, "gateway_out_of_sync": !ok}
+	if len(s.peers) > 0 {
+		out["gateway_syncs"] = peers
+		out["standby_error"] = why
+	}
+	return out
 }
 
 // bound freezes one target for validation and activation. An overlapping write
@@ -512,6 +616,13 @@ func (s *Service) bound() *Service {
 	}
 	job := *s
 	job.generation = s.Settings.Generation()
+	pool, err := s.Drivers.Inventory()
+	job.poolError = err
+	for _, g := range pool.Gateways[1:] {
+		if g.Enabled {
+			job.peers = append(job.peers, g)
+		}
+	}
 	d := s.Drivers.Current()
 	meta := d.Metadata()
 	job.target = api.S(meta, "control_endpoint")

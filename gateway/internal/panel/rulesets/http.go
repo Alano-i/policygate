@@ -55,7 +55,15 @@ func Register(m *http.ServeMux, state *api.State, drivers *gwdriver.Manager) *Se
 	meta["surge_updated_at"] = api.Default(meta["surge_updated_at"], cat["updated_at"])
 	meta["refreshing"] = false
 	s := &Service{s: state, drivers: drivers, index: idx, meta: meta, lists: map[string]cached{}}
-	api.Bind(m, "GET /api/rulesets/status", func(r *http.Request, _ api.M) (api.M, *api.Failure) { return s.status(r.Context()), nil })
+	api.Bind(m, "GET /api/rulesets/status", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
+		id := r.URL.Query().Get("gateway_id")
+		if id != "" {
+			if _, ok := drivers.Select(id); !ok {
+				return api.Bad("未找到指定网关")
+			}
+		}
+		return s.status(r.Context(), id), nil
+	})
 	api.Bind(m, "POST /api/rulesets/refresh", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		s.refresh(r.Context(), NewFetcher(s.s))
 		return s.status(r.Context()), nil
@@ -86,7 +94,7 @@ func Register(m *http.ServeMux, state *api.State, drivers *gwdriver.Manager) *Se
 	return s
 }
 
-func (s *Service) status(ctx context.Context) api.M {
+func (s *Service) status(ctx context.Context, ids ...string) api.M {
 	s.mu.Lock()
 	i := s.index
 	m := maps.Clone(s.meta)
@@ -94,6 +102,13 @@ func (s *Service) status(ctx context.Context) api.M {
 	rt := s.s.Runtime()
 	m["fetch_proxy_configured"] = rt.SubFetchProxy != ""
 	m["last_refresh_via_proxy"] = m["last_refresh_via_proxy"] == true
+	if s.drivers != nil {
+		id := ""
+		if len(ids) > 0 {
+			id = ids[0]
+		}
+		rt, _ = s.drivers.Select(id)
+	}
 	m["gateway_rulesets"] = s.gatewayStatus(ctx, rt)
 	cfg := s.s.Config
 	m["geosite_ready"] = i.Ready()

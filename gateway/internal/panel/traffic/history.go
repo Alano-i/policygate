@@ -56,33 +56,33 @@ func (h *closedHistory) add(tr tracked, directory devices.Snapshot, now time.Tim
 	name, source := directory.Resolve(tr.ip)
 	inbound, tag, _ := strings.Cut(api.S(meta, "type"), "/")
 	h.rows[h.next] = M{
-		"id":               api.S(item, "id"),
-		"start":            start,
-		"closed_at":        now.UTC().Format(time.RFC3339Nano),
-		"duration_sec":     duration,
-		"download":         tr.down,
-		"upload":           tr.up,
-		"network":          api.S(meta, "network"),
-		"host":             api.S(meta, "host"),
-		"destination_ip":   api.S(meta, "destinationIP"),
-		"destination_port": port(meta["destinationPort"]),
-		"source_ip":        tr.ip,
-		"source_port":      port(meta["sourcePort"]),
-		"rule":             api.S(item, "rule"),
-		"rule_payload":     api.S(item, "rulePayload"),
-		"chains":           api.Strings(item["chains"]),
-		"inbound_type":     api.Or(api.S(meta, "inboundType"), inbound),
-		"inbound_name":     api.Or(api.S(meta, "inboundName"), tag),
-		"dns_mode":         api.S(meta, "dnsMode"),
-		"process_path":     api.S(meta, "processPath"),
+		"id":                 api.S(item, "id"),
+		"start":              start,
+		"closed_at":          now.UTC().Format(time.RFC3339Nano),
+		"duration_sec":       duration,
+		"download":           tr.down,
+		"upload":             tr.up,
+		"network":            api.S(meta, "network"),
+		"host":               api.S(meta, "host"),
+		"destination_ip":     api.S(meta, "destinationIP"),
+		"destination_port":   port(meta["destinationPort"]),
+		"source_ip":          tr.ip,
+		"source_port":        port(meta["sourcePort"]),
+		"rule":               api.S(item, "rule"),
+		"rule_payload":       api.S(item, "rulePayload"),
+		"chains":             api.Strings(item["chains"]),
+		"inbound_type":       api.Or(api.S(meta, "inboundType"), inbound),
+		"inbound_name":       api.Or(api.S(meta, "inboundName"), tag),
+		"dns_mode":           api.S(meta, "dnsMode"),
+		"process_path":       api.S(meta, "processPath"),
 		"device_name":        name,
 		"device_source":      source,
 		"device_icon_url":    directory.IconURL(tr.ip),
 		"container_icon_url": directory.ContainerIconURL(tr.host, tr.name),
 		"container_host":     tr.host,
-		"container_name":   tr.name,
-		"container_mode":   tr.mode,
-		"display_label":    tr.label(name),
+		"container_name":     tr.name,
+		"container_mode":     tr.mode,
+		"display_label":      tr.label(name),
 	}
 	h.next = (h.next + 1) % historyCapacity
 	h.count = min(h.count+1, historyCapacity)
@@ -101,12 +101,16 @@ func (c *TrafficCollector) ConnectionsClosed(id string) {
 			c.active[key] = tr
 		}
 	}
-	if id == "" {
+	if id == "" || strings.HasPrefix(id, "gw-") && strings.HasSuffix(id, ":") {
 		for key, tr := range c.active {
-			closeOne(key, tr)
+			if strings.HasPrefix(key, id) {
+				closeOne(key, tr)
+			}
 		}
 	} else if tr, ok := c.active[id]; ok {
 		closeOne(id, tr)
+	} else if tr, ok := c.active["gw-primary:"+id]; ok {
+		closeOne("gw-primary:"+id, tr)
 	}
 	c.mu.Unlock()
 	c.recordClosed(closed, gen, now)

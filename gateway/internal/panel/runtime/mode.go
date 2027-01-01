@@ -1,12 +1,14 @@
 package runtime
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
 )
 
@@ -33,7 +35,11 @@ func modeStatus(data api.M) (string, bool) {
 }
 
 func (s *Service) mode(r *http.Request, b api.M) (api.M, *api.Failure) {
-	rt := s.Runtime()
+	id := api.Or(r.URL.Query().Get("gateway_id"), s.ActiveID())
+	rt, found := s.Select(id)
+	if !found {
+		return api.Bad("未找到指定网关，请刷新列表")
+	}
 	var requested string
 	if r.Method == http.MethodPatch {
 		raw, _ := b["mode"].(string)
@@ -62,6 +68,21 @@ func (s *Service) mode(r *http.Request, b api.M) (api.M, *api.Failure) {
 	mode, supported := modeStatus(data)
 	if requested != "" && mode != requested {
 		return api.Fail(502, "网关未切换到指定模式，请检查运行配置中的模式规则")
+	}
+	if requested != "" && s.Replicate(r.Context(), id, func(ctx context.Context, v config.Runtime) error {
+		if v.GatewayAPIURL == "" {
+			return nil
+		}
+
+		req, err := gwdriver.Request(ctx, "PATCH", v.GatewayAPIURL+"/configs", api.M{"mode": requested})
+		if err != nil {
+			return err
+		}
+		req.Header = gwdriver.Bearer(v.GatewayAPISecret)
+		req.Header.Set("Content-Type", "application/json")
+		return gwdriver.JSON(gwdriver.Client(3*time.Second), req, nil)
+	}) != nil {
+		return api.Fail(502, "主网关切换失败，请重试")
 	}
 	return api.M{"mode": mode, "supported": supported}, nil
 }

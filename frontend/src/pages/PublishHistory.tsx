@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronRight, Cpu, FileCode2, History, Loader2, Play, RotateCcw, Rocket, Shield, Undo2 } from "lucide-react";
 import { ApiError, api, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
@@ -20,6 +20,8 @@ import {
   waitForPublishRecovery,
 } from "../utils/publishRecovery";
 import type {
+  GatewayPoolResponse,
+  GatewaySyncMap,
   HistoryCommit,
   PipelineDegradation,
   PipelineLog,
@@ -31,6 +33,12 @@ import type {
   SystemStatus,
 } from "../types";
 import {
+  REMOTE_ACCESS_OMITTED_TOOLTIP,
+  formatPreviewValidationEntries,
+  isMultiGatewayPool,
+  resolveStep5GatewaySyncEntries,
+} from "../utils/gatewayPool";
+import {
   DRAFT_STALE_BLOCK_MESSAGE,
   POLICY_BUSY_BLOCK_MESSAGE,
   canAuthorizePublish,
@@ -40,6 +48,7 @@ import {
 
 interface PublishHistoryProps {
   status: SystemStatus;
+  admin?: boolean;
   policyRevision?: number;
   onRefreshAll: () => Promise<void>;
   policyBusy?: boolean;
@@ -98,6 +107,7 @@ function summarizeDiffMessage(diff: StructuredDiff | null): string {
 
 export function PublishHistory({
   status,
+  admin = true,
   policyRevision = 0,
   onRefreshAll,
   policyBusy = false,
@@ -112,6 +122,22 @@ export function PublishHistory({
   const [previewPassed, setPreviewPassed] = useState(false);
   const [diff, setDiff] = useState<StructuredDiff | null>(null);
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
+  const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [deliveryOverride, setDeliveryOverride] = useState<{
+    sha: string;
+    syncs: GatewaySyncMap;
+  } | null>(null);
+  const [previewValidationSyncs, setPreviewValidationSyncs] = useState<GatewaySyncMap | null>(null);
+  const [diffGatewaySyncs, setDiffGatewaySyncs] = useState<GatewaySyncMap | null>(null);
+  const [standbyAbort, setStandbyAbort] = useState<{
+    error: string;
+    installedSha: string;
+    installedShortSha: string;
+    panelAdvanced: boolean;
+  } | null>(null);
+  const [publishWarnings, setPublishWarnings] = useState<string[]>([]);
+  const [retryingDnsSync, setRetryingDnsSync] = useState(false);
+  const [reapplyingGatewayId, setReapplyingGatewayId] = useState<string | null>(null);
   const [lastTargetKernel, setLastTargetKernel] = useState<PipelineTargetKernel | null>(null);
   const [degradations, setDegradations] = useState<PipelineDegradation[]>([]);
   const [showDegradations, setShowDegradations] = useState(false);
@@ -145,12 +171,15 @@ export function PublishHistory({
     previewEpochRef.current += 1;
     publishEpochRef.current += 1;
     setPreviewPassed(false);
+    setPreviewValidationSyncs(null);
     if (clearDiff) {
       requestGeneration.current += 1;
       setDiff(null);
       setSteps(INITIAL_STEPS);
       setLogs([]);
       setDegradations([]);
+      setDeliveryOverride(null);
+      setPublishWarnings([]);
     }
   };
 
@@ -158,10 +187,20 @@ export function PublishHistory({
     const generation = ++requestGeneration.current;
     const historyRequest = ++historyGeneration.current;
     try {
-      const [d, h] = await Promise.all([api.getPublishDiff(), api.listHistory()]);
+      const [d, h, pool] = await Promise.all([
+        api.getPublishDiff(),
+        api.listHistory(),
+        admin ? api.getGateways().catch(() => null) : Promise.resolve(null),
+      ]);
       if (historyRequest === historyGeneration.current) setCommits(h.commits);
       if (generation !== requestGeneration.current) return;
       setDiff(d.diff);
+      setDiffGatewaySyncs(d.gateway_syncs ?? null);
+      const latestLiveSha = (d.live?.commit_sha || "").trim();
+      setDeliveryOverride((prev) =>
+        prev && latestLiveSha && prev.sha === latestLiveSha ? prev : null
+      );
+      if (pool) setGatewayPool(pool);
     } catch {
       // ignore
     }
@@ -170,6 +209,7 @@ export function PublishHistory({
   useEffect(() => {
     previewEpochRef.current += 1;
     setPreviewPassed(false);
+    setPreviewValidationSyncs(null);
     if (draftStale) {
       requestGeneration.current += 1;
       setDiff(null);
@@ -178,6 +218,7 @@ export function PublishHistory({
     void loadDiffAndHistory();
     return () => { ++requestGeneration.current; ++historyGeneration.current; };
   }, [
+    admin,
     status.dirty,
     status.live?.commit_sha,
     status.gateway_out_of_sync,
@@ -206,15 +247,106 @@ export function PublishHistory({
     draftStale,
   });
 
-  const needsSync = gatewayControlAvailable && (diff?.gateway_out_of_sync ?? status.gateway_out_of_sync);
-  const reapplyLive = async () => {
-    if (!status.live) return;
+  const liveCommitSha = (status.live?.commit_sha || "").trim();
+  const multiGatewayPool = isMultiGatewayPool(gatewayPool);
+  const orderedSyncs = useMemo(
+    () =>
+      resolveStep5GatewaySyncEntries({
+        pool: gatewayPool,
+        liveCommitSha,
+        liveSyncs: status.gateway_syncs ?? diffGatewaySyncs ?? null,
+        overrideSyncs: deliveryOverride?.syncs ?? null,
+        overrideSha: deliveryOverride?.sha ?? null,
+      }),
+    [gatewayPool, liveCommitSha, status.gateway_syncs, diffGatewaySyncs, deliveryOverride]
+  );
+  const previewValidationItems = useMemo(
+    () => formatPreviewValidationEntries(previewValidationSyncs, gatewayPool),
+    [previewValidationSyncs, gatewayPool]
+  );
+  const showMultiGatewaySync = multiGatewayPool && orderedSyncs.length > 0;
+  const hasDnsSyncWarning = useMemo(
+    () => publishWarnings.some((w) => /dns/i.test(w)),
+    [publishWarnings]
+  );
+
+  const handleRetryPublishDnsSync = async () => {
+    if (retryingDnsSync) return;
+    setRetryingDnsSync(true);
+    try {
+      const res = await api.syncDns();
+      if (res.partial_sync) {
+        flash("warn", "部分网关内置 DNS 仍待同步，请前往「DNS 管理」查看详情");
+      } else {
+        flash("ok", "已完成全部网关的内置 DNS 同步");
+        setPublishWarnings((prev) => prev.filter((w) => !/dns/i.test(w)));
+      }
+      await loadDiffAndHistory();
+    } catch (ex) {
+      flash("error", `DNS 同步失败：${ex instanceof Error ? ex.message : String(ex)}`);
+    } finally {
+      if (mountedRef.current) setRetryingDnsSync(false);
+    }
+  };
+
+  const handleReapplyStandby = async (gatewayId: string, name: string) => {
+    if (reapplyingGatewayId !== null || running) return;
+    setReapplyingGatewayId(gatewayId);
+    try {
+      const res = await api.reapplyGateway(gatewayId);
+      await api.testGateway(gatewayId).catch(() => null);
+      if (res.ok) {
+        flash("ok", `「${name}」已补发当前线上配置与内置 DNS 规则`);
+      } else {
+        const detail = res.warnings?.length
+          ? res.warnings.join("；")
+          : "部分阶段未完成，请检查网关状态后重试";
+        flash("warn", `「${name}」补发未完全成功：${detail}`);
+      }
+      setDeliveryOverride(null);
+      await onRefreshAll();
+      await loadDiffAndHistory();
+    } catch (ex) {
+      flash("error", `补发「${name}」失败：${ex instanceof Error ? ex.message : String(ex)}`);
+    } finally {
+      if (mountedRef.current) setReapplyingGatewayId(null);
+    }
+  };
+
+  const reapplyTargetSha =
+    (standbyAbort?.panelAdvanced && standbyAbort.installedSha) || status.live?.commit_sha || "";
+  const reapplyTargetShortSha =
+    (standbyAbort?.panelAdvanced && standbyAbort.installedShortSha) ||
+    status.live?.short_sha ||
+    reapplyTargetSha.slice(0, 7);
+  const needsSync =
+    gatewayControlAvailable &&
+    Boolean(reapplyTargetSha) &&
+    Boolean(
+      (diff?.gateway_out_of_sync ?? status.gateway_out_of_sync) ||
+        standbyAbort?.panelAdvanced
+    );
+
+  const reapplyLive = async (explicitSha?: string) => {
+    const targetSha = (explicitSha || reapplyTargetSha).trim();
+    if (!targetSha) return;
     ++requestGeneration.current;
     publishEpochRef.current += 1;
     setRunning(true);
     try {
-      const sync = await api.reapplyLive(status.live.commit_sha);
-      flash(sync.ok ? "ok" : "error", sync.ok ? "网关已同步线上版本" : sync.error || "同步失败");
+      const sync = await api.reapplyLive(targetSha);
+      if (sync.gateway_syncs) {
+        setDeliveryOverride({ sha: targetSha, syncs: sync.gateway_syncs });
+      } else {
+        setDeliveryOverride(null);
+      }
+      if (sync.ok) {
+        setStandbyAbort(null);
+        setPublishWarnings([]);
+        flash("ok", `网关已同步线上版本 ${targetSha.slice(0, 7)}`);
+      } else {
+        flash("error", sync.error || "同步失败");
+      }
       await onRefreshAll();
       await loadDiffAndHistory();
     } catch (ex) {
@@ -240,6 +372,8 @@ export function PublishHistory({
     setPreviewPassed(false);
     setLogs([]);
     setDegradations([]);
+    setPreviewValidationSyncs(null);
+    setPublishWarnings([]);
     setSteps(INITIAL_STEPS);
     let deliveredResult: PipelineResult | null = null;
     try {
@@ -263,6 +397,8 @@ export function PublishHistory({
                 ++requestGeneration.current;
                 if (r.diff) setDiff(r.diff);
                 if (r.target_kernel) setLastTargetKernel(r.target_kernel);
+                // Keep dry-run validation records separate from live Step 5 delivery state
+                setPreviewValidationSyncs(r.gateway_syncs ?? null);
                 setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
                 setPreviewPassed(r.passed);
               },
@@ -312,6 +448,9 @@ export function PublishHistory({
     setRunning(true);
     setLogs([]);
     setDegradations([]);
+    setStandbyAbort(null);
+    setPublishWarnings([]);
+    setPreviewValidationSyncs(null);
     setSteps(INITIAL_STEPS);
     try {
       const res = await settlePublishStream(
@@ -340,6 +479,9 @@ export function PublishHistory({
                 ++requestGeneration.current;
                 if (r.diff) setDiff(r.diff);
                 if (r.target_kernel) setLastTargetKernel(r.target_kernel);
+                if (r.gateway_syncs && r.commit_sha) {
+                  setDeliveryOverride({ sha: r.commit_sha, syncs: r.gateway_syncs });
+                }
                 setDegradations(Array.isArray(r.degradations) ? r.degradations : []);
               },
             }
@@ -348,18 +490,56 @@ export function PublishHistory({
       );
       if (isCancelled()) return;
       if (res.applied) {
+        previewEpochRef.current += 1;
         setPreviewPassed(false);
         setCommitMessage("");
-        flash(
-          "ok",
-          `已发布版本 ${res.short_sha}，线上订阅已切换至最新版本${res.momo_reloaded ? "，代理网关已重载" : ""}。`
-        );
+        setStandbyAbort(null);
+        const warnings = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
+        setPublishWarnings(warnings);
+        if (warnings.length > 0) {
+          flash(
+            "warn",
+            `已发布版本 ${res.short_sha}，但存在 ${warnings.length} 项同步告警，请查看步骤 5 下方提示。`
+          );
+        } else {
+          flash(
+            "ok",
+            `已发布版本 ${res.short_sha}，线上订阅已切换至最新版本${res.momo_reloaded ? "，代理网关已重载" : ""}。`
+          );
+        }
         await onRefreshAll();
         await loadDiffAndHistory();
       } else if (res.no_changes) {
+        previewEpochRef.current += 1;
         setPreviewPassed(false);
         flash("ok", "策略与全部产物均与当前线上版本一致，已跳过发布与代理网关重载。");
+      } else if (res.standby_error || res.gateway_out_of_sync) {
+        previewEpochRef.current += 1;
+        setPreviewPassed(false);
+        setCommitMessage("");
+        const installedSha = (res.commit_sha || "").trim();
+        const installedShortSha = (res.short_sha || installedSha.slice(0, 7)).trim();
+        const panelAdvanced =
+          Boolean(installedSha) &&
+          (res.gateway_out_of_sync === true || installedSha !== (previousCommitSha || ""));
+        const errText = res.standby_error || res.errors?.[0] || "备用网关拒绝下发";
+        setStandbyAbort({
+          error: errText,
+          installedSha,
+          installedShortSha,
+          panelAdvanced,
+        });
+        flash(
+          "error",
+          panelAdvanced
+            ? `面板已写入新版本 ${installedShortSha}，但备用网关拒绝下发，主网关仍运行旧配置。请修正后重新下发 ${installedShortSha}。`
+            : `备用网关未通过下发，已中止发布（主网关线上配置未改动）：${errText}`
+        );
+        await onRefreshAll();
+        await loadDiffAndHistory();
       } else {
+        previewEpochRef.current += 1;
+        setPreviewPassed(false);
         flash("error", `发布中止：${res.errors?.[0] || "校验未通过"}`);
       }
     } catch (ex) {
@@ -605,10 +785,182 @@ export function PublishHistory({
               <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                 {st.detail}
               </div>
+              {st.step === 3 && multiGatewayPool && previewValidationItems.length > 0 && (
+                <div
+                  className="pt-1.5 mt-1 space-y-1"
+                  style={{ borderTop: "1px solid var(--grid)" }}
+                  data-testid="publish-step3-preview-validation"
+                >
+                  <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    备用网关预演校验
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {previewValidationItems.map((item) => (
+                      <span
+                        key={item.id}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium max-w-full"
+                        style={{ background: item.bg, color: item.fg }}
+                        title={[
+                          `${item.name}：${item.label}`,
+                          item.error,
+                          item.remoteAccessOmittedNonUds ? REMOTE_ACCESS_OMITTED_TOOLTIP : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      >
+                        <span className="truncate max-w-[84px]">{item.name}</span>
+                        <span className="opacity-85 shrink-0">{item.label}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {st.step === 5 && showMultiGatewaySync && orderedSyncs.length > 0 && (
+                <div
+                  className="pt-1.5 mt-1 space-y-1.5"
+                  style={{ borderTop: "1px solid var(--grid)" }}
+                  data-testid="publish-step5-gateway-syncs"
+                >
+                  <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    下发顺序：备用网关 → 主网关
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {orderedSyncs.map((item) => {
+                      const tooltip = [
+                        `${item.name}：${item.label}`,
+                        item.error ? item.error : "",
+                        item.remoteAccessOmittedNonUds ? REMOTE_ACCESS_OMITTED_TOOLTIP : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      const isReapplyingThis = reapplyingGatewayId === item.id;
+                      return (
+                        <span
+                          key={item.id}
+                          data-testid={`publish-sync-pill-${item.id}`}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium max-w-full"
+                          style={{ background: item.bg, color: item.fg }}
+                          title={tooltip}
+                        >
+                          <span className="truncate max-w-[84px]">{item.name}</span>
+                          <span className="opacity-85 shrink-0">{item.label}</span>
+                          {item.remoteAccessOmittedNonUds && (
+                            <span
+                              className="inline-flex shrink-0 opacity-85"
+                              title={REMOTE_ACCESS_OMITTED_TOOLTIP}
+                              aria-label={REMOTE_ACCESS_OMITTED_TOOLTIP}
+                            >
+                              <Shield size={10} />
+                            </span>
+                          )}
+                          {item.canReapply && (
+                            <button
+                              type="button"
+                              className="pg-inline-action ml-0.5 !px-1 !py-0 !m-0 text-[10px] font-semibold cursor-pointer bg-transparent border-0 shrink-0"
+                              style={{ color: "var(--accent)" }}
+                              disabled={running || reapplyingGatewayId !== null}
+                              onClick={() => void handleReapplyStandby(item.id, item.name)}
+                            >
+                              {isReapplyingThis ? (
+                                <Loader2 size={10} className="animate-spin inline" />
+                              ) : (
+                                "补发"
+                              )}
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           );
         })}
       </div>
+
+      {/* Standby-First Abort & Recovery Explanation Banner */}
+      {standbyAbort && (
+        <div
+          className="rounded-xl px-4 py-3 text-xs flex flex-wrap items-start justify-between gap-3"
+          data-testid="publish-standby-abort-banner"
+          style={{
+            background: "var(--critical-soft)",
+            color: "var(--critical-ink)",
+            border: "1px solid var(--critical)",
+          }}
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold">
+                {standbyAbort.panelAdvanced
+                  ? `面板已写入新版本 ${standbyAbort.installedShortSha}，但备用网关拒绝下发，主网关仍保持旧配置运行`
+                  : "备用网关未通过校验或下发，发布已安全中止（主网关线上配置保持不变）"}
+              </div>
+              <div className="opacity-90 break-words">
+                {standbyAbort.error}
+                {standbyAbort.panelAdvanced
+                  ? `。请修正备用网关配置或版本后，点击右侧按钮重新下发 ${standbyAbort.installedShortSha} 以完成主备同步。`
+                  : ""}
+              </div>
+            </div>
+          </div>
+          {standbyAbort.panelAdvanced && standbyAbort.installedSha && gatewayControlAvailable && (
+            <button
+              type="button"
+              className="pp-btn text-xs shrink-0"
+              data-testid="publish-standby-recover-btn"
+              disabled={running}
+              onClick={() => void reapplyLive(standbyAbort.installedSha)}
+            >
+              <RotateCcw size={13} />
+              重新下发 {standbyAbort.installedShortSha} 至全部网关
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Partial Publish Warnings Banner (e.g. standby built-in DNS sync warning) */}
+      {publishWarnings.length > 0 && (
+        <div
+          className="rounded-xl px-4 py-3 text-xs flex flex-wrap items-start justify-between gap-3"
+          data-testid="publish-partial-warnings"
+          style={{
+            background: "var(--warning-soft)",
+            color: "var(--warning-ink)",
+            border: "1px solid var(--warning)",
+          }}
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="font-semibold">
+                发布已完成，但有 {publishWarnings.length} 项同步告警需关注
+              </div>
+              <ul className="m-0 pl-4 space-y-0.5">
+                {publishWarnings.map((w, idx) => (
+                  <li key={idx} className="break-words">
+                    {w}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          {hasDnsSyncWarning && admin && (
+            <button
+              type="button"
+              className="pp-btn text-xs shrink-0"
+              data-testid="publish-retry-dns-sync-btn"
+              disabled={retryingDnsSync}
+              onClick={() => void handleRetryPublishDnsSync()}
+            >
+              {retryingDnsSync ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+              重试 DNS 同步
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Clean Action Controls Card */}
       <div className="pp-card p-4 space-y-3.5">
@@ -636,14 +988,26 @@ export function PublishHistory({
                 {displayKernelSource.label}
               </span>
             </div>
-            {degradations.length > 0 && (
-              <span
-                className="px-2 py-0.5 rounded text-[11px] font-medium"
-                style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-              >
-                {degradations.length} 项版本能力降级
-              </span>
-            )}
+            <div className="flex items-center gap-2 flex-wrap">
+              {multiGatewayPool && displayKernel.version_drift_warning && (
+                <span
+                  className="px-2 py-0.5 rounded text-[11px] font-medium inline-flex items-center gap-1"
+                  style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                  title={displayKernel.version_drift_warning}
+                >
+                  <AlertTriangle size={11} className="shrink-0" />
+                  多网关版本不一致 · 按共同能力渲染
+                </span>
+              )}
+              {degradations.length > 0 && (
+                <span
+                  className="px-2 py-0.5 rounded text-[11px] font-medium"
+                  style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                >
+                  {degradations.length} 项版本能力降级
+                </span>
+              )}
+            </div>
           </SubSection>
         )}
 
@@ -696,10 +1060,10 @@ export function PublishHistory({
           )}
 
           <div className="flex flex-wrap items-center gap-2">
-            {needsSync && status.live && (
-              <button className="pp-btn" disabled={running} onClick={reapplyLive}
-                title={status.gateway_sync?.error || "只校验并下发已发布制品，保留草稿"}>
-                <RotateCcw size={14} /> 网关未同步 · 重新下发 {status.live.short_sha}
+            {needsSync && reapplyTargetSha && (
+              <button className="pp-btn" disabled={running} onClick={() => void reapplyLive(reapplyTargetSha)}
+                title={standbyAbort?.error || status.gateway_sync?.error || "只校验并下发已发布制品，保留草稿"}>
+                <RotateCcw size={14} /> 网关未同步 · 重新下发 {reapplyTargetShortSha}
               </button>
             )}
             {status.has_live && status.dirty && (

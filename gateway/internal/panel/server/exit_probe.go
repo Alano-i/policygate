@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,8 +59,11 @@ func (c *exitCache) put(name string, result exitprobe.Result, now time.Time) {
 
 // Discovery and execution share a single immutable driver snapshot. The
 // embedded driver dispatches locally without any network listener.
-func exitRuntime(ctx context.Context, m *gwdriver.Manager) (gwdriver.GatewayController, string) {
-	rt := m.Runtime()
+func exitRuntime(ctx context.Context, m *gwdriver.Manager, id string) (gwdriver.GatewayController, string) {
+	rt, ok := m.Select(id)
+	if !ok {
+		return nil, ""
+	}
 	if rt.DeploymentMode == "client_only" || rt.GatewayDriver != "native_agent" {
 		return nil, ""
 	}
@@ -78,12 +82,19 @@ func registerExitProbe(mux *http.ServeMux, m *gwdriver.Manager, onResult func(st
 	cache := exitCache{entries: map[string]cachedExit{}}
 	mux.HandleFunc("GET /api/nodes/probe-exit/cache", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		driver, _ := exitRuntime(r.Context(), m)
+		id := api.Or(r.URL.Query().Get("gateway_id"), m.ActiveID())
+		driver, _ := exitRuntime(r.Context(), m, id)
+		results := map[string]exitprobe.Result{}
+		for key, v := range cache.snapshot(time.Now()) {
+			if name, ok := strings.CutPrefix(key, id+":"); ok {
+				results[name] = v
+			}
+		}
 		reason := ""
 		if driver == nil {
 			reason = exitprobe.ErrUnsupported.Error()
 		}
-		auth.WriteJSON(w, 200, api.M{"supported": driver != nil, "reason": reason, "results": cache.snapshot(time.Now())})
+		auth.WriteJSON(w, 200, api.M{"supported": driver != nil, "reason": reason, "results": results})
 	})
 	mux.HandleFunc("POST /api/nodes/probe-exit", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -98,11 +109,12 @@ func registerExitProbe(mux *http.ServeMux, m *gwdriver.Manager, onResult func(st
 		name := api.S(b, "node_name")
 		speed, isBool := b["include_speedtest"].(bool)
 		_, provided := b["include_speedtest"]
-		if name == "" || provided && !isBool || len(b) != len(api.Copy(b, "node_name", "include_speedtest")) {
+		if name == "" || provided && !isBool || len(b) != len(api.Copy(b, "node_name", "include_speedtest", "gateway_id")) {
 			fail(400, exitprobe.ErrInvalid)
 			return
 		}
-		driver, version := exitRuntime(r.Context(), m)
+		id := api.Or(r.URL.Query().Get("gateway_id"), api.S(b, "gateway_id"), m.ActiveID())
+		driver, version := exitRuntime(r.Context(), m, id)
 		if driver == nil {
 			fail(501, exitprobe.ErrUnsupported)
 			return
@@ -153,8 +165,8 @@ func registerExitProbe(mux *http.ServeMux, m *gwdriver.Manager, onResult func(st
 			fail(502, exitprobe.ErrProbe)
 			return
 		}
-		cache.put(name, result, time.Now())
-		if onResult != nil {
+		cache.put(id+":"+name, result, time.Now())
+		if onResult != nil && id == m.ActiveID() {
 			onResult(name, result)
 		}
 		auth.WriteJSON(w, 200, result)

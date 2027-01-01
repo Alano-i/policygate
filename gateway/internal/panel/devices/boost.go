@@ -48,6 +48,7 @@ type Gateway struct {
 }
 
 type Center struct {
+	Drivers *gwdriver.Manager
 	*DeviceRegistry
 	Gateway    func() Gateway
 	Publishing *atomic.Bool // shared with publish, rollback and reapply
@@ -335,6 +336,19 @@ func (c *Center) Expire(ctx context.Context) error {
 }
 
 func (c *Center) disconnect(ctx context.Context, rt config.Runtime, list []DeviceBoost) int {
+	if c.Drivers == nil || len(c.Drivers.Pool()) == 1 {
+		return c.disconnectOne(ctx, rt, list, "")
+	}
+	counts := gwdriver.Each(ctx, c.Drivers.Online(), 4*time.Second, func(ctx context.Context, g gwdriver.GatewayEntry) int {
+		return c.disconnectOne(ctx, g.Runtime(rt), list, g.ID+":")
+	})
+	n := 0
+	for _, count := range counts {
+		n += count
+	}
+	return n
+}
+func (c *Center) disconnectOne(ctx context.Context, rt config.Runtime, list []DeviceBoost, namespace string) int {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	snapshot, e := runtime.Clash(ctx, rt, "connections", 2*time.Second)
@@ -365,7 +379,7 @@ func (c *Center) disconnect(ctx context.Context, rt config.Runtime, list []Devic
 		if gwdriver.JSON(client, req, nil) == nil {
 			n++
 			if c.Closed != nil {
-				c.Closed(id)
+				c.Closed(namespace + id)
 			}
 		}
 	}

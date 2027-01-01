@@ -646,8 +646,11 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 		return fail()
 	}
 	meta := p.driver.Metadata()
-	sync := M{"driver": meta["driver_name"], "endpoint": meta["control_endpoint"], "sha": m["commit_sha"], "generation": gen, "ok": true, "applied_at": now()}
+	sync := M{"config_sha256": digest(raw), "driver": meta["driver_name"], "endpoint": meta["control_endpoint"], "sha": m["commit_sha"], "generation": gen, "ok": true, "applied_at": now()}
 	m["gateway_sync"] = sync
+	if peers := obj(m["gateway_syncs"]); peers != nil {
+		peers[gwdriver.PrimaryID] = sync
+	}
 	if p.leaf != "" {
 		if _, err := a.recordDelivery(str(p.Config, "fqdn"), str(p.Binding, "source_generation"), p.leaf, "reapply", true); err != nil {
 			return fail()

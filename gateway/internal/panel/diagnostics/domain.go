@@ -209,8 +209,17 @@ func RegisterDomain(m *http.ServeMux, drivers *gwdriver.Manager, idx *rulesets.S
 		if host == "" {
 			return api.Bad("请输入有效的非本地域名或 URL，端口仅支持 443 或 80")
 		}
-		rt := drivers.Runtime()
-		local, mixed, inbound := rulesets.LocalInbounds(drivers.State, rt)
+		id := api.Or(r.URL.Query().Get("gateway_id"), api.S(b, "gateway_id"), drivers.ActiveID())
+		rt, ok := drivers.Select(id)
+		if !ok {
+			return api.Bad("未找到指定网关")
+		}
+		embedded := drivers.Config.Embedded && id == gwdriver.PrimaryID
+		local, mixed, inbound := rulesets.DiagnosticInbounds(drivers.State, rt, id != gwdriver.PrimaryID)
+		if id != gwdriver.PrimaryID {
+			u, _ := url.Parse(rt.GatewayCtlURL)
+			rt.DiagDNSServer = net.JoinHostPort(u.Hostname(), "53")
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 		defer cancel()
 		var policy, proxies api.M
@@ -244,8 +253,8 @@ func RegisterDomain(m *http.ServeMux, drivers *gwdriver.Manager, idx *rulesets.S
 			case rt.DeploymentMode == "client_only":
 				d.Skipped = "仅客户端模式，没有本机网关 DNS"
 			case local:
-				d = gatewayDNS(ctx, drivers.ForCurrent(rt), host, inbound, drivers.Config.Embedded, rt)
-			case !drivers.Config.Embedded && rt.DiagDNSServer != "":
+				d = gatewayDNS(ctx, drivers.ForCurrent(rt), host, inbound, embedded, rt)
+			case !embedded && rt.DiagDNSServer != "":
 				d = gatewayDNS(ctx, nil, host, "", false, rt)
 			default:
 				d.Skipped = "未检测到可用的网关 DNS"
@@ -256,7 +265,7 @@ func RegisterDomain(m *http.ServeMux, drivers *gwdriver.Manager, idx *rulesets.S
 			p.Skipped = "仅客户端模式，已跳过网关探测"
 		case mixed == nil:
 			p.Skipped = "未配置可用的网关混合代理"
-			if !drivers.Config.Embedded && local {
+			if !embedded && local {
 				p.Skipped = "面板与网关分离部署，未发现可跨容器访问的混合入站，已跳过探测"
 			}
 		default:

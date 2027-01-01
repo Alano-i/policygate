@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"policygate/gateway/internal/panel/remoteaccess"
 	"runtime"
 	"strings"
 	"syscall"
@@ -21,6 +20,7 @@ import (
 
 	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/server"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/pkg/render"
@@ -36,6 +36,9 @@ func main() { os.Exit(run(filepath.Base(os.Args[0]), os.Args[1:])) }
 
 func run(name string, args []string) int {
 	gateway.Version = version
+	if len(args) >= 2 && args[0] == "gateway" && args[1] == "join" {
+		return gateway.JoinCLI(args[2:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	switch name {
 	case "policygate-render":
 		return renderCLI()

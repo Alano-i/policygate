@@ -675,6 +675,15 @@ export interface PipelineTargetKernel {
   stale: boolean;
   tags_known: boolean;
   tags: string[];
+  version_drift_warning?: string;
+}
+
+export interface GatewaySyncedSelector {
+  gateway_id?: string;
+  group: string;
+  from: string;
+  to: string;
+  ok: boolean;
 }
 
 export interface PipelineResult {
@@ -686,6 +695,12 @@ export interface PipelineResult {
   published_at?: string;
   momo_reloaded?: boolean;
   gateway_reloaded?: boolean;
+  gateway_sync?: GatewaySync | null;
+  gateway_syncs?: GatewaySyncMap | null;
+  gateway_synced?: boolean;
+  gateway_out_of_sync?: boolean;
+  standby_error?: string;
+  synced_selectors?: GatewaySyncedSelector[];
   steps: PipelineStep[];
   errors: string[];
   warnings: string[];
@@ -757,6 +772,7 @@ export interface GatewayKernelSummary {
   stale: boolean;
   tags_known: boolean;
   version_mismatch_with_local: boolean;
+  version_drift_warning?: string;
   unlocked_features: string[];
   summary: KernelCapabilitiesSummaryCounts;
 }
@@ -785,6 +801,7 @@ export interface GatewayCapabilitiesResponse {
   };
   local_panel_version: string | null;
   version_mismatch_with_local: boolean;
+  version_drift_warning?: string;
   summary: KernelCapabilitiesSummaryCounts;
   capabilities: KernelCapabilityItem[];
   effective_map: Record<string, boolean>;
@@ -831,13 +848,135 @@ export interface FeatureFlags {
   remote_access_locked?: boolean;
 }
 
+export type GatewayPoolSyncState =
+  | "synced"
+  | "pending_sync"
+  | "out_of_sync"
+  | "maintenance"
+  | "unreachable";
+
+export type GatewayPoolRole = "primary" | "standby";
+export type GatewayPoolTransport = "uds" | "http" | "ssh";
+
+export interface GatewayPoolStatus {
+  reachable: boolean;
+  singbox_running: boolean;
+  singbox_version: string;
+  config_sha256: string;
+  dns_enabled: boolean;
+  dns_rewrites_sha256: string;
+  dns_upstreams_sha256: string;
+  clash_reachable: boolean;
+  last_checked_at: string | null;
+  last_error: string;
+  sync_state: GatewayPoolSyncState;
+}
+
+export interface GatewayPoolEntry {
+  id: string;
+  name: string;
+  driver: GatewayDriverKind;
+  role: GatewayPoolRole;
+  enabled: boolean;
+  maintenance: boolean;
+  transport: GatewayPoolTransport;
+  ctl_socket: string;
+  ctl_url: string;
+  ctl_token_set: boolean;
+  api_url: string;
+  api_secret_set: boolean;
+  created_at: string;
+  ha_priority: number;
+  status: GatewayPoolStatus;
+}
+
+export interface GatewayPoolResponse {
+  gateways: GatewayPoolEntry[];
+  pool_revision: number;
+  active_gateway_id: string;
+  max_gateways: number;
+  error?: string;
+}
+
+export interface GatewayPoolEditInput {
+  name?: string;
+  enabled?: boolean;
+  maintenance?: boolean;
+  ctl_url?: string;
+  ctl_token?: string;
+  api_url?: string;
+  api_secret?: string;
+  ha_priority?: number;
+  probe?: boolean;
+}
+
+export interface GatewayPoolAddInput extends GatewayPoolEditInput {
+  ctl_url: string;
+  ctl_token: string;
+  driver?: "native_agent";
+  role?: "standby";
+  transport?: "http";
+}
+
+export interface GatewayPoolSavedResponse {
+  ok: true;
+  gateway_id: string;
+  gateway: GatewayPoolEntry;
+}
+
+export interface GatewayPoolTestResponse {
+  ok: boolean;
+  gateway_id: string;
+  status: GatewayPoolStatus;
+}
+
+export interface GatewayPoolInitialSyncResponse {
+  ok: boolean;
+  gateway_id: string;
+  initial_config_synced: boolean;
+  initial_dns_synced: boolean;
+  warnings: string[];
+}
+
+export interface GatewayJoinTokenRequest {
+  name?: string;
+  role?: "standby";
+  ttl_seconds?: number;
+  panel_advertised_url?: string;
+}
+
+export interface GatewayJoinTokenResponse {
+  ok: true;
+  token_id: string;
+  join_token: string;
+  expires_at: string;
+  panel_url: string;
+  join_command: string;
+}
+
+export interface GatewayPeerSync {
+  ok: boolean;
+  sha: string;
+  config_sha256: string;
+  status: "synced" | "pending_sync" | "out_of_sync";
+  applied_at?: string;
+  error?: string;
+  remote_access_omitted_non_uds?: boolean;
+}
+
+export type GatewaySyncMap = Record<string, GatewaySync | GatewayPeerSync | null | undefined>;
+
 export interface GatewaySync {
   driver: string;
   endpoint: string;
   sha: string;
   ok: boolean;
   applied_at: string | null;
-  error: string | null;
+  error?: string | null;
+  config_sha256?: string;
+  generation?: string;
+  active_sha256?: string;
+  gateway_syncs?: GatewaySyncMap | null;
 }
 
 export interface GatewayNetworkInfo {
@@ -861,6 +1000,7 @@ export interface PanelStatus {
   gateway_out_of_sync?: boolean;
   publish_busy?: boolean;
   gateway_sync?: GatewaySync | null;
+  gateway_syncs?: GatewaySyncMap | null;
   dirty: boolean;
   has_live: boolean;
   live: {
@@ -1568,6 +1708,21 @@ export interface EnrichConnectionsResponse {
 export type DnsProvider = "auto" | "builtin" | "adguard" | "disabled";
 export type EffectiveDnsProvider = "builtin" | "adguard" | "disabled";
 
+export interface DnsSyncDelivery {
+  ok: boolean;
+  status: "synced" | "disabled" | "pending_sync";
+  error?: string;
+}
+
+export interface DnsMutationSyncFields {
+  partial_sync?: boolean;
+  dns_sync_status?: Record<string, DnsSyncDelivery>;
+}
+
+export interface DnsSyncResponse extends DnsMutationSyncFields {
+  ok: true;
+}
+
 export interface BuiltinDnsStatus {
   enabled: boolean;
   running: boolean;
@@ -1578,6 +1733,8 @@ export interface BuiltinDnsStatus {
   upstreams_source?: "env" | "file";
   max_fallback_upstreams?: number;
   rewrites_count?: number;
+  rewrites_sha256?: string;
+  upstreams_sha256?: string;
   log_size?: number;
   log_capacity?: number;
   cache_entries?: number;
@@ -1592,7 +1749,7 @@ export interface BuiltinDnsUpstreamsUpdateRequest {
   fallback_upstreams: string[];
 }
 
-export interface BuiltinDnsUpstreamsResponse {
+export interface BuiltinDnsUpstreamsResponse extends DnsMutationSyncFields {
   ok: boolean;
   upstream: string;
   fallback_upstreams: string[];
@@ -1684,11 +1841,17 @@ export interface DnsStatusResponse {
   upstreams_source?: "env" | "file";
   max_fallback_upstreams?: number;
   rewrites_count?: number;
+  rewrites_sha256?: string;
+  upstreams_sha256?: string;
   log_size?: number;
   log_capacity?: number;
   cache_entries?: number;
   num_rewritten?: number;
   num_errors?: number;
+}
+
+export interface AllDnsStatusResponse {
+  gateways: Record<string, DnsStatusResponse>;
 }
 
 export interface DnsQuerylogItem {
@@ -1708,6 +1871,13 @@ export interface DnsQuerylogItem {
   reason: string;
   blocked?: boolean;
   rule: string;
+  gateway_id?: string;
+  gateway_name?: string;
+}
+
+export interface AllDnsQueryLogItem extends DnsQuerylogItem {
+  gateway_id: string;
+  gateway_name: string;
 }
 
 export type DnsQuerylogMode = "fast" | "deep";
@@ -1719,6 +1889,12 @@ export interface DnsQuerylogResponse {
   total?: number;
   items: DnsQuerylogItem[];
   oldest: string;
+  errors?: Record<string, { error: string }>;
+}
+
+export interface AllDnsQueryLogResponse extends DnsQuerylogResponse {
+  items: AllDnsQueryLogItem[];
+  errors: Record<string, { error: string }>;
 }
 
 export interface DnsRewriteItem {
@@ -1732,7 +1908,7 @@ export interface DnsRewritesResponse {
   items: DnsRewriteItem[];
 }
 
-export interface DnsActionResponse {
+export interface DnsActionResponse extends DnsMutationSyncFields {
   ok: boolean;
   enabled?: boolean;
   fallback_used?: boolean;
@@ -1797,6 +1973,7 @@ export interface DiagnosticsRemoteAccessSummary {
 }
 
 export interface DiagnosticsRunResponse {
+  gateway_id?: string;
   status: "ok" | "warn" | "error";
   checked_at: string;
   total_latency_ms: number;
@@ -2970,6 +3147,7 @@ export interface DashboardSummaryResponse {
   dns: Partial<DnsStatusResponse> & { effective_provider: EffectiveDnsProvider };
   vps: VPSMonitorsResponse;
   diagnostics: DiagnosticsRunResponse | null;
+  gateway_pool?: GatewayPoolResponse;
 }
 
 export interface DashboardLatencyHistoryResponse {

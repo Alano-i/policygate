@@ -1,8 +1,11 @@
 package kernelcaps
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
@@ -114,5 +117,30 @@ func TestCachedCompatDoesNotProbe(t *testing.T) {
 	}
 	if _, err := os.Stat(bin + ".called"); !os.IsNotExist(err) {
 		t.Fatal("unexpected local probe")
+	}
+}
+
+func TestMaintenanceStandbyDoesNotCapPrimary(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{Runtime: config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlSocket: "/run/fixture.sock", TargetSingBoxVersion: "1.14.3"}, SecretsDir: st.SecretsDir, DataDir: st.DataDir}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	k := Resolver{State: state, Drivers: &gwdriver.Manager{State: state}}
+	mux := http.NewServeMux()
+	k.Drivers.Register(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/gateways", strings.NewReader(`{"ctl_url":"http://10.0.0.2:9096","ctl_token":"standby-token","maintenance":true}`)))
+	if w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	targets := k.Drivers.Targets(false)
+	k.RecordMember(targets[0], api.M{"singbox": api.M{"version": "1.14.1"}})
+	for i := 0; i < 2; i++ {
+		if got := k.Resolve(false, false)["effective_version"]; got != "1.14.3" {
+			t.Fatal(got)
+		}
+		k.RecordMember(targets[1], api.M{"singbox": api.M{"version": "1.12.0"}})
 	}
 }

@@ -1,0 +1,70 @@
+# 备用网关专用。预先创建权限为 0600 的控制令牌文件，仅允许面板访问 TCP 9096。
+services:
+  gateway:
+    build:
+      context: .
+      target: gateway
+      args:
+        SINGBOX_VERSION: "${SINGBOX_VERSION:-1.14.9}"
+        SINGBOX_SHA256: "${SINGBOX_SHA256:-}"
+        POLICYGATE_VERSION: "${POLICYGATE_VERSION:-2.7.0}"
+    image: "${GATEWAY_IMAGE:-ghcr.io/jsl9208/policygate-gateway:${GATEWAY_IMAGE_TAG:-${POLICYGATE_VERSION:-2.7.0}}}"
+    container_name: policygate-gateway
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - NET_BIND_SERVICE
+    # Note: Because `gateway` avoids `privileged: true` and uses `network_mode: host`,
+    # Docker mounts `/proc/sys` read-only inside the container. Ensure the Linux host/LXC
+    # sets `net.ipv4.ip_forward=1`, `net.ipv4.conf.all.rp_filter=0`, and (for side_router)
+    # `net.ipv4.conf.all.send_redirects=0` + `net.ipv4.conf.<lan_if>.send_redirects=0`.
+    # Only uncomment when switching GATEWAY_PROXY_ENGINE=tun (side_router fallback):
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+    stop_grace_period: 30s
+    env_file:
+      - path: ./compose/dataplane.env
+        required: false
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      GATEWAY_CTL_SOCKET: /run/policygate/gateway-ctl.sock
+      GATEWAY_CTL_TOKEN_FILE: /run/secrets/gateway-ctl/token
+      GATEWAY_CTL_TOKEN: "${GATEWAY_CTL_TOKEN:-}"
+      GATEWAY_CTL_TOKEN_PREV: "${GATEWAY_CTL_TOKEN_PREV:-}"
+      GATEWAY_CTL_TOKEN_PREV_FILE: "${GATEWAY_CTL_TOKEN_PREV_FILE:+/run/secrets/gateway-ctl/previous}"
+      GATEWAY_CTL_LISTEN: "${GATEWAY_CTL_LISTEN:-0.0.0.0:9096}"
+      GATEWAY_DATAPLANE_SCRIPT: /usr/local/libexec/policygate-dataplane.sh
+      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-none}"
+      GATEWAY_PROXY_ENGINE: "${GATEWAY_PROXY_ENGINE:-tproxy}"
+      GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-eth0}"
+      GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"
+      GATEWAY_PBR_GW: "${GATEWAY_PBR_GW:-}"
+      # Unset inherits GATEWAY_PBR_GW; explicit empty string opts out of peer DNS probe DNAT.
+      PBR_PEER_IP: "${PBR_PEER_IP-${GATEWAY_PBR_GW:-}}"
+      GATEWAY_LAN_SUBNET: "${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
+      GATEWAY_LAN_IP: "${GATEWAY_LAN_IP:-192.168.1.3}"
+      # Leave unset so the dataplane automatically targets built-in :53 DNS (or legacy 1053 when disabled).
+      GATEWAY_DNS_PORT: "${GATEWAY_DNS_PORT:-}"
+      GATEWAY_BUILTIN_DNS_ENABLED: "${GATEWAY_BUILTIN_DNS_ENABLED:-1}"
+      GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS: "${GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS:-}"
+      GATEWAY_ENABLE_IPV6: "${GATEWAY_ENABLE_IPV6:-0}"
+    volumes:
+      - gateway-state:/var/lib/policygate-gateway
+      - gateway-ctl-run:/run/policygate
+      - "${GATEWAY_CTL_TOKEN_HOST_PATH:-./secrets/gateway-ctl.token}:/run/secrets/gateway-ctl/token:ro"
+      # When rotation is disabled, reuse the current file as an unread placeholder.
+      - "${GATEWAY_CTL_TOKEN_PREV_FILE:-${GATEWAY_CTL_TOKEN_HOST_PATH:-./secrets/gateway-ctl.token}}:/run/secrets/gateway-ctl/previous:ro"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/gateway-ctl", "-healthcheck"]
+      interval: 15s
+      timeout: 4s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  gateway-state:
+  gateway-ctl-run:

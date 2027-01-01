@@ -55,7 +55,11 @@ func (s *Service) Register(ctx context.Context, m *http.ServeMux) {
 		return s.clearOrigin(r.Context(), ctx)
 	})
 	api.Bind(m, "GET /api/dashboard/summary", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
-		return s.summary(r.Context(), ctx), nil
+		id := api.Or(r.URL.Query().Get("gateway_id"), s.ActiveID())
+		if _, ok := s.Select(id); !ok {
+			return api.Bad("未找到指定网关")
+		}
+		return s.summary(r.Context(), ctx, id), nil
 	})
 	api.Bind(m, "GET /api/dashboard/latency-history", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
 		hours := 24
@@ -314,7 +318,7 @@ func (s *Service) SampleLatency(ctx context.Context) {
 			s.write(ctx, samples, nil)
 		}
 	}()
-	rt := s.Runtime()
+	rt, _ := s.Select("")
 	if rt.DeploymentMode == "client_only" || !gwdriver.ValidURL(rt.GatewayAPIURL) || !config.ValidDelayURL(rt.DelayTestURL) {
 		return
 	}
@@ -392,12 +396,16 @@ func throughput(c, live api.M) api.M {
 
 // Each reader owns its result until delivery. A slow subsystem cannot
 // hold up other cards or mutate a response after the request deadline.
-func (s *Service) summary(parent, panel context.Context) api.M {
+func (s *Service) summary(parent, panel context.Context, ids ...string) api.M {
+	id := s.ActiveID()
+	if len(ids) > 0 {
+		id = ids[0]
+	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	gen := s.Settings.Generation()
 	epoch := s.Kernel.ProbeEpoch()
-	rt := s.Runtime()
+	rt, _ := s.Select(id)
 	configured := gwdriver.ValidURL(rt.GatewayAPIURL)
 	active := configured && rt.DeploymentMode != "client_only"
 	gateway := api.M{"online": false, "driver": rt.GatewayDriver, "deployment_mode": rt.DeploymentMode, "embedded_gateway": s.Config.Embedded, "gateway_configured": configured,
@@ -416,7 +424,7 @@ func (s *Service) summary(parent, panel context.Context) api.M {
 			return api.M{"has_live": m != nil, "dirty": changed || string(live) != string(draft) || nodeparser.Dirty(s.State, m), "live_short_sha": m["short_sha"]}
 		},
 		"dns": func() api.M {
-			status := s.dns.Status(ctx)
+			status := s.dns.StatusFor(ctx, id)
 			out := api.Copy(status, "configured", "reachable", "running", "listen", "version", "num_dns_queries", "num_rewritten", "num_blocked_filtering", "avg_processing_time_ms", "rewrites_count", "cache_entries", "cache_hit_ratio", "protection_enabled", "primary_degraded", "error")
 			out["effective_provider"] = api.Or(s.dns.EffectiveProvider(ctx), "disabled")
 			return out
@@ -443,7 +451,7 @@ func (s *Service) summary(parent, panel context.Context) api.M {
 						defer stop()
 						v, _ := driver.Call(child, "GET", "/v1/"+path, nil)
 						// Seed a cold capability cache from the existing info read.
-						if path == "info" && s.Kernel != nil && v["nexttrace"] != nil {
+						if id == gwdriver.PrimaryID && path == "info" && s.Kernel != nil && v["nexttrace"] != nil {
 							available := api.Obj(v["nexttrace"])["available"] == true
 							if s.Kernel.Network() == nil || s.Kernel.NextTraceAvailable() != available {
 								s.Kernel.RecordInfoAt(gen, epoch, v, rt.GatewayDriver)
@@ -475,7 +483,7 @@ collect:
 	}
 	available := s.traceAvailable(rt)
 	gateway["nexttrace_available"] = available
-	if available && data["geo"][origin] == nil {
+	if id == s.ActiveID() && available && data["geo"][origin] == nil {
 		s.startCalibration(panel, rt)
 	}
 	maps.Copy(gateway, data["publication"])
@@ -517,7 +525,7 @@ collect:
 		delete(data, "connections")
 		delete(data, "collector")
 	}
-	return api.M{"generated_at": api.Now(), "gateway": gateway, "throughput": throughput(data["connections"], data["collector"]), "primary_exit": snap.primary,
+	return api.M{"gateway_pool": s.Manager.Summary(), "generated_at": api.Now(), "gateway": gateway, "throughput": throughput(data["connections"], data["collector"]), "primary_exit": snap.primary,
 		"nodes": api.M{"total_count": len(snap.leaves), "online_count": alive, "groups": snap.groups, "proxies": snap.leaves, "geo_cache": data["geo"]},
-		"dns":   data["dns"], "vps": data["vps"], "diagnostics": s.checks.Latest()}
+		"dns":   data["dns"], "vps": data["vps"], "diagnostics": s.checks.LatestFor(id)}
 }

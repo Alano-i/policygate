@@ -60,6 +60,7 @@ interface ChainDiagnosticsPanelProps {
   result: DiagnosticsRunResponse | null;
   running: boolean;
   error: string;
+  gatewayLabel?: string;
   onRerun: () => void;
   onClose?: () => void;
 }
@@ -126,7 +127,7 @@ function overallMeta(status: "ok" | "warn" | "error") {
   return { label: "发现异常项", bg: "var(--critical-soft)", fg: "var(--critical-ink)", border: "var(--critical)" };
 }
 
-function formatReportText(res: DiagnosticsRunResponse): string {
+function formatReportText(res: DiagnosticsRunResponse, gatewayLabel?: string): string {
   const statusMap: Record<string, string> = {
     ok: "正常",
     warn: "告警",
@@ -135,6 +136,7 @@ function formatReportText(res: DiagnosticsRunResponse): string {
   };
   const lines: string[] = [
     `# PolicyGate 链路体检报告`,
+    ...(gatewayLabel ? [`- 目标网关：${gatewayLabel}`] : []),
     `- 总体结论：${statusMap[res.status] || res.status}`,
     `- 体检时间：${res.checked_at}`,
     `- 总耗时：${res.total_latency_ms} ms`,
@@ -505,6 +507,7 @@ export function ChainDiagnosticsPanel({
   result,
   running,
   error,
+  gatewayLabel,
   onRerun,
   onClose,
 }: ChainDiagnosticsPanelProps) {
@@ -512,7 +515,7 @@ export function ChainDiagnosticsPanel({
 
   const handleCopyReport = async () => {
     if (!result) return;
-    const text = formatReportText(result);
+    const text = formatReportText(result, gatewayLabel);
     const ok = await copyToClipboard(text);
     if (ok) {
       setCopied(true);
@@ -532,6 +535,15 @@ export function ChainDiagnosticsPanel({
           <h3 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
             <Stethoscope size={15} style={{ color: "var(--accent)" }} /> 链路体检
           </h3>
+          {gatewayLabel && (
+            <span
+              className="px-2 py-0.5 rounded-md text-[11px] font-medium"
+              data-testid="diag-gateway-label"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              {gatewayLabel}
+            </span>
+          )}
           {ov && result && (
             <>
               <span

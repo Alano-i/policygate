@@ -166,6 +166,30 @@ func (s *Service) syncSelectorDefaults(ctx context.Context, changes []selectorDe
 		return nil
 	}
 	rt := s.Runtime()
+	if len(s.appliedPeers) == 0 {
+		return s.syncTarget(ctx, rt, changes, logFn)
+	}
+	targets := append([]gwdriver.GatewayEntry{{ID: gwdriver.PrimaryID}}, s.appliedPeers...)
+	rows := gwdriver.Each(ctx, targets, 3*time.Second, func(c context.Context, g gwdriver.GatewayEntry) []api.M {
+		target := rt
+		if g.ID != gwdriver.PrimaryID {
+			target = g.Runtime(rt)
+		}
+		return s.syncTarget(c, target, changes, nil)
+	})
+	var out []api.M
+	for i, list := range rows {
+		for _, v := range list {
+			v["gateway_id"] = targets[i].ID
+			out = append(out, v)
+			if v["ok"] != true && logFn != nil {
+				logFn(5, "warn", targets[i].ID+" 策略组同步失败，请在实时总览重新切换")
+			}
+		}
+	}
+	return out
+}
+func (s *Service) syncTarget(ctx context.Context, rt config.Runtime, changes []selectorDefaultChange, logFn func(int, string, string)) []api.M {
 	if strings.EqualFold(strings.TrimSpace(rt.DeploymentMode), "client_only") || !gwdriver.ValidURL(strings.TrimSpace(rt.GatewayAPIURL)) {
 		return nil
 	}

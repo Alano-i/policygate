@@ -224,7 +224,7 @@ func tracePath(path string) bool {
 }
 
 func systemAdminPath(path string) bool {
-	return path == "/api/system/update" || strings.HasPrefix(path, "/api/system/update/") ||
+	return path == "/api/dns/sync" || path == "/api/gateways" || strings.HasPrefix(path, "/api/gateways/") || path == "/api/system/update" || strings.HasPrefix(path, "/api/system/update/") ||
 		path == "/api/system/kernel" || strings.HasPrefix(path, "/api/system/kernel/")
 }
 
@@ -276,6 +276,10 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 				w.Header().Set("Cache-Control", "no-store")
 				const code = "RA_ADMIN_AUTH_MISSING"
 				a.WriteAPIError(w, 403, code, map[string]any{"code": code, "detail": "管理员认证未配置，远程接入已 Fail-Closed 锁定", "emergency_disable_path": emergency})
+				return
+			}
+			if path == "/api/gateways/enroll" && r.Method == "POST" {
+				next.ServeHTTP(w, r)
 				return
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {

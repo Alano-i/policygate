@@ -41,8 +41,15 @@ type FallbackApplier interface {
 
 type Manager struct {
 	*api.State
-	Local *gateway.Server
-	logs  failoverCache
+	Local   *gateway.Server
+	logs    failoverCache
+	Status  PoolStatusCache
+	Holder  func() string
+	OnInfo  func(GatewayEntry, api.M)
+	Reapply func(context.Context, GatewayEntry) error
+	SyncDNS func(context.Context, GatewayEntry) error
+	Changed func()
+	tokens  joinTokens
 }
 
 type NativeAgentDriver struct{ Runtime config.Runtime }
@@ -55,7 +62,7 @@ var ErrUnavailable = errors.New("gateway unavailable")
 var ErrInvalid = errors.New("invalid gateway request")
 
 func (m *Manager) Current() GatewayController {
-	return m.ForCurrent(m.Runtime())
+	return m.Primary()
 }
 
 // ForCurrent resolves mounted credentials only for a saved settings snapshot.
@@ -210,6 +217,9 @@ func (d *NativeAgentDriver) Call(ctx context.Context, method, path string, b api
 		r.Header.Set("Authorization", "Bearer "+v.GatewayCtlToken)
 	}
 	resp, err := c.Do(r)
+	if err != nil && (path == "/v1/apply" || path == "/v1/validate") {
+		return nil, ErrOffline
+	}
 	return controlResult(path, resp, err, v.GatewayCtlToken, v.GatewayAPISecret)
 }
 
@@ -316,6 +326,9 @@ func (d *InProcessDriver) Call(ctx context.Context, method, path string, b api.M
 
 func validate(ctx context.Context, d GatewayController, raw []byte) error {
 	out, e := d.Call(ctx, "POST", "/v1/validate", api.M{"config_json": string(raw), "substitute_missing_certs": false})
+	if errors.Is(e, ErrOffline) {
+		return ErrOffline
+	}
 	if e != nil || out["ok"] != true {
 		return ErrInvalid
 	}
@@ -328,6 +341,9 @@ func applyWithFallback(ctx context.Context, d GatewayController, sha string, raw
 		body["fallback_spec"] = spec.BindConfig(raw)
 	}
 	out, e := d.Call(ctx, "POST", "/v1/apply", body)
+	if errors.Is(e, ErrOffline) {
+		return ErrOffline
+	}
 	if e != nil || out["ok"] != true || out["applied"] == false {
 		return ErrUnavailable
 	}

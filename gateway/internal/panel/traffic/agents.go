@@ -133,17 +133,58 @@ func (c *TrafficCollector) syncContainers(ctx context.Context) {
 	}
 }
 
+// enrichmentKeys runs under c.mu. Prefer bare and primary IDs, then
+// scan the remaining gateway namespaces once for the entire batch.
+func (c *TrafficCollector) enrichmentKeys(items map[string]M, keys map[string]string) {
+	for id := range items {
+		if _, ok := c.active[id]; ok {
+			keys[id] = id
+			continue
+		}
+		primary := gwdriver.PrimaryID + ":" + id
+		if _, ok := c.active[primary]; ok {
+			keys[id] = primary
+		}
+	}
+	if len(keys) == len(items) {
+		return
+	}
+	for key := range c.active {
+		namespace, id, ok := strings.Cut(key, ":")
+		if !ok || namespace == gwdriver.PrimaryID {
+			continue
+		}
+		if _, requested := items[id]; !requested {
+			continue
+		}
+		old := keys[id]
+		if old == id || old == gwdriver.PrimaryID+":"+id {
+			continue
+		}
+		if old == "" || key < old {
+			keys[id] = key
+		}
+	}
+}
+
 // Resolve only the requested keys for each host. An agent cannot supply
 // attribution for connections belonging to another host.
-func (c *TrafficCollector) resolve(ctx context.Context, items map[string]M, live bool) map[string]container {
+func (c *TrafficCollector) resolve(ctx context.Context, items map[string]M, keys map[string]string) map[string]container {
 	list := c.Runtime().ConnAgents
 	groups := map[string][]M{}
 	resolved := map[string]container{}
 	c.mu.Lock()
+	if keys != nil {
+		c.enrichmentKeys(items, keys)
+	}
 	for id, m := range items {
 		ip := api.S(m, "sourceIP")
-		if tr, ok := c.active[id]; ok {
-			if !live {
+		key := id
+		if keys != nil {
+			key = keys[id]
+		}
+		if tr, ok := c.active[key]; ok {
+			if keys == nil {
 				continue
 			}
 			if tr.name != "" {
@@ -191,7 +232,8 @@ func (c *TrafficCollector) resolve(ctx context.Context, items map[string]M, live
 }
 
 func (c *TrafficCollector) Enrich(ctx context.Context, items map[string]M) M {
-	resolved := c.resolve(ctx, items, true)
+	keys := make(map[string]string, len(items))
+	resolved := c.resolve(ctx, items, keys)
 	devices := c.devices.Snapshot()
 	out := M{}
 	for id, m := range items {
@@ -211,9 +253,9 @@ func (c *TrafficCollector) Enrich(ctx context.Context, items map[string]M) M {
 		}
 		if v.name != "" {
 			c.mu.Lock()
-			if tr, ok := c.active[id]; ok && tr.ip == ip && tr.name == "" {
+			if tr, ok := c.active[keys[id]]; ok && tr.ip == ip && tr.name == "" {
 				tr.container = v
-				c.active[id] = tr
+				c.active[keys[id]] = tr
 			}
 			c.mu.Unlock()
 		}

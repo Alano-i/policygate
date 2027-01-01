@@ -52,7 +52,7 @@ func (s *Service) traceAvailable(rt config.Runtime) bool {
 // EnsureOriginCalibrated schedules at most one trace, owned by the panel
 // lifetime rather than the HTTP request that noticed the missing origin.
 func (s *Service) EnsureOriginCalibrated(ctx context.Context) bool {
-	rt := s.Runtime()
+	rt, _ := s.Select("")
 	return s.traceAvailable(rt) && s.startCalibration(ctx, rt)
 }
 

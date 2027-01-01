@@ -45,13 +45,25 @@ import { copyToClipboard } from "../utils/settingsMeta";
 import type {
   DnsConfigResponse,
   DnsConfigTestResponse,
+  DnsMutationSyncFields,
   DnsProvider,
   DnsQuerylogItem,
   DnsRewriteItem,
   DnsStatusResponse,
+  DnsSyncDelivery,
   DomainTestResponse,
+  EffectiveDnsProvider,
+  GatewayPoolResponse,
   PolicyResponse,
 } from "../types";
+import {
+  type DnsOperationFailureItem,
+  extractDnsOperationFailures,
+  extractPendingDnsDeliveries,
+  isMultiGatewayPool,
+  sanitizeDnsGatewayScope,
+  summarizeDnsSyncState,
+} from "../utils/gatewayPool";
 import {
   BUILTIN_DNS_ENABLE_ENV,
   DNS_PROVIDER_OPTIONS,
@@ -72,6 +84,7 @@ import {
 import type { RunPolicyMutation } from "../utils/rulesetDownload";
 
 interface DnsManagerProps {
+  admin?: boolean;
   onAddRule: (domain: string) => void;
   policyData?: PolicyResponse | null;
   onPolicyUpdated?: (next: PolicyResponse) => void;
@@ -105,6 +118,7 @@ function sourceLabel(src: string): string {
 }
 
 export function DnsManager({
+  admin = true,
   onAddRule,
   policyData = null,
   onPolicyUpdated,
@@ -125,6 +139,15 @@ export function DnsManager({
   };
   const [status, setStatus] = useState<DnsStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
+  const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [fullDnsSyncDelivery, setFullDnsSyncDelivery] = useState<Record<string, DnsSyncDelivery> | null>(null);
+  const [partialConfigFailures, setPartialConfigFailures] = useState<Record<string, DnsSyncDelivery>>({});
+  const [cacheClearFailures, setCacheClearFailures] = useState<DnsOperationFailureItem[]>([]);
+  const [retryingCacheClear, setRetryingCacheClear] = useState(false);
+  const [syncingAllDns, setSyncingAllDns] = useState(false);
+  const [retryingDnsGatewayId, setRetryingDnsGatewayId] = useState<string | null>(null);
+  const [logGatewayFilter, setLogGatewayFilter] = useState<string>("");
+  const [querylogGatewayErrors, setQuerylogGatewayErrors] = useState<Record<string, { error: string }> | null>(null);
   const { flash } = useToast();
 
   // Querylog state
@@ -189,12 +212,34 @@ export function DnsManager({
   const [simError, setSimError] = useState("");
 
   const mountedRef = useRef(true);
+  const querylogReqSeqRef = useRef(0);
+  const gatewayPoolRef = useRef<GatewayPoolResponse | null>(gatewayPool);
+  gatewayPoolRef.current = gatewayPool;
+  const logGatewayFilterRef = useRef(logGatewayFilter);
+  logGatewayFilterRef.current = logGatewayFilter;
+  const effectiveProviderRef = useRef<EffectiveDnsProvider>("disabled");
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      querylogReqSeqRef.current += 1;
     };
   }, []);
+
+  const fetchGatewayPool = useCallback(async () => {
+    if (!admin) return null;
+    try {
+      const pool = await api.getGateways();
+      if (mountedRef.current) {
+        gatewayPoolRef.current = pool;
+        setGatewayPool(pool);
+      }
+      return pool;
+    } catch {
+      return null;
+    }
+  }, [admin]);
 
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -213,7 +258,22 @@ export function DnsManager({
   }, []);
 
   const fetchQuerylog = useCallback(
-    async (opts?: { search?: string; response_status?: string; client?: string; mode?: "fast" | "deep" }) => {
+    async (opts?: {
+      search?: string;
+      response_status?: string;
+      client?: string;
+      mode?: "fast" | "deep";
+      gateway_id?: string;
+      effectiveProvider?: EffectiveDnsProvider;
+      pool?: GatewayPoolResponse | null;
+    }) => {
+      const reqSeq = ++querylogReqSeqRef.current;
+      const providerForReq = opts?.effectiveProvider ?? effectiveProviderRef.current;
+      const poolForReq = opts?.pool !== undefined ? opts.pool : gatewayPoolRef.current;
+      const rawGateway =
+        opts?.gateway_id !== undefined ? opts.gateway_id : logGatewayFilterRef.current;
+      const effectiveGateway = sanitizeDnsGatewayScope(rawGateway, providerForReq, poolForReq);
+
       setLoadingLogs(true);
       try {
         const res = await api.getDnsQuerylog({
@@ -221,22 +281,44 @@ export function DnsManager({
           response_status: opts?.response_status ?? responseStatus,
           client: opts?.client ?? clientFilter,
           mode: opts?.mode ?? queryMode,
+          gateway_id: effectiveGateway || undefined,
           limit: 120,
         });
-        if (mountedRef.current) {
-          setLogs(res.items || []);
-          setScannedCount(res.scanned_count ?? (res.items || []).length);
-        }
+        if (!mountedRef.current || reqSeq !== querylogReqSeqRef.current) return;
+        setLogs(res.items || []);
+        setScannedCount(res.scanned_count ?? (res.items || []).length);
+        setQuerylogGatewayErrors(
+          effectiveGateway === "all" && res.errors && Object.keys(res.errors).length > 0
+            ? res.errors
+            : null
+        );
       } catch (ex) {
-        if (mountedRef.current) {
-          flash("error", `查询日志加载失败：${ex instanceof Error ? ex.message : String(ex)}`);
-        }
+        if (!mountedRef.current || reqSeq !== querylogReqSeqRef.current) return;
+        flash("error", `查询日志加载失败：${ex instanceof Error ? ex.message : String(ex)}`);
       } finally {
-        if (mountedRef.current) setLoadingLogs(false);
+        if (mountedRef.current && reqSeq === querylogReqSeqRef.current) {
+          setLoadingLogs(false);
+        }
       }
     },
     [searchInput, responseStatus, clientFilter, queryMode]
   );
+
+  const handleGatewayFilterChange = (nextGw: string) => {
+    const sanitized = sanitizeDnsGatewayScope(
+      nextGw,
+      effectiveProviderRef.current,
+      gatewayPoolRef.current
+    );
+    querylogReqSeqRef.current += 1;
+    logGatewayFilterRef.current = sanitized;
+    setLogGatewayFilter(sanitized);
+    setLogs([]);
+    setScannedCount(0);
+    setQuerylogGatewayErrors(null);
+    setExpandedLogKey(null);
+    void fetchQuerylog({ gateway_id: sanitized });
+  };
 
   const fetchRewrites = useCallback(async () => {
     setLoadingRewrites(true);
@@ -283,18 +365,29 @@ export function DnsManager({
   };
 
   useEffect(() => {
-    void Promise.all([fetchStatus(), fetchConfig()]).then(([st, cfg]) => {
+    void Promise.all([fetchStatus(), fetchConfig(), fetchGatewayPool()]).then(([st, cfg, pool]) => {
       if (mountedRef.current) {
         populateConfigForm(cfg);
       }
       const nextMode = resolveDnsViewMode(cfg, st);
+      effectiveProviderRef.current = nextMode.effectiveProvider;
       const nextFilters = sanitizeQuerylogFiltersForProvider(
         { responseStatus, queryMode },
         nextMode.effectiveProvider
       );
+      const nextGwScope = sanitizeDnsGatewayScope(
+        logGatewayFilterRef.current,
+        nextMode.effectiveProvider,
+        pool
+      );
       if (mountedRef.current) {
         setResponseStatus(nextFilters.responseStatus);
         setQueryMode(nextFilters.queryMode);
+        if (nextGwScope !== logGatewayFilterRef.current) {
+          logGatewayFilterRef.current = nextGwScope;
+          setLogGatewayFilter(nextGwScope);
+          setQuerylogGatewayErrors(null);
+        }
         if (!nextMode.showProtectionControls) {
           setConfirmProtectionNext(null);
         }
@@ -304,6 +397,9 @@ export function DnsManager({
           fetchQuerylog({
             response_status: nextFilters.responseStatus,
             mode: nextFilters.queryMode,
+            gateway_id: nextGwScope,
+            effectiveProvider: nextMode.effectiveProvider,
+            pool,
           }),
           fetchRewrites(),
         ]);
@@ -313,11 +409,18 @@ export function DnsManager({
   }, []);
 
   const handleRefreshAll = async () => {
-    const [st, cfg] = await Promise.all([fetchStatus(), fetchConfig()]);
+    setFullDnsSyncDelivery(null);
+    const [st, cfg, pool] = await Promise.all([fetchStatus(), fetchConfig(), fetchGatewayPool()]);
     const nextMode = resolveDnsViewMode(cfg, st);
+    effectiveProviderRef.current = nextMode.effectiveProvider;
     const nextFilters = sanitizeQuerylogFiltersForProvider(
       { responseStatus, queryMode },
       nextMode.effectiveProvider
+    );
+    const nextGwScope = sanitizeDnsGatewayScope(
+      logGatewayFilterRef.current,
+      nextMode.effectiveProvider,
+      pool
     );
     if (mountedRef.current) {
       if (nextFilters.responseStatus !== responseStatus) {
@@ -325,6 +428,15 @@ export function DnsManager({
       }
       if (nextFilters.queryMode !== queryMode) {
         setQueryMode(nextFilters.queryMode);
+      }
+      if (nextGwScope !== logGatewayFilterRef.current) {
+        querylogReqSeqRef.current += 1;
+        logGatewayFilterRef.current = nextGwScope;
+        setLogGatewayFilter(nextGwScope);
+        setLogs([]);
+        setScannedCount(0);
+        setQuerylogGatewayErrors(null);
+        setExpandedLogKey(null);
       }
       if (!nextMode.showProtectionControls) {
         setConfirmProtectionNext(null);
@@ -335,6 +447,9 @@ export function DnsManager({
         fetchQuerylog({
           response_status: nextFilters.responseStatus,
           mode: nextFilters.queryMode,
+          gateway_id: nextGwScope,
+          effectiveProvider: nextMode.effectiveProvider,
+          pool,
         }),
         fetchRewrites(),
       ]);
@@ -439,24 +554,42 @@ export function DnsManager({
       }
       const st = await fetchStatus();
       const settledMode = resolveDnsViewMode(saved, st);
+      effectiveProviderRef.current = settledMode.effectiveProvider;
       const settledFilters = sanitizeQuerylogFiltersForProvider(
         nextFilters,
         settledMode.effectiveProvider
       );
+      const settledGwScope = sanitizeDnsGatewayScope(
+        logGatewayFilterRef.current,
+        settledMode.effectiveProvider,
+        gatewayPoolRef.current
+      );
       if (mountedRef.current) {
         setResponseStatus(settledFilters.responseStatus);
         setQueryMode(settledFilters.queryMode);
+        if (settledGwScope !== logGatewayFilterRef.current) {
+          querylogReqSeqRef.current += 1;
+          logGatewayFilterRef.current = settledGwScope;
+          setLogGatewayFilter(settledGwScope);
+          setQuerylogGatewayErrors(null);
+        }
+        setCacheClearFailures([]);
       }
       if (st?.configured && st.reachable) {
         await Promise.all([
           fetchQuerylog({
             response_status: settledFilters.responseStatus,
             mode: settledFilters.queryMode,
+            gateway_id: settledGwScope,
+            effectiveProvider: settledMode.effectiveProvider,
+            pool: gatewayPoolRef.current,
           }),
           fetchRewrites(),
         ]);
       } else if (mountedRef.current) {
+        querylogReqSeqRef.current += 1;
         setLogs([]);
+        setQuerylogGatewayErrors(null);
         setRewrites([]);
       }
     } catch (ex) {
@@ -482,12 +615,28 @@ export function DnsManager({
         populateConfigForm(latestCfg);
         setConfigModalOpen(false);
         setConfirmDisconnect(false);
+        querylogReqSeqRef.current += 1;
+        logGatewayFilterRef.current = "";
+        setLogGatewayFilter("");
+        setQuerylogGatewayErrors(null);
+        setCacheClearFailures([]);
         setLogs([]);
         setRewrites([]);
       }
       const st = await fetchStatus();
+      const settledMode = resolveDnsViewMode(latestCfg, st);
+      effectiveProviderRef.current = settledMode.effectiveProvider;
       if (st?.configured && st.reachable) {
-        await Promise.all([fetchQuerylog({ response_status: "all", mode: "fast" }), fetchRewrites()]);
+        await Promise.all([
+          fetchQuerylog({
+            response_status: "all",
+            mode: "fast",
+            gateway_id: "",
+            effectiveProvider: settledMode.effectiveProvider,
+            pool: gatewayPoolRef.current,
+          }),
+          fetchRewrites(),
+        ]);
       }
       flash("ok", "已断开 AdGuard Home 连接并清除 /secrets/agh.env");
     } catch (ex) {
@@ -502,17 +651,116 @@ export function DnsManager({
     void fetchQuerylog();
   };
 
+  const applyMutationSyncFeedback = (
+    res: DnsMutationSyncFields | null | undefined,
+    successMessage: string
+  ) => {
+    // Only record failing/pending entries from single-resource config writes (rewrites/upstreams);
+    // never let a single-resource success overwrite a digest mismatch on the other resource.
+    if (res?.dns_sync_status && Object.keys(res.dns_sync_status).length > 0) {
+      const pending = extractPendingDnsDeliveries(res.dns_sync_status);
+      if (Object.keys(pending).length > 0) {
+        setPartialConfigFailures((prev) => ({ ...prev, ...pending }));
+      }
+      setFullDnsSyncDelivery(null);
+      void fetchGatewayPool();
+    }
+    if (isMultiGatewayPool(gatewayPool) && res?.partial_sync) {
+      flash("warn", `${successMessage}（主网关已生效，部分备用网关待同步，可在下方重试）`);
+    } else {
+      flash("ok", successMessage);
+    }
+  };
+
+  const handleSyncDns = async (targetGatewayId?: string) => {
+    if (targetGatewayId) setRetryingDnsGatewayId(targetGatewayId);
+    else setSyncingAllDns(true);
+    try {
+      const res = await api.syncDns(targetGatewayId);
+      if (mountedRef.current) {
+        const pending = extractPendingDnsDeliveries(res.dns_sync_status);
+        if (targetGatewayId) {
+          setPartialConfigFailures((prev) => {
+            const next = { ...prev };
+            if (pending[targetGatewayId]) next[targetGatewayId] = pending[targetGatewayId];
+            else delete next[targetGatewayId];
+            return next;
+          });
+          if (res.dns_sync_status?.[targetGatewayId]) {
+            setFullDnsSyncDelivery((prev) => ({
+              ...(prev || {}),
+              [targetGatewayId]: res.dns_sync_status![targetGatewayId],
+            }));
+          }
+        } else {
+          setPartialConfigFailures(pending);
+          setFullDnsSyncDelivery(res.dns_sync_status || null);
+        }
+        if (res.partial_sync) {
+          flash("warn", "部分网关内置 DNS 仍待同步，请检查对应网关状态后重试");
+        } else {
+          flash(
+            "ok",
+            targetGatewayId ? "已同步内置 DNS 配置至目标网关" : "已同步内置 DNS 配置至全部网关"
+          );
+        }
+      }
+      if (targetGatewayId) {
+        await api.testGateway(targetGatewayId).catch(() => null);
+      }
+      await Promise.all([fetchGatewayPool(), fetchStatus()]);
+    } catch (ex) {
+      flash("error", `DNS 同步失败：${ex instanceof Error ? ex.message : String(ex)}`);
+    } finally {
+      if (mountedRef.current) {
+        setSyncingAllDns(false);
+        setRetryingDnsGatewayId(null);
+      }
+    }
+  };
+
+  const executeClearCache = async (closeModalAfter: boolean) => {
+    const res = await api.clearDnsCache();
+    const failures = isMultiGatewayPool(gatewayPoolRef.current)
+      ? extractDnsOperationFailures(res.dns_sync_status, gatewayPoolRef.current?.gateways)
+      : [];
+    // Never touch config sync badge state on cache clear (cache clear does not sync rewrites/upstreams).
+    if (mountedRef.current) {
+      if (res.partial_sync && failures.length > 0) {
+        setCacheClearFailures(failures);
+        flash("warn", "主网关 DNS 缓存已清空，但部分备用网关缓存清理失败，可在下方重试");
+      } else {
+        setCacheClearFailures([]);
+        flash(
+          "ok",
+          res.message || (dnsViewMode.isBuiltin ? "已清空内置 DNS 缓存" : "已清空 AdGuard Home DNS 缓存")
+        );
+      }
+      if (closeModalAfter) setConfirmClearCache(false);
+    }
+    await fetchStatus();
+  };
+
   const handleConfirmClearCache = async () => {
     setClearingCache(true);
     try {
-      const res = await api.clearDnsCache();
-      flash("ok", res.message || (dnsViewMode.isBuiltin ? "已清空内置 DNS 缓存" : "已清空 AdGuard Home DNS 缓存"));
-      setConfirmClearCache(false);
-      await fetchStatus();
+      await executeClearCache(true);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       if (mountedRef.current) setClearingCache(false);
+    }
+  };
+
+  const handleRetryClearCache = async () => {
+    if (retryingCacheClear || clearingCache) return;
+    setRetryingCacheClear(true);
+    try {
+      await executeClearCache(false);
+    } catch (ex) {
+      flash("error", `重试清空缓存失败：${ex instanceof Error ? ex.message : String(ex)}`);
+    } finally {
+      if (mountedRef.current) setRetryingCacheClear(false);
     }
   };
 
@@ -580,11 +828,11 @@ export function DnsManager({
     setSavingRewrite(true);
     try {
       if (editingTarget) {
-        await api.updateDnsRewrite(editingTarget, { domain: d, answer: a, enabled: effectiveEnabled });
-        flash("ok", `已更新重写规则：${d} → ${a}`);
+        const res = await api.updateDnsRewrite(editingTarget, { domain: d, answer: a, enabled: effectiveEnabled });
+        applyMutationSyncFeedback(res, `已更新重写规则：${d} → ${a}`);
       } else {
-        await api.addDnsRewrite({ domain: d, answer: a, enabled: effectiveEnabled });
-        flash("ok", `已新增重写规则：${d} → ${a}`);
+        const res = await api.addDnsRewrite({ domain: d, answer: a, enabled: effectiveEnabled });
+        applyMutationSyncFeedback(res, `已新增重写规则：${d} → ${a}`);
       }
       setRewriteModalOpen(false);
       await Promise.all([fetchRewrites(), fetchStatus()]);
@@ -600,8 +848,8 @@ export function DnsManager({
     const key = `${item.domain}|${item.answer}`;
     setTogglingKey(key);
     try {
-      await api.updateDnsRewrite(item, { ...item, enabled: !item.enabled });
-      flash("ok", `已${!item.enabled ? "启用" : "停用"}重写：${item.domain}`);
+      const res = await api.updateDnsRewrite(item, { ...item, enabled: !item.enabled });
+      applyMutationSyncFeedback(res, `已${!item.enabled ? "启用" : "停用"}重写：${item.domain}`);
       await fetchRewrites();
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -614,8 +862,8 @@ export function DnsManager({
     if (!deleteTarget) return;
     setSavingRewrite(true);
     try {
-      await api.deleteDnsRewrite(deleteTarget.domain, deleteTarget.answer);
-      flash("ok", `已删除重写规则：${deleteTarget.domain}`);
+      const res = await api.deleteDnsRewrite(deleteTarget.domain, deleteTarget.answer);
+      applyMutationSyncFeedback(res, `已删除重写规则：${deleteTarget.domain}`);
       setDeleteTarget(null);
       await Promise.all([fetchRewrites(), fetchStatus()]);
     } catch (ex) {
@@ -672,7 +920,7 @@ export function DnsManager({
       if (mountedRef.current) {
         setUpstreamsModalOpen(false);
         setConfirmResetUpstreams(false);
-        flash("ok", res.message || "已保存内置 DNS 上游配置并即时生效");
+        applyMutationSyncFeedback(res, res.message || "已保存内置 DNS 上游配置并即时生效");
       }
       await Promise.all([fetchStatus(), fetchConfig()]);
     } catch (ex) {
@@ -695,7 +943,7 @@ export function DnsManager({
       if (mountedRef.current) {
         setUpstreamsModalOpen(false);
         setConfirmResetUpstreams(false);
-        flash("ok", res.message || "已恢复内置 DNS 环境变量默认上游");
+        applyMutationSyncFeedback(res, res.message || "已恢复内置 DNS 环境变量默认上游");
       }
       await Promise.all([fetchStatus(), fetchConfig()]);
     } catch (ex) {
@@ -742,6 +990,35 @@ export function DnsManager({
       : undefined;
   const isConfigured = dnsViewMode.isAdguard ? Boolean(dnsConfig?.configured ?? status?.configured) : Boolean(status?.configured);
   const isReachable = Boolean(status?.reachable);
+  effectiveProviderRef.current = dnsViewMode.effectiveProvider;
+  const multiGateway = isMultiGatewayPool(gatewayPool);
+  const showMultiGatewayDns = multiGateway && dnsViewMode.isBuiltin && dnsViewMode.activeReady;
+  const dnsPoolSummary = useMemo(
+    () => summarizeDnsSyncState(gatewayPool, fullDnsSyncDelivery, partialConfigFailures),
+    [gatewayPool, fullDnsSyncDelivery, partialConfigFailures]
+  );
+  const enabledNativeGateways = useMemo(
+    () => (gatewayPool?.gateways || []).filter((g) => g.enabled && g.driver === "native_agent"),
+    [gatewayPool]
+  );
+  const showingAllGateways = showMultiGatewayDns && logGatewayFilter === "all";
+
+  useEffect(() => {
+    const sanitized = sanitizeDnsGatewayScope(
+      logGatewayFilter,
+      dnsViewMode.effectiveProvider,
+      gatewayPool
+    );
+    if (sanitized !== logGatewayFilter) {
+      querylogReqSeqRef.current += 1;
+      logGatewayFilterRef.current = sanitized;
+      setLogGatewayFilter(sanitized);
+      setLogs([]);
+      setScannedCount(0);
+      setQuerylogGatewayErrors(null);
+      setExpandedLogKey(null);
+    }
+  }, [logGatewayFilter, dnsViewMode.effectiveProvider, gatewayPool]);
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -763,6 +1040,22 @@ export function DnsManager({
                   style={{ background: isReachable && status?.running ? "var(--good)" : "var(--warning)" }}
                 />
                 {isReachable && status?.running ? "内置 DNS 服务 · 运行中" : "内置 DNS 服务 · 未开启"}
+              </span>
+            )}
+            {!loadingStatus && showMultiGatewayDns && (
+              <span
+                data-testid="dns-pool-sync-badge"
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                style={{ background: dnsPoolSummary.bg, color: dnsPoolSummary.fg }}
+                title={dnsPoolSummary.items
+                  .map((it) => `${it.name}：${it.label}${it.error ? `（${it.error}）` : ""}`)
+                  .join("\n")}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: dnsPoolSummary.allSynced ? "var(--good)" : "var(--warning)" }}
+                />
+                {dnsPoolSummary.badgeLabel}
               </span>
             )}
             {!loadingStatus && dnsViewMode.isAdguard && status?.configured && (
@@ -814,6 +1107,18 @@ export function DnsManager({
                 <ShieldAlert size={14} style={{ color: "var(--warning)" }} />
               )}
               <span>过滤保护：{status.protection_enabled ? "已开启" : "已关闭"}</span>
+            </button>
+          )}
+          {showMultiGatewayDns && (
+            <button
+              type="button"
+              className="pp-btn text-xs"
+              data-testid="dns-sync-all-btn"
+              disabled={syncingAllDns}
+              onClick={() => void handleSyncDns()}
+            >
+              <RefreshCw size={13} className={syncingAllDns ? "animate-spin" : ""} />
+              {syncingAllDns ? "同步中..." : "同步至全部网关"}
             </button>
           )}
           {dnsViewMode.activeReady && status && (
@@ -1304,6 +1609,129 @@ export function DnsManager({
             </div>
           )}
 
+          {/* Multi-gateway partial DNS sync banner (only when any gateway needs sync) */}
+          {showMultiGatewayDns && !dnsPoolSummary.allSynced && (
+            <div
+              className="rounded-xl px-4 py-3 space-y-2 text-xs"
+              data-testid="dns-partial-sync-banner"
+              style={{
+                background: "var(--warning-soft)",
+                border: "1px solid var(--warning)",
+                color: "var(--warning-ink)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  部分网关内置 DNS 配置待同步（{dnsPoolSummary.pendingCount}/{dnsPoolSummary.totalEnabled}）
+                </span>
+                <button
+                  type="button"
+                  className="pp-btn !py-1 !px-2.5 text-[11px]"
+                  disabled={syncingAllDns}
+                  onClick={() => void handleSyncDns()}
+                >
+                  <RefreshCw size={11} className={syncingAllDns ? "animate-spin" : ""} />
+                  全部重新同步
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {dnsPoolSummary.items.map((item) => {
+                  const isRetrying = retryingDnsGatewayId === item.id;
+                  const chipStyle =
+                    item.status === "synced"
+                      ? { background: "var(--surface-1)", color: "var(--good-ink)", border: "1px solid var(--border)" }
+                      : item.status === "disabled"
+                      ? { background: "var(--surface-1)", color: "var(--text-muted)", border: "1px solid var(--border)" }
+                      : { background: "var(--surface-1)", color: "var(--warning-ink)", border: "1px solid var(--warning)" };
+                  return (
+                    <div
+                      key={item.id}
+                      className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px]"
+                      style={chipStyle}
+                    >
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {item.name}
+                      </span>
+                      <span>{item.label}</span>
+                      {item.error && (
+                        <span style={{ color: "var(--text-secondary)" }}>· {item.error}</span>
+                      )}
+                      {item.status === "pending_sync" && (
+                        <button
+                          type="button"
+                          className="pg-inline-action text-[11px] font-semibold cursor-pointer bg-transparent border-0"
+                          style={{ color: "var(--accent)" }}
+                          disabled={syncingAllDns || isRetrying}
+                          onClick={() => void handleSyncDns(item.id)}
+                        >
+                          {isRetrying ? "同步中..." : "重试同步"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* One-off DNS Cache Clear Partial Failure Banner (separate from config sync state) */}
+          {showMultiGatewayDns && cacheClearFailures.length > 0 && (
+            <div
+              className="rounded-xl px-4 py-3 space-y-2 text-xs"
+              data-testid="dns-cache-clear-failures-banner"
+              style={{
+                background: "var(--warning-soft)",
+                border: "1px solid var(--warning)",
+                color: "var(--warning-ink)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  部分备用网关 DNS 缓存清理未完成（不影响配置同步状态）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="pp-btn !py-1 !px-2.5 text-[11px]"
+                    disabled={retryingCacheClear || clearingCache}
+                    onClick={() => void handleRetryClearCache()}
+                  >
+                    <Eraser size={11} />
+                    {retryingCacheClear ? "清理中..." : "重试清空缓存"}
+                  </button>
+                  <button
+                    type="button"
+                    className="pg-text-btn"
+                    style={{ color: "inherit" }}
+                    onClick={() => setCacheClearFailures([])}
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {cacheClearFailures.map((item) => (
+                  <div
+                    key={item.id}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px]"
+                    style={{
+                      background: "var(--surface-1)",
+                      color: "var(--warning-ink)",
+                      border: "1px solid var(--warning)",
+                    }}
+                  >
+                    <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                      {item.name}
+                    </span>
+                    <span style={{ color: "var(--text-secondary)" }}>· {item.error}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Sub-tabs */}
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div
@@ -1368,6 +1796,24 @@ export function DnsManager({
                     </button>
                   )}
                 </div>
+
+                {showMultiGatewayDns && (
+                  <select
+                    className="pp-input text-xs"
+                    value={logGatewayFilter}
+                    onChange={(e) => handleGatewayFilterChange(e.target.value)}
+                    aria-label="按网关筛选查询日志"
+                    data-testid="dns-querylog-gateway-filter"
+                  >
+                    <option value="">当前承载网关</option>
+                    <option value="all">全部网关</option>
+                    {enabledNativeGateways.map((gw) => (
+                      <option key={gw.id} value={gw.id}>
+                        {gw.name}（{gw.role === "primary" ? "主" : "备"}）
+                      </option>
+                    ))}
+                  </select>
+                )}
 
                 <select
                   className="pp-input text-xs"
@@ -1444,6 +1890,30 @@ export function DnsManager({
                       </button>
                     );
                   })}
+                </div>
+              )}
+
+              {/* Partial querylog errors in All-Gateways mode */}
+              {showingAllGateways && querylogGatewayErrors && (
+                <div
+                  className="rounded-lg px-3 py-2 text-[11px] flex items-center gap-2 flex-wrap"
+                  style={{
+                    background: "var(--warning-soft)",
+                    color: "var(--warning-ink)",
+                    border: "1px solid var(--warning)",
+                  }}
+                >
+                  <AlertTriangle size={13} className="shrink-0" />
+                  <span>
+                    部分网关日志暂不可达：
+                    {Object.entries(querylogGatewayErrors)
+                      .map(([gwId, info]) => {
+                        const gwName =
+                          gatewayPool?.gateways.find((g) => g.id === gwId)?.name || gwId;
+                        return `${gwName}（${info.error}）`;
+                      })
+                      .join("；")}
+                  </span>
                 </div>
               )}
 
@@ -1579,6 +2049,26 @@ export function DnsManager({
                                     {row.query_type}
                                   </span>
                                 )}
+                                {showingAllGateways && (row.gateway_name || row.gateway_id) && (
+                                  <span
+                                    data-testid="dns-log-gateway-tag"
+                                    className="px-1.5 py-0 rounded text-[10px] font-medium shrink-0"
+                                    style={{
+                                      background:
+                                        row.gateway_id === "gw-primary"
+                                          ? "var(--accent-soft)"
+                                          : "var(--surface-2)",
+                                      color:
+                                        row.gateway_id === "gw-primary"
+                                          ? "var(--accent)"
+                                          : "var(--text-secondary)",
+                                      border: "1px solid var(--border)",
+                                    }}
+                                    title={`来源网关：${row.gateway_name || row.gateway_id}`}
+                                  >
+                                    {row.gateway_name || row.gateway_id}
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="py-2 px-3 align-middle min-w-0">
@@ -1685,6 +2175,14 @@ export function DnsManager({
                                     <span>
                                       时间：<span className="mono tabular-nums">{row.time || "-"}</span>
                                     </span>
+                                    {showingAllGateways && (row.gateway_name || row.gateway_id) && (
+                                      <span>
+                                        来源网关：
+                                        <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                                          {row.gateway_name || row.gateway_id}
+                                        </span>
+                                      </span>
+                                    )}
                                   </div>
 
                                   <div className="space-y-1">
@@ -1771,6 +2269,18 @@ export function DnsManager({
                             <div className="mono font-semibold break-all">{row.domain}</div>
                             <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                               {row.query_type && <span className="pp-chip !py-0 text-[10px] mono">{row.query_type}</span>}
+                              {showingAllGateways && (row.gateway_name || row.gateway_id) && (
+                                <span
+                                  className="px-1.5 py-0 rounded text-[10px] font-medium"
+                                  style={{
+                                    background: "var(--surface-1)",
+                                    color: "var(--text-secondary)",
+                                    border: "1px solid var(--border)",
+                                  }}
+                                >
+                                  {row.gateway_name || row.gateway_id}
+                                </span>
+                              )}
                               <span
                                 className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                                 style={{ background: badge.bg, color: badge.fg }}

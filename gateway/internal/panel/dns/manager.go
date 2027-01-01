@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +26,7 @@ type remoteDNSStatus struct {
 
 type Manager struct {
 	*gwdriver.Manager
+	writes         sync.Mutex
 	remoteDNS      atomic.Pointer[remoteDNSStatus]
 	ResolveDevice  func(string) (string, string)
 	DeviceSnapshot func() func(string) (string, string)
@@ -56,6 +58,7 @@ func (m *Manager) deviceResolvers() (func(string) (string, string), func(string)
 }
 
 func (m *Manager) Register(mux *http.ServeMux) {
+	api.Bind(mux, "POST /api/dns/sync", m.syncRoute)
 	for _, p := range []string{"GET /api/dns/config", "PUT /api/dns/config", "DELETE /api/dns/config", "POST /api/dns/config/test"} {
 		api.Bind(mux, p, m.configuration)
 	}
@@ -153,7 +156,10 @@ func (m *Manager) choose(ctx context.Context, all bool) provider {
 }
 
 func (m *Manager) resolve(ctx context.Context, all, summary bool) provider {
-	rt := m.Runtime()
+	rt, _ := m.Select("")
+	return m.resolveRuntime(ctx, all, summary, rt)
+}
+func (m *Manager) resolveRuntime(ctx context.Context, all, summary bool, rt config.Runtime) provider {
 	p := provider{driver: m.ForCurrent(rt), configured: rt.DNSProvider, agh: m.load()}
 	if summary && p.configured != "auto" {
 		p.effective = p.configured
@@ -173,8 +179,8 @@ func (m *Manager) resolve(ctx context.Context, all, summary bool) provider {
 			probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			if data, e := p.driver.Call(probe, "GET", "/v1/dns/status", nil); e == nil {
-				p.status = api.Copy(data, "enabled", "running", "listen", "upstream", "fallback_upstreams", "upstreams_source", "max_fallback_upstreams", "primary_degraded", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
-				if remote {
+				p.status = api.Copy(data, "enabled", "running", "rewrites_sha256", "upstreams_sha256", "listen", "upstream", "fallback_upstreams", "upstreams_source", "max_fallback_upstreams", "primary_degraded", "rewrites_count", "log_size", "log_capacity", "cache_entries", "num_dns_queries", "num_rewritten", "num_errors", "avg_processing_time_ms")
+				if remote && rt.GatewayCtlURL == m.Runtime().GatewayCtlURL {
 					m.remoteDNS.Store(&remoteDNSStatus{rt.GatewayCtlURL, p.status["enabled"] == true})
 				}
 			}
@@ -332,7 +338,9 @@ func empty() api.M {
 }
 
 func (m *Manager) Status(ctx context.Context) api.M {
-	p := m.choose(ctx, false)
+	return m.status(ctx, m.choose(ctx, false))
+}
+func (m *Manager) status(ctx context.Context, p provider) api.M {
 	out := empty()
 	switch p.effective {
 	case "builtin":
@@ -359,10 +367,23 @@ func (m *Manager) Status(ctx context.Context) api.M {
 func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/dns/")
 	ctx := r.Context()
+	if id := r.URL.Query().Get("gateway_id"); id != "" && (path == "status" || path == "querylog") {
+		return m.readPool(r, path, id)
+	}
 	if path == "status" {
 		return m.Status(ctx), nil
 	}
-	p := m.choose(ctx, false)
+	var p provider
+	if r.Method != "GET" {
+		m.writes.Lock()
+		defer m.writes.Unlock()
+		p = m.resolveRuntime(ctx, false, false, m.Runtime())
+		if p.status == nil && (p.effective == "builtin" || p.configured == "auto" && p.agh.base == "" && len(m.Pool()) > 1) {
+			return api.Fail(502, "主网关内置 DNS 不可达，请检查连接后重试同步")
+		}
+	} else {
+		p = m.choose(ctx, false)
+	}
 	disabled := p.effective == "disabled" || p.effective == "adguard" && p.agh.base == ""
 	builtin := p.effective == "builtin"
 	if path == "querylog" {
@@ -475,6 +496,9 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	var rows []any
 	if builtin {
+		if method != "GET" && (path == "rewrites" || path == "upstreams" && method == "PUT") && len(m.Pool()) > 1 {
+			return m.mutatePool(ctx, p, path, method, body, result)
+		}
 		data, e := p.driver.Call(ctx, method, "/v1/dns/"+path, body)
 		if errors.Is(e, gwdriver.ErrInvalid) {
 			if path == "upstreams" {
@@ -484,6 +508,15 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		if e != nil {
 			return api.Fail(502, "内置 DNS 接口不可用")
+		}
+		if method != "GET" {
+			mirror := data
+			if path == "rewrites" {
+				mirror, e = p.driver.Call(ctx, "GET", "/v1/dns/rewrites", nil)
+			}
+			if path != "cache/clear" && (e != nil || m.saveMirror(path, mirror) != nil) {
+				return api.Fail(502, "主网关已修改，但面板保存 DNS 快照失败，请检查存储后重试")
+			}
 		}
 		rows = api.Arr(data["items"])
 		if it := api.Obj(data["item"]); it != nil {
@@ -521,6 +554,9 @@ func (m *Manager) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 			}
 		}
 		return api.M{"configured": true, "items": items}, nil
+	}
+	if builtin {
+		return m.fan(ctx, result, "", path)
 	}
 	return result, nil
 }

@@ -131,11 +131,18 @@ func GatewayListenHost(embedded bool, rt config.Runtime, listen string) string {
 // LocalInbounds exposes only gateway listeners reachable from the panel.
 // The proxy URL may include credentials and must never enter a response.
 func LocalInbounds(st *api.State, rt config.Runtime) (local bool, mixed *url.URL, dns string) {
-	if !localGateway(st.Config.Embedded, rt) {
+	return DiagnosticInbounds(st, rt, false)
+}
+
+// DiagnosticInbounds is only used for explicit gateway diagnostics. Local
+// subscription and ruleset fetches keep their local-only transport checks.
+func DiagnosticInbounds(st *api.State, rt config.Runtime, standby bool) (local bool, mixed *url.URL, dns string) {
+	embedded := st.Config.Embedded && !standby
+	if !standby && !localGateway(embedded, rt) {
 		return false, nil, ""
 	}
 	list := gatewayInbounds(st)
-	if list == nil && canUseLocalGatewayLoopback(st.Config.Embedded, rt.GatewayAPIURL) {
+	if list == nil && !standby && canUseLocalGatewayLoopback(embedded, rt.GatewayAPIURL) {
 		return true, &url.URL{Scheme: "http", Host: "127.0.0.1:7890"}, ""
 	}
 	for _, raw := range list {
@@ -144,7 +151,7 @@ func LocalInbounds(st *api.State, rt config.Runtime) (local bool, mixed *url.URL
 		if listen == "" {
 			listen = "127.0.0.1"
 		}
-		host := GatewayListenHost(st.Config.Embedded, rt, listen)
+		host := GatewayListenHost(embedded, rt, listen)
 		if host == "" {
 			continue
 		}

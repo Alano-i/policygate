@@ -128,6 +128,9 @@ func (k *Resolver) topology(deployment string, p api.M) (string, string) {
 // Resolve may consult a local controller even when remote probes are disabled.
 func (k *Resolver) Resolve(refresh, allowProbe bool) api.M {
 	k.live(refresh, allowProbe)
+	if allowProbe {
+		k.probeMembers(refresh)
+	}
 	return k.snapshot(refresh, false)
 }
 
@@ -192,6 +195,7 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 		k.local = probe(k.Config.SingBoxBin)
 		k.checked = true
 	}
+	p, warning, hasStandby := k.poolCaps(p)
 	source := api.Or(api.S(p, "source"), "native_agent_live")
 	detected, _ := version(api.S(p, "detected_version"))
 	eff := detected
@@ -207,6 +211,13 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 		source = "safe_baseline_112"
 		stale = false
 		p = nil
+	}
+	if hasStandby && detected != "" {
+		_, actual := version(detected)
+		_, requested := version(eff)
+		if slices.Compare(actual[:], requested[:]) < 0 {
+			eff = detected
+		}
 	}
 	_, v := version(eff)
 	profile := "legacy"
@@ -329,6 +340,9 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 		c["runtime_supported"] = runtimeOK
 		caps = append(caps, c)
 	}
+	if warning != "" {
+		m["version_drift_warning"] = warning
+	}
 	m["effective_map"] = features
 	m["capabilities"] = caps
 	m["summary"] = summary
@@ -337,7 +351,7 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 }
 
 func Summary(m api.M) api.M {
-	return api.Copy(m, "driver", "effective_version", "effective_profile", "detected_version", "version_override", "source", "stale", "tags_known", "version_mismatch_with_local", "unlocked_features", "summary")
+	return api.Copy(m, "driver", "effective_version", "effective_profile", "detected_version", "version_override", "source", "stale", "tags_known", "version_mismatch_with_local", "version_drift_warning", "unlocked_features", "summary")
 }
 
 func Compat(m api.M) api.M {

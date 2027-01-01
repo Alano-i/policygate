@@ -62,6 +62,13 @@ func (d *row) observe(item M) {
 
 func (c *Center) overview(r *http.Request, _ M) (M, *api.Failure) {
 	rt := c.Runtime()
+	if c.Drivers != nil {
+		var ok bool
+		rt, ok = c.Drivers.Select(r.URL.Query().Get("gateway_id"))
+		if !ok {
+			return api.Bad("未找到指定网关")
+		}
+	}
 	snapshot, err := runtime.Clash(r.Context(), rt, "connections", 3*time.Second)
 	meta := map[string]M{}
 	items := api.Arr(snapshot["connections"])

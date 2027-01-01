@@ -34,6 +34,7 @@ import {
 } from "../components/ui";
 import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
+import { GatewayPoolCard } from "../components/GatewayPoolCard";
 import type { GuideTabId } from "../components/NetworkingGuideModal";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
 import { NotificationsCard } from "../components/NotificationsCard";
@@ -114,6 +115,7 @@ import {
   sourceBadgeMeta,
 } from "../utils/settingsMeta";
 import { deriveControlChannelBridge, deriveMonitorChannelBridge } from "../utils/uiHelpers";
+import { canManageGatewayPool } from "../utils/gatewayPool";
 import { displayVer, isKernelTask, shouldShowKernelUpdateBadge } from "../utils/systemUpdate";
 
 interface SystemSettingsProps {
@@ -153,6 +155,7 @@ export function SystemSettings({
   const [sources, setSources] = useState<Record<string, SettingSource>>({});
   const [embeddedGateway, setEmbeddedGateway] = useState<boolean | null>(null);
   const [raRefreshSignal, setRaRefreshSignal] = useState(0);
+  const [poolRefreshSignal, setPoolRefreshSignal] = useState(0);
   const [sysUpdate, setSysUpdate] = useState<SystemUpdateStatusResponse | null>(null);
   const [sysUpdateLoading, setSysUpdateLoading] = useState(false);
   const [sysUpdateError, setSysUpdateError] = useState("");
@@ -725,6 +728,7 @@ export function SystemSettings({
       setGatewayCtlToken("");
       setClearGatewayCtlToken(false);
       setRaRefreshSignal((n) => n + 1);
+      setPoolRefreshSignal((n) => n + 1);
       await Promise.all([fetchKernelCapabilities(true), onSettingsChanged()]);
       flash(
         "ok",
@@ -2235,6 +2239,18 @@ export function SystemSettings({
                 onChangeTargetVersion={handleChangeTargetVersion}
                 onToggleFeature={handleToggleKernelFeature}
               />
+
+              {/* Multi-Gateway Pool Card (native_agent & non-client_only only) */}
+              {canManageGatewayPool(deploymentMode, gatewayDriver) && (
+                <GatewayPoolCard
+                  admin={admin}
+                  versionDriftWarning={kernelCaps?.version_drift_warning}
+                  refreshSignal={poolRefreshSignal}
+                  onPoolChanged={async () => {
+                    await Promise.all([fetchKernelCapabilities(true), onSettingsChanged()]);
+                  }}
+                />
+              )}
             </>
           );
         })()}

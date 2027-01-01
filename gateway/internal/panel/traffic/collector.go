@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/devices"
@@ -50,7 +51,7 @@ type TrafficCollector struct {
 	connected                       bool
 	lastError, lastEvent, lastFlush any
 	flushes                         int
-	disconnect                      context.CancelFunc
+	readers                         int
 	reconnect, resync               chan struct{}
 }
 
@@ -148,20 +149,27 @@ func track(m, item M, v container) tracked {
 // process is called serially by the WebSocket reader. Existing connections
 // retain their baseline across reconnects and are evicted on disappearance.
 func (c *TrafficCollector) process(ctx context.Context, items []any, now time.Time) {
+	c.processGateway(ctx, "", items, now)
+}
+func (c *TrafficCollector) processGateway(ctx context.Context, namespace string, items []any, now time.Time) {
 	meta := map[string]M{}
 	for _, raw := range items {
 		v := api.Obj(raw)
 		if id := api.S(v, "id"); id != "" {
-			meta[id] = api.Obj(v["metadata"])
+			meta[namespace+id] = api.Obj(v["metadata"])
 		}
 	}
-	resolved := c.resolve(ctx, meta, false)
+	resolved := c.resolve(ctx, meta, nil)
 	c.mu.Lock()
 	next := make(map[string]tracked, len(meta))
 	for _, raw := range items {
 		item := api.Obj(raw)
 		id := api.S(item, "id")
-		if _, ok := next[id]; ok || id == "" {
+		if id == "" {
+			continue
+		}
+		id = namespace + id
+		if _, ok := next[id]; ok {
 			continue
 		}
 		tr, exists := c.active[id]
@@ -192,6 +200,10 @@ func (c *TrafficCollector) process(ctx context.Context, items []any, now time.Ti
 	}
 	var closed []tracked
 	for id, tr := range c.active {
+		if !strings.HasPrefix(id, namespace) {
+			next[id] = tr
+			continue
+		}
 		if _, present := next[id]; !present && !tr.closed {
 			closed = append(closed, tr)
 		}
@@ -205,12 +217,9 @@ func (c *TrafficCollector) process(ctx context.Context, items []any, now time.Ti
 
 func (c *TrafficCollector) Reconnect() {
 	c.mu.Lock()
-	cancel := c.disconnect
 	c.direct = nil
 	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+
 	select {
 	case c.reconnect <- struct{}{}:
 	default:
@@ -221,7 +230,7 @@ func (c *TrafficCollector) Reconnect() {
 	}
 }
 
-func (c *TrafficCollector) subscribe(ctx context.Context, v config.Runtime) bool {
+func (c *TrafficCollector) subscribe(ctx context.Context, v config.Runtime, namespace string) bool {
 	if !gwdriver.ValidURL(v.GatewayAPIURL) {
 		return false
 	}
@@ -235,6 +244,8 @@ func (c *TrafficCollector) subscribe(ctx context.Context, v config.Runtime) bool
 	defer ws.CloseNow()
 	ws.SetReadLimit(32 << 20)
 	c.mu.Lock()
+	c.readers++
+	defer func() { c.mu.Lock(); c.readers--; c.connected = c.readers > 0; c.mu.Unlock() }()
 	c.connected = true
 	c.lastError = nil
 	c.mu.Unlock()
@@ -249,7 +260,7 @@ func (c *TrafficCollector) subscribe(ctx context.Context, v config.Runtime) bool
 		}
 		api.Redact(frame, v.GatewayAPISecret, c.Config.AdminToken)
 		if items, ok := frame["connections"]; ok && (items == nil || api.Arr(items) != nil) {
-			c.process(ctx, api.Arr(items), time.Now())
+			c.processGateway(ctx, namespace, api.Arr(items), time.Now())
 		}
 	}
 }
@@ -285,34 +296,77 @@ func (c *TrafficCollector) Run(ctx context.Context) {
 		}
 	}()
 	defer wg.Wait()
-	backoff := 2 * time.Second
+	type reader struct {
+		entry  gwdriver.GatewayEntry
+		cancel context.CancelFunc
+		done   chan struct{}
+	}
+	readers := map[string]reader{}
+	m := gwdriver.Manager{State: c.State}
+	tick := time.NewTicker(3 * time.Second)
+	defer tick.Stop()
+	force := false
 	for ctx.Err() == nil {
-		child, cancel := context.WithCancel(ctx)
-		c.mu.Lock()
-		c.disconnect = cancel
-		c.mu.Unlock()
-		v := c.Runtime()
-		enabled := v.GatewayAPIURL != "" && v.DeploymentMode != "client_only"
-		if enabled && c.subscribe(child, v) {
-			backoff = 2 * time.Second
+		rt := m.Runtime()
+		targets := m.Targets(false)
+		wanted := map[string]gwdriver.GatewayEntry{}
+		for _, g := range targets {
+			if g.APIURL != "" && rt.DeploymentMode != "client_only" {
+				ns := ""
+				if g.Driver == "native_agent" {
+					ns = g.ID + ":"
+				}
+				wanted[ns] = g
+			}
 		}
-		c.mu.Lock()
-		c.disconnect = nil
-		c.connected = false
-		c.lastError = nil
-		if enabled && child.Err() == nil {
-			c.lastError = "Clash WebSocket disconnected"
+		for ns, old := range readers {
+			g, ok := wanted[ns]
+			if !force && ok && old.entry == g {
+				continue
+			}
+			old.cancel()
+			<-old.done
+			delete(readers, ns)
+			if !ok {
+				c.processGateway(ctx, ns, nil, time.Now())
+			}
 		}
-		c.mu.Unlock()
-		cancel()
-		if !enabled {
-			backoff = 3 * time.Second
+		for ns, g := range wanted {
+			if _, exists := readers[ns]; exists {
+				continue
+			}
+			child, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			readers[ns] = reader{g, cancel, done}
+			wg.Add(1)
+			go func() { defer wg.Done(); defer close(done); c.readGateway(child, g.Runtime(rt), ns) }()
 		}
+		force = false
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.reconnect:
+			force = true
+		case <-tick.C:
+		}
+	}
+}
+
+func (c *TrafficCollector) readGateway(ctx context.Context, v config.Runtime, ns string) {
+	backoff := 2 * time.Second
+	for ctx.Err() == nil {
+		if c.subscribe(ctx, v, ns) {
 			backoff = 2 * time.Second
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		c.mu.Lock()
+		c.lastError = ns + "网关连接已断开，正在重试"
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
 		case <-time.After(backoff):
 			backoff = min(15*time.Second, backoff*18/10)
 		}

@@ -140,6 +140,9 @@ func (k *Resolver) recordAt(gen, epoch uint64, p api.M) {
 	p["probed_at"] = api.Now()
 	p["probed_epoch"] = time.Now().Unix()
 	_ = store.WriteJSON(filepath.Join(k.DataDir, file), p)
+	if k.Drivers != nil && len(k.Drivers.Pool()) > 1 {
+		_ = store.WriteJSON(filepath.Join(k.DataDir, memberFile(gwdriver.PrimaryID)), p)
+	}
 }
 
 func fastLocal(d gwdriver.GatewayController) bool {

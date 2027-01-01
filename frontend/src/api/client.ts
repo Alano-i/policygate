@@ -1,6 +1,7 @@
 import type { BoostRequest, DeviceBoost, DeviceOverview } from "../utils/deviceCenter";
 import type { Channel, Delivery, Evaluation, GuardForm, GuardSnapshot, HistoryItem, NotificationConfig } from "../utils/automation";
 import type {
+  AllDnsStatusResponse,
   ExternalSubscriptionsResponse,
   ClashConnectionsSnapshot,
   ClosedConnectionsResponse,
@@ -33,14 +34,24 @@ import type {
   DnsRewriteItem,
   DnsRewritesResponse,
   DnsStatusResponse,
+  DnsSyncResponse,
   DomainTestResponse,
   DomainDiagnostics,
   EnrichConnectionsResponse,
   FeatureFlags,
   GatewayCapabilitiesResponse,
   GatewayDriverKind,
+  GatewayJoinTokenRequest,
+  GatewayJoinTokenResponse,
   GatewayOverlayDetectResponse,
+  GatewayPoolAddInput,
+  GatewayPoolEditInput,
+  GatewayPoolInitialSyncResponse,
+  GatewayPoolResponse,
+  GatewayPoolSavedResponse,
+  GatewayPoolTestResponse,
   GatewaySync,
+  GatewaySyncMap,
   GatewayOverlayResponse,
   GatewayTestResponse,
   GeositePreviewResponse,
@@ -165,6 +176,23 @@ export class ApiError extends Error {
 const REMOTE_ACCESS_CSRF_HEADERS: Record<string, string> = {
   "X-PolicyGate-CSRF": "1",
 };
+
+const GATEWAY_REAPPLY_TIMEOUT_MS = 60_000;
+
+function withGatewayQuery(path: string, gatewayId?: string): string {
+  const id = (gatewayId || "").trim();
+  if (!id) return path;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}gateway_id=${encodeURIComponent(id)}`;
+}
+
+function getDnsStatusRequest(gatewayId: "all"): Promise<AllDnsStatusResponse>;
+function getDnsStatusRequest(gatewayId?: string): Promise<DnsStatusResponse>;
+function getDnsStatusRequest(gatewayId?: string): Promise<DnsStatusResponse | AllDnsStatusResponse> {
+  return req<DnsStatusResponse | AllDnsStatusResponse>(
+    withGatewayQuery("/api/dns/status", gatewayId)
+  );
+}
 
 function parseRevisionFromEtag(etag: string | null | undefined, fallback?: number): number | undefined {
   if (!etag) return fallback;
@@ -411,6 +439,60 @@ export const api = {
       refresh ? "/api/gateway/capabilities?refresh=1" : "/api/gateway/capabilities"
     ),
 
+  // Multi-Gateway Pool (Phase 1)
+  getGateways: () => req<GatewayPoolResponse>("/api/gateways"),
+  addGateway: (payload: GatewayPoolAddInput) =>
+    req<GatewayPoolSavedResponse>("/api/gateways", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  updateGateway: (id: string, payload: GatewayPoolEditInput) =>
+    req<GatewayPoolSavedResponse>(`/api/gateways/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  deleteGateway: (id: string) =>
+    req<GatewayPoolSavedResponse>(`/api/gateways/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+    }),
+  testGateway: (id: string) =>
+    req<GatewayPoolTestResponse>(`/api/gateways/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({}),
+    }),
+  reapplyGateway: async (id: string): Promise<GatewayPoolInitialSyncResponse> => {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), GATEWAY_REAPPLY_TIMEOUT_MS);
+    try {
+      return await req<GatewayPoolInitialSyncResponse>(
+        `/api/gateways/${encodeURIComponent(id)}/reapply`,
+        {
+          method: "POST",
+          headers: REMOTE_ACCESS_CSRF_HEADERS,
+          body: JSON.stringify({}),
+          signal: controller.signal,
+        }
+      );
+    } catch (ex) {
+      if (controller.signal.aborted) {
+        throw new Error("补发超时（超过 60 秒），请稍后刷新网关池确认同步状态");
+      }
+      throw ex;
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  },
+  createGatewayJoinToken: (payload: GatewayJoinTokenRequest = {}) =>
+    req<GatewayJoinTokenResponse>("/api/gateways/join-token", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+
   // Policy
   getPolicy: () => req<PolicyResponse>("/api/policy"),
   savePolicy: (policy: PolicyDocument) =>
@@ -424,10 +506,14 @@ export const api = {
       body: JSON.stringify({ raw_yaml }),
     }),
   resetDraft: () => req<PolicyResponse>("/api/policy/reset-draft", { method: "POST" }),
-  diagnoseDomain: (domain: string, signal: AbortSignal, port: 443 | 80 = 443) =>
-    req<DomainDiagnostics>("/api/diagnostics/domain", {
+  diagnoseDomain: (domain: string, signal: AbortSignal, port: 443 | 80 = 443, gatewayId?: string) =>
+    req<DomainDiagnostics>(withGatewayQuery("/api/diagnostics/domain", gatewayId), {
       method: "POST",
-      body: JSON.stringify({ domain, port }),
+      body: JSON.stringify({
+        domain,
+        port,
+        ...(gatewayId ? { gateway_id: gatewayId } : {}),
+      }),
       signal,
     }),
   testDomain: (query: string) =>
@@ -549,12 +635,23 @@ export const api = {
     req<{ cleared: boolean; recalibrating: boolean }>("/api/dashboard/origin", { method: "DELETE" }),
   getDashboardLatencyHistory: (hours: 12 | 24 = 24) =>
     req<DashboardLatencyHistoryResponse>(`/api/dashboard/latency-history?hours=${hours}`),
-  getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
-  getRuntimeMode: () => req<RuntimeMode>("/api/runtime/mode"),
+  getRuntimeOverview: (gatewayId?: string) =>
+    req<RuntimeOverview>(withGatewayQuery("/api/runtime/overview", gatewayId)),
+  getRuntimeMode: (gatewayId?: string) =>
+    req<RuntimeMode>(withGatewayQuery("/api/runtime/mode", gatewayId)),
   setRuntimeMode: (mode: ClashMode) =>
     req<RuntimeMode>("/api/runtime/mode", { method: "PATCH", body: JSON.stringify({ mode }) }),
-  testProxyDelays: (names: string[], url?: string, timeout_ms?: number) =>
-    req<DelayTestResponse>("/api/runtime/delay-test", {
+  testProxyDelays: (names: string[], url?: string, timeout_ms?: number, gatewayId?: string) =>
+    req<DelayTestResponse>(withGatewayQuery("/api/runtime/delay-test", gatewayId), {
+      method: "POST",
+      body: JSON.stringify({
+        names,
+        ...(url ? { url } : {}),
+        ...(timeout_ms ? { timeout_ms } : {}),
+      }),
+    }),
+  runDelayTest: (names: string[], url?: string, timeout_ms?: number, gatewayId?: string) =>
+    req<DelayTestResponse>(withGatewayQuery("/api/runtime/delay-test", gatewayId), {
       method: "POST",
       body: JSON.stringify({
         names,
@@ -742,6 +839,8 @@ export const api = {
       compile_warnings: string[];
       diff: StructuredDiff;
       live: SystemStatus["live"];
+      gateway_sync?: GatewaySync | null;
+      gateway_syncs?: GatewaySyncMap | null;
     }>("/api/publish/diff"),
   listHistory: () =>
     req<{ commits: HistoryCommit[]; live: SystemStatus["live"] }>("/api/history"),
@@ -781,7 +880,14 @@ export const api = {
       method: "DELETE",
       headers: REMOTE_ACCESS_CSRF_HEADERS,
     }),
-  getDnsStatus: () => req<DnsStatusResponse>("/api/dns/status"),
+  getDnsStatus: getDnsStatusRequest,
+  getAllDnsStatus: () => req<AllDnsStatusResponse>("/api/dns/status?gateway_id=all"),
+  syncDns: (gatewayId?: string) =>
+    req<DnsSyncResponse>("/api/dns/sync", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(gatewayId ? { gateway_id: gatewayId } : {}),
+    }),
   getDnsQuerylog: (params?: {
     search?: string;
     response_status?: string;
@@ -789,7 +895,8 @@ export const api = {
     older_than?: string;
     client?: string;
     mode?: "fast" | "deep";
-  }) => {
+    gateway_id?: string;
+  }, gatewayId?: string) => {
     const qs = new URLSearchParams();
     if (params?.search) qs.set("search", params.search);
     if (params?.response_status && params.response_status !== "all") {
@@ -799,6 +906,8 @@ export const api = {
     if (params?.older_than) qs.set("older_than", params.older_than);
     if (params?.client) qs.set("client", params.client);
     if (params?.mode) qs.set("mode", params.mode);
+    const effectiveGatewayId = (gatewayId ?? params?.gateway_id ?? "").trim();
+    if (effectiveGatewayId) qs.set("gateway_id", effectiveGatewayId);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return req<DnsQuerylogResponse>(`/api/dns/querylog${suffix}`);
   },
@@ -845,7 +954,11 @@ export const api = {
     }),
 
   // One-Click Chain Diagnostics
-  runDiagnostics: () => req<DiagnosticsRunResponse>("/api/diagnostics/run", { method: "POST" }),
+  runDiagnostics: (gatewayId?: string) =>
+    req<DiagnosticsRunResponse>(withGatewayQuery("/api/diagnostics/run", gatewayId), {
+      method: "POST",
+      body: JSON.stringify(gatewayId ? { gateway_id: gatewayId } : {}),
+    }),
 
   // Setup Wizard & Hot-Reloadable System Settings
   getSetupStatus: () => req<SetupStatusResponse>("/api/setup/status"),

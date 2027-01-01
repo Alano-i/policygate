@@ -11,12 +11,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/dns"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/runtime"
 	"policygate/gateway/internal/panel/traffic"
 )
@@ -30,25 +30,42 @@ type observation struct {
 
 type Cache struct {
 	settings *config.RuntimeSettingsStore
-	last     atomic.Pointer[observation]
+	last     sync.Map
+	active   func() string
 }
 
 // Latest returns the immutable response of a manual run for this configuration.
 func (c *Cache) Latest() api.M {
-	if v := c.last.Load(); v != nil && v.generation == c.settings.Generation() {
+	id := gwdriver.PrimaryID
+	if c.active != nil {
+		id = c.active()
+	}
+	return c.LatestFor(id)
+}
+func (c *Cache) LatestFor(id string) api.M {
+	raw, _ := c.last.Load(id)
+	if v, _ := raw.(*observation); v != nil && v.generation == c.settings.Generation() {
 		return v.result
 	}
 	return nil
 }
 
 func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) *Cache {
-	cache := &Cache{settings: d.Settings}
-	api.Bind(m, "POST /api/diagnostics/run", func(r *http.Request, _ api.M) (api.M, *api.Failure) {
+	cache := &Cache{settings: d.Settings, active: d.ActiveID}
+	api.Bind(m, "POST /api/diagnostics/run", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		generation := d.Settings.Generation()
 		start := time.Now()
-		rt := d.Runtime()
+		id := api.Or(r.URL.Query().Get("gateway_id"), api.S(b, "gateway_id"), d.ActiveID())
+		rt, ok := d.Select(id)
+		if !ok {
+			return api.Bad("未找到指定网关")
+		}
+		if id != gwdriver.PrimaryID {
+			u, _ := url.Parse(rt.GatewayCtlURL)
+			rt.DiagDNSServer = net.JoinHostPort(u.Hostname(), "53")
+		}
 		driver := d.ForCurrent(rt)
 		checks := make([]api.M, 5)
 		var wg sync.WaitGroup
@@ -62,7 +79,7 @@ func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) *Cache {
 			}()
 		}
 		launch(0, "agh", "AdGuard Home DNS 服务", func() (string, string, api.M) {
-			status := d.Status(ctx)
+			status := d.StatusFor(ctx, id)
 			if status["configured"] != true {
 				return "skipped", "尚未配置 DNS 服务", status
 			}
@@ -107,7 +124,7 @@ func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) *Cache {
 			}
 		}
 		var remote api.M
-		if cached != nil {
+		if cached != nil && id == gwdriver.PrimaryID {
 			remote = cached()
 		}
 		out := api.M{
@@ -119,7 +136,8 @@ func Register(m *http.ServeMux, d *dns.Manager, cached func() api.M) *Cache {
 			"checks":           checks,
 			"remote_access":    remote,
 		}
-		cache.last.Store(&observation{generation, out})
+		out["gateway_id"] = id
+		cache.last.Store(id, &observation{generation, out})
 		return out, nil
 	})
 	return cache

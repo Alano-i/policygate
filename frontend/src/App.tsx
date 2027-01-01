@@ -740,6 +740,7 @@ function Panel({
                 <div key={tab} className={resolveMainContentClassName(animateMainEntrance)}>
                 {tab === "overview" && (
                   <Overview
+                    admin={Boolean(onLogout)}
                     modeControl={modeControl}
                     animateEntrance={animateMainEntrance}
                     features={status?.features}
@@ -770,6 +771,7 @@ function Panel({
                 ))}
                 {tab === "dns" && (
                   <DnsManager
+                    admin={Boolean(onLogout)}
                     onAddRule={jumpToRuleWithDomain}
                     policyData={policyData}
                     onPolicyUpdated={handlePolicyUpdated}
@@ -831,6 +833,7 @@ function Panel({
                 {tab === "publish" && status && (
                   <PublishHistory
                     status={status}
+                    admin={Boolean(onLogout)}
                     policyRevision={policyRevision}
                     onRefreshAll={refreshAll}
                     policyBusy={policyBusy}

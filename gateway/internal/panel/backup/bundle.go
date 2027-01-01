@@ -23,8 +23,10 @@ import (
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
 
+	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/store"
 )
@@ -36,7 +38,7 @@ const tokens = "secrets/tokens.json"
 const runtimeFile = "secrets/runtime_settings.json"
 
 var paths = []string{
-	"data/policy.yaml", "data/quota_guard.json", "data/dns_rewrites.json",
+	"data/policy.yaml", "data/quota_guard.json", "data/dns_rewrites.json", "data/dns_upstreams.json", "secrets/gateways.json",
 	"secrets/nodes.json", "secrets/subscriptions.json", runtimeFile, tokens,
 	"secrets/notifications.json", "secrets/vps_monitors.json", "secrets/home-wg.json",
 	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
@@ -166,6 +168,7 @@ func validateOpenWrtPrivateKey(raw []byte) error {
 	}
 	return nil
 }
+
 var ref = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 var invalid = errors.New("invalid snapshot")
 
@@ -378,6 +381,15 @@ func (s *Service) validate(b Bundle) (api.M, error) {
 			}
 			m := api.Obj(doc)
 			switch name {
+			case "secrets/gateways.json":
+				if !gwdriver.ValidatePool(raw) {
+					return nil, invalid
+				}
+			case "data/dns_upstreams.json":
+				var u gateway.DNSUpstreams
+				if json.Unmarshal(raw, &u) != nil || u.Validate() != nil {
+					return nil, invalid
+				}
 			case "data/dns_rewrites.json", "data/quota_guard.json", "secrets/nodes.json", "secrets/subscriptions.json", tokens, "secrets/vps_monitors.json":
 				key := strings.TrimSuffix(filepath.Base(name), ".json")
 				if key == "vps_monitors" {

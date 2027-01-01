@@ -214,7 +214,13 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
 		defer cancel()
-		return api.Obj(s.reload(commitCtx, m, ts)["gateway_sync"]), nil
+		sync := s.reload(commitCtx, m, ts)
+		primary := api.Obj(sync["gateway_sync"])
+		if peers := api.Obj(sync["gateway_syncs"]); peers != nil {
+			primary = maps.Clone(primary)
+			primary["gateway_syncs"] = peers
+		}
+		return primary, nil
 	}
 	if s.Remote != nil && (s.busy == nil || !s.busy.Load()) {
 		s.Remote.Reconcile(r.Context())
@@ -249,7 +255,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	s.Live.RUnlock()
 	synced := s.synced(m)
-	res := api.M{"gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced, "publish_busy": publishBusy}
+	res := api.M{"gateway_syncs": m["gateway_syncs"], "gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced, "publish_busy": publishBusy}
 	draft, _ := s.ReadPolicy()
 	dirty := remoteChanged || string(draft) != string(live) || nodeparser.Dirty(s.State, m) || (delta != nil && delta["fallback_spec_changed"] == true)
 	if j != nil {

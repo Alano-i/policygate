@@ -194,6 +194,10 @@ func (s *Service) InstallPrivate(i, idx, sync api.M) (api.M, error) {
 	j := &batch{fp: api.S(i, "nodes_fingerprint"), compat: api.Obj(i["singbox_compat"]), kernel: api.Obj(i["target_kernel"]), meta: i, private: api.M{"artifact_storage": "private", "private_generation": idx["generation"], "sizes": idx["sizes"], "device_sizes": idx["device_sizes"], "remote_access": ra, "gateway_sync": sync}}
 	j.raw, _ = i["policy_yaml"].(string)
 	j.result.Rules = api.Obj(i["rules_json"])
+	if peers := api.Obj(i["gateway_syncs"]); peers != nil {
+		peers[gwdriver.PrimaryID] = sync
+		j.private["gateway_syncs"] = peers
+	}
 	if rawSpec, ok := i["fallback_spec"]; ok && rawSpec != nil {
 		if b, err := json.Marshal(rawSpec); err == nil {
 			var spec fallbackspec.Spec

@@ -15,9 +15,9 @@ import (
 )
 
 type traceKey struct {
-	generation  uint64
-	source, tag string
-	request     routetrace.Request
+	generation           uint64
+	source, tag, gateway string
+	request              routetrace.Request
 }
 
 type cachedTrace struct {
@@ -53,6 +53,7 @@ func (c *traceCache) put(key traceKey, result routetrace.RouteTraceResult, now t
 }
 
 type traceOptions struct {
+	Gateway      string `json:"gateway_id"`
 	Protocol     string `json:"protocol"`
 	MaxHops      int    `json:"max_hops"`
 	DisableGeoIP bool   `json:"disable_geoip"`
@@ -73,6 +74,7 @@ func readTrace(w http.ResponseWriter, r *http.Request, m *gwdriver.Manager) (tra
 			return key, false, routetrace.ErrInvalid
 		}
 		q.Target, q.Port = input.Target, input.Port
+		key.gateway = api.Or(r.URL.Query().Get("gateway_id"), input.Gateway, m.ActiveID())
 		q.Protocol, q.MaxHops, q.DisableGeoIP = input.Protocol, input.MaxHops, input.DisableGeoIP
 		return key, false, nil
 	}
@@ -92,6 +94,7 @@ func readTrace(w http.ResponseWriter, r *http.Request, m *gwdriver.Manager) (tra
 	for _, node := range inv.Nodes {
 		if api.S(node, "tag") == input.Tag {
 			key.source, key.tag = input.Source, input.Tag
+			key.gateway = api.Or(r.URL.Query().Get("gateway_id"), input.Gateway, m.ActiveID())
 			q.Protocol, q.MaxHops, q.DisableGeoIP = input.Protocol, input.MaxHops, input.DisableGeoIP
 			q.Target, _ = node["server"].(string)
 			if q.Protocol != "icmp" {
@@ -117,6 +120,11 @@ func registerRouteTrace(mux *http.ServeMux, m *gwdriver.Manager, onResult func(s
 		key, refresh, err := readTrace(w, r, m)
 		if err != nil {
 			fail(err)
+			return
+		}
+		rt, ok := m.Select(key.gateway)
+		if !ok {
+			fail(routetrace.ErrInvalid)
 			return
 		}
 		key.generation = generation
@@ -146,7 +154,7 @@ func registerRouteTrace(mux *http.ServeMux, m *gwdriver.Manager, onResult func(s
 		if key.tag != "" {
 			cache.put(key, result, time.Now())
 		}
-		if onResult != nil {
+		if onResult != nil && key.gateway == m.ActiveID() {
 			onResult(key.tag, result)
 		}
 		auth.WriteJSON(w, 200, result)

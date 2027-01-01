@@ -14,8 +14,10 @@ import (
 	"unicode"
 
 	"github.com/coder/websocket"
+
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
+	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/kernelcaps"
 )
@@ -157,7 +159,12 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 		auth.WriteJSON(w, http.StatusMethodNotAllowed, api.M{"detail": "该 Clash API 路径不支持当前请求方法"})
 		return
 	}
-	rt := s.Runtime()
+	id := api.Or(r.URL.Query().Get("gateway_id"), s.ActiveID())
+	rt, found := s.Select(id)
+	if !found {
+		auth.WriteJSON(w, 400, api.M{"detail": "未找到指定网关，请刷新列表"})
+		return
+	}
 	if rt.DeploymentMode == "client_only" || !gwdriver.ValidURL(rt.GatewayAPIURL) {
 		auth.WriteJSON(w, 503, api.M{"detail": "尚未配置代理网关 Clash API 地址（或当前为纯客户端模式）"})
 		return
@@ -171,10 +178,12 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var bodyBytes []byte
 	var bodyReader io.Reader
 	if r.Body != nil {
 		limited := http.MaxBytesReader(w, r.Body, maxClashProxyBodyBytes)
-		bodyBytes, err := io.ReadAll(limited)
+		var err error
+		bodyBytes, err = io.ReadAll(limited)
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
@@ -190,7 +199,8 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	target := rt.GatewayAPIURL + "/" + path
 	if r.URL.RawQuery != "" {
-		if q := r.URL.Query(); q.Has("token") {
+		if q := r.URL.Query(); q.Has("token") || q.Has("gateway_id") {
+			q.Del("gateway_id")
 			q.Del("token")
 			if len(q) > 0 {
 				target += "?" + q.Encode()
@@ -199,6 +209,7 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 			target += "?" + r.URL.RawQuery
 		}
 	}
+	replicate := r.Method == http.MethodPut && strings.HasPrefix(path, "proxies/") && len(s.Pool()) > 1
 	req, e := http.NewRequestWithContext(r.Context(), r.Method, target, bodyReader)
 	fail := func() {
 		auth.WriteJSON(w, 502, api.M{"detail": "无法连接到网关 Clash API", "error": "Upstream gateway unavailable"})
@@ -222,8 +233,30 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodDelete && res.StatusCode >= 200 && res.StatusCode < 300 && s.ConnectionsClosed != nil {
-		if id, ok := strings.CutPrefix(r.PathValue("path"), "connections/"); ok || path == "connections" {
-			s.ConnectionsClosed(id)
+		if conn, ok := strings.CutPrefix(r.PathValue("path"), "connections/"); ok || path == "connections" {
+			if len(s.Targets(false)) > 1 {
+				conn = id + ":" + conn
+			}
+			s.ConnectionsClosed(conn)
+		}
+	}
+	if replicate && res.StatusCode >= 200 && res.StatusCode < 300 {
+		err := s.Replicate(r.Context(), id, func(ctx context.Context, v config.Runtime) error {
+			if v.GatewayAPIURL == "" {
+				return nil
+			}
+
+			req, e := http.NewRequestWithContext(ctx, "PUT", v.GatewayAPIURL+"/"+path, bytes.NewReader(bodyBytes))
+			if e != nil {
+				return e
+			}
+			req.Header = gwdriver.Bearer(v.GatewayAPISecret)
+			req.Header.Set("Content-Type", "application/json")
+			return gwdriver.JSON(gwdriver.Client(3*time.Second), req, nil)
+		})
+		if err != nil {
+			fail()
+			return
 		}
 	}
 	if res.StatusCode == 204 {
@@ -278,7 +311,11 @@ func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request, a *auth.Auth) 
 			return reject("Invalid log level")
 		}
 	}
-	rt := s.Runtime()
+	rt, found := s.Select(q.Get("gateway_id"))
+	q.Del("gateway_id")
+	if !found {
+		return reject("未找到指定网关")
+	}
 	if rt.DeploymentMode == "client_only" || !gwdriver.ValidURL(rt.GatewayAPIURL) {
 		return reject("Gateway not configured")
 	}
