@@ -19,7 +19,7 @@ import (
 )
 
 // Version can be overridden at build time via -ldflags "-X main.version=...".
-var Version = "2.6.0"
+var Version = "2.7.0"
 
 type cliMode int
 

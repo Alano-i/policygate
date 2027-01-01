@@ -32,7 +32,7 @@
 ## 核心特性
 
 - **单一配置编译三端，支持预演与回滚**：通过同一份声明式 `policy.yaml` 同时生成 `sing-box`、Mihomo 与 Surge 配置，支持 106 项跨端策略组图标、Surge 6 VLESS 与策略组原子级联重命名。发布前提供结构化 Diff 预演，变更后可随时回滚至任意历史版本。
-- **控制面与数据面分离**：默认仅运行 `gateway` 与 `panel` 两个容器（亦提供 Linux 原生双 systemd 服务，并在「系统设置」支持 Web 端在线原子更新、凌晨自动更新与上一版本回退），采用单 Go 二进制部署，无需 Python 或 Node.js 运行环境，独立面板镜像约 24 MB。升级或重建 `panel` 期间，底层透明代理与内置 `:53` DNS 保持在线。
+- **控制面与数据面分离**：默认仅运行 `gateway` 与 `panel` 两个容器（亦提供 Linux 原生双 systemd 服务，并在「系统设置」支持 Web 端在线原子更新、凌晨自动更新、上一版本回退与 `sing-box` 内核独立手动更新及 5 版本回滚），采用单 Go 二进制部署，无需 Python 或 Node.js 运行环境，独立面板镜像约 24 MB。升级或重建 `panel` 期间，底层透明代理与内置 `:53` DNS 保持在线。
 - **网关、DNS 与运维能力集成**：集成 TProxy / TUN 透明代理与内置 `:53` DNS（也可按需外接 AdGuard Home），同时提供外部订阅正则过滤去重、UniFi / 爱快 / OpenWrt / 华硕设备名同步、按设备 IP 临时切换出口、VPS 流量配额与熔断、NextTrace 出口体检及去程路由追踪。
 - **态势大屏与双主题控制台**：提供适合常驻展示的暗夜 3D 态势大屏，以及支持浅色 / 暗色切换的日常管理控制台；面板支持以 PWA 形式安装到移动设备，并内置可离线查阅的组网排障手册。
 - **面向 AI 助手的标准化部署与运维文档**：仓库内置分阶段部署 Runbook 与 `policygate-ops` 运维 Skill，通过 `[AUTO]` / `[NEED_HUMAN]` 划分自动执行与人工确认边界，使 AI 助手能够规范地协助环境预检、部署联调与只读排障。
@@ -115,7 +115,7 @@
 
 ## 快速部署
 
-三个容器镜像共用同一个 Go 二进制 `policygate`，提供 `linux/amd64` 与 `linux/arm64` 构建。Compose 默认拉取 GHCR 预构建镜像（`ghcr.io/jsl9208/policygate:2.6.0`、`policygate-panel`、`policygate-gateway`，版本号可按 Release 替换，亦支持通过 `POLICYGATE_VERSION` 或 `GATEWAY_IMAGE` / `PANEL_IMAGE` / `AIO_IMAGE` 指定镜像）。
+三个容器镜像共用同一个 Go 二进制 `policygate`，提供 `linux/amd64` 与 `linux/arm64` 构建。Compose 默认拉取 GHCR 预构建镜像（`ghcr.io/jsl9208/policygate:2.7.0`、`policygate-panel`、`policygate-gateway`，版本号可按 Release 替换，亦支持通过 `POLICYGATE_VERSION` 或 `GATEWAY_IMAGE` / `PANEL_IMAGE` / `AIO_IMAGE` 指定镜像）。
 
 | 部署模式 | 入口 | 运行形态与体积 | 适用场景与升级特性 |
 | :--- | :--- | :--- | :--- |
@@ -135,7 +135,7 @@ umask 077
 mkdir -p data secrets
 cp -n .env.aio.example .env.aio
 # 编辑 .env.aio，设置 ADMIN_TOKEN 和客户端可达的 SUB_BASE_URL
-# 默认拉取 GHCR 2.6.0 预构建镜像，无需本地编译
+# 默认拉取 GHCR 2.7.0 预构建镜像，无需本地编译
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 ```

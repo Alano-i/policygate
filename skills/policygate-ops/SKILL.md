@@ -1,6 +1,6 @@
 ---
 name: policygate-ops
-description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.6 (native systemd, 2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
+description: Deploy, upgrade, migrate, integrate routers, and troubleshoot PolicyGate v2.7 (native systemd, 2-container split stack, AIO, or client-only) with strict non-destructive triage and [NEED_HUMAN] safety gates.
 ---
 
 # PolicyGate Operations Skill (`policygate-ops`)
@@ -84,7 +84,7 @@ Choose the deployment architecture with the user:
    ```bash
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
    docker compose -f docker-compose.stack.yml --env-file .env.stack config --services
-   # Default GHCR 2.6.0 images, no compilation (~17 s in the ARM64 drill).
+   # Default GHCR 2.7.0 images, no compilation (~17 s in the ARM64 drill).
    docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
    # Local source build instead: docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
    curl -fsS http://127.0.0.1:8080/health
@@ -101,7 +101,7 @@ umask 077
 mkdir -p ./data ./secrets && chmod 700 ./secrets
 cp -n .env.aio.example .env.aio
 docker compose --env-file .env.aio -f docker-compose.aio.yml config -q
-# Default GHCR 2.6.0 images, no compilation (~17 s in the ARM64 drill).
+# Default GHCR 2.7.0 images, no compilation (~17 s in the ARM64 drill).
 docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --wait
 # Local source build instead: docker compose --env-file .env.aio -f docker-compose.aio.yml up -d --build --wait
 docker exec policygate policygate healthcheck
@@ -130,10 +130,10 @@ Verify `curl -fsS http://127.0.0.1:8080/health` returns `{"status":"ok"}` and `d
 
 > `[NEED_HUMAN]` Gate: Upgrading or restarting the `gateway` data-plane container DOES briefly interrupt active traffic. Always confirm a maintenance window and run read-only preflight with an explicit target tag first:
 > ```bash
-> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.6.0 --dry-run
+> ./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.7.0 --dry-run
 > ```
 
-Use a published PolicyGate release tag such as `2.6.0` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
+Use a published PolicyGate release tag such as `2.7.0` for GHCR. A saved `GATEWAY_IMAGE` selects the repository. For a custom local build use `--image policygate-gateway:singbox-1.14.9 --skip-pull` instead of `--target-tag`.
 
 ### Upgrading Legacy 3+1 Split Installations (External AdGuard Home)
 
@@ -166,7 +166,7 @@ Because `dns` is now gated under `profiles: ["agh"]`, restarting a legacy 3+1 st
    **Clash API reachability check**: Default `clash_api` listens on `127.0.0.1:9095` only, which a Linux bridge `panel` cannot reach via `host.docker.internal`. Either run `panel` on `network_mode: host` (with `cap_drop: [ALL]`, `ADMIN_TOKEN`, and `GATEWAY_API_URL=http://127.0.0.1:9095`) or switch `clash_api` to a protected bridge/LAN listener with a strong secret and matching `GATEWAY_API_URL`.
 3. Stop AIO and launch the 2-container split stack preserving `./data` and `./secrets`:
    ```bash
-   # Default GHCR 2.6.0 images, no compilation (~17 s in the ARM64 drill).
+   # Default GHCR 2.7.0 images, no compilation (~17 s in the ARM64 drill).
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q &&
    docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
    docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
@@ -247,3 +247,4 @@ If an outage requires restoring connectivity immediately, instruct the human on 
 - **Gateway dataplane reliability & systemd boot ordering (`v2.4.1+`)**: `policygate-gateway.service` and `policygate-aio.service` use soft ordering `After=network-online.target networking.service systemd-networkd-wait-online.service` (keeping `Wants=network-online.target` only). `policygate-dataplane.sh` retries transient `pbr_return` startup interface/route readiness (`GATEWAY_PBR_READY_RETRIES=8`, `GATEWAY_PBR_READY_INTERVAL=1`) and adds an idempotent, non-disruptive `reconcile` subcommand that repairs missing/`linkdown` routes and `ip rule` entries without flushing active `nftables` tables. Both standalone `gateway` and embedded `aio` run the `pbr_return` runtime route watcher (`GATEWAY_DATAPLANE_WATCH_INTERVAL_SEC=5`, `0` disables) to self-heal route drift without restarting `sing-box`. Upgrading split-stack deployments to `v2.4.1` requires a `gateway` upgrade (`sudo policygate-manage upgrade --full` for systemd, or `./scripts/upgrade-gateway.sh` for Docker) during a maintenance window to receive these dataplane/systemd fixes (`--panel-only` / panel-only recreate remains zero-drop if only the `v2.4.1` frontend UI updates are needed).
 - **AnyTLS remote access, Snell export & panel workflow enhancements (`v2.5.0+`)**: Managed remote access now supports **AnyTLS** (`trojan` / `vmess` / `hysteria2` / `anytls`) for Mihomo and Surge clients, enforcing `sing-box >= 1.12.0` (`>= 1.12.0-alpha.10`; gateway preflight, cert staging, and config validation in `remote_access_certs.go` / `validate_apply.go` return `RA_ANYTLS_VERSION_UNSUPPORTED` on older cores). Upgrading split-stack deployments to `v2.5.0` recommends a `gateway` upgrade (`sudo policygate-manage upgrade --full` for systemd, or `./scripts/upgrade-gateway.sh --target-tag 2.5.0` for Docker) during a maintenance window to enable the gateway-side AnyTLS version gate and align versions (`--panel-only` / panel-only recreate remains zero-drop if only panel/UI updates are needed on a `sing-box 1.14.9` gateway). Also adds automatic local gateway HTTP/mixed inbound reuse for `sysupdate` when `sub_fetch_proxy` is unset (`#47`), DStatus public API VPS quota monitoring (`#48`), custom remote ruleset workbench/validation (`#49`), post-publish one-way `selector` first-choice sync (`#51`), Surge Snell v1–v6 parsing/management/export (`#55`), and native `route.rules` four-state static domain simulation (`05668484`).
 - **ASUS router read-only device sync & panel workflow enhancements (`v2.6.0+`)**: Supports `ASUSWRT` / `ASUSWRT-Merlin` / `KoolShare` / `AiMesh` via admin-only `GET/PUT/DELETE /api/settings/asus`, `POST /api/settings/asus/test`, and `POST /api/traffic/devices/sync-asus`. Supports pure-Go SSH (`key` / `password`, sharing TOFU host-key pinning via `ssh_common.go` and `SECRETS_DIR/asus_known_hosts`) and plugin-free `HTTP(S) WebUI` (`auth_mode: "http"`, `verify_ssl` toggle, DUTUtil `/login.cgi` with 3006+ `/get_Nonce.cgi` -> `/login_v2.cgi` + `GET /Logout.asp` fallback, strict `error_status` short-circuiting including on `3xx` redirects to avoid lockouts, read-only `/appGet.cgi`, proxy/redirect disabled, 4 MiB body cap, and SSRF guards). Credentials are stored atomically (`0600`) in `SECRETS_DIR/asus.env` and `SECRETS_DIR/asus_id`, redacted in logs, and rolled back on restore failures (stale `asus_id` is removed when switching to non-key modes). Also preserves readable UTF-8 Emoji and handwritten YAML comments across visual edits/quick-add, formats backup JSON, and adds `policy.yaml` import/export (`#52`); eliminates frontend reload flash with parallel runtime prewarm and a centered 3-column desktop topbar (`#50`); and prioritizes domestic DoH endpoints with per-endpoint timeouts for ACME DNS-01 TXT propagation checks (`#58`). Because `v2.5.0 -> v2.6.0` has zero functional `gateway` changes, split-stack deployments already on `v2.5.0` can perform zero-drop panel-only upgrades (`--panel-only` on systemd or split `panel` pull/recreate in Docker).
+- **Decoupled `sing-box` kernel updates & updater hardening (`v2.7.0+`)**: Native Linux `systemd` installs store `sing-box` slots under `/opt/policygate/kernel/v<X.Y.Z>/` with an atomic `current` symlink (retaining up to 5 deduplicated versions) and a thin wrapper at `/opt/policygate/current/bin/sing-box`, supporting CLI (`kernel-list` / `kernel-install` / `kernel-rollback`) and manual-only Web UI updates/rollbacks via admin-only CSRF-protected `POST /api/system/kernel/{check,apply,rollback}` (`stack` restarts only `policygate-gateway.service`, `aio` restarts `policygate-aio.service`; set `SYSUPDATE_KERNEL_ENABLED=0` to disable online checks, also exposed via `compose/panel.env`). Both panel and root-side `policygate-updater.sh` enforce fail-closed `asset.digest` SHA256, static musl ELF/arch (`readelf`), 7 build tags, and `sing-box check` preflight; `Dockerfile` `aio-kernel` adds `ARG SINGBOX_SHA256`; and `policygate-updater.sh` aligns root-side proxy discovery with panel semantics while suppressing proxied `curl -K -` stderr to prevent credential leakage (`#59`, `ef8bda4`). Because `v2.6.0 -> v2.7.0` has zero functional `gateway` runtime changes (`sing-box` remains `1.14.9`), Docker split-stack deployments already on `v2.5.0`/`v2.6.0` can perform zero-drop `panel`-only upgrades; native `systemd` deployments must run `sudo policygate-manage upgrade --full` once during a brief maintenance window to update `policygate-systemd.sh` and `policygate-updater.sh` (`kernel_v1`) and enable Web UI kernel updates (`--panel-only` stays zero-drop and holds kernel updates read-only until `--full` is run).
