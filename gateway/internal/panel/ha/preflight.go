@@ -99,7 +99,7 @@ func (s *Service) preflight(ctx context.Context, c Config, p []gwdriver.GatewayE
 	for i, v := range a {
 		id := p[i].ID
 		eligible := c.Enabled && v.node.State != "maintenance_drain" || !c.Enabled && v.node.State == "shadow_standby" && v.node.ready(c)
-		r.check(id, "HA_PEER_CTL_REACHABLE", v.ready && v.node.LocalHealthy && !v.node.ReloadHold && eligible, "fail", "网关控制与服务就绪", "请核对令牌、服务健康状态与维护状态。")
+		r.check(id, "HA_PEER_CTL_REACHABLE", v.ready && v.node.LocalHealthy && !v.node.ReloadHold && eligible, "fail", "控制通道与服务状态", "检查控制令牌、服务健康状态以及是否处于维护中。")
 		udp, failed := false, false
 		for _, check := range checks[i].Checks {
 			check.GatewayID = id
@@ -110,22 +110,22 @@ func (s *Service) preflight(ctx context.Context, c Config, p []gwdriver.GatewayE
 			r.add(check)
 		}
 		if !udp {
-			r.check(id, "HA_PEER_HEARTBEAT_UDP", false, "fail", "双向认证心跳", "请重新同步影子配置并检查两端心跳端口。")
+			r.check(id, "HA_PEER_HEARTBEAT_UDP", false, "fail", "对端心跳 UDP 通信", "重新保存高可用配置并放行两端心跳 UDP 端口。")
 		}
 		if !checks[i].OK && !failed {
-			r.check(id, "HA_PEER_CTL_REACHABLE", false, "fail", "节点预检响应无效", "请检查两端网关版本与连接。")
+			r.check(id, "HA_PEER_CTL_REACHABLE", false, "fail", "节点预检响应异常", "检查两端网关版本和网络连接。")
 		}
 		topo := api.Obj(v.info["network_topology"])
 		for _, vip := range c.VIPBindings {
 			ip, _, _ := strings.Cut(vip.VIPCIDR, "/")
-			r.check(id, "HA_VIP_EQUALS_HOST_IP", ip != api.S(topo, "lan_ip") && ip != api.S(topo, "transit_ip"), "fail", vip.VIPCIDR+" 与主机固定地址区分", "请更换与主备网关固定地址均不同的虚拟地址。")
+			r.check(id, "HA_VIP_EQUALS_HOST_IP", ip != api.S(topo, "lan_ip") && ip != api.S(topo, "transit_ip"), "fail", vip.VIPCIDR+" 不与网关固定地址冲突", "浮动 VIP 不能和主备网关固定 IP 相同，请换一个空闲 IP。")
 		}
 	}
-	r.check("", "HA_CONFIG_PARITY", synced(c, a[0], a[1]), "fail", "策略、内置 DNS 和集群版本一致性", "请向备用网关补发当前策略并同步 DNS 与集群配置。")
+	r.check("", "HA_CONFIG_PARITY", synced(c, a[0], a[1]), "fail", "策略、DNS 与高可用配置一致", "给备用网关补发策略，并同步 DNS 和高可用配置。")
 	primary, standby := a[0].info, a[1].info
 	k1, k2 := api.Obj(primary["singbox"]), api.Obj(standby["singbox"])
-	r.check("", "HA_KERNEL_VERSION_DRIFT", api.S(k1, "version") != "" && api.S(k1, "version") == api.S(k2, "version") && reflect.DeepEqual(k1["tags"], k2["tags"]), "warn", "内核版本与编译标签一致性", "建议两端使用同一版本与构建标签。")
-	r.check("", "HA_TOPOLOGY_MODE_MISMATCH", api.S(primary, "network_mode") != "" && api.S(primary, "network_mode") == api.S(standby, "network_mode") && api.S(primary, "proxy_engine") != "" && api.S(primary, "proxy_engine") == api.S(standby, "proxy_engine"), "fail", "网络模式与代理引擎一致性", "请统一两台网关的网络模式与代理引擎。")
+	r.check("", "HA_KERNEL_VERSION_DRIFT", api.S(k1, "version") != "" && api.S(k1, "version") == api.S(k2, "version") && reflect.DeepEqual(k1["tags"], k2["tags"]), "warn", "sing-box 版本与编译标签一致", "建议两端使用相同的 sing-box 版本和构建标签。")
+	r.check("", "HA_TOPOLOGY_MODE_MISMATCH", api.S(primary, "network_mode") != "" && api.S(primary, "network_mode") == api.S(standby, "network_mode") && api.S(primary, "proxy_engine") != "" && api.S(primary, "proxy_engine") == api.S(standby, "proxy_engine"), "fail", "网络模式与代理引擎一致", "主备网关的网络模式和代理引擎需保持一致。")
 	r.OK = r.Summary.Fail == 0
 	r.Ready = r.OK && !c.Enabled
 	return r

@@ -246,13 +246,13 @@ export function getStandbySelectionIssue(
       return {
         missing: true,
         unavailable: true,
-        label: "网关池中暂无可用备用网关，请先添加原生备用网关后再配置高可用",
+        label: "还没有备用网关，请先添加后再配置高可用",
       };
     }
     return {
       missing: true,
       unavailable: true,
-      label: "请明确选择一台备用网关并保存高可用配置",
+      label: "请选择一台备用网关并保存配置",
     };
   }
   const matched = standbys.find((g) => g.id === trimmed);
@@ -260,14 +260,14 @@ export function getStandbySelectionIssue(
     return {
       missing: true,
       unavailable: true,
-      label: "此前选择的备用网关已从网关池移除，请重新选择可用备用网关并保存配置",
+      label: "之前选的备用网关已移除，请重新选择并保存",
     };
   }
   if (!matched.enabled || matched.maintenance) {
     return {
       missing: false,
       unavailable: true,
-      label: `所选备用网关「${matched.name}」当前${!matched.enabled ? "已停用" : "处于维护模式"}，请恢复或改选其他备用网关后保存`,
+      label: `备用网关「${matched.name}」已${!matched.enabled ? "停用" : "进入维护"}，请先恢复或改选其他节点`,
     };
   }
   return null;
@@ -354,13 +354,13 @@ export function formatHaStateLabel(state?: HAState | "" | null): string {
     case "standby":
       return "热备待命";
     case "shadow_standby":
-      return "影子热备";
+      return "待命（未接管）";
     case "pre_active":
-      return "接管准备中";
+      return "接管中";
     case "maintenance_drain":
-      return "维护排空";
+      return "维护移交";
     case "failover_test":
-      return "演练切换中";
+      return "演练中";
     case "init":
       return "初始化中";
     case "disabled":
@@ -391,16 +391,16 @@ export function formatHaClusterBadge(
         shortLabel: "待确认释放",
         tone: "warning",
         ...toneStyles("warning"),
-        detail: "检测到网关仍处于选举或持有虚拟地址，请点击「重试停用并释放 VIP」确认两端释放",
+        detail: "检测到网关仍持有 VIP，请点击「重试停用并释放 VIP」确认两端释放",
       };
     }
     if (status?.config?.revision && status.config.revision > 0) {
       return {
-        label: "影子热备",
-        shortLabel: "影子热备",
+        label: "待命热备",
+        shortLabel: "待命热备",
         tone: "muted",
         ...toneStyles("muted"),
-        detail: "已保存配置并同步至主备节点，完成预检后即可启用双机浮动 VIP",
+        detail: "配置已同步到主备节点，预检通过后即可启用",
       };
     }
     return {
@@ -408,7 +408,7 @@ export function formatHaClusterBadge(
       shortLabel: "未启用",
       tone: "muted",
       ...toneStyles("muted"),
-      detail: "尚未启用双机浮动 VIP，当前由主网关单独承载流量",
+      detail: "未启用浮动 VIP，当前由主网关单独转发",
     };
   }
 
@@ -424,7 +424,7 @@ export function formatHaClusterBadge(
       shortLabel: "高可用降级",
       tone,
       ...toneStyles(tone),
-      detail: status.degraded_reason || "集群存在异常或维护节点，请检查节点状态",
+      detail: status.degraded_reason || "集群节点异常，请检查状态",
     };
   }
 
@@ -434,38 +434,38 @@ export function formatHaClusterBadge(
       shortLabel: "切换防抖中",
       tone: "warning",
       ...toneStyles("warning"),
-      detail: "近期切换频繁，已暂停自动抢回；紧急接管与手动切回仍可用",
+      detail: "近期切换频繁，已暂停自动抢回；故障接管和手动切回不受影响",
     };
   }
 
   if (!owner) {
     return {
-      label: "主备状态确认中",
+      label: "状态确认中",
       shortLabel: "状态确认中",
       tone: "warning",
       ...toneStyles("warning"),
-      detail: "高可用已启用，正在等待主备节点上报在线归属与浮动 VIP 绑定状态",
+      detail: "高可用已启用，等待主备节点上报 VIP 状态",
     };
   }
 
   if (owner.gateway_id !== PRIMARY_GATEWAY_ID) {
     return {
-      label: "已切至备用节点",
-      shortLabel: "备用节点承载 VIP",
+      label: "备机承载 VIP",
+      shortLabel: "备机承载 VIP",
       tone: "warning",
       ...toneStyles("warning"),
       detail: activeName
-        ? `当前由「${activeName}」承载浮动 VIP，默认不自动抢回`
-        : "当前由备用节点承载浮动 VIP，默认不自动抢回",
+        ? `当前由「${activeName}」承载 VIP，默认不自动切回`
+        : "当前由备用网关承载 VIP，默认不自动切回",
     };
   }
 
   return {
-    label: "双机热备 · 主节点承载 VIP",
-    shortLabel: "主节点承载 VIP",
+    label: "双机热备 · 主网关承载 VIP",
+    shortLabel: "主网关承载 VIP",
     tone: "good",
     ...toneStyles("good"),
-    detail: "主备心跳与仲裁正常，主节点承载全部浮动 VIP",
+    detail: "主备心跳与仲裁正常，主网关承载全部 VIP",
   };
 }
 
@@ -480,7 +480,7 @@ export function formatTopbarHaIndicator(
     return {
       visible: true,
       label: "高可用降级",
-      title: status.degraded_reason || "高可用集群存在降级告警，点击前往系统设置排查",
+      title: status.degraded_reason || "高可用集群降级，点此前往系统设置排查",
       tone: critical ? "critical" : "warning",
     };
   }
@@ -488,7 +488,7 @@ export function formatTopbarHaIndicator(
     return {
       visible: true,
       label: "高可用已切备",
-      title: "当前由备用网关承载浮动 VIP，点击前往系统设置查看或切回主节点",
+      title: "当前由备用网关承载 VIP，点此查看或切回主网关",
       tone: "warning",
     };
   }
@@ -496,7 +496,7 @@ export function formatTopbarHaIndicator(
     return {
       visible: true,
       label: "高可用防抖中",
-      title: "高可用处于频繁切换防抖保护期，点击前往系统设置查看状态",
+      title: "近期切换频繁，已暂停自动抢回，点此查看状态",
       tone: "warning",
     };
   }
@@ -530,9 +530,9 @@ export function formatHaCheckRemediation(
   if (check.status === "pass") return "";
   switch (check.code) {
     case "HA_CAP_NET_ADMIN":
-      return "请为网关服务授予内核网络地址管理权限（NET_ADMIN），以便在网卡上动态绑定与释放浮动虚拟地址。";
+      return "给网关服务加上 NET_ADMIN 权限，用来绑定和释放浮动 VIP。";
     case "HA_CAP_NET_RAW":
-      return "请为网关服务授予原始二层报文权限（NET_RAW），以便发送地址通告与检测局域网地址冲突。";
+      return "给网关服务加上 NET_RAW 权限，用来发 ARP 通告和做地址冲突检查。";
     default:
       return (check.remediation || "").trim();
   }
@@ -569,16 +569,16 @@ export function parseValidVipCidr(
   const trimmed = (raw || "").trim();
   const slashIdx = trimmed.indexOf("/");
   if (slashIdx <= 0 || trimmed.indexOf("/", slashIdx + 1) !== -1) {
-    return { error: `「${trimmed || "空"}」不是合法的 IPv4 CIDR（例如 192.168.1.250/24）` };
+    return { error: `「${trimmed || "空"}」格式不对，请填 IPv4 CIDR（如 192.168.1.250/24）` };
   }
   const ipPart = trimmed.slice(0, slashIdx).trim();
   const prefixPart = trimmed.slice(slashIdx + 1).trim();
   if (!/^\d{1,2}$/.test(prefixPart)) {
-    return { error: `「${trimmed}」的子网前缀长度无效（应为 1–32）` };
+    return { error: `「${trimmed}」的前缀长度无效（需在 1–32 之间）` };
   }
   const prefix = Number(prefixPart);
   if (!Number.isInteger(prefix) || prefix < 1 || prefix > 32) {
-    return { error: `「${trimmed}」的子网前缀长度需在 1 至 32 之间` };
+    return { error: `「${trimmed}」的前缀长度需在 1–32 之间` };
   }
   const octets = parseIpv4(ipPart);
   if (!octets || !isGlobalUnicastIpv4(octets)) {
@@ -588,7 +588,7 @@ export function parseValidVipCidr(
     const mask = (0xffffffff >>> prefix) >>> 0;
     const host = (octetsToUint32(octets) & mask) >>> 0;
     if (host === 0 || host === mask) {
-      return { error: `「${trimmed}」不能使用网络地址或广播地址作为浮动 VIP` };
+      return { error: `「${trimmed}」不能用网段地址或广播地址作 VIP` };
     }
   }
   return { ip: octets.join("."), prefix, normalized: `${octets.join(".")}/${prefix}` };
@@ -713,7 +713,7 @@ export function validateHaDraft(
   }
 
   if (!Array.isArray(draft.vip_bindings) || draft.vip_bindings.length === 0) {
-    errors.push("请至少配置一条浮动 VIP 绑定");
+    errors.push("至少配置一条浮动 VIP");
   }
 
   const seenIps = new Set<string>();
@@ -727,14 +727,14 @@ export function validateHaDraft(
     }
     const iface = (row.iface || "").trim();
     if (!iface || !IFACE_NAME_RE.test(iface)) {
-      errors.push(`第 ${idx} 条网卡名称无效（支持字母、数字及 _.-，最长 15 位，例如 eth0 或 eth0.90）`);
+      errors.push(`第 ${idx} 条网卡名无效（如 eth0、eth0.90）`);
     }
     const parsed = parseValidVipCidr(row.vip_cidr);
     if ("error" in parsed) {
       errors.push(`第 ${idx} 条浮动 VIP：${parsed.error}`);
     } else {
       if (seenIps.has(parsed.ip)) {
-        errors.push(`第 ${idx} 条浮动 VIP 地址 ${parsed.ip} 与其他条目重复`);
+        errors.push(`第 ${idx} 条 VIP 地址 ${parsed.ip} 重复`);
       } else {
         seenIps.add(parsed.ip);
       }
@@ -755,12 +755,12 @@ export function validateHaDraft(
   for (const w of rawWitnesses) {
     const octets = parseIpv4(w);
     if (!octets || !isGlobalUnicastIpv4(octets)) {
-      errors.push(`仲裁主路由 IP「${w}」不是有效的单播 IPv4 地址`);
+      errors.push(`主路由 IP「${w}」不是有效的单播 IPv4 地址`);
       continue;
     }
     const norm = octets.join(".");
     if (seenIps.has(norm)) {
-      errors.push(`仲裁主路由 IP「${norm}」不能与浮动 VIP 或其他仲裁地址重复`);
+      errors.push(`主路由 IP「${norm}」不能和 VIP 或其他条目重复`);
       continue;
     }
     seenIps.add(norm);
@@ -768,7 +768,7 @@ export function validateHaDraft(
   }
 
   if (witnessIps.length === 0) {
-    warnings.push("留空仲裁主路由 IP 将停用脑裂仲裁保护，仅建议在隔离测试环境使用");
+    warnings.push("留空将不做主路由连通性检查，仅建议在测试环境使用");
   }
 
   const parseIntField = (raw: string, label: string, min: number, max: number): number | null => {
@@ -786,13 +786,13 @@ export function validateHaDraft(
   };
 
   const heartbeatPort = parseIntField(draft.heartbeat_port, "心跳端口", 1, 65535);
-  const advertiseMs = parseIntField(draft.advertise_interval_ms, "心跳发送间隔", 250, 5000);
-  const deadMs = parseIntField(draft.dead_interval_ms, "故障判定超时", 1000, 30000);
-  const reloadHoldSec = parseIntField(draft.reload_hold_sec, "热重载保护时长", 3, 15);
-  const preemptDelaySec = parseIntField(draft.preempt_delay_sec, "抢回等待时长", 10, 3600);
+  const advertiseMs = parseIntField(draft.advertise_interval_ms, "心跳间隔", 250, 5000);
+  const deadMs = parseIntField(draft.dead_interval_ms, "超时判定", 1000, 30000);
+  const reloadHoldSec = parseIntField(draft.reload_hold_sec, "重载保护", 3, 15);
+  const preemptDelaySec = parseIntField(draft.preempt_delay_sec, "抢回等待", 10, 3600);
 
   if (advertiseMs !== null && deadMs !== null && deadMs <= advertiseMs) {
-    errors.push("故障判定超时必须大于心跳发送间隔");
+    errors.push("超时判定必须大于心跳间隔");
   }
 
   if (errors.length > 0) {

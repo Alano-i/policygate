@@ -113,12 +113,12 @@ func (h *HAController) Status() HAStatus {
 	}
 	switch h.state {
 	case haDrain:
-		s.Warning = "节点维护中，执行 resume 恢复候选资格。"
+		s.Warning = "节点已移交 VIP，点「恢复待命」可重新参与高可用。"
 	case haShadow:
-		s.Warning = "影子备用节点不会接管地址，请通过预检后启用，或执行 deactivate 退出。"
+		s.Warning = "当前为待命热备，不会接管 VIP；预检通过后可启用，或停用退出。"
 	}
 	if s.FlapDamped {
-		s.Warning += "近期切换频繁，已暂停自动抢占十分钟，可执行 switchback 安全切回。"
+		s.Warning += "近期切换频繁，已暂停自动抢回 10 分钟，可手动切回主网关。"
 	}
 	return s
 }
@@ -203,7 +203,7 @@ func (h *HAController) releaseSurvivors(c HAConfig) error {
 			}
 		}
 		if e != nil {
-			err = errors.Join(err, fmt.Errorf("检查或释放残留虚拟地址失败 %s %s: %w", v.Iface, v.VIPCIDR, e))
+			err = errors.Join(err, fmt.Errorf("清理残留 VIP 失败 %s %s: %w", v.Iface, v.VIPCIDR, e))
 		}
 	}
 	return err
@@ -223,7 +223,7 @@ func (h *HAController) release() error {
 		delete(h.bound, v)
 	}
 	if err != nil {
-		h.lastErr = "虚拟地址未完全释放，请检查权限并执行 deactivate：" + err.Error()
+		h.lastErr = "浮动 VIP 未完全释放，检查权限后重试停用：" + err.Error()
 	}
 	return err
 }
@@ -245,7 +245,7 @@ func (h *HAController) bind(now time.Time) error {
 			continue
 		}
 		if e == nil && present {
-			e = errors.New("虚拟地址已是本机地址")
+			e = errors.New("浮动 VIP 已配置在本机网卡上")
 		}
 		if e == nil {
 			e = h.binder.AddIP(v.Iface, v.VIPCIDR)
@@ -296,7 +296,7 @@ func (h *HAController) promote(now time.Time, released bool) error {
 		return nil
 	}
 	if !h.eligible(now) || h.state != haStandby && h.state != haPreActive {
-		return errors.New("节点尚未具备接管条件，请检查健康状态、见证和维护状态")
+		return errors.New("节点未就绪，请检查服务健康、主路由仲裁和维护状态")
 	}
 	h.transition(haPreActive, now)
 	if released {
@@ -346,7 +346,7 @@ func (h *HAController) receive(p haPacket, now time.Time) {
 	}
 	h.mismatch = p.VIPGroupHash != h.cfg.VIPGroupHash() || uint64(p.ConfigGen) != h.cfg.ConfigGen
 	if h.mismatch {
-		h.lastErr = "HA_CONFIG_MISMATCH：两端虚拟地址或配置版本不一致，请重新同步。"
+		h.lastErr = "HA_CONFIG_MISMATCH：主备 VIP 或配置版本不一致，请重新同步。"
 		return
 	}
 	if p.Flags&FlagReloadHold == 0 {
@@ -421,7 +421,7 @@ func (h *HAController) setHealth(ok bool, now time.Time) {
 	}
 	h.healthy = ok
 	if !ok && h.state == haActive && !now.Before(h.holdUntil) {
-		h.lastErr = "本机服务异常，已释放虚拟地址。"
+		h.lastErr = "本机服务异常，已释放浮动 VIP。"
 		h.resign(haStandby, MsgResign, now)
 	}
 }
@@ -436,7 +436,7 @@ func (h *HAController) setWitness(ok bool, now time.Time) {
 	}
 	h.misses++
 	if h.state == haActive && h.misses >= 3 {
-		h.lastErr = "连续三次无法到达见证地址，已释放虚拟地址。"
+		h.lastErr = "连续 3 次联系不上主路由仲裁地址，已释放浮动 VIP。"
 		h.resign(haStandby, MsgResign, now)
 	}
 }
@@ -475,7 +475,7 @@ func (h *HAController) ActionDrillYield(id uint64, sec int) error {
 		sec = 20
 	}
 	if id == 0 || sec < 1 || sec > 300 || h.closed || h.state != haActive || time.Now().Before(h.holdUntil) {
-		return errors.New("演练参数或当前节点状态无效")
+		return errors.New("演练参数或节点状态不满足要求")
 	}
 	h.drill = id
 	if e := h.resign(haDrill, MsgDrillYield, time.Now()); e != nil {

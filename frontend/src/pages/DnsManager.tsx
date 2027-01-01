@@ -675,7 +675,7 @@ export function DnsManager({
       void fetchGatewayPool();
     }
     if (isMultiGatewayPool(gatewayPool) && res?.partial_sync) {
-      flash("warn", `${successMessage}（主网关已生效，部分备用网关待同步，可在下方重试）`);
+      flash("warn", `${successMessage}（主网关已生效，部分备机待同步）`);
     } else {
       flash("ok", successMessage);
     }
@@ -706,11 +706,11 @@ export function DnsManager({
           setFullDnsSyncDelivery(res.dns_sync_status || null);
         }
         if (res.partial_sync) {
-          flash("warn", "部分网关内置 DNS 仍待同步，请检查对应网关状态后重试");
+          flash("warn", "部分网关 DNS 仍待同步，检查后重试");
         } else {
           flash(
             "ok",
-            targetGatewayId ? "已同步内置 DNS 配置至目标网关" : "已同步内置 DNS 配置至全部网关"
+            targetGatewayId ? "已同步 DNS 配置到目标网关" : "已同步 DNS 配置到全部网关"
           );
         }
       }
@@ -737,7 +737,7 @@ export function DnsManager({
     if (mountedRef.current) {
       if (res.partial_sync && failures.length > 0) {
         setCacheClearFailures(failures);
-        flash("warn", "主网关 DNS 缓存已清空，但部分备用网关缓存清理失败，可在下方重试");
+        flash("warn", "主网关缓存已清空，部分备机清理失败，可在下方重试");
       } else {
         setCacheClearFailures([]);
         flash(
@@ -1076,7 +1076,7 @@ export function DnsManager({
                 data-testid="dns-ha-vip-pill"
                 className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold mono"
                 style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                title="双机高可用已启用，局域网设备可将此浮动 VIP 设为 DNS 服务器"
+                title="双机高可用已启用，局域网设备可将此浮动 VIP 设为 DNS"
               >
                 浮动 VIP DNS: {haLanVip}
               </span>
@@ -1646,7 +1646,7 @@ export function DnsManager({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="inline-flex items-center gap-1.5 font-semibold">
                   <AlertTriangle size={14} className="shrink-0" />
-                  部分网关内置 DNS 配置待同步（{dnsPoolSummary.pendingCount}/{dnsPoolSummary.totalEnabled}）
+                  部分网关 DNS 待同步（{dnsPoolSummary.pendingCount}/{dnsPoolSummary.totalEnabled}）
                 </span>
                 <button
                   type="button"
@@ -1712,7 +1712,7 @@ export function DnsManager({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="inline-flex items-center gap-1.5 font-semibold">
                   <AlertTriangle size={14} className="shrink-0" />
-                  部分备用网关 DNS 缓存清理未完成（不影响配置同步状态）
+                  部分备机缓存清理失败（不影响配置同步）
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button

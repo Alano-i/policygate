@@ -120,7 +120,7 @@ func (k *Resolver) poolCaps(p api.M) (api.M, string, bool) {
 			peer = nil
 		}
 		if peer == nil || p["detected_version"] != peer["detected_version"] {
-			warning = "网关内核版本不一致或尚未探测，已按共同能力生成配置，请检查网关版本"
+			warning = "多台网关 sing-box 版本不一致或尚未探测，已按最低共同能力生成配置"
 		}
 		p = intersect(p, peer)
 	}

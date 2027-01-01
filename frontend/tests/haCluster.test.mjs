@@ -262,7 +262,7 @@ test("HA badge and ownership helpers never claim unconfirmed primary or LAN VIP 
 
   const shadow = makeHaStatus({ config: { enabled: false, revision: 2 } });
   assert.equal(isHaEnabled(shadow), false);
-  assert.equal(formatHaClusterBadge(shadow, pool).label, "影子热备");
+  assert.equal(formatHaClusterBadge(shadow, pool).label, "待命热备");
   assert.equal(formatTopbarHaIndicator(shadow, pool), null);
 
   // Startup before first live sample: enabled === true but gateways is empty -> NEVER green primary!
@@ -272,7 +272,7 @@ test("HA badge and ownership helpers never claim unconfirmed primary or LAN VIP 
     gateways: [],
   });
   assert.equal(getConfirmedActiveHaNode(startupPending), null);
-  assert.equal(formatHaClusterBadge(startupPending, pool).label, "主备状态确认中");
+  assert.equal(formatHaClusterBadge(startupPending, pool).label, "状态确认中");
   assert.equal(formatHaClusterBadge(startupPending, pool).tone, "warning");
   assert.equal(hasConfirmedLanVip(startupPending, pool), false);
   assert.equal(getLanVipAddress(startupPending, pool), "");
@@ -340,7 +340,7 @@ test("HA badge and ownership helpers never claim unconfirmed primary or LAN VIP 
   assert.equal(isHaStandbyHolding(activePrimary), false);
   assert.equal(hasConfirmedLanVip(activePrimary, pool), true);
   assert.equal(getLanVipAddress(activePrimary, pool), "192.168.1.250");
-  assert.equal(formatHaClusterBadge(activePrimary, pool).label, "双机热备 · 主节点承载 VIP");
+  assert.equal(formatHaClusterBadge(activePrimary, pool).label, "双机热备 · 主网关承载 VIP");
   assert.equal(formatTopbarHaIndicator(activePrimary, pool), null);
   assert.deepEqual(formatDashboardHaTag(activePrimary, pool), {
     label: "HA 双机 · 主",
@@ -357,7 +357,7 @@ test("HA badge and ownership helpers never claim unconfirmed primary or LAN VIP 
     ],
   });
   assert.equal(isHaStandbyHolding(standbyHolding), true);
-  assert.equal(formatHaClusterBadge(standbyHolding, pool).label, "已切至备用节点");
+  assert.equal(formatHaClusterBadge(standbyHolding, pool).label, "备机承载 VIP");
   assert.equal(formatTopbarHaIndicator(standbyHolding, pool)?.label, "高可用已切备");
   assert.deepEqual(formatDashboardHaTag(standbyHolding, pool), {
     label: "HA 双机 · 备",
@@ -387,13 +387,13 @@ test("HA badge and ownership helpers never claim unconfirmed primary or LAN VIP 
     config: { enabled: true, revision: 3 },
     active_gateway_id: "gw-standby-1",
     degraded: true,
-    degraded_reason: "当前节点处于维护排空模式",
+    degraded_reason: "节点已移交 VIP",
     gateways: [
-      makeNode({ state: "maintenance_drain", warning: "当前节点处于维护排空模式", vip_bindings: [{ iface: "eth0", vip_cidr: "192.168.1.250/24", role: "lan", bound: false }] }),
+      makeNode({ state: "maintenance_drain", warning: "节点已移交 VIP", vip_bindings: [{ iface: "eth0", vip_cidr: "192.168.1.250/24", role: "lan", bound: false }] }),
       makeNode({ gateway_id: "gw-standby-1", node_id: "gw-standby-1", state: "active" }),
     ],
   });
-  assert.equal(formatHaStateLabel("maintenance_drain"), "维护排空");
+  assert.equal(formatHaStateLabel("maintenance_drain"), "维护移交");
   assert.equal(formatHaClusterBadge(drained, pool).label, "高可用降级");
   assert.equal(formatHaClusterBadge(drained, pool).tone, "warning");
 
@@ -411,9 +411,9 @@ test("HA badge and ownership helpers never claim unconfirmed primary or LAN VIP 
 
   assert.equal(formatHaStateLabel("active"), "承载 VIP");
   assert.equal(formatHaStateLabel("standby"), "热备待命");
-  assert.equal(formatHaStateLabel("shadow_standby"), "影子热备");
-  assert.equal(formatHaStateLabel("pre_active"), "接管准备中");
-  assert.equal(formatHaStateLabel("failover_test"), "演练切换中");
+  assert.equal(formatHaStateLabel("shadow_standby"), "待命（未接管）");
+  assert.equal(formatHaStateLabel("pre_active"), "接管中");
+  assert.equal(formatHaStateLabel("failover_test"), "演练中");
   assert.equal(formatHaStateLabel("init"), "初始化中");
   assert.equal(formatHaStateLabel("disabled"), "未启用");
 });
@@ -840,7 +840,7 @@ test("cross-page HA guards enforce Dashboard admin gate, single Step-5 hint, col
   assert.match(modalSrc, /const \[haGuideOpen, setHaGuideOpen\] = useState\(false\)/);
   assert.match(modalSrc, /<SmoothCollapse open=\{haGuideOpen\}>/);
   const orderPoint = HA_FLOATING_VIP_GUIDE.points.join(" ");
-  assert.ok(orderPoint.includes("运行预检 (13 类) → 启用高可用 → 单机灰度（192.168.1.100）→ 受控切换演练"));
+  assert.ok(orderPoint.includes("运行预检 → 启用高可用 → 单机灰度（192.168.1.100）→ 切换演练"));
   assert.equal(orderPoint.includes("激活前通过面板"), false);
 });
 

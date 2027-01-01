@@ -38,8 +38,8 @@ func haPreflight(ctx context.Context, c HAConfig, mode string, dns *builtinDNS, 
 		r.Checks = append(r.Checks, HACheck{code, "", status, description, hint})
 	}
 	admin, raw := haCaps()
-	check("HA_CAP_NET_ADMIN", admin, "fail", "内核地址管理权限", "请为网关容器或进程授予 NET_ADMIN 权限，以管理浮动 VIP 地址。")
-	check("HA_CAP_NET_RAW", raw, "fail", "二层报文权限", "请为网关容器或进程授予 NET_RAW 权限，以发送局域网地址通告并探测地址冲突。")
+	check("HA_CAP_NET_ADMIN", admin, "fail", "网络地址管理权限", "给网关加上 NET_ADMIN 权限，用来绑定和释放浮动 VIP。")
+	check("HA_CAP_NET_RAW", raw, "fail", "二层报文权限", "给网关加上 NET_RAW 权限，用来发 ARP 通告和检查地址冲突。")
 	owned := map[netip.Addr]bool{}
 	for _, v := range local.VIPBindings {
 		if v.Bound {
@@ -66,29 +66,31 @@ func haPreflight(ctx context.Context, c HAConfig, mode string, dns *builtinDNS, 
 			}
 		}
 		label := v.Iface + " " + v.VIPCIDR
-		check("HA_IFACE_MISSING", up && err == nil && subnet, "fail", label+" 网卡与子网", "请启用网卡并配置同网段的固定 IPv4 地址。")
-		check("HA_VIP_EQUALS_HOST_IP", !host, "fail", label+" 与本机地址区分", "请使用不同于两台网关固定地址的空闲地址。")
+		check("HA_IFACE_MISSING", up && err == nil && subnet, "fail", label+" 网卡与子网", "启用该网卡并配置同网段的固定 IPv4 地址。")
+		check("HA_VIP_EQUALS_HOST_IP", !host, "fail", label+" 不与本机地址冲突", "浮动 VIP 不能和网关固定 IP 相同，请换一个空闲 IP。")
 		conflict, mac, err := l2.ProbeConflict(ctx, v.Iface, v.ip(), ignore)
+		conflictHint := "二层冲突探测失败，检查 NET_RAW 权限和网卡状态后重测。"
 		if mac != "" {
 			label += " 冲突设备 " + mac
+			conflictHint = fmt.Sprintf("%s 已被 %s 占用，停掉冲突设备或换一个空闲 IP 后重测。", v.ip(), mac)
 		}
-		check("HA_VIP_ARP_CONFLICT", !conflict && err == nil, "fail", label+" 地址冲突检测", "请排除二层地址冲突，检查原始套接字权限后重试。")
+		check("HA_VIP_ARP_CONFLICT", !conflict && err == nil, "fail", label+" 冲突检查", conflictHint)
 	}
 	if dns == nil || !dns.cfg.Enabled {
-		check("HA_DNS_PORT_53_READY", false, "warn", "内置 DNS 未启用", "请确认外部 DNS 可随虚拟地址切换。")
+		check("HA_DNS_PORT_53_READY", false, "warn", "内置 DNS 未开启", "如用外部 DNS，请确认能随浮动 VIP 一起切换。")
 	} else {
 		host, port, e := net.SplitHostPort(dns.cfg.Listen)
-		check("HA_DNS_PORT_53_READY", e == nil && port == "53" && (host == "" || net.ParseIP(host).IsUnspecified()) && dns.running.Load(), "fail", "内置 DNS 通配监听", "请启用内置 DNS 并监听所有地址的 TCP 和 UDP 53 端口。")
+		check("HA_DNS_PORT_53_READY", e == nil && port == "53" && (host == "" || net.ParseIP(host).IsUnspecified()) && dns.running.Load(), "fail", "内置 :53 DNS 通配监听", "请让内置 DNS 监听所有网卡的 TCP/UDP 53 端口。")
 	}
 	if len(c.WitnessIPs) == 0 {
-		check("HA_WITNESS_REACHABLE", false, "warn", "未配置见证，网络隔离时存在双主风险", "建议配置本地网段内长期在线的路由器地址。")
+		check("HA_WITNESS_REACHABLE", false, "warn", "未配主路由仲裁（网络隔离时有双主风险）", "建议填一个局域网内常在线的主路由 IP。")
 	}
 	for _, w := range c.WitnessIPs {
 		ip, e := netip.ParseAddr(w)
-		check("HA_WITNESS_REACHABLE", e == nil && checkWitness(ctx, c, l2, ip), "fail", "见证地址 "+w, "请检查见证设备、网卡与二层连通性。")
+		check("HA_WITNESS_REACHABLE", e == nil && checkWitness(ctx, c, l2, ip), "fail", "主路由仲裁 "+w, "检查主路由 IP 是否在同二层网段且可达。")
 	}
 	if c.PeerAddr != "" {
-		check("HA_PEER_HEARTBEAT_UDP", probeHeartbeat(ctx, c), "fail", "对端心跳认证与往返通信", "请在两端保存相同集群配置、核对密钥并放行心跳 UDP 端口。")
+		check("HA_PEER_HEARTBEAT_UDP", probeHeartbeat(ctx, c), "fail", "对端心跳 UDP 通信", "确认两端配置一致，并在防火墙放行心跳 UDP 端口。")
 	}
 	sys := func(name, value string) bool {
 		b, e := os.ReadFile("/proc/sys/net/ipv4/" + name)
@@ -98,6 +100,6 @@ func haPreflight(ctx context.Context, c HAConfig, mode string, dns *builtinDNS, 
 	for _, nic := range append([]string{"all"}, witnessInterfaces(c)...) {
 		ok = ok && sys("conf/"+nic+"/rp_filter", "0") && (mode != "side_router" || sys("conf/"+nic+"/send_redirects", "0"))
 	}
-	check("HA_SYSCTL_CHECK", ok, "warn", fmt.Sprintf("%s 内核转发参数", mode), "请启用 ip_forward、关闭 rp_filter，旁路由模式还需关闭 send_redirects。")
+	check("HA_SYSCTL_CHECK", ok, "warn", fmt.Sprintf("%s 内核转发参数", mode), "开启 ip_forward 并关闭 rp_filter，旁路由模式还需关闭 send_redirects。")
 	return r
 }

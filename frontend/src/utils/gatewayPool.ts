@@ -14,7 +14,7 @@ import type {
 } from "../types";
 
 export const PRIMARY_GATEWAY_ID = "gw-primary";
-export const REMOTE_ACCESS_OMITTED_TOOLTIP = "远端备用网关已自动剥离本地远程接入入站";
+export const REMOTE_ACCESS_OMITTED_TOOLTIP = "远端备机已跳过本地远程接入入站";
 
 export type GatewayBadgeTone = "good" | "warning" | "critical" | "muted";
 
@@ -501,7 +501,7 @@ export function extractDnsOperationFailures(
     out.push({
       id,
       name: nameById.get(id) || id,
-      error: d.error || "操作未在备用网关确认",
+      error: d.error || "备用网关未确认",
     });
   }
   return out;
@@ -549,7 +549,7 @@ export function summarizeDnsSyncState(
         status: "pending_sync",
         label: "待同步",
         tone: "warning",
-        error: partialFail.error || "内置 DNS 待同步，请检查网络后重试",
+        error: partialFail.error || "待同步，检查网络后重试",
       };
     }
 
@@ -587,7 +587,7 @@ export function summarizeDnsSyncState(
         status: "pending_sync",
         label: "待同步",
         tone: "warning",
-        error: delivered.error || "内置 DNS 待同步，请检查网络后重试",
+        error: delivered.error || "待同步，检查网络后重试",
       };
     }
 
@@ -600,7 +600,7 @@ export function summarizeDnsSyncState(
         status: "pending_sync",
         label: "维护中",
         tone: "warning",
-        error: "维护中，退出维护后请同步 DNS",
+        error: "维护中，恢复后同步 DNS",
       };
     }
 
@@ -613,7 +613,7 @@ export function summarizeDnsSyncState(
         status: "pending_sync",
         label: "待同步",
         tone: "warning",
-        error: gw.status.last_error || "网关离线，恢复在线后请重新同步",
+        error: gw.status.last_error || "节点离线，恢复后同步",
       };
     }
 
@@ -646,7 +646,7 @@ export function summarizeDnsSyncState(
         status: "pending_sync",
         label: "待同步",
         tone: "warning",
-        error: "重写规则或上游配置与主网关不一致",
+        error: "重写规则或上游与主网关不一致",
       };
     }
 

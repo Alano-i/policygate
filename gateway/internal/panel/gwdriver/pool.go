@@ -25,7 +25,7 @@ const PrimaryID = "gw-primary"
 const MaxGateways = 4
 const poolFile = "gateways.json"
 
-var ErrOffline = errors.New("网关连接失败，请检查网络后补发")
+var ErrOffline = errors.New("网关连不上，请检查网络后补发")
 var gatewayID = regexp.MustCompile(`^gw-[a-zA-Z0-9_-]{1,48}$`)
 
 type GatewayEntry struct {
@@ -257,9 +257,9 @@ func (c *PoolStatusCache) Get(g GatewayEntry) api.M {
 	if s := c.entries[g.ID]; s != nil && (s["sync_state"] == "maintenance") == g.Maintenance {
 		return s
 	}
-	state, cause := "pending_sync", "等待探测，请测试连接或补发配置"
+	state, cause := "pending_sync", "等待探测，请点测试或补发配置"
 	if g.Maintenance {
-		state, cause = "maintenance", "维护中，退出维护后请补发配置"
+		state, cause = "maintenance", "维护中，恢复后请补发配置"
 	}
 	return api.M{"sync_state": state, "last_error": cause, "reachable": false, "last_checked_at": nil,
 		"singbox_running": false, "singbox_version": "", "config_sha256": "", "clash_reachable": false,
@@ -306,17 +306,17 @@ func (m *Manager) Probe(ctx context.Context, g GatewayEntry) api.M {
 	rec := api.Obj(api.Obj(manifest["gateway_syncs"])[g.ID])
 	switch {
 	case g.Maintenance:
-		state, cause = "maintenance", "维护中，退出维护后请补发配置"
+		state, cause = "maintenance", "维护中，恢复后请补发配置"
 	case err != nil:
-		state, cause = "unreachable", "无法访问网关，请检查地址和令牌后重新测试并补发"
+		state, cause = "unreachable", "连不上网关，请检查地址和令牌后重测"
 	case rec["status"] == "pending_sync":
-		state, cause = "out_of_sync", "网关已恢复连接，上次未同步，请补发配置"
+		state, cause = "out_of_sync", "网关已恢复，上次未同步，请补发配置"
 	case rec["ok"] == false || api.S(rec, "config_sha256") != "" && sha != rec["config_sha256"] || g.ID != PrimaryID && rec["ok"] != true:
-		state, cause = "out_of_sync", "网关配置未同步，请补发配置"
+		state, cause = "out_of_sync", "配置未同步，请补发"
 	case m.dnsDrift(dns):
-		state, cause = "out_of_sync", "内置 DNS 配置不一致，请重试 DNS 同步"
+		state, cause = "out_of_sync", "内置 DNS 不一致，请同步 DNS"
 	case he != nil || de != nil || g.APIURL != "" && clash == nil:
-		cause = "健康检查、DNS 或运行接口不可用，请检查服务后重新测试"
+		cause = "健康检查、DNS 或监控接口异常，请检查后重测"
 	}
 	s := api.M{"reachable": err == nil, "singbox_running": api.Obj(h["singbox"])["running"] == true, "singbox_version": api.S(api.Obj(info["singbox"]), "version"), "config_sha256": sha, "dns_enabled": dns["enabled"] == true, "dns_rewrites_sha256": api.S(dns, "rewrites_sha256"), "dns_upstreams_sha256": api.S(dns, "upstreams_sha256"), "sync_state": state, "last_checked_at": api.Now(), "last_error": cause, "clash_reachable": clash != nil}
 	c := &m.Status

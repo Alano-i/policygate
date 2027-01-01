@@ -219,7 +219,7 @@ export function HaClusterPanel({
     const owner = getConfirmedActiveHaNode(haStatus);
     if (owner && owner.gateway_id !== pendingHandoffFromId) {
       setPendingHandoffFromId(null);
-      flash("ok", `「${formatHaGatewayLabel(owner.gateway_id, pool)}」已确认接管浮动 VIP`);
+      flash("ok", `「${formatHaGatewayLabel(owner.gateway_id, pool)}」已接管浮动 VIP`);
     }
   }, [pendingHandoffFromId, haEnabled, haStatus, pool, flash]);
 
@@ -328,7 +328,7 @@ export function HaClusterPanel({
       setPreflight(null);
       setDrillResult(null);
       await notifyAfterMutation(res.status);
-      flash("ok", "高可用配置已保存并下发至影子热备模式，接下来请运行 13 类预检");
+      flash("ok", "配置已保存并同步到主备节点，接下来可以运行预检");
     } catch (ex) {
       if (!mountedRef.current || seq !== mutSeqRef.current) return;
       const msg = ex instanceof Error ? ex.message : String(ex);
@@ -345,7 +345,7 @@ export function HaClusterPanel({
   const handleRunPreflight = async () => {
     if (anyBusy || !statusKnown) return;
     if (draftDirty && !haEnabled) {
-      flash("warn", "配置有未保存改动，请先点击「保存高可用配置」再运行预检");
+      flash("warn", "配置有改动，请先保存再运行预检");
       return;
     }
     if (standbyIssue && !haEnabled) {
@@ -363,13 +363,13 @@ export function HaClusterPanel({
         flash(
           report.summary.warn > 0 ? "warn" : "ok",
           report.summary.warn > 0
-            ? `预检通过（${report.summary.pass} 通过 / ${report.summary.warn} 警告），可按需启用高可用`
-            : `全部 ${report.summary.pass} 项检查通过，可立即启用高可用`
+            ? `预检通过（${report.summary.pass} 通过 / ${report.summary.warn} 警告），可以启用高可用`
+            : `全部 ${report.summary.pass} 项预检通过，可以启用高可用`
         );
       } else {
         flash(
           "error",
-          `预检发现 ${report.summary.fail} 项失败，请按下方修复建议处理后重试`
+          `预检有 ${report.summary.fail} 项未通过，请按下方提示处理后重测`
         );
       }
       await loadHaStatus(true, false);
@@ -414,8 +414,8 @@ export function HaClusterPanel({
       flash(
         "ok",
         owner
-          ? `双机高可用已启用，「${formatHaGatewayLabel(owner.gateway_id, pool)}」已确认接管浮动 VIP`
-          : "双机高可用已启用，正在确认主网关浮动 VIP 绑定状态"
+          ? `双机高可用已启用，「${formatHaGatewayLabel(owner.gateway_id, pool)}」已接管浮动 VIP`
+          : "双机高可用已启用，正在确认主网关 VIP 状态"
       );
     } catch (ex) {
       if (!mountedRef.current || seq !== mutSeqRef.current) return;
@@ -456,11 +456,11 @@ export function HaClusterPanel({
       if (!mountedRef.current || seq !== mutSeqRef.current) return;
       if (isDeactivationConfirmed(fresh)) {
         setActivationUncertain(false);
-        flash("ok", "已停用高可用，两端均已确认释放浮动 VIP 并退回影子热备");
+        flash("ok", "已停用高可用，主备两端均已释放浮动 VIP");
       } else {
         setActivationUncertain(true);
         const warnMsg =
-          "已下发停用指令，但尚未确认两端全部释放浮动 VIP，请检查节点连接后点击「重试停用并释放 VIP」";
+          "已下发停用指令，但尚未确认两端全部释放 VIP，请检查连接后点击「重试停用并释放 VIP」";
         setOpError(warnMsg);
         flash("warn", warnMsg);
       }
@@ -491,8 +491,8 @@ export function HaClusterPanel({
       flash(
         owner?.gateway_id === PRIMARY_GATEWAY_ID ? "ok" : "warn",
         owner?.gateway_id === PRIMARY_GATEWAY_ID
-          ? "已将浮动 VIP 安全切回主网关"
-          : "已发送切回主节点指令，正在确认主网关重新接管 VIP..."
+          ? "浮动 VIP 已切回主网关"
+          : "已发起切回，等待主网关接管 VIP..."
       );
     } catch (ex) {
       if (!mountedRef.current || seq !== mutSeqRef.current) return;
@@ -519,12 +519,12 @@ export function HaClusterPanel({
       if (res.ok && res.drill_passed) {
         flash(
           "ok",
-          `切换演练通过（切备 ${res.failover_ms} ms · 回切 ${res.switchback_ms} ms）`
+          `切换演练通过（切备 ${res.failover_ms} ms · 切回 ${res.switchback_ms} ms）`
         );
       } else {
         flash(
           "error",
-          `切换演练未通过：${res.error || "请检查节点健康状态与 DNS 响应"}`
+          `切换演练未通过：${res.error || "请检查节点状态和 DNS 响应"}`
         );
       }
       await loadHaStatus(true, false);
@@ -553,18 +553,18 @@ export function HaClusterPanel({
       const label = formatHaGatewayLabel(gatewayId, pool);
       if (drained) {
         setPendingHandoffFromId((prev) => (prev === gatewayId ? null : prev));
-        flash("ok", `「${label}」已恢复参与高可用选举`);
+        flash("ok", `「${label}」已恢复待命`);
       } else {
         const owner = getConfirmedActiveHaNode(res.status);
         if (owner && owner.gateway_id !== gatewayId) {
           setPendingHandoffFromId(null);
           flash(
             "ok",
-            `「${label}」已进入维护排空，虚拟地址已由「${formatHaGatewayLabel(owner.gateway_id, pool)}」接管`
+            `「${label}」已进入维护，当前由「${formatHaGatewayLabel(owner.gateway_id, pool)}」承载 VIP`
           );
         } else {
           setPendingHandoffFromId(gatewayId);
-          flash("warn", "已发送维护排空指令，正在等待备用节点接管...");
+          flash("warn", "已发起 VIP 移交，等待对端节点接管...");
         }
       }
     } catch (ex) {
@@ -613,7 +613,7 @@ export function HaClusterPanel({
             onClick={() => void loadHaStatus(false, false)}
           >
             <RefreshCw size={12} className={loadingStatus ? "animate-spin" : ""} />
-            刷新高可用状态
+            刷新状态
           </button>
         </div>
       </div>
@@ -690,7 +690,7 @@ export function HaClusterPanel({
                             ? node.witness_ok
                               ? "仲裁正常"
                               : "仲裁异常"
-                            : "控制通道离线"}
+                            : "控制口离线"}
                         </span>
                         <span>·</span>
                         <span>
@@ -699,7 +699,7 @@ export function HaClusterPanel({
                         {node.online && node.reload_hold && (
                           <>
                             <span>·</span>
-                            <span style={{ color: "var(--accent)" }}>热重载保护中</span>
+                            <span style={{ color: "var(--accent)" }}>重载保护中</span>
                           </>
                         )}
                       </div>
@@ -720,7 +720,7 @@ export function HaClusterPanel({
                         ) : (
                           <PauseCircle size={11} />
                         )}
-                        {isDrained ? "恢复参与" : "维护排空"}
+                        {isDrained ? "恢复待命" : node.state === "active" ? "切走 VIP" : "暂停待命"}
                       </button>
                     )}
                   </div>
@@ -744,7 +744,7 @@ export function HaClusterPanel({
             <div className="flex items-center gap-2 min-w-0">
               <Loader2 size={13} className="animate-spin shrink-0" />
               <span className="font-medium">
-                已发送维护排空指令，正在等待对端节点确认接管浮动 VIP...
+                已发起移交，等待对端节点接管浮动 VIP...
               </span>
             </div>
             <button
@@ -773,10 +773,10 @@ export function HaClusterPanel({
               <AlertTriangle size={14} className="shrink-0 mt-0.5" />
               <div className="space-y-0.5 min-w-0">
                 <div className="font-semibold">
-                  检测到高可用启用未完成或网关仍持有虚拟地址，请先确认两端释放后再重新配置或启用
+                  高可用未完全停用，或网关上仍残留浮动 VIP
                 </div>
                 <div className="text-[11px] opacity-90">
-                  点击右侧按钮将向主备节点重新下发停用指令，并核验两端均已退回影子热备且虚拟地址绑定数为 0。
+                  点右侧按钮向主备节点重发停用指令，确认两端 VIP 全部释放后再重新配置。
                 </div>
               </div>
             </div>
@@ -821,11 +821,11 @@ export function HaClusterPanel({
                   {opError ||
                     loadError ||
                     haStatus?.degraded_reason ||
-                    "近期主备切换较频繁，已进入防抖保护期（暂停自动抢回）"}
+                    "近期切换频繁，已暂停自动抢回"}
                 </div>
                 {haStatus?.flap_damped && haStatus?.degraded && (
                   <div className="text-[11px] opacity-90">
-                    同时处于切换防抖保护期：已暂停自动抢回，但紧急接管与手动切回仍可用。
+                    同时处于防抖保护期：暂停自动抢回，故障接管和手动切回不受影响。
                   </div>
                 )}
               </div>
@@ -858,7 +858,7 @@ export function HaClusterPanel({
                   disabled={anyBusy}
                   onClick={() => void handleSwitchback()}
                 >
-                  <RotateCcw size={11} /> 切回主节点
+                  <RotateCcw size={11} /> 切回主网关
                 </button>
               )}
               {haSaved && !showRecoveryDeactivate && !standbyIssue && (
@@ -884,7 +884,7 @@ export function HaClusterPanel({
               style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
             >
               <Loader2 size={12} className="animate-spin shrink-0" />
-              <span>正在读取当前集群高可用配置与节点状态，完成前已暂缓编辑...</span>
+              <span>正在读取高可用状态...</span>
             </div>
           )}
 
@@ -894,7 +894,7 @@ export function HaClusterPanel({
               data-testid="ha-locked-notice"
               style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
             >
-              <span>停用高可用后可修改配置。常规热重载期间会自动保持浮动 VIP 不切换。</span>
+              <span>停用高可用后可修改 VIP 和参数。日常发布重载不会触发 VIP 切换。</span>
             </div>
           )}
 
@@ -902,7 +902,7 @@ export function HaClusterPanel({
           {showStandbySelect && (
             <div className="space-y-1.5">
               <label className="block font-medium" style={{ color: "var(--text-secondary)" }}>
-                参与高可用的备用网关
+                备用网关
               </label>
               <select
                 className="pp-input w-full sm:max-w-sm"
@@ -948,10 +948,10 @@ export function HaClusterPanel({
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
                 <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  多网卡浮动 VIP 组
+                  浮动 VIP
                 </div>
                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  同一选举组原子接管或释放全部网卡 VIP，避免双网卡场景下 LAN DNS 与中转路由分裂在不同宿主机。
+                  双网卡部署可同时填 LAN 与中转口，主备切换时一起漂移。
                 </div>
               </div>
               {!haEnabled && (
@@ -962,7 +962,7 @@ export function HaClusterPanel({
                   disabled={formDisabled}
                   onClick={addBindingRow}
                 >
-                  <Plus size={12} /> 添加网卡 VIP
+                  <Plus size={12} /> 添加 VIP
                 </button>
               )}
             </div>
@@ -987,7 +987,7 @@ export function HaClusterPanel({
                     }
                   >
                     <option value="lan">LAN（DNS / 旁路由）</option>
-                    <option value="transit">Transit（中转透明代理）</option>
+                    <option value="transit">中转口（主路由 PBR）</option>
                   </select>
 
                   <input
@@ -1033,13 +1033,13 @@ export function HaClusterPanel({
           {/* Witness Router IPs */}
           <div className="space-y-1">
             <label className="block font-medium" style={{ color: "var(--text-secondary)" }}>
-              仲裁主路由 IP（降低脑裂风险）
+              主路由 IP（仲裁）
             </label>
             <input
               type="text"
               data-testid="ha-witness-input"
               className="pp-input w-full mono"
-              placeholder="例如：192.168.1.1 或 192.168.1.1, 10.0.0.1"
+              placeholder="如 192.168.1.1，多网段可用逗号分隔"
               disabled={formDisabled}
               value={draft.witness_ips_text}
               onChange={(e) =>
@@ -1047,7 +1047,7 @@ export function HaClusterPanel({
               }
             />
             <div className="text-[11px] leading-snug" style={{ color: "var(--text-muted)" }}>
-              用于确认网关与主路由二层连通以降低脑裂风险；留空将停用仲裁检查（不建议在生产环境留空）。
+              用于确认本机与主路由连通，留空则不检查。
             </div>
             {validationPreview.warnings.length > 0 && (
               <div className="text-[11px]" style={{ color: "var(--warning-ink)" }}>
@@ -1067,7 +1067,7 @@ export function HaClusterPanel({
             >
               <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--text-secondary)" }}>
                 {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                高级协议参数
+                高级参数
               </span>
               <span className="text-[11px] mono" style={{ color: "var(--text-muted)" }}>
                 UDP {draft.heartbeat_port || "5394"} · {draft.advertise_interval_ms || "1000"}/
@@ -1129,7 +1129,7 @@ export function HaClusterPanel({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                      热重载保护（秒）
+                      重载保护（秒）
                     </label>
                     <input
                       type="number"
@@ -1158,7 +1158,7 @@ export function HaClusterPanel({
                         updateDraft((prev) => ({ ...prev, preempt: e.target.checked }))
                       }
                     />
-                    <span>主节点恢复后自动抢回 VIP（默认关闭：不自动抢回，推荐）</span>
+                    <span>主网关恢复后自动抢回 VIP（默认关闭，推荐手动切回）</span>
                   </label>
 
                   {draft.preempt && (
@@ -1218,7 +1218,7 @@ export function HaClusterPanel({
                   }
                 >
                   {saving ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-                  保存高可用配置
+                  保存配置
                 </button>
                 <button
                   type="button"
@@ -1234,12 +1234,12 @@ export function HaClusterPanel({
                   }
                   title={
                     showRecoveryDeactivate
-                      ? "请先点击「重试停用并释放 VIP」确认两端释放地址"
+                      ? "请先点「重试停用并释放 VIP」确认两端释放后再检查"
                       : standbyIssue
                       ? standbyIssue.label
                       : !haSaved || draftDirty
-                      ? "请先保存高可用配置后再运行预检"
-                      : "只读检查两端权限、网卡、地址冲突、心跳、仲裁与配置一致性（13 类预检项）"
+                      ? "请先保存配置再运行预检"
+                      : "检查两端权限、网卡、地址冲突、心跳、仲裁和配置一致性"
                   }
                   onClick={() => void handleRunPreflight()}
                 >
@@ -1248,7 +1248,7 @@ export function HaClusterPanel({
                   ) : (
                     <ShieldCheck size={13} />
                   )}
-                  运行预检 (13 类)
+                  运行预检
                 </button>
                 <button
                   type="button"
@@ -1264,12 +1264,12 @@ export function HaClusterPanel({
                   }
                   title={
                     showRecoveryDeactivate
-                      ? "请先点击「重试停用并释放 VIP」确认两端释放地址后再启用"
+                      ? "请先点「重试停用并释放 VIP」确认两端释放后再启用"
                       : standbyIssue
                       ? standbyIssue.label
                       : !haSaved || draftDirty
-                      ? "请先保存高可用配置并运行预检"
-                      : "在两端原子激活高可用选举并由主网关接管浮动 VIP"
+                      ? "请先保存配置并运行预检"
+                      : "同步启用双机高可用，并由主网关接管浮动 VIP"
                   }
                   onClick={() => void handleActivate()}
                 >
@@ -1291,8 +1291,8 @@ export function HaClusterPanel({
                     disabled={anyBusy || standbyHolding}
                     title={
                       standbyHolding
-                        ? "请先将 VIP 切回主节点后再执行切换演练"
-                        : "模拟主节点交接至备用节点，验证 VIP DNS 与核心连通后自动切回主节点"
+                        ? "请先将 VIP 切回主网关后再做演练"
+                        : "模拟切到备机，验证 VIP DNS 和接口后自动切回主网关"
                     }
                     onClick={() => void handleFailoverDrill()}
                   >
@@ -1316,10 +1316,10 @@ export function HaClusterPanel({
                     disabled={anyBusy || !canSwitchback}
                     title={
                       !standbyHolding
-                        ? "当前未确认由备用网关承载浮动 VIP"
+                        ? "当前不是备机承载 VIP"
                         : canSwitchback
-                        ? "将浮动 VIP 安全切回主网关"
-                        : "需要主网关在线、处于热备待命、健康与仲裁正常且配置与 DNS 已同步"
+                        ? "将浮动 VIP 切回主网关"
+                        : "需要主网关在线待命、健康与仲裁正常，且配置和 DNS 已同步"
                     }
                     onClick={() => void handleSwitchback()}
                   >
@@ -1328,7 +1328,7 @@ export function HaClusterPanel({
                     ) : (
                       <RotateCcw size={13} />
                     )}
-                    切回主节点
+                    切回主网关
                   </button>
 
                   <button
@@ -1342,7 +1342,7 @@ export function HaClusterPanel({
                     ) : (
                       <ShieldCheck size={13} />
                     )}
-                    运行预检 (13 类)
+                    运行预检
                   </button>
                 </div>
 
@@ -1408,13 +1408,13 @@ export function HaClusterPanel({
                   <AlertTriangle size={15} className="shrink-0" />
                 )}
                 <span className="font-semibold">
-                  {drillResult.drill_passed ? "可控切换演练通过" : "可控切换演练未通过"}
+                  {drillResult.drill_passed ? "切换演练通过" : "切换演练未通过"}
                 </span>
                 <span
                   className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
                   style={{ background: "var(--surface-1)", color: "var(--text-primary)" }}
                 >
-                  {drillResult.reverted ? "已自动切回主节点" : "未自动切回主节点"}
+                  {drillResult.reverted ? "已切回主网关" : "未切回主网关"}
                 </span>
               </div>
               <button
@@ -1434,7 +1434,7 @@ export function HaClusterPanel({
               >
                 <span className="inline-flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
                   <Activity size={12} style={{ color: "var(--accent)" }} />
-                  主 → 备接管耗时
+                  切到备机
                 </span>
                 <span className="mono font-semibold tabular-nums">
                   {drillResult.failover_ms} ms
@@ -1446,7 +1446,7 @@ export function HaClusterPanel({
               >
                 <span className="inline-flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
                   <RotateCcw size={12} style={{ color: "var(--good)" }} />
-                  备 → 主切回耗时
+                  切回主机
                 </span>
                 <span className="mono font-semibold tabular-nums">
                   {drillResult.switchback_ms} ms
@@ -1486,7 +1486,7 @@ export function HaClusterPanel({
                     preflight.summary.fail > 0
                       ? "预检未通过"
                       : preflight.ready_to_activate
-                      ? "预检就绪 · 可启用高可用"
+                      ? "预检通过 · 可启用"
                       : "预检通过"
                   }
                 />
@@ -1554,7 +1554,7 @@ export function HaClusterPanel({
                               : "var(--warning-ink)",
                         }}
                       >
-                        修复建议：{remediationText}
+                        {remediationText}
                       </div>
                     )}
                   </div>

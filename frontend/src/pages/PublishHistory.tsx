@@ -301,11 +301,11 @@ export function PublishHistory({
       const res = await api.reapplyGateway(gatewayId);
       await api.testGateway(gatewayId).catch(() => null);
       if (res.ok) {
-        flash("ok", `「${name}」已补发当前线上配置与内置 DNS 规则`);
+        flash("ok", `「${name}」已补发线上配置和 DNS 规则`);
       } else {
         const detail = res.warnings?.length
           ? res.warnings.join("；")
-          : "部分阶段未完成，请检查网关状态后重试";
+          : "部分步骤未完成，检查网关状态后重试";
         flash("warn", `「${name}」补发未完全成功：${detail}`);
       }
       setDeliveryOverride(null);
@@ -537,8 +537,8 @@ export function PublishHistory({
         flash(
           "error",
           panelAdvanced
-            ? `面板已写入新版本 ${installedShortSha}，但备用网关拒绝下发，主网关仍运行旧配置。请修正后重新下发 ${installedShortSha}。`
-            : `备用网关未通过下发，已中止发布（主网关线上配置未改动）：${errText}`
+            ? `面板已写入 ${installedShortSha}，但备用网关拒绝下发，主网关仍运行旧配置。修正后请重新下发。`
+            : `备用网关下发失败，发布已中止，主网关未改动：${errText}`
         );
         await onRefreshAll();
         await loadDiffAndHistory();
@@ -797,7 +797,7 @@ export function PublishHistory({
                   data-testid="publish-step3-preview-validation"
                 >
                   <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                    备用网关预演校验
+                    备机预演校验
                   </div>
                   <div className="flex flex-wrap gap-1">
                     {previewValidationItems.map((item) => (
@@ -827,7 +827,7 @@ export function PublishHistory({
                   data-testid="publish-step5-gateway-syncs"
                 >
                   <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                    下发顺序：备用网关 → 主网关
+                    下发顺序：先备后主
                   </div>
                   <div className="flex flex-wrap gap-1">
                     {orderedSyncs.map((item) => {
@@ -888,7 +888,7 @@ export function PublishHistory({
                     color: "var(--good-ink)",
                   }}
                 >
-                  热重载保护已就绪，发布期间浮动 VIP 保持不切换
+                  发布重载期间浮动 VIP 保持不切换
                 </div>
               )}
             </div>
@@ -912,13 +912,13 @@ export function PublishHistory({
             <div className="space-y-0.5 min-w-0">
               <div className="font-semibold">
                 {standbyAbort.panelAdvanced
-                  ? `面板已写入新版本 ${standbyAbort.installedShortSha}，但备用网关拒绝下发，主网关仍保持旧配置运行`
-                  : "备用网关未通过校验或下发，发布已安全中止（主网关线上配置保持不变）"}
+                  ? `面板已写入 ${standbyAbort.installedShortSha}，但备用网关拒绝下发，主网关仍运行旧配置`
+                  : "备用网关校验或下发失败，发布已中止，主网关配置未改动"}
               </div>
               <div className="opacity-90 break-words">
                 {standbyAbort.error}
                 {standbyAbort.panelAdvanced
-                  ? `。请修正备用网关配置或版本后，点击右侧按钮重新下发 ${standbyAbort.installedShortSha} 以完成主备同步。`
+                  ? `。修正后点右侧按钮重新下发 ${standbyAbort.installedShortSha}。`
                   : ""}
               </div>
             </div>
@@ -932,7 +932,7 @@ export function PublishHistory({
               onClick={() => void reapplyLive(standbyAbort.installedSha)}
             >
               <RotateCcw size={13} />
-              重新下发 {standbyAbort.installedShortSha} 至全部网关
+              重新下发 {standbyAbort.installedShortSha}
             </button>
           )}
         </div>
@@ -953,7 +953,7 @@ export function PublishHistory({
             <AlertTriangle size={15} className="shrink-0 mt-0.5" />
             <div className="space-y-1 min-w-0">
               <div className="font-semibold">
-                发布已完成，但有 {publishWarnings.length} 项同步告警需关注
+                发布已完成，有 {publishWarnings.length} 项同步告警
               </div>
               <ul className="m-0 pl-4 space-y-0.5">
                 {publishWarnings.map((w, idx) => (

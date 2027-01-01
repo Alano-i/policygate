@@ -37,12 +37,12 @@ func drillMillis(elapsed time.Duration) int64 {
 func probeDNS(ctx context.Context, ip string) error {
 	code, answers, e := gateway.LookupDNS(ctx, net.JoinHostPort(ip, "53"), "example.com", false)
 	if e != nil || code != "NOERROR" || len(answers) == 0 {
-		return errors.New("虚拟地址 DNS 查询失败")
+		return errors.New("浮动 VIP DNS 查询失败")
 	}
 	fake := netip.MustParsePrefix("198.18.0.0/15")
 	for _, a := range answers {
 		if fake.Contains(netip.MustParseAddr(a)) {
-			return errors.New("虚拟地址 DNS 返回合成地址")
+			return errors.New("浮动 VIP DNS 返回了 FakeIP")
 		}
 	}
 	return nil
@@ -54,12 +54,12 @@ func (s *Service) verify(ctx context.Context, c Config, g gwdriver.GatewayEntry,
 			lan = true
 			ip, _, _ := strings.Cut(v.VIPCIDR, "/")
 			if e := s.ProbeDNS(ctx, ip); e != nil {
-				return errors.New("局域网虚拟地址 DNS 验证失败")
+				return errors.New("LAN 浮动 VIP DNS 验证失败")
 			}
 		}
 	}
 	if !lan {
-		return errors.New("演练需要局域网虚拟地址")
+		return errors.New("演练需要配置 LAN 浮动 VIP")
 	}
 	if clash && g.APIURL != "" {
 		req, e := gwdriver.Request(ctx, "GET", g.APIURL+"/version", nil)
@@ -69,7 +69,7 @@ func (s *Service) verify(ctx context.Context, c Config, g gwdriver.GatewayEntry,
 			e = gwdriver.JSON(gwdriver.Client(3*time.Second), req, &version)
 		}
 		if e != nil || api.S(version, "version") == "" {
-			return errors.New("备用网关核心版本探测失败")
+			return errors.New("备用网关监控接口探测失败")
 		}
 	}
 	return nil
@@ -83,7 +83,7 @@ func (s *Service) waitOwner(ctx context.Context, c Config, g gwdriver.GatewayEnt
 		}
 		select {
 		case <-ctx.Done():
-			return errors.New("等待虚拟地址完整绑定超时")
+			return errors.New("等待浮动 VIP 绑定超时")
 		case <-ticker.C:
 		}
 	}
@@ -99,17 +99,17 @@ func (s *Service) recoverPrimary(c Config, p []gwdriver.GatewayEntry, verify boo
 	}
 	// A healthy shadow cannot promote. Do not release the only live owner.
 	if !n.ready(c) || (n.State != "standby" && !(verify && n.State == "failover_test")) {
-		return false, errors.New("主网关未就绪，已保留当前服务节点")
+		return false, errors.New("主网关未就绪，已保留当前承载节点")
 	}
 	if e := s.action(ctx, p[1], "yield"); e != nil {
-		return false, errors.New("备用网关未确认释放地址，请检查两端状态")
+		return false, errors.New("备用网关未确认释放 VIP，请检查两端状态")
 	}
 	// If the release datagram was lost, the next standby heartbeat can
 	// still clear the primary's peer-active check during the recovery window.
 	for s.action(ctx, p[0], "promote") != nil {
 		select {
 		case <-ctx.Done():
-			return false, errors.New("等待主网关接管超时，请检查两端状态")
+			return false, errors.New("等待主网关接管 VIP 超时，请检查两端状态")
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
@@ -131,13 +131,13 @@ func (s *Service) drill(ctx context.Context, c Config, p []gwdriver.GatewayEntry
 		return result, 400
 	}
 	if !slices.ContainsFunc(c.VIPBindings, func(v gateway.VIPBinding) bool { return v.Role == "lan" }) {
-		result.Error = "演练需要局域网虚拟地址"
+		result.Error = "演练需要配置 LAN 浮动 VIP"
 		return result, 409
 	}
 	snaps := s.snapshots(ctx, p)
 	primary, standby := snaps[0].node, snaps[1].node
 	if !c.Enabled || !primary.owns(c) || !primary.LocalHealthy || !primary.WitnessOK || primary.ReloadHold || standby.State != "standby" || !standby.ready(c) || !synced(c, snaps[0], snaps[1]) {
-		result.Error = "请确认主网关持有全部虚拟地址，备用网关健康且策略与 DNS 同步"
+		result.Error = "请确认主网关持有全部 VIP，且备机健康、策略与 DNS 已同步"
 		return result, 409
 	}
 	id := uint64(time.Now().UnixNano()) & ((1 << 53) - 1)
@@ -146,7 +146,7 @@ func (s *Service) drill(ctx context.Context, c Config, p []gwdriver.GatewayEntry
 	defer cancel()
 	err := s.call(verify, p[0], "POST", "ha/action", gateway.HAAction{Action: "drill_yield", DrillID: id, AutoRevertSec: 20}, nil)
 	if err != nil {
-		err = errors.New("主网关演练交接未确认")
+		err = errors.New("主网关演练交接失败")
 	} else if err = s.waitOwner(verify, c, p[1]); err == nil {
 		result.FailoverMS = drillMillis(time.Since(start))
 		err = s.verify(verify, c, p[1], true)
@@ -159,7 +159,7 @@ func (s *Service) drill(ctx context.Context, c Config, p []gwdriver.GatewayEntry
 			result.Passed = true
 			return result, 200
 		}
-		err = errors.New("演练提交未确认")
+		err = errors.New("演练提交失败")
 	}
 	start = time.Now()
 	reverted, recoveryErr := s.recoverPrimary(c, p, true)

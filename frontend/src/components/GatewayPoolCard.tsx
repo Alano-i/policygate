@@ -311,7 +311,7 @@ export function GatewayPoolCard({
       setJoinTokenResult(res);
       setNowMs(Date.now());
       setCopiedKey("");
-      flash("ok", "已生成一次性接入令牌，请在有效期内于备用网关执行接入命令");
+      flash("ok", "已生成接入令牌，请在过期前到备用网关执行命令");
     } catch (ex) {
       if (
         !mountedRef.current ||
@@ -377,7 +377,7 @@ export function GatewayPoolCard({
         closeAddModal(true);
         flash(
           "ok",
-          `已添加备用网关「${res.gateway.name}」，请点击行内「补发」推送当前线上配置与内置 DNS 规则`
+          `已添加「${res.gateway.name}」，请点「补发」同步线上配置和 DNS 规则`
         );
       }
       await loadPool(true);
@@ -410,8 +410,8 @@ export function GatewayPoolCard({
           flash(
             res.status.last_error ? "warn" : "ok",
             res.status.last_error
-              ? `「${entry.name}」控制通道可达，但存在告警：${res.status.last_error}`
-              : `「${entry.name}」探测正常${ver}`
+              ? `「${entry.name}」控制口可达，但有告警：${res.status.last_error}`
+              : `「${entry.name}」正常${ver}`
           );
         } else {
           flash("error", `「${entry.name}」探测失败：${res.status.last_error || "网关不可达"}`);
@@ -445,11 +445,11 @@ export function GatewayPoolCard({
           });
         }
         if (res.ok) {
-          flash("ok", `「${entry.name}」已补发当前线上配置与内置 DNS 规则`);
+          flash("ok", `「${entry.name}」已补发线上配置和 DNS 规则`);
         } else {
           const detail = res.warnings?.length
             ? res.warnings.join("；")
-            : "部分阶段未完成，请检查网关状态后重试";
+            : "部分步骤未完成，检查网关状态后重试";
           flash("warn", `「${entry.name}」补发未完全成功：${detail}`);
         }
       }
@@ -464,7 +464,7 @@ export function GatewayPoolCard({
 
   const handleToggleMaintenance = async (entry: GatewayPoolEntry) => {
     if (isGatewayLockedByHa(entry.id, haStatus, haActivating, haActivatingStandbyId)) {
-      flash("warn", "该网关正参与双机高可用，请先在下方使用「维护排空」或「停用高可用」");
+      flash("warn", "该网关正参与高可用，请先在下方「切走 VIP」或「停用高可用」");
       return;
     }
     const nextMaint = !entry.maintenance;
@@ -475,8 +475,8 @@ export function GatewayPoolCard({
         flash(
           "ok",
           nextMaint
-            ? `「${entry.name}」已进入维护模式（发布时将自动跳过）`
-            : `「${entry.name}」已恢复服役，如配置落后请点击「补发」`
+            ? `「${entry.name}」已进入维护（发布时跳过）`
+            : `「${entry.name}」已恢复，若配置落后请点「补发」`
         );
       }
       await loadPool(true);
@@ -492,7 +492,7 @@ export function GatewayPoolCard({
     if (entry.id === PRIMARY_GATEWAY_ID || entry.role === "primary") return;
     if (isGatewayLockedByHa(entry.id, haStatus, haActivating, haActivatingStandbyId)) {
       setConfirmRemoveId(null);
-      flash("warn", "该网关正参与双机高可用，请先在下方「停用高可用」后再移除");
+      flash("warn", "该网关正参与高可用，请先在下方「停用高可用」后再移除");
       return;
     }
     setRemovingId(entry.id);
@@ -609,10 +609,10 @@ export function GatewayPoolCard({
           </span>
           <div className="min-w-0 space-y-0.5">
             <div className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
-              多网关备用池
+              多网关池
             </div>
             <div className="text-[11.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
-              请先配置管理员令牌并完成登录后，再管理备用网关与一次性接入令牌。
+              请先登录管理员账号，再管理备用网关。
             </div>
           </div>
         </div>
@@ -633,10 +633,10 @@ export function GatewayPoolCard({
             </span>
             <div className="min-w-0 space-y-0.5">
               <div className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                多网关备用池
+                多网关池
               </div>
               <div className="text-[11.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
-                可接入备用原生网关，发布时按「备用 → 主网关」顺序同步路由配置与内置 DNS 规则。
+                接入备用网关后，发布时会先同步备机，再更新主网关。
               </div>
             </div>
           </div>
@@ -670,7 +670,7 @@ export function GatewayPoolCard({
                 多网关池（{gateways.length}/{maxGateways}）
               </span>
               <span className="font-normal" style={{ color: "var(--text-muted)" }}>
-                · 发布时自动按「备用网关 → 主网关」顺序校验与下发
+                · 发布顺序：先备后主
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -831,7 +831,7 @@ export function GatewayPoolCard({
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {!gw.status.reachable
-                          ? "控制通道未连接"
+                          ? "控制口未连"
                           : gw.status.singbox_running
                           ? gw.status.clash_reachable
                             ? "内核运行中"
@@ -895,7 +895,7 @@ export function GatewayPoolCard({
                               style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
                               disabled={rowBusy || reapplyingId !== null}
                               onClick={() => void handleReapply(gw)}
-                              title="向该备用网关补发当前线上配置与内置 DNS 规则"
+                              title="补发当前线上配置和内置 DNS 规则"
                             >
                               {isReapplying ? (
                                 <Loader2 size={12} className="animate-spin" />
@@ -915,10 +915,10 @@ export function GatewayPoolCard({
                               onClick={() => void handleToggleMaintenance(gw)}
                               title={
                                 haLocked
-                                  ? "该网关正参与双机高可用，请先在下方使用「维护排空」或「停用高可用」"
+                                  ? "该网关正参与高可用，请先在下方「切走 VIP」或「停用高可用」"
                                   : gw.maintenance
-                                  ? "退出维护并恢复参与发布同步"
-                                  : "进入维护模式，发布时自动跳过"
+                                  ? "退出维护，恢复发布同步"
+                                  : "进入维护，发布时跳过"
                               }
                             >
                               {isTogglingMaint ? (
@@ -949,8 +949,8 @@ export function GatewayPoolCard({
                               disabled={rowBusy || haLocked}
                               title={
                                 haLocked
-                                  ? "该网关正参与双机高可用，请先在下方「停用高可用」后再移除"
-                                  : "从网关池移除该备用网关"
+                                  ? "该网关正参与高可用，请先在下方「停用高可用」后再移除"
+                                  : "移除该备用网关"
                               }
                               onClick={() => setConfirmRemoveId(gw.id)}
                             >
@@ -1028,13 +1028,13 @@ export function GatewayPoolCard({
             options={[
               {
                 value: "join",
-                label: "一键接入令牌（推荐 AI / 终端）",
+                label: "接入令牌（推荐）",
                 icon: <KeyRound size={13} />,
                 disabled: generatingJoin || savingManual,
               },
               {
                 value: "manual",
-                label: "手动填写地址",
+                label: "手动填写",
                 icon: <Server size={13} />,
                 disabled: generatingJoin || savingManual,
               },
@@ -1058,14 +1058,14 @@ export function GatewayPoolCard({
           {addTab === "join" ? (
             <div className="space-y-3.5 text-xs">
               <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                生成一次性短效接入令牌后，在备用网关宿主机执行接入命令即可自动注册并同步配置，无需手动复制控制密钥。
+                在备用网关执行下方命令即可接入，无需手动复制密钥。
               </p>
 
               <form onSubmit={handleGenerateJoinToken} className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1">
                     <label className="block font-medium" style={{ color: "var(--text-secondary)" }}>
-                      备用网关名称（可选）
+                      网关名称（可选）
                     </label>
                     <input
                       type="text"
@@ -1078,12 +1078,12 @@ export function GatewayPoolCard({
                   </div>
                   <div className="space-y-1">
                     <label className="block font-medium" style={{ color: "var(--text-secondary)" }}>
-                      面板访问地址（可选覆盖）
+                      面板地址（可选覆盖）
                     </label>
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="留空自动使用当前面板地址"
+                      placeholder="留空使用当前面板地址"
                       disabled={generatingJoin}
                       value={joinPanelUrl}
                       onChange={(e) => setJoinPanelUrl(e.target.value)}
@@ -1092,7 +1092,7 @@ export function GatewayPoolCard({
                 </div>
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-[11px] leading-snug min-w-0" style={{ color: "var(--text-muted)" }}>
-                    若面板位于反向代理之后，请填写备用网关可直连的面板地址（如 http://192.168.1.2:8080）。
+                    面板在反向代理后面时，请填备用网关能直连的地址（如 http://192.168.1.2:8080）。
                   </span>
                   <button
                     type="submit"
@@ -1118,7 +1118,7 @@ export function GatewayPoolCard({
                 >
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="font-semibold text-xs" style={{ color: "var(--text-primary)" }}>
-                      一次性接入命令
+                      接入命令
                     </span>
                     <span
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold mono tabular-nums"
@@ -1137,7 +1137,7 @@ export function GatewayPoolCard({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        在备用网关终端执行
+                        在备用网关终端运行
                       </span>
                       <button
                         type="button"
@@ -1168,7 +1168,7 @@ export function GatewayPoolCard({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        一次性令牌
+                        接入令牌
                       </span>
                       <button
                         type="button"
@@ -1197,7 +1197,7 @@ export function GatewayPoolCard({
                   </div>
 
                   <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-                    该令牌仅限单次使用且不写入本地缓存，关闭本窗口后将立即从浏览器内存中清除。
+                    令牌单次有效，关闭窗口即清除。
                   </div>
 
                   <div
@@ -1218,7 +1218,7 @@ export function GatewayPoolCard({
                       disabled={generatingJoin}
                       onClick={() => void handleCompleteJoinAndRefresh()}
                     >
-                      <RefreshCw size={12} /> 已完成接入，刷新列表
+                      <RefreshCw size={12} /> 已完成，刷新列表
                     </button>
                   </div>
                 </div>
@@ -1227,7 +1227,7 @@ export function GatewayPoolCard({
           ) : (
             <form onSubmit={handleManualAdd} className="space-y-3 text-xs">
               <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                适用于面板仅监听本机回环地址、无法由备用网关反向访问的部署环境。保存后请在列表行点击「补发」以推送当前线上配置与内置 DNS 规则。
+                适合面板只监听 127.0.0.1、备机无法反向访问的场景。保存后在列表点「补发」同步配置。
               </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1306,7 +1306,7 @@ export function GatewayPoolCard({
                   checked={manualProbe}
                   onChange={(e) => setManualProbe(e.target.checked)}
                 />
-                <span>保存后立即探测连通性与内核状态</span>
+                <span>保存后立即探测连通性</span>
               </label>
 
               <div
@@ -1381,7 +1381,7 @@ export function GatewayPoolCard({
               >
                 <Lock size={13} className="shrink-0 mt-0.5" />
                 <span>
-                  该网关正参与双机高可用：已锁定控制地址、启用状态与维护开关，请先在「双机高可用」面板执行「维护排空」或「停用高可用」。
+                  该网关正参与高可用，控制地址、启用状态和维护开关已锁定。如需改动，请先在下方「切走 VIP」或「停用高可用」。
                 </span>
               </div>
             )}
@@ -1422,7 +1422,7 @@ export function GatewayPoolCard({
                 className="rounded-lg px-3 py-2 text-[11.5px]"
                 style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
               >
-                主网关的控制与监控通道地址请在上方连接矩阵中维护。
+                主网关的控制和监控地址请在上方连接配置中修改。
               </div>
             ) : (
               <>
@@ -1437,7 +1437,7 @@ export function GatewayPoolCard({
                     disabled={savingEdit || editingHaLocked}
                     title={
                       editingHaLocked
-                        ? "高可用启用期间禁止替换控制地址，请先停用高可用"
+                        ? "高可用启用期间不能更换控制地址，请先停用高可用"
                         : undefined
                     }
                     value={editCtlUrl}
@@ -1504,7 +1504,7 @@ export function GatewayPoolCard({
                     style={{ color: "var(--text-secondary)" }}
                     title={
                       editingHaLocked
-                        ? "高可用启用期间不可禁用成员网关，请先停用高可用"
+                        ? "高可用启用期间不能禁用节点，请先停用高可用"
                         : undefined
                     }
                   >
@@ -1521,7 +1521,7 @@ export function GatewayPoolCard({
                     style={{ color: "var(--text-secondary)" }}
                     title={
                       editingHaLocked
-                        ? "高可用启用期间请使用下方高可用「维护排空」替代池维护开关"
+                        ? "高可用启用期间请使用下方「切走 VIP」"
                         : undefined
                     }
                   >

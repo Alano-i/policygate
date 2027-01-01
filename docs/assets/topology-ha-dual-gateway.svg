@@ -28,8 +28,8 @@
 
   <!-- Outer Frame (legible on both GitHub Light & Dark) -->
   <rect x="1" y="1" width="1018" height="554" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
-  <text x="24" y="32" class="t-title">PolicyGate 双机高可用浮动 VIP 拓扑（内置 PGHA 认证单播 UDP 选举 · 类 VRRP）</text>
-  <text x="24" y="52" class="t-lead">主备原生网关通过内置 PGHA 协议原子接管 LAN / Transit 浮动 VIP（零外部 keepalived，路由器无需配置 VRRP）</text>
+  <text x="24" y="32" class="t-title">PolicyGate 双机高可用浮动 VIP 拓扑</text>
+  <text x="24" y="52" class="t-lead">主备原生网关通过内置单播 UDP 心跳接管 LAN / 中转口浮动 VIP，无需 keepalived，主路由无需配置 VRRP</text>
 
   <!-- Left Top: LAN Clients -->
   <rect x="24" y="76" width="196" height="122" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
@@ -42,48 +42,48 @@
 
   <!-- Left Bottom: Main Router & L2 Witness -->
   <rect x="24" y="248" width="196" height="164" rx="11" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
-  <text x="122" y="273" text-anchor="middle" class="t-h">主路由（L2 仲裁目标）</text>
+  <text x="122" y="273" text-anchor="middle" class="t-h">主路由（ARP 仲裁）</text>
   <text x="122" y="293" text-anchor="middle" class="t-mono">LAN: 192.168.1.1</text>
-  <text x="122" y="311" text-anchor="middle" class="t-mono t-amber">Transit: 10.0.0.1</text>
+  <text x="122" y="311" text-anchor="middle" class="t-mono t-amber">中转口: 10.0.0.1</text>
   <rect x="36" y="322" width="172" height="22" rx="6" fill="#fffbeb" stroke="#fde68a"/>
   <text x="122" y="337" text-anchor="middle" class="t-sub t-amber">PBR 下一跳 → 10.0.0.250</text>
   <rect x="36" y="350" width="172" height="22" rx="6" fill="#ecfdf5" stroke="#a7f3d0"/>
   <text x="122" y="365" text-anchor="middle" class="t-sub t-green">Exclude NAT · 排除 .2 / .3</text>
-  <text x="122" y="396" text-anchor="middle" class="t-sub">无需在路由器配置热备协议</text>
+  <text x="122" y="396" text-anchor="middle" class="t-sub">主路由无需配置热备协议</text>
 
   <!-- Arrow: Client -> Main Router (PBR Default GW) -->
   <line x1="122" y1="198" x2="122" y2="242" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
   <text x="130" y="225" class="t-sub t-slate">PBR 默认网关</text>
 
-  <!-- Center Column: Floating VIP Atomic Group -->
+  <!-- Center Column: Floating VIP Group -->
   <rect x="292" y="76" width="268" height="336" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="6 4"/>
-  <text x="426" y="100" text-anchor="middle" class="t-h t-blue">浮动 VIP 原子组（同步切换）</text>
+  <text x="426" y="100" text-anchor="middle" class="t-h t-blue">浮动 VIP（同步漂移）</text>
 
   <!-- LAN VIP Card -->
   <rect x="308" y="114" width="236" height="106" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.4"/>
   <text x="426" y="136" text-anchor="middle" class="t-h t-blue">LAN 浮动 VIP</text>
   <text x="426" y="155" text-anchor="middle" class="t-mono t-blue">192.168.1.250/24</text>
-  <text x="426" y="175" text-anchor="middle" class="t-sub">内置 :53 DNS（IP_PKTINFO 固定源 IP）</text>
-  <text x="426" y="193" text-anchor="middle" class="t-sub">旁路由网关 · 3 连发 GARP 刷新二层</text>
-  <text x="426" y="210" text-anchor="middle" class="t-sub">与 Transit VIP 同组原子绑定</text>
+  <text x="426" y="175" text-anchor="middle" class="t-sub">内置 :53 DNS（按 VIP 原地址回包）</text>
+  <text x="426" y="193" text-anchor="middle" class="t-sub">旁路由网关 · 3 次 GARP 刷新二层</text>
+  <text x="426" y="210" text-anchor="middle" class="t-sub">与中转口 VIP 同步接管或释放</text>
 
   <!-- Transit VIP Card -->
   <rect x="308" y="232" width="236" height="94" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
-  <text x="426" y="254" text-anchor="middle" class="t-h t-amber">Transit 浮动 VIP（PBR）</text>
+  <text x="426" y="254" text-anchor="middle" class="t-h t-amber">中转口浮动 VIP（主路由 PBR）</text>
   <text x="426" y="273" text-anchor="middle" class="t-mono t-amber">10.0.0.250/24</text>
   <text x="426" y="293" text-anchor="middle" class="t-sub">主路由 PBR 下一跳 + 对称回程</text>
-  <text x="426" y="311" text-anchor="middle" class="t-sub">多网卡原位接管，绝不跨机分裂</text>
+  <text x="426" y="311" text-anchor="middle" class="t-sub">双网卡同步漂移，不跨机分裂</text>
 
   <!-- VIP Group Invariants Pill -->
   <rect x="308" y="340" width="236" height="56" rx="8" fill="#ecfdf5" stroke="#a7f3d0"/>
-  <text x="426" y="363" text-anchor="middle" class="t-sub t-green">常规热重载保护（10s）：期间 VIP 不切换</text>
-  <text x="426" y="382" text-anchor="middle" class="t-sub t-green">默认不自动抢回 · 防抖保护</text>
+  <text x="426" y="363" text-anchor="middle" class="t-sub t-green">发布重载保护（10s）：期间 VIP 不切换</text>
+  <text x="426" y="382" text-anchor="middle" class="t-sub t-green">默认不自动抢回 · 频繁切换防抖</text>
 
-  <!-- Arrow: Client -> LAN VIP (generous horizontal corridor 220 -> 292) -->
+  <!-- Arrow: Client -> LAN VIP -->
   <line x1="220" y1="145" x2="286" y2="145" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
   <text x="255" y="135" text-anchor="middle" class="t-sub t-blue">DNS / 旁路</text>
 
-  <!-- Arrow: Main Router <-> Transit VIP (cleanly inside corridor 220 -> 292) -->
+  <!-- Arrow: Main Router <-> Transit VIP -->
   <line x1="220" y1="278" x2="286" y2="278" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
   <text x="255" y="268" text-anchor="middle" class="t-sub t-amber">PBR 去程</text>
   <line x1="292" y1="306" x2="226" y2="306" stroke="#d97706" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
@@ -96,15 +96,15 @@
   <text x="923" y="100" text-anchor="middle" class="t-badge t-green">ACTIVE · 承载 VIP</text>
   <text x="664" y="124" class="t-mono">LAN eth0: 192.168.1.2  ·  eth0.90: 10.0.0.2</text>
   <rect x="664" y="135" width="316" height="26" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="822" y="152" text-anchor="middle" class="t-sub">sing-box TProxy + 内置 :53 DNS + 内置 PGHA 协程</text>
-  <text x="664" y="182" class="t-sub">优先级 120 · 优雅停机交接通常 &lt; 1s（硬断电约 3–4s）</text>
+  <text x="822" y="152" text-anchor="middle" class="t-sub">sing-box TProxy + 内置 :53 DNS + 内置 HA</text>
+  <text x="664" y="182" class="t-sub">优先级 120 · 正常停机主动交接 &lt; 1s（断电约 3–4s）</text>
   <text x="664" y="198" class="t-sub t-green">已绑定：192.168.1.250/24 · 10.0.0.250/24</text>
 
   <!-- Center Right: Heartbeat / Election Corridor -->
   <line x1="680" y1="206" x2="680" y2="276" stroke="#d97706" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)"/>
   <rect x="698" y="218" width="298" height="50" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2"/>
-  <text x="847" y="239" text-anchor="middle" class="t-h t-amber">PGHA 单播 UDP :5394 · HMAC 心跳</text>
-  <text x="847" y="258" text-anchor="middle" class="t-sub t-amber">1s 心跳 / 3s 失联接管 · 3 连发 GARP + 冲突探针</text>
+  <text x="847" y="239" text-anchor="middle" class="t-h t-amber">单播 UDP :5394 · HMAC 认证心跳</text>
+  <text x="847" y="258" text-anchor="middle" class="t-sub t-amber">1s 心跳 / 3s 失联接管 · GARP + 冲突检测</text>
 
   <!-- Right Bottom: Standby Gateway -->
   <rect x="646" y="282" width="350" height="130" rx="12" fill="#ffffff" stroke="#64748b" stroke-width="1.6"/>
@@ -113,11 +113,11 @@
   <text x="923" y="306" text-anchor="middle" class="t-badge t-slate">STANDBY · 待命</text>
   <text x="664" y="330" class="t-mono">LAN eth0: 192.168.1.3  ·  eth0.90: 10.0.0.3</text>
   <rect x="664" y="341" width="316" height="26" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="822" y="358" text-anchor="middle" class="t-sub">策略「备用优先下发」· 内置 DNS 实时同步 · 独立 5 环体检</text>
-  <text x="664" y="388" class="t-sub">优先级 100 · 仅在仲裁可达且本地健康时晋升（降低脑裂风险）</text>
-  <text x="664" y="404" class="t-sub">待命状态不绑定 VIP · 支持可控切换演练与维护排空</text>
+  <text x="822" y="358" text-anchor="middle" class="t-sub">先备后主发布 · 内置 DNS 同步 · 独立链路体检</text>
+  <text x="664" y="388" class="t-sub">优先级 100 · 仅主路由可达且本机健康时接管</text>
+  <text x="664" y="404" class="t-sub">待命不绑定 VIP · 支持切换演练与维护移交</text>
 
-  <!-- Arrows: VIP Group -> Primary & Standby (corridor 560 -> 646) -->
+  <!-- Arrows: VIP Group -> Primary & Standby -->
   <line x1="560" y1="141" x2="640" y2="141" stroke="#059669" stroke-width="2.2" marker-end="url(#arrow-green)"/>
   <text x="602" y="131" text-anchor="middle" class="t-sub t-green">当前承载</text>
 
@@ -126,11 +126,11 @@
 
   <!-- L2 Witness Orthogonal Feedback Bus -->
   <path d="M 820 412 L 820 448 L 122 448 L 122 418" fill="none" stroke="#059669" stroke-width="1.7" stroke-dasharray="5 3" marker-end="url(#arrow-green)"/>
-  <rect x="256" y="435" width="484" height="26" rx="13" fill="#ecfdf5" stroke="#a7f3d0"/>
-  <text x="498" y="452" text-anchor="middle" class="t-sub t-green">L2 ARP 仲裁探测（探测 192.168.1.1 可达以降低脑裂风险 · 连续失联 3 次自动退让）</text>
+  <rect x="296" y="435" width="404" height="26" rx="13" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="498" y="452" text-anchor="middle" class="t-sub t-green">ARP 仲裁探测 192.168.1.1 · 失联 3 次自动退让</text>
 
   <!-- Bottom Notes Strip -->
   <rect x="24" y="478" width="972" height="60" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
-  <text x="42" y="501" class="t-h">上线与运维契约（Agent-First 零风险路径）</text>
-  <text x="42" y="523" class="t-sub">1. 备用网关接入并保存配置进入「影子热备」，运行 13 类预检 → 2. 启用高可用 + 单机灰度（192.168.1.100）+ 切换演练 → 3. 主路由替换为浮动 VIP。</text>
+  <text x="42" y="501" class="t-h">上线步骤</text>
+  <text x="42" y="523" class="t-sub">1. 备机接入并保存配置进入待命热备，运行预检 → 2. 启用高可用 + 单机灰度（192.168.1.100）+ 切换演练 → 3. 主路由改为浮动 VIP。</text>
 </svg>

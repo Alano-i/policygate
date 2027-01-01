@@ -570,7 +570,7 @@ export const api = {
         body: JSON.stringify({}),
       },
       HA_OPERATION_TIMEOUT_MS,
-      "高可用预检超时（超过 60 秒），请刷新状态后重试"
+      "预检超时（超过 60 秒），刷新状态后重试"
     ),
   activateHa: () =>
     reqWithTimeout<HAMutation>(
@@ -581,7 +581,7 @@ export const api = {
         body: JSON.stringify({}),
       },
       HA_OPERATION_TIMEOUT_MS,
-      "启用高可用超时（超过 60 秒），请先刷新状态确认两端归属"
+      "启用超时（超过 60 秒），刷新状态确认两端归属"
     ),
   deactivateHa: () =>
     reqWithTimeout<HAMutation>(
@@ -592,7 +592,7 @@ export const api = {
         body: JSON.stringify({}),
       },
       HA_OPERATION_TIMEOUT_MS,
-      "停用高可用超时（超过 60 秒），请刷新状态确认虚拟地址是否已释放"
+      "停用超时（超过 60 秒），刷新状态确认浮动 VIP 是否已释放"
     ),
   drainHa: (gatewayId: string) =>
     req<HAMutation>("/api/ha/drain", {
@@ -615,7 +615,7 @@ export const api = {
         body: JSON.stringify({}),
       },
       HA_OPERATION_TIMEOUT_MS,
-      "切回主节点超时（超过 60 秒），请刷新状态确认当前承载节点"
+      "切回主网关超时（超过 60 秒），刷新状态确认当前承载节点"
     ),
   runHaFailoverTest: (payload: HADrillRequest = { revert_after_verify: true }) =>
     reqWithTimeout<HADrill>(
@@ -626,7 +626,7 @@ export const api = {
         body: JSON.stringify(payload),
       },
       HA_OPERATION_TIMEOUT_MS,
-      "高可用切换演练超时（超过 60 秒），请刷新状态确认当前承载节点"
+      "切换演练超时（超过 60 秒），刷新状态确认当前承载节点"
     ),
 
   // Policy

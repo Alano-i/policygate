@@ -76,19 +76,19 @@ func JoinCLI(args []string, in io.Reader, out, stderr io.Writer) int {
 	if *stdin {
 		b, e := io.ReadAll(io.LimitReader(in, 4096))
 		if e != nil {
-			return fail("读取邀请令牌失败")
+			return fail("读取接入令牌失败")
 		}
 		*token = strings.TrimSpace(string(b))
 	}
 	if !strings.HasPrefix(*token, "pgj_") {
-		return fail("请提供有效的邀请令牌")
+		return fail("请提供有效的接入令牌")
 	}
 	c := LoadConfig()
 	if c.Token == "" && *setup {
 		c.Token = setupJoinToken(c.TokenFile)
 	}
 	if c.Token == "" {
-		return fail("缺少控制令牌，请检查令牌文件或使用 --setup 初始化")
+		return fail("缺少控制令牌，检查令牌文件或先执行 --setup")
 	}
 	if *ctl == "" {
 		host, port, _ := net.SplitHostPort(c.HTTPListen)
@@ -150,7 +150,7 @@ func JoinCLI(args []string, in io.Reader, out, stderr io.Writer) int {
 	client.Timeout = 65 * time.Second
 	resp, e := client.Post(strings.TrimRight(*panel, "/")+"/api/gateways/enroll", "application/json", bytes.NewReader(body))
 	if e != nil {
-		return fail("无法连接面板，请检查地址后重新邀请")
+		return fail("无法连接面板，检查地址后重新生成令牌")
 	}
 	defer resp.Body.Close()
 	var result struct {
@@ -160,7 +160,7 @@ func JoinCLI(args []string, in io.Reader, out, stderr io.Writer) int {
 		DNS    bool   `json:"initial_dns_synced"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&result) != nil || !result.OK {
-		return fail("加入失败，请检查控制端连接和邀请令牌后重新邀请")
+		return fail("接入失败，检查控制口连接和令牌后重试")
 	}
 	if !strings.HasPrefix(result.ID, "gw-") || strings.Trim(result.ID, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
 		result.ID = ""

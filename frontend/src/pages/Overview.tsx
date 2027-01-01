@@ -524,12 +524,12 @@ export function Overview({
       if (mountedRef.current) {
         haGeneration.current += 1;
         setHaStatus(res.status);
-        flash("ok", "已将浮动 VIP 安全切回主网关");
+        flash("ok", "浮动 VIP 已切回主网关");
       }
       announceHaChanged();
       await Promise.all([fetchOverview(true), fetchGatewayPool()]);
     } catch (ex) {
-      flash("error", `切回主节点失败：${ex instanceof Error ? ex.message : String(ex)}`);
+      flash("error", `切回主网关失败：${ex instanceof Error ? ex.message : String(ex)}`);
       void fetchHaStatus();
     } finally {
       if (mountedRef.current) setSwitchingHaBack(false);
@@ -1441,7 +1441,7 @@ export function Overview({
                     ) : (
                       <RotateCcw size={11} />
                     )}
-                    切回主节点
+                    切回主网关
                   </button>
                 )}
               </div>
@@ -1482,14 +1482,14 @@ export function Overview({
               className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold shrink-0"
               style={{ background: "var(--accent)", color: "#ffffff" }}
             >
-              备用网关视图
+              备用网关
             </span>
             <span className="font-medium truncate" style={{ color: "var(--text-primary)" }}>
-              正在查看「{selectedGateway.name}」（{maskGatewayControlEndpoint(selectedGateway.ctl_url, selectedGateway.transport)}）的实时状态、节点测速与独立链路体检
+              正在查看「{selectedGateway.name}」（{maskGatewayControlEndpoint(selectedGateway.ctl_url, selectedGateway.transport)}）
             </span>
           </div>
           <span className="text-[11px] shrink-0" style={{ color: "var(--text-secondary)" }}>
-            运行模式与策略组节点切换仍同步应用至全部在线网关
+            切换模式和节点仍会同步到全部在线网关
           </span>
         </div>
       )}

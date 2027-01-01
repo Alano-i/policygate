@@ -171,11 +171,11 @@ func (s *Service) refresh(ctx context.Context) {
 				st.LastTransitionAt = n.LastTransitionAt
 			}
 			if !n.Online {
-				st.DegradedReason = n.GatewayID + " 控制接口离线，请检查网络。"
+				st.DegradedReason = n.GatewayID + " 控制口离线，请检查网络。"
 			} else if !n.LocalHealthy || !n.WitnessOK || n.ConfigGen != c.Revision {
-				st.DegradedReason = n.GatewayID + " 健康状态、见证或配置版本异常，请执行预检。"
+				st.DegradedReason = n.GatewayID + " 服务健康、主路由仲裁或配置版本异常，请运行预检。"
 			} else if c.Enabled && n.State == "shadow_standby" {
-				st.DegradedReason = n.GatewayID + " 处于影子模式，请停用并重新预检。"
+				st.DegradedReason = n.GatewayID + " 仍处于待命热备，请停用后重新预检。"
 			} else if n.State == "maintenance_drain" {
 				st.DegradedReason = n.Warning
 			}
@@ -186,10 +186,10 @@ func (s *Service) refresh(ctx context.Context) {
 		}
 		if c.Enabled && owners != 1 {
 			st.ActiveID = ""
-			st.DegradedReason = "无法确认唯一的虚拟地址持有者，请检查两端状态。"
+			st.DegradedReason = "无法确认哪台网关持有浮动 VIP，请检查两端状态。"
 		}
 		if len(p) < 2 {
-			st.DegradedReason = "网关池缺少已配置的备用网关 " + c.StandbyID + "，请恢复网关池配置。"
+			st.DegradedReason = "网关池缺少备用网关 " + c.StandbyID + "，请先恢复网关池配置。"
 		}
 	}
 	st.Degraded = st.DegradedReason != ""
@@ -202,13 +202,13 @@ func (s *Service) refresh(ctx context.Context) {
 		return
 	}
 	if st.ActiveID != "" && old != nil && old.ActiveID != st.ActiveID && (old.ActiveID != "" || st.ActiveID != gwdriver.PrimaryID) {
-		s.Notify(c.ClusterID, "ha_failover", "当前虚拟地址已由 "+st.ActiveID+" 接管。")
+		s.Notify(c.ClusterID, "ha_failover", "浮动 VIP 已切至 "+st.ActiveID+"。")
 	}
 	if st.FlapDamped {
-		s.Notify(c.ClusterID, "ha_flapping", "近期切换频繁，已暂停自动抢占，可手动安全切回。")
+		s.Notify(c.ClusterID, "ha_flapping", "近期切换频繁，已暂停自动抢回，可手动切回主网关。")
 	}
 	if len(st.Gateways) < 2 || !st.Gateways[1].Online {
-		s.Notify(c.ClusterID, "ha_standby_offline", "备用网关离线，请检查控制接口。")
+		s.Notify(c.ClusterID, "ha_standby_offline", "备用网关离线，请检查控制口连接。")
 	}
 }
 func (s *Service) action(ctx context.Context, g gwdriver.GatewayEntry, action string) error {
@@ -217,7 +217,7 @@ func (s *Service) action(ctx context.Context, g gwdriver.GatewayEntry, action st
 func (s *Service) configure(ctx context.Context, c Config) error {
 	old := s.config.Load()
 	if old.Enabled {
-		return errors.New("请先停用高可用再修改配置")
+		return errors.New("请先停用高可用再改配置")
 	}
 	p, e := s.candidates(c)
 	if e != nil {
@@ -250,14 +250,14 @@ func (s *Service) configure(ctx context.Context, c Config) error {
 		return address(info, g)
 	})
 	if ips[0] == "" || ips[1] == "" || ips[0] == ips[1] {
-		return errors.New("请检查两端控制接口并配置不同的固定局域网地址")
+		return errors.New("请检查两端控制口，并确保主备使用不同的固定局域网 IP")
 	}
 	if e = s.save(c); e != nil {
 		return e
 	}
 	for i, g := range p {
 		if s.call(ctx, g, "PUT", "ha/config", nodeConfig(c, g, ips[1-i]), nil) != nil {
-			return errors.New("配置已保存，影子模式同步未完成，请检查网关后重新保存")
+			return errors.New("配置已保存，但同步到网关未完成，检查连接后请重新保存")
 		}
 	}
 	return nil

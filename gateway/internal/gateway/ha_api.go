@@ -62,7 +62,7 @@ func (h *HAController) action(a HAAction) error {
 		}
 		if h.state == haShadow {
 			if !h.healthy || !h.witness || h.mismatch {
-				return errors.New("节点尚未就绪，请检查见证、配置与服务状态")
+				return errors.New("节点未就绪，请检查主路由仲裁、配置和服务状态")
 			}
 			c := h.cfg
 			c.Mode = HAModeActive
@@ -78,7 +78,7 @@ func (h *HAController) action(a HAAction) error {
 		return nil
 	}
 	if h.cfg.Mode != HAModeActive {
-		return errors.New("影子模式仅允许预检，请先启用高可用")
+		return errors.New("待命热备仅支持预检，请先启用高可用")
 	}
 	switch a.Action {
 	case "drain":
@@ -104,7 +104,7 @@ func (h *HAController) action(a HAAction) error {
 		}
 	case "yield":
 		if h.state == haDrain {
-			return errors.New("请先执行 resume 解除维护状态")
+			return errors.New("请先恢复待命，解除维护状态")
 		}
 		h.stopDrill()
 		return h.resign(haStandby, MsgResign, now)
@@ -113,7 +113,7 @@ func (h *HAController) action(a HAAction) error {
 			return nil
 		}
 		if h.state == haDrain || h.peerActive(now) {
-			return errors.New("请先解除维护或确认对端已释放虚拟地址")
+			return errors.New("请先解除维护，或确认对端已释放浮动 VIP")
 		}
 		if h.state == haDrill {
 			h.stopDrill()
@@ -185,7 +185,7 @@ func (s *Server) registerHA() {
 			ready := !h.closed && h.state == haShadow && request.Mode == HAModeActive && h.cfg.ConfigGen == request.ConfigGen && h.cfg.ClusterID == request.ClusterID && h.cfg.NodeID == request.NodeID && h.cfg.VIPGroupHash() == request.VIPGroupHash()
 			h.mu.Unlock()
 			if !ready {
-				result(w, errors.New("影子配置与待启用版本不符"))
+				result(w, errors.New("待命配置与待启用版本不一致"))
 				return
 			}
 			result(w, nil)

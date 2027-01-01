@@ -84,19 +84,19 @@ var haIface = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$`)
 func validHAIP(ip netip.Addr) bool { return ip.Is4() && ip.IsGlobalUnicast() && ip.As4()[0] != 0 }
 func (c HAConfig) ValidateGroup() error {
 	if len(c.VIPBindings) == 0 {
-		return errors.New("请配置至少一个虚拟地址")
+		return errors.New("至少配置一个浮动 VIP")
 	}
 	seen := map[netip.Addr]bool{}
 	for _, v := range c.VIPBindings {
 		p, e := netip.ParsePrefix(v.VIPCIDR)
 		if e != nil || !validHAIP(p.Addr()) || p.Bits() == 0 || seen[p.Addr()] || !haIface.MatchString(v.Iface) || v.Role != "lan" && v.Role != "transit" {
-			return errors.New("请检查虚拟地址、网卡名和角色，地址应为不重复的 IPv4 CIDR")
+			return errors.New("请检查 VIP、网卡名和角色，地址需为不重复的 IPv4 CIDR")
 		}
 		if p.Bits() < 31 {
 			mask := uint32(0xffffffff) >> p.Bits()
 			host := binary.BigEndian.Uint32(p.Addr().AsSlice()) & mask
 			if host == 0 || host == mask {
-				return errors.New("虚拟地址不能是网络地址或广播地址")
+				return errors.New("浮动 VIP 不能是网段地址或广播地址")
 			}
 		}
 		seen[p.Addr()] = true
@@ -104,12 +104,12 @@ func (c HAConfig) ValidateGroup() error {
 	for _, w := range c.WitnessIPs {
 		ip, e := netip.ParseAddr(w)
 		if e != nil || !validHAIP(ip) || seen[ip] {
-			return errors.New("请使用独立且有效的 IPv4 见证地址")
+			return errors.New("请填独立且有效的 IPv4 主路由仲裁地址")
 		}
 		seen[ip] = true
 	}
 	if c.AdvertiseIntervalMS < 250 || c.AdvertiseIntervalMS > 5000 || c.DeadIntervalMS < 1000 || c.DeadIntervalMS > 30000 || c.DeadIntervalMS <= c.AdvertiseIntervalMS || c.ReloadHoldSec < 3 || c.ReloadHoldSec > 15 || c.PreemptDelaySec < 10 || c.PreemptDelaySec > 3600 || c.ConfigGen > 1<<32-1 {
-		return errors.New("请检查心跳间隔、超时、重载保护时长、抢占延时与配置版本")
+		return errors.New("请检查心跳间隔、超时、重载保护、抢回延时和配置版本")
 	}
 	return nil
 }

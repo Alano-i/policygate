@@ -138,13 +138,13 @@ func TestPoolProtectsHAMembers(t *testing.T) {
 	for _, member := range []string{PrimaryID, id} {
 		for _, edit := range []api.M{{"enabled": false}, {"maintenance": true}, {"ctl_url": "http://10.0.0.4:9096"}} {
 			r := poolCall(t, h, "PUT", "/"+member, edit, 409)
-			if !strings.Contains(api.S(r, "detail"), "维护排空") || !strings.Contains(api.S(r, "detail"), "停用高可用") {
+			if !strings.Contains(api.S(r, "detail"), "切走 VIP") || !strings.Contains(api.S(r, "detail"), "停用高可用") {
 				t.Fatal(r)
 			}
 		}
 	}
 	r := poolCall(t, h, "DELETE", "/"+id, nil, 409)
-	if api.S(r, "detail") != "该备用网关正处于双机高可用模式，请先停用高可用后再移除" {
+	if api.S(r, "detail") != "该备用网关正参与双机高可用，请先停用高可用后再移除" {
 		t.Fatal(r)
 	}
 	if after, err := m.Inventory(); err != nil || before.Revision != after.Revision || m.Runtime().GatewayCtlURL != before.Gateways[0].CtlURL {

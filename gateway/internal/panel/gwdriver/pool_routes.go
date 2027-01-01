@@ -15,8 +15,8 @@ import (
 )
 
 var (
-	errHADelete = errors.New("该备用网关正处于双机高可用模式，请先停用高可用后再移除")
-	errHAUpdate = errors.New("该网关正处于双机高可用模式，请使用高可用的维护排空功能，或先停用高可用再修改网关")
+	errHADelete = errors.New("该备用网关正参与双机高可用，请先停用高可用后再移除")
+	errHAUpdate = errors.New("该网关正参与双机高可用，请先切走 VIP 或停用高可用后再修改")
 )
 
 func (m *Manager) view(g GatewayEntry) api.M {
@@ -87,11 +87,11 @@ func (m *Manager) reconcile(ctx context.Context, g GatewayEntry) api.M {
 	warnings := []string{}
 	applied := m.Reapply != nil && m.Reapply(ctx, g) == nil
 	if !applied {
-		warnings = append(warnings, "未能补发线上配置，请检查发布状态、连接及内核版本后重试补发")
+		warnings = append(warnings, "线上配置补发失败，请检查连接和内核版本后重试")
 	}
 	synced := m.SyncDNS != nil && m.SyncDNS(ctx, g) == nil
 	if !synced {
-		warnings = append(warnings, "内置 DNS 未同步，请检查服务后重试 DNS 同步")
+		warnings = append(warnings, "内置 DNS 未同步，请检查服务后重试")
 	}
 	return api.M{"ok": applied && synced, "gateway_id": g.ID, "initial_config_synced": applied, "initial_dns_synced": synced, "warnings": warnings}
 }
@@ -177,7 +177,7 @@ func (m *Manager) change(method, id string, b api.M) (GatewayEntry, error) {
 	}
 	if i == 0 {
 		if p.Revision == 0 && (b["name"] != nil || b["ha_priority"] != nil) {
-			return g, errors.New("请先添加备用网关再编辑主网关元数据")
+			return g, errors.New("请先添加备用网关再改主网关信息")
 		}
 		if g.CtlURL != rt.GatewayCtlURL {
 			m.Live.RLock()
@@ -188,7 +188,7 @@ func (m *Manager) change(method, id string, b api.M) (GatewayEntry, error) {
 			m.Remote.RUnlock()
 			m.Live.RUnlock()
 			if locked {
-				return g, errors.New("远程接入启用期间禁止切换至非本机控制端，请保留本机套接字")
+				return g, errors.New("远程接入启用期间不能切换到非本机控制口")
 			}
 			if g.CtlURL == "" || g.CtlToken == "" || b["ctl_token"] == nil {
 				return g, errors.New("更换主网关地址时请重新输入控制令牌")

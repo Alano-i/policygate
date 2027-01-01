@@ -100,7 +100,7 @@ func (m *Manager) issue(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 	}
 	if len(t.active) >= 5 {
-		return api.Fail(429, "已有五个有效邀请，请在使用或过期后重试")
+		return api.Fail(429, "已有 5 个有效接入令牌，请等待使用或过期后再生成")
 	}
 	var raw [32]byte
 	rand.Read(raw[:])
@@ -128,11 +128,11 @@ func (m *Manager) enroll(w http.ResponseWriter, r *http.Request) {
 	}
 	invite, ok := m.tokens.consume(api.S(b, "join_token"))
 	if !ok {
-		fail(401, "邀请令牌无效或已过期，请重新生成")
+		fail(401, "接入令牌无效或已过期，请重新生成")
 		return
 	}
 	if rt := m.Runtime(); rt.GatewayDriver != "native_agent" || rt.DeploymentMode == "client_only" {
-		fail(409, "请先配置原生主网关再重新邀请")
+		fail(409, "请先配置原生主网关再重新生成接入令牌")
 		return
 	}
 	fields := api.Copy(b, "name", "ctl_url", "ctl_token", "api_url", "api_secret")
@@ -140,14 +140,14 @@ func (m *Manager) enroll(w http.ResponseWriter, r *http.Request) {
 	g := newStandby()
 	local := net.ParseIP(ip).IsLoopback()
 	if edit(&g, fields) != nil || !validLAN(g.CtlURL, local) || g.CtlToken == "" || g.APIURL != "" && !validLAN(g.APIURL, local) {
-		fail(400, "请使用内网 IP 和端口并提供控制令牌，修正后重新邀请")
+		fail(400, "请使用内网 IP、端口并提供控制令牌，修正后重新生成接入令牌")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	info, err := m.For(g.Runtime(m.Runtime())).Call(ctx, "GET", "/v1/info", nil)
 	if err != nil || api.Obj(info["singbox"]) == nil {
-		fail(502, "控制端验证失败，请检查网络和令牌后重新邀请")
+		fail(502, "控制端校验失败，检查网络和令牌后重新生成接入令牌")
 		return
 	}
 	g, err = m.change("POST", "", fields)

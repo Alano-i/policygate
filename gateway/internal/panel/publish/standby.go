@@ -26,7 +26,7 @@ func (s *Service) standbys(ctx context.Context, sha string, raw []byte, spec *fa
 	}
 	clean, err := remoteaccess.StandbyBase(raw)
 	if err != nil || len(clean) == 0 {
-		return results, "无法安全移除远程接入配置，请检查后重新发布"
+		return results, "无法移除远端备机的远程接入配置，请检查后重新发布"
 	}
 	rows := gwdriver.Each(ctx, s.peers, timeout, func(ctx context.Context, g gwdriver.GatewayEntry) api.M {
 		rec := api.M{"ok": false, "sha": sha, "status": "pending_sync", "config_sha256": digest(clean)}
@@ -34,7 +34,7 @@ func (s *Service) standbys(ctx context.Context, sha string, raw []byte, spec *fa
 			rec["remote_access_omitted_non_uds"] = true
 		}
 		if g.Maintenance {
-			rec["error"] = "维护中，退出维护后请补发配置"
+			rec["error"] = "维护中，恢复后请补发配置"
 			return rec
 		}
 		if !validate && s.unavailable[g.ID] {
@@ -54,7 +54,7 @@ func (s *Service) standbys(ctx context.Context, sha string, raw []byte, spec *fa
 		}
 		if e != nil {
 			rec["status"] = "out_of_sync"
-			rec["error"] = "备用网关拒绝配置，请检查版本和配置后重新发布"
+			rec["error"] = "备用网关拒绝了配置，请检查版本和配置后重新发布"
 			return rec
 		}
 		rec["ok"], rec["status"] = true, "synced"

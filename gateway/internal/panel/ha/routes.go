@@ -23,17 +23,17 @@ func (s *Service) deactivate(p []gwdriver.GatewayEntry) error {
 		}
 		n := s.node(ctx, g)
 		if !n.Online || n.State != "shadow_standby" && n.State != "disabled" {
-			return errors.New("网关未退出选举")
+			return errors.New("网关未退出高可用")
 		}
 		for _, v := range n.VIPBindings {
 			if v.Bound {
-				return errors.New("虚拟地址未释放")
+				return errors.New("浮动 VIP 未释放")
 			}
 		}
 		return nil
 	})
 	if errors.Join(results...) != nil {
-		return errors.New("未能确认两台网关均已释放地址，请检查连接并重试停用")
+		return errors.New("未能确认两端均已释放 VIP，请检查连接后重试停用")
 	}
 	return nil
 }
@@ -49,16 +49,16 @@ func (s *Service) activate(ctx context.Context, c Config, p []gwdriver.GatewayEn
 	// locally on each gateway, so a staged config alone cannot elect a node.
 	for _, g := range []gwdriver.GatewayEntry{p[1], p[0]} {
 		if s.call(ctx, g, "PUT", "ha/config", api.M{"mode": gateway.HAModeActive, "stage_only": true, "config_gen": c.Revision, "cluster_id": c.ClusterID, "node_id": g.ID, "vip_bindings": c.VIPBindings}, nil) != nil {
-			return errors.New("网关待启用配置版本不一致，请重新保存")
+			return errors.New("主备待启用配置版本不一致，请重新保存")
 		}
 	}
 	for _, g := range []gwdriver.GatewayEntry{p[1], p[0]} {
 		if e := s.call(ctx, g, "POST", "ha/action", gateway.HAAction{Action: "activate", ConfigGen: c.Revision}, nil); e != nil {
-			return errors.New("节点启用失败，请检查两端状态")
+			return errors.New("启用失败，请检查两端状态")
 		}
 	}
 	if e := s.action(ctx, p[0], "promote"); e != nil {
-		return errors.New("主网关接管失败")
+		return errors.New("主网关接管 VIP 失败")
 	}
 	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -66,7 +66,7 @@ func (s *Service) activate(ctx context.Context, c Config, p []gwdriver.GatewayEn
 		return e
 	}
 	if n := s.node(wait, p[1]); !n.Online || n.State != "standby" {
-		return errors.New("备用网关未进入待命状态")
+		return errors.New("备用网关未进入热备待命")
 	}
 	c.Enabled = true
 	return s.save(c)
@@ -158,7 +158,7 @@ func (s *Service) Register(m *http.ServeMux) {
 					}
 					report := s.preflight(ctx, c, p)
 					if !report.Ready {
-						auth.WriteJSON(w, 409, api.M{"ok": false, "error": "预检未通过，请修复失败项后重试", "preflight": report})
+						auth.WriteJSON(w, 409, api.M{"ok": false, "error": "预检未通过，请处理失败项后重试", "preflight": report})
 						return
 					}
 					e = s.activate(ctx, c, p)
@@ -179,17 +179,21 @@ func (s *Service) Register(m *http.ServeMux) {
 					if name == "drain" {
 						peer := s.node(ctx, other)
 						if !(peer.State == "standby" && peer.ready(c)) && !(peer.owns(c) && peer.LocalHealthy && peer.WitnessOK && !peer.ReloadHold) {
-							fail(409, "对端未就绪，暂不能进入维护")
+							fail(409, "对端未就绪，暂不能切走 VIP")
 							return
 						}
 					}
 					if s.action(ctx, g, name) != nil {
-						e = errors.New("维护操作失败，请检查节点状态")
+						if name == "drain" {
+							e = errors.New("切走 VIP 失败，请检查节点状态")
+						} else {
+							e = errors.New("恢复待命失败，请检查节点状态")
+						}
 					}
 				case "switchback":
 					snaps := s.snapshots(ctx, p)
 					if !c.Enabled || !snaps[1].node.owns(c) || !synced(c, snaps[0], snaps[1]) {
-						fail(409, "切回需要备用网关持有全部虚拟地址，且两端服务就绪并已同步")
+						fail(409, "切回主网关需要备机持有全部 VIP，且主备服务正常、配置已同步")
 						return
 					}
 					_, e = s.recoverPrimary(c, p, false)
