@@ -20,29 +20,35 @@ func (a *Service) inventory(o, c M) M {
 	items := []M{}
 	for _, v := range arr(o["inbounds"]) {
 		ib := obj(v)
-		tag := api.Or(str(ib, "tag"), "vmess-in")
-		if ib["type"] != "vmess" || strings.HasPrefix(tag, "ra-") {
+		typ := strings.ToLower(str(ib, "type"))
+		rawTag := str(ib, "tag")
+		if !legacyProtocol(typ) || strings.HasPrefix(strings.ToLower(rawTag), "ra-") {
 			continue
 		}
+		tag := api.Or(rawTag, typ+"-in")
 		tls := obj(ib["tls"])
 		users := arr(ib["users"])
 		alter := false
-		for _, u := range users {
-			if num(api.Default(obj(u)["alterId"], obj(u)["alter_id"])) != 0 {
-				alter = true
+		if typ == "vmess" {
+			for _, u := range users {
+				if num(api.Default(obj(u)["alterId"], obj(u)["alter_id"])) != 0 {
+					alter = true
+				}
 			}
 		}
 		cert, key := str(tls, "certificate_path") != "", str(tls, "key_path") != ""
 		transport := obj(ib["transport"])
+		hasFallback := ib["fallback"] != nil || ib["fallback_for_alpn"] != nil
+		hasUnsupportedExtra := ib["obfs"] != nil || ib["masquerade"] != nil
 		strategy := "parallel_migration"
 		reasons := []string{"建议并行迁移并轮换凭据"}
-		if tls["enabled"] == true && cert && key && len(users) > 0 && !alter && len(transport) == 0 {
+		if rawTag != "" && tls["enabled"] == true && cert && key && len(users) > 0 && !alter && len(transport) == 0 && !hasFallback && !hasUnsupportedExtra {
 			strategy = "isomorphic_takeover"
 			reasons = []string{"支持同形接管"}
 		}
 		items = append(items, M{
 			"tag":                  tag,
-			"type":                 "vmess",
+			"type":                 typ,
 			"listen":               ib["listen"],
 			"listen_port":          ib["listen_port"],
 			"user_count":           len(users),

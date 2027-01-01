@@ -1651,7 +1651,7 @@ export function RemoteAccessCard({
             </div>
           </div>
 
-          {/* Legacy vmess-in Takeover Hint (Sanitized Summary Only — Zero UUID) */}
+          {/* Legacy Unmanaged Inbound Takeover Hint (Sanitized Summary Only — Zero Secrets) */}
           {showLegacyBanner && legacyImport?.inbounds?.[0] && (
             <div
               className="rounded-lg p-3 space-y-2 text-xs"
@@ -1668,7 +1668,8 @@ export function RemoteAccessCard({
                   </div>
                   <div className="text-[11px]" style={{ color: "var(--text-primary)" }}>
                     在模板 <span className="mono">{legacyImport.overlay_file}</span> 中发现{" "}
-                    <span className="mono font-semibold">{legacyImport.inbounds[0].tag}</span>（端口{" "}
+                    <span className="mono font-semibold">{legacyImport.inbounds[0].tag}</span>（协议{" "}
+                    <span className="mono">{legacyImport.inbounds[0].type}</span> · 端口{" "}
                     <span className="mono">{legacyImport.inbounds[0].listen_port ?? "-"}</span> ·{" "}
                     {legacyImport.inbounds[0].user_count} 个用户 ·{" "}
                     {legacyImport.inbounds[0].tls_enabled ? "已开启 TLS" : "未开启完整 TLS"} · 建议策略：

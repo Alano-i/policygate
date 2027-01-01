@@ -37,7 +37,7 @@ func stripLegacy(doc, ra obj) {
 		if _, ok := spec.get("type").(string); !ok {
 			typ = "vmess"
 		}
-		if typ == "" || typ != ib.low("type") {
+		if (typ != "vmess" && typ != "trojan" && typ != "hysteria2" && typ != "anytls") || typ != ib.low("type") {
 			fail("接管标记与现有入站的类型不匹配，已拒绝静默删除")
 		}
 		fp := fmt.Sprintf("%x", sha256.Sum256(encode(ib, true)))

@@ -483,3 +483,73 @@ func TestCT08FailedReapplyEviction(t *testing.T) {
 	check(t, r.api("GET", "remote-access", nil)["intent"].(object), "status", "uncertain")
 	r.expect(t, 403, "GET", "/sub?device=phone&target=clash&token="+r.token, "")
 }
+
+func TestCT08LegacyAnyTLSTakeover(t *testing.T) {
+	v := seed(t)
+	write(t, filepath.Join(v.secrets, "singbox-overlay.json"), `{
+		"inbounds": [
+			{"type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 7893},
+			{
+				"type": "anytls",
+				"tag": "anytls-in",
+				"listen": "192.0.2.19",
+				"listen_port": 4443,
+				"users": [{"name": "legacy-user", "password": "legacy-overlay-secret-0123456789"}],
+				"tls": {"enabled": true, "certificate_path": "/etc/ssl/chain.pem", "key_path": "/etc/ssl/key.pem"}
+			}
+		]
+	}`)
+	f := mockRemote(t)
+	r := launchRemote(t, v, f)
+	p := r.api("GET", "policy", nil)["policy"].(object)
+	p["devices"] = object{"phone": object{"clients": []string{"clash", "surge"}}}
+	r.api("PUT", "policy", object{"policy": p})
+
+	inv := r.api("GET", "remote-access/legacy-import", nil)
+	check(t, inv, "found", true)
+	ib := firstRow(t, inv, "inbounds")
+	check(t, ib, "tag", "anytls-in")
+	check(t, ib, "type", "anytls")
+	check(t, ib, "strategy", "isomorphic_takeover")
+	if strings.Contains(body(inv), "legacy-overlay-secret-0123456789") {
+		t.Fatal("legacy-import leaked overlay secret")
+	}
+
+	get := r.expect(t, 200, "GET", raPath, "", "X-Admin-Token", admin)
+	draft := object{
+		"enabled":     true,
+		"fqdn":        fq,
+		"cert_source": object{"external_chain_relpath": "chain.pem", "external_key_relpath": "key.pem"},
+		"endpoints":   []object{{"id": "home-anytls", "protocol": "anytls", "bind_address": "192.0.2.19", "listen_port": 4443, "lan_cidrs": []string{"192.0.2.0/24"}}},
+		"grants":      []object{{"device_id": "phone", "endpoint_id": "home-anytls", "targets": []string{"clash", "surge"}}},
+		"legacy_takeover": object{
+			"taken_over":              true,
+			"source_tag":              "anytls-in",
+			"source_protocol":         "anytls",
+			"source_fingerprint":      ib["source_fingerprint"],
+			"strategy":                "isomorphic_takeover",
+			"suppress_legacy_inbound": true,
+		},
+	}
+	r.expect(t, 200, "PUT", raPath, body(draft), "X-Admin-Token", admin, "If-Match", get.header.Get("ETag"))
+
+	chk := r.api("POST", "remote-access/check", object{})
+	check(t, chk, "ok", true)
+	f.mu.Lock()
+	pfLT, _ := f.lastPreflight["legacy_takeover"].(object)
+	f.mu.Unlock()
+	check(t, pfLT, "source_tag", "anytls-in")
+	check(t, pfLT, "source_protocol", "anytls")
+
+	r.publish()
+	f.mu.Lock()
+	appliedCfg := f.lastConfig
+	f.mu.Unlock()
+	if strings.Contains(appliedCfg, `"anytls-in"`) || strings.Contains(appliedCfg, "legacy-overlay-secret-0123456789") {
+		t.Fatal("legacy anytls-in was not stripped from published gateway config")
+	}
+	if !strings.Contains(appliedCfg, `"ra-home-anytls"`) {
+		t.Fatal("managed ra-home-anytls inbound missing from published gateway config")
+	}
+	r.scan("legacy-overlay-secret-0123456789")
+}

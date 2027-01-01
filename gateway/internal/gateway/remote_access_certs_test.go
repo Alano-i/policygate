@@ -4062,3 +4062,164 @@ func TestAnyTLSVersionGate(t *testing.T) {
 		t.Fatalf("expected preflight ok on 1.12.25, got (%d): %v", resp.StatusCode, pfNew)
 	}
 }
+
+func TestLegacyMultiProtocolSamePortTakeoverPreflight(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "takeover-multi.example.test"
+
+	certSource := filepath.Join(dir, "cert-source")
+	_ = os.MkdirAll(filepath.Join(certSource, "home"), 0o700)
+	sup.cfg.CertSourceDir = certSource
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+	sup.certManager.settleDelay = 0
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.12.25\nTags: with_quic, with_utls")
+	sup.mu.Unlock()
+
+	gen1 := ca.issueLeaf(t, 711, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	_ = os.WriteFile(filepath.Join(certSource, "home", "chain.pem"), gen1.chainPEM, 0o600)
+	_ = os.WriteFile(filepath.Join(certSource, "home", "key.pem"), gen1.keyPEM, 0o600)
+
+	// Occupy real TCP and UDP ports on 127.0.0.1 to simulate running legacy listeners.
+	busyTCP1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = busyTCP1.Close() })
+	anytlsPort := busyTCP1.Addr().(*net.TCPAddr).Port
+
+	busyTCP2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = busyTCP2.Close() })
+	trojanPort := busyTCP2.Addr().(*net.TCPAddr).Port
+
+	busyUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = busyUDP.Close() })
+	hy2Port := busyUDP.LocalAddr().(*net.UDPAddr).Port
+
+	legacyCfg := fmt.Sprintf(`{
+		"inbounds": [
+			{"type": "anytls", "tag": "anytls-in", "listen": "127.0.0.1", "listen_port": %d,
+			 "users": [{"name": "u1", "password": "legacy-anytls-secret-123456"}]},
+			{"type": "trojan", "tag": "trojan-in", "listen": "127.0.0.1", "listen_port": %d,
+			 "users": [{"name": "u2", "password": "legacy-trojan-secret-123456"}]},
+			{"type": "hysteria2", "tag": "hy2-in", "listen": "127.0.0.1", "listen_port": %d,
+			 "users": [{"name": "u3", "password": "legacy-hy2-secret-123456"}]}
+		],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"}
+	}`, anytlsPort, trojanPort, hy2Port)
+	resp, app := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json": legacyCfg, "commit_sha": "legacy-multi", "verify_timeout_sec": 3,
+	})
+	if resp.StatusCode != 200 || app["ok"] != true {
+		t.Fatalf("apply legacy config failed: %v", app)
+	}
+
+	// 1. Omitted source_protocol defaults to vmess and MUST fail RA_PORT_UNAVAILABLE against anytls-in.
+	resp, pfDefaultVmess := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+		"endpoints": []map[string]any{
+			{"id": "anytls", "protocol": "anytls", "bind_address": "127.0.0.1", "listen_port": anytlsPort, "family": "ipv4"},
+		},
+		"legacy_takeover": map[string]any{
+			"taken_over": true, "source_tag": "anytls-in",
+			"source_bind_address": "127.0.0.1", "source_listen_port": anytlsPort, "suppress_legacy_inbound": true,
+		},
+	})
+	if resp.StatusCode != 200 || pfDefaultVmess["ok"] != false || pfDefaultVmess["error_code"] != "RA_PORT_UNAVAILABLE" {
+		t.Fatalf("expected RA_PORT_UNAVAILABLE when source_protocol omitted against anytls-in, got: %v", pfDefaultVmess)
+	}
+
+	// 2. Mismatched source_protocol (trojan vs anytls-in) MUST fail RA_PORT_UNAVAILABLE.
+	resp, pfWrongProto := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+		"endpoints": []map[string]any{
+			{"id": "anytls", "protocol": "anytls", "bind_address": "127.0.0.1", "listen_port": anytlsPort, "family": "ipv4"},
+		},
+		"legacy_takeover": map[string]any{
+			"taken_over": true, "source_tag": "anytls-in", "source_protocol": "trojan",
+			"source_bind_address": "127.0.0.1", "source_listen_port": anytlsPort, "suppress_legacy_inbound": true,
+		},
+	})
+	if resp.StatusCode != 200 || pfWrongProto["ok"] != false || pfWrongProto["error_code"] != "RA_PORT_UNAVAILABLE" {
+		t.Fatalf("expected RA_PORT_UNAVAILABLE for mismatched source_protocol, got: %v", pfWrongProto)
+	}
+
+	// 3. AnyTLS version gate (< 1.12.0) MUST still block even with valid same-port anytls takeover.
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.11.15\nTags: with_quic, with_utls")
+	sup.mu.Unlock()
+	resp, pfOldSB := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+		"endpoints": []map[string]any{
+			{"id": "anytls", "protocol": "anytls", "bind_address": "127.0.0.1", "listen_port": anytlsPort, "family": "ipv4"},
+		},
+		"legacy_takeover": map[string]any{
+			"taken_over": true, "source_tag": "anytls-in", "source_protocol": "anytls",
+			"source_bind_address": "127.0.0.1", "source_listen_port": anytlsPort, "suppress_legacy_inbound": true,
+		},
+	})
+	if resp.StatusCode != 200 || pfOldSB["ok"] != false || pfOldSB["error_code"] != "RA_ANYTLS_VERSION_UNSUPPORTED" {
+		t.Fatalf("expected RA_ANYTLS_VERSION_UNSUPPORTED on 1.11.15, got: %v", pfOldSB)
+	}
+
+	// 4. Hysteria2 with_quic gate MUST still block even with valid same-port hysteria2 takeover.
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.12.25\nTags: with_utls")
+	sup.mu.Unlock()
+	resp, pfNoQuic := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+		"endpoints": []map[string]any{
+			{"id": "hy2", "protocol": "hysteria2", "bind_address": "127.0.0.1", "listen_port": hy2Port, "family": "ipv4"},
+		},
+		"legacy_takeover": map[string]any{
+			"taken_over": true, "source_tag": "hy2-in", "source_protocol": "hysteria2",
+			"source_bind_address": "127.0.0.1", "source_listen_port": hy2Port, "suppress_legacy_inbound": true,
+		},
+	})
+	if resp.StatusCode != 200 || pfNoQuic["ok"] != false || pfNoQuic["error_code"] != "RA_QUIC_TAG_MISSING" {
+		t.Fatalf("expected RA_QUIC_TAG_MISSING without with_quic, got: %v", pfNoQuic)
+	}
+
+	// 5. With 1.12.25 + with_quic, verified anytls / trojan / hysteria2 same-port takeovers ALL pass!
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.12.25\nTags: with_quic, with_utls")
+	sup.mu.Unlock()
+	for _, tc := range []struct {
+		proto string
+		tag   string
+		port  int
+	}{
+		{"anytls", "anytls-in", anytlsPort},
+		{"trojan", "trojan-in", trojanPort},
+		{"hysteria2", "hy2-in", hy2Port},
+	} {
+		resp, pfOK := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+			"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+			"endpoints": []map[string]any{
+				{"id": tc.proto, "protocol": tc.proto, "bind_address": "127.0.0.1", "listen_port": tc.port, "family": "ipv4"},
+			},
+			"legacy_takeover": map[string]any{
+				"taken_over": true, "source_tag": tc.tag, "source_protocol": tc.proto,
+				"source_bind_address": "127.0.0.1", "source_listen_port": tc.port, "suppress_legacy_inbound": true,
+			},
+		})
+		if resp.StatusCode != 200 || pfOK["ok"] != true {
+			t.Fatalf("expected %s takeover preflight ok, got: %v", tc.proto, pfOK)
+		}
+		ports := pfOK["ports"].([]any)
+		p0 := ports[0].(map[string]any)
+		if p0["available"] != true || p0["owned_by_legacy_takeover"] != true {
+			t.Fatalf("%s: expected available=true & owned_by_legacy_takeover=true, got: %v", tc.proto, p0)
+		}
+	}
+}

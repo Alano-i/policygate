@@ -2764,3 +2764,68 @@ test("R2-Review: paused_conflict and any paused_* status NEVER display green ok 
   assert.equal(healthyRes.evidenceBadge.tone, "ok");
   assert.equal(healthyRes.evidenceBadge.label, "UniFi 网关接口直读");
 });
+
+test("legacy takeover multi-protocol prefill, payload serialization, v1 fallback, and fingerprint sensitivity", () => {
+  const emptyForm = {
+    enabled: false,
+    mode: "external",
+    fqdn: "home.example.test",
+    external_chain_relpath: "fullchain.pem",
+    external_key_relpath: "privkey.pem",
+    endpoints: [],
+    legacy_takeover: emptyLegacyTakeover(),
+    existing_grants: [],
+  };
+
+  for (const tc of [
+    { type: "anytls", tag: "anytls-in", listen: "192.0.2.10", port: 34531, family: "ipv4", bind: "192.0.2.10" },
+    { type: "trojan", tag: "trojan-in", listen: "0.0.0.0", port: 14443, family: "ipv4", bind: "192.0.2.10" },
+    { type: "hysteria2", tag: "hy2-in", listen: "2001:db8::10", port: 24443, family: "ipv6", bind: "2001:db8::10" },
+  ]) {
+    const inbound = {
+      tag: tc.tag,
+      type: tc.type,
+      listen: tc.listen,
+      listen_port: tc.port,
+      user_count: 1,
+      tls_enabled: true,
+      tls_cert_path_set: true,
+      tls_key_path_set: true,
+      has_transport: false,
+      transport_type: null,
+      has_legacy_sniff: false,
+      has_nonzero_alter_id: false,
+      source_fingerprint: "b".repeat(64),
+      strategy: "isomorphic_takeover",
+      strategy_reasons: ["支持同形接管"],
+    };
+    const next = applyLegacyTakeoverToDraft(emptyForm, inbound, "192.0.2.10");
+    assert.equal(next.legacy_takeover.taken_over, true);
+    assert.equal(next.legacy_takeover.source_tag, tc.tag);
+    assert.equal(next.legacy_takeover.source_protocol, tc.type);
+    assert.equal(next.endpoints[0].id, `home-${tc.type}`);
+    assert.equal(next.endpoints[0].protocol, tc.type);
+    assert.equal(next.endpoints[0].family, tc.family);
+    assert.equal(next.endpoints[0].bind_address, tc.bind);
+    assert.equal(next.endpoints[0].listen_port, tc.port);
+
+    next.endpoints[0].lan_cidrs_text = tc.family === "ipv6" ? "2001:db8:1::/48" : "192.0.2.0/24";
+    const built = buildRemoteAccessUpdatePayload(next, 1, SAMPLE_DEVICES);
+    assert.equal(built.ok, true);
+    if (built.ok) {
+      assert.equal(built.payload.legacy_takeover.source_protocol, tc.type);
+    }
+  }
+
+  // Fingerprint changes when source_protocol changes, and v1 state without source_protocol normalizes cleanly
+  const state = makeBaseState();
+  delete state.draft.legacy_takeover.source_protocol;
+  const form = stateToRemoteAccessDraft(state);
+  assert.equal(form.legacy_takeover.source_protocol, "");
+  const fpEmpty = computeRemoteAccessDraftFingerprint(form, 3);
+  const fpAnyTLS = computeRemoteAccessDraftFingerprint(
+    { ...form, legacy_takeover: { ...form.legacy_takeover, source_protocol: "anytls" } },
+    3
+  );
+  assert.notEqual(fpEmpty, fpAnyTLS);
+});

@@ -58,15 +58,16 @@ func (a *Service) preflight(ctx context.Context, d gwdriver.GatewayController, c
 	lt := obj(c["legacy_takeover"])
 	for _, v := range arr(o["inbounds"]) {
 		ib := obj(v)
-		if lt["taken_over"] == true && lt["suppress_legacy_inbound"] == true && ib["tag"] == lt["source_tag"] && ib["type"] == "vmess" && digest([]byte(canonical(ib))) == lt["source_fingerprint"] {
+		if SuppressesLegacy(lt, ib) {
 			b["legacy_takeover"] = M{
 				"taken_over":              true,
 				"source_tag":              ib["tag"],
-				"source_protocol":         "vmess",
+				"source_protocol":         effectiveLegacyProtocol(lt),
 				"source_bind_address":     ib["listen"],
 				"source_listen_port":      ib["listen_port"],
 				"suppress_legacy_inbound": true,
 			}
+			break
 		}
 	}
 	path := "preflight"
@@ -180,7 +181,7 @@ func (a *Service) Prepare(ctx context.Context, active bool, policy M) (*Plan, er
 	strip := []M{}
 	lt := obj(c["legacy_takeover"])
 	if lt["taken_over"] == true && lt["suppress_legacy_inbound"] == true {
-		strip = append(strip, M{"tag": lt["source_tag"], "type": "vmess", "source_fingerprint": lt["source_fingerprint"]})
+		strip = append(strip, M{"tag": lt["source_tag"], "type": effectiveLegacyProtocol(lt), "source_fingerprint": lt["source_fingerprint"]})
 	}
 	users := map[string][]M{}
 	eps := []M{}

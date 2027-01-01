@@ -31,7 +31,7 @@ func defaults() M {
 		"cert_source":     M{"external_chain_relpath": "", "external_key_relpath": "", "provider": "", "zone": "", "record_id": "", "account_ref": "", "environment": "staging"},
 		"endpoints":       []any{},
 		"grants":          []any{},
-		"legacy_takeover": M{"taken_over": false, "source_tag": "", "source_fingerprint": "", "strategy": "", "taken_over_at": nil, "suppress_legacy_inbound": true},
+		"legacy_takeover": M{"taken_over": false, "source_tag": "", "source_protocol": "", "source_fingerprint": "", "strategy": "", "taken_over_at": nil, "suppress_legacy_inbound": true},
 	}
 }
 
@@ -88,6 +88,18 @@ func compatible(doc M, proto any) bool {
 		return (str(doc, "protocol") == "" || doc["protocol"] == "vmess") && uuidRE.MatchString(raw)
 	}
 	return one(proto, "trojan", "hysteria2", "anytls") && doc["protocol"] != "vmess" && len(raw) >= 16
+}
+
+func legacyProtocol(p any) bool {
+	return one(strings.ToLower(api.Str(p)), "vmess", "trojan", "hysteria2", "anytls")
+}
+
+func effectiveLegacyProtocol(lt M) string {
+	p := strings.ToLower(str(lt, "source_protocol"))
+	if p == "" {
+		return "vmess"
+	}
+	return p
 }
 
 var legacyTag = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -173,12 +185,15 @@ func normalize(c, b, old M) bool {
 	}
 	takeover := obj(c["legacy_takeover"])
 	tag, fp := str(takeover, "source_tag"), strings.ToLower(str(takeover, "source_fingerprint"))
-	if tag != "" && (!legacyTag.MatchString(tag) || strings.HasPrefix(tag, "ra-")) ||
+	proto := strings.ToLower(str(takeover, "source_protocol"))
+	if tag != "" && (!legacyTag.MatchString(tag) || strings.HasPrefix(strings.ToLower(tag), "ra-")) ||
+		proto != "" && !legacyProtocol(proto) ||
 		fp != "" && !legacyDigest.MatchString(fp) ||
 		!one(takeover["strategy"], "", "isomorphic_takeover", "parallel_migration") ||
 		takeover["taken_over_at"] != nil && date(takeover["taken_over_at"]).IsZero() {
 		return false
 	}
+	takeover["source_protocol"] = proto
 	takeover["source_fingerprint"] = fp
 	if b["legacy_takeover"] == nil || !enabled && takeover["taken_over"] != true && obj(old["legacy_takeover"])["taken_over"] == true {
 		c["legacy_takeover"] = old["legacy_takeover"]
@@ -307,8 +322,11 @@ func missing(c M) bool {
 
 // SuppressesLegacy requires the exact inbound approved by the takeover.
 func SuppressesLegacy(lt, in M) bool {
+	proto := effectiveLegacyProtocol(lt)
 	return lt["taken_over"] == true && lt["suppress_legacy_inbound"] == true &&
-		str(in, "tag") != "" && in["tag"] == lt["source_tag"] && in["type"] == "vmess" &&
+		legacyProtocol(proto) &&
+		str(in, "tag") != "" && in["tag"] == lt["source_tag"] &&
+		strings.EqualFold(str(in, "type"), proto) &&
 		digest([]byte(canonical(in))) == lt["source_fingerprint"]
 }
 

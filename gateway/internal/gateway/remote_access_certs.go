@@ -2475,8 +2475,12 @@ func (m *CertManager) checkEndpointPortAvailability(
 	if legacyTakeover != nil && legacyTakeover.TakenOver && legacyTakeover.SuppressLegacyInbound {
 		srcTag := strings.TrimSpace(legacyTakeover.SourceTag)
 		srcProto := strings.ToLower(strings.TrimSpace(legacyTakeover.SourceProtocol))
+		if srcProto == "" {
+			srcProto = "vmess"
+		}
 		srcBind := strings.TrimSpace(legacyTakeover.SourceBindAddress)
-		if srcTag != "" && !isReservedRAInboundTag(srcTag) {
+		supportedProto := srcProto == "vmess" || srcProto == "trojan" || srcProto == "hysteria2" || srcProto == "anytls"
+		if srcTag != "" && !isReservedRAInboundTag(srcTag) && supportedProto {
 			for _, ln := range allActiveListeners {
 				if ln.Tag != srcTag || isReservedRAInboundTag(ln.Tag) {
 					continue
@@ -2488,7 +2492,7 @@ func (m *CertManager) checkEndpointPortAvailability(
 				if lnTransport != transport {
 					continue
 				}
-				if srcProto != "" && !strings.EqualFold(ln.Type, srcProto) {
+				if !strings.EqualFold(ln.Type, srcProto) {
 					continue
 				}
 				if ln.ListenPort != ep.ListenPort {

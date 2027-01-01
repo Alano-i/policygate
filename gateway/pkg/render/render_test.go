@@ -2,7 +2,9 @@ package render
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1336,4 +1338,118 @@ func TestRemoteAccessAnyTLS(t *testing.T) {
 			t.Fatalf("surge output missing %q:\n%s", wantLine, surgeOut.Content)
 		}
 	})
+}
+
+func TestStripLegacyMultiProtocol(t *testing.T) {
+	fingerprint := func(rawInbound string) string {
+		t.Helper()
+		var ib any
+		if err := json.Unmarshal([]byte(rawInbound), &ib); err != nil {
+			t.Fatal(err)
+		}
+		d := decodeObj(t, rawInbound)
+		return fmt.Sprintf("%x", sha256.Sum256(encode(d, true)))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		proto    string
+		tag      string
+		specType string // empty string omits "type" key from target spec
+		wantErr  bool
+	}{
+		{name: "strip anytls exact", proto: "anytls", tag: "anytls-in", specType: "anytls"},
+		{name: "strip trojan exact", proto: "trojan", tag: "trojan-in", specType: "trojan"},
+		{name: "strip hysteria2 exact", proto: "hysteria2", tag: "hy2-in", specType: "hysteria2"},
+		{name: "strip vmess with omitted type (v1 compat)", proto: "vmess", tag: "vmess-in", specType: ""},
+		{name: "reject anytls with omitted type (defaults vmess)", proto: "anytls", tag: "anytls-in", specType: "", wantErr: true},
+		{name: "reject mismatched type", proto: "anytls", tag: "anytls-in", specType: "trojan", wantErr: true},
+		{name: "reject non-managed type tproxy", proto: "tproxy", tag: "tp-legacy", specType: "tproxy", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyRaw := fmt.Sprintf(`{"type":%q,"tag":%q,"listen":"127.0.0.1","listen_port":14443}`, tc.proto, tc.tag)
+			fp := fingerprint(legacyRaw)
+			target := map[string]any{"tag": tc.tag, "source_fingerprint": fp}
+			if tc.specType != "" {
+				target["type"] = tc.specType
+			}
+			targetJSON, _ := json.Marshal([]any{target})
+			req := fmt.Sprintf(`{
+				"compat": {"semver": "1.12.25", "tags_known": true, "tags": ["with_quic"]},
+				"overlay": {
+					"inbounds": [
+						{"type": "tproxy", "tag": "tp", "listen": "::", "listen_port": 7893},
+						%s
+					],
+					"route": {
+						"rules": [
+							{"inbound": [%q], "outbound": "direct"}
+						]
+					}
+				},
+				"remote_access": {
+					"enabled": true,
+					"mode": "external",
+					"cert_chain_path": "/certs/external/cert.pem",
+					"cert_key_path": "/certs/external/key.pem",
+					"legacy_strip_targets": %s,
+					"endpoints": [{
+						"tag": "ra-main",
+						"protocol": "anytls",
+						"listen_port": 14443,
+						"bind_address": "198.51.100.4",
+						"users": [{"name": "ra-u-phone", "secret": "anytls-secret-0123456789"}],
+						"scope": "lan_only",
+						"lan_cidrs": ["192.0.2.0/24"]
+					}]
+				}
+			}`, legacyRaw, tc.tag, string(targetJSON))
+			raw, err := Render([]byte(req))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got success", tc.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected render error: %v", err)
+			}
+			var out struct{ Content string }
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			var doc struct {
+				Inbounds []map[string]any `json:"inbounds"`
+				Route    struct {
+					Rules []map[string]any `json:"rules"`
+				} `json:"route"`
+			}
+			if err := json.Unmarshal([]byte(out.Content), &doc); err != nil {
+				t.Fatal(err)
+			}
+			for _, ib := range doc.Inbounds {
+				if ib["tag"] == tc.tag {
+					t.Fatalf("legacy inbound %s was not stripped", tc.tag)
+				}
+			}
+			for _, r := range doc.Route.Rules {
+				if inbs, ok := r["inbound"].([]any); ok {
+					for _, v := range inbs {
+						if v == tc.tag {
+							t.Fatalf("stale route rule referencing stripped inbound %s remained", tc.tag)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func decodeObj(t *testing.T, raw string) obj {
+	t.Helper()
+	v, err := decode(json.NewDecoder(strings.NewReader(raw)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return asObj(v)
 }

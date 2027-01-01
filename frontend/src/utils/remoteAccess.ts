@@ -658,6 +658,7 @@ export function emptyLegacyTakeover(): RemoteAccessLegacyTakeover {
   return {
     taken_over: false,
     source_tag: "",
+    source_protocol: "",
     source_fingerprint: "",
     strategy: "",
     taken_over_at: null,
@@ -762,7 +763,9 @@ export function stateToRemoteAccessDraft(state: RemoteAccessStateResponse): Remo
     cert_source_account_ref: draft.cert_source?.account_ref || "",
     cert_source_environment: draft.cert_source?.environment || "staging",
     endpoints,
-    legacy_takeover: draft.legacy_takeover ? { ...draft.legacy_takeover } : emptyLegacyTakeover(),
+    legacy_takeover: draft.legacy_takeover
+      ? { ...emptyLegacyTakeover(), ...draft.legacy_takeover, source_protocol: draft.legacy_takeover.source_protocol || "" }
+      : emptyLegacyTakeover(),
     existing_grants: [...(draft.grants || [])],
   };
 }
@@ -982,6 +985,7 @@ export function buildRemoteAccessUpdatePayload(
     legacy_takeover: {
       taken_over: Boolean(form.legacy_takeover.taken_over),
       source_tag: form.legacy_takeover.source_tag || "",
+      source_protocol: form.legacy_takeover.source_protocol || "",
       source_fingerprint: form.legacy_takeover.source_fingerprint || "",
       strategy: form.legacy_takeover.strategy || "",
       taken_over_at: form.legacy_takeover.taken_over_at || null,
@@ -992,15 +996,25 @@ export function buildRemoteAccessUpdatePayload(
   return { ok: true, payload, endpointErrors };
 }
 
+function normalizeLegacyProtocol(raw?: string | null): RemoteAccessProtocol {
+  const proto = String(raw || "").trim().toLowerCase();
+  if (proto === "trojan" || proto === "vmess" || proto === "hysteria2" || proto === "anytls") {
+    return proto;
+  }
+  return "vmess";
+}
+
 export function applyLegacyTakeoverToDraft(
   form: RemoteAccessFormDraft,
   inbound: RemoteAccessLegacyInboundSummary,
   preferredBindAddress = ""
 ): RemoteAccessFormDraft {
   const isIsomorphic = inbound.strategy === "isomorphic_takeover";
+  const inboundProto = normalizeLegacyProtocol(inbound.type);
   const nextTakeover: RemoteAccessLegacyTakeover = {
     taken_over: true,
     source_tag: inbound.tag,
+    source_protocol: inboundProto,
     source_fingerprint: inbound.source_fingerprint,
     strategy: inbound.strategy,
     taken_over_at: null,
@@ -1018,15 +1032,19 @@ export function applyLegacyTakeoverToDraft(
         !(RESERVED_GATEWAY_PORTS as readonly number[]).includes(inbound.listen_port)
           ? inbound.listen_port
           : base.listen_port;
+      const isIPv6Listen = Boolean(inbound.listen && inbound.listen.includes(":"));
+      const family: RemoteAccessFamily =
+        isIPv6Listen && validateExplicitBindAddress(inbound.listen, "ipv6") === null ? "ipv6" : "ipv4";
       const legacyBindSafe =
-        inbound.listen && validateExplicitBindAddress(inbound.listen, "ipv4") === null
+        inbound.listen && validateExplicitBindAddress(inbound.listen, family) === null
           ? inbound.listen
           : base.bind_address;
       nextEndpoints = [
         {
           ...base,
-          id: "home-vmess",
-          protocol: "vmess",
+          id: `home-${inboundProto}`,
+          protocol: inboundProto,
+          family,
           bind_address: legacyBindSafe,
           listen_port: legacyPort,
           public_port: legacyPort,
@@ -1464,6 +1482,7 @@ export function computeRemoteAccessDraftFingerprint(
     legacy_takeover: {
       taken_over: Boolean(form.legacy_takeover?.taken_over),
       source_tag: form.legacy_takeover?.source_tag || "",
+      source_protocol: form.legacy_takeover?.source_protocol || "",
       source_fingerprint: form.legacy_takeover?.source_fingerprint || "",
       strategy: form.legacy_takeover?.strategy || "",
       suppress_legacy_inbound: Boolean(form.legacy_takeover?.suppress_legacy_inbound ?? true),

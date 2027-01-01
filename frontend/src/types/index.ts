@@ -2175,6 +2175,7 @@ export interface RemoteAccessGrantInput {
 export interface RemoteAccessLegacyTakeover {
   taken_over: boolean;
   source_tag: string;
+  source_protocol?: "" | RemoteAccessProtocol;
   source_fingerprint: string;
   strategy: "" | "isomorphic_takeover" | "parallel_migration";
   taken_over_at: string | null;

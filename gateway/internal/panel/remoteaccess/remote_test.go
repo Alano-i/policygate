@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -444,5 +445,260 @@ func TestAnyTLSEndpointNormalizationAndGuide(t *testing.T) {
 	}
 	if normalize(defaults(), base([]any{epAnyTLS, epTrojan}), defaults()) {
 		t.Fatal("expected anytls TCP and trojan TCP on same family+port to be rejected")
+	}
+}
+
+func TestLegacyTakeoverMultiProtocol(t *testing.T) {
+	a := service(t)
+	mkInbound := func(tag, typ string, port int, extra M) M {
+		ib := M{
+			"tag":         tag,
+			"type":        typ,
+			"listen":      "192.0.2.10",
+			"listen_port": float64(port),
+			"users":       []any{M{"name": "u1", "password": "legacy-secret-0123456789"}},
+			"tls":         M{"enabled": true, "certificate_path": "/etc/cert.pem", "key_path": "/etc/key.pem"},
+		}
+		if typ == "vmess" {
+			ib["users"] = []any{M{"name": "u1", "uuid": "11112222-3333-4444-8555-666677778888", "alterId": float64(0)}}
+		}
+		for k, v := range extra {
+			ib[k] = v
+		}
+		return ib
+	}
+
+	vmessIn := mkInbound("vmess-in", "vmess", 10443, nil)
+	anytlsIn := mkInbound("anytls-in", "anytls", 10444, nil)
+	trojanIn := mkInbound("trojan-in", "trojan", 10445, nil)
+	hy2In := mkInbound("hy2-in", "hysteria2", 10446, nil)
+	hy2Obfs := mkInbound("hy2-obfs", "hysteria2", 10447, M{"obfs": M{"type": "salamander"}})
+	trojanFallback := mkInbound("trojan-fb", "trojan", 10448, M{"fallback": M{"server": "127.0.0.1", "server_port": 80}})
+	untaggedAnytls := mkInbound("", "anytls", 10449, nil)
+	managedSkip := mkInbound("RA-managed", "anytls", 10450, nil)
+	tproxySkip := M{"tag": "tproxy-in", "type": "tproxy", "listen": "::", "listen_port": float64(7893)}
+
+	overlay := M{"inbounds": []any{vmessIn, anytlsIn, trojanIn, hy2In, hy2Obfs, trojanFallback, untaggedAnytls, managedSkip, tproxySkip}}
+	inv := a.inventory(overlay, defaults())
+	if inv["found"] != true {
+		t.Fatal("expected legacy inventory to find unmanaged inbounds")
+	}
+	items, _ := inv["inbounds"].([]M)
+	if len(items) != 7 {
+		t.Fatalf("expected 7 discoverable legacy inbounds, got %d: %+v", len(items), items)
+	}
+	byPort := map[int]M{}
+	for _, item := range items {
+		byPort[num(item["listen_port"])] = item
+		if strings.Contains(canonical(item), "legacy-secret-0123456789") {
+			t.Fatal("inventory leaked legacy user secret")
+		}
+	}
+	if str(items[0], "tag") != "vmess-in" {
+		t.Fatalf("expected vmess-in sorted first for compatibility, got %q", str(items[0], "tag"))
+	}
+	for _, tc := range []struct {
+		port               int
+		tag, typ, strategy string
+	}{
+		{10443, "vmess-in", "vmess", "isomorphic_takeover"},
+		{10444, "anytls-in", "anytls", "isomorphic_takeover"},
+		{10445, "trojan-in", "trojan", "isomorphic_takeover"},
+		{10446, "hy2-in", "hysteria2", "isomorphic_takeover"},
+		{10447, "hy2-obfs", "hysteria2", "parallel_migration"},
+		{10448, "trojan-fb", "trojan", "parallel_migration"},
+		{10449, "anytls-in", "anytls", "parallel_migration"},
+	} {
+		got := byPort[tc.port]
+		if got == nil || got["tag"] != tc.tag || got["type"] != tc.typ || got["strategy"] != tc.strategy {
+			t.Fatalf("unexpected inventory item for port %d (%s): %+v", tc.port, tc.tag, got)
+		}
+	}
+
+	// normalize accepts case-insensitive source_protocol and rejects unsupported protocols.
+	fpAnyTLS := digest([]byte(canonical(anytlsIn)))
+	fpVmess := digest([]byte(canonical(vmessIn)))
+	baseBody := func(proto string) M {
+		return M{
+			"legacy_takeover": M{
+				"taken_over":              true,
+				"source_tag":              "anytls-in",
+				"source_protocol":         proto,
+				"source_fingerprint":      fpAnyTLS,
+				"strategy":                "isomorphic_takeover",
+				"suppress_legacy_inbound": true,
+			},
+		}
+	}
+	c := defaults()
+	if !normalize(c, baseBody("AnyTLS"), defaults()) {
+		t.Fatal("expected AnyTLS source_protocol to normalize")
+	}
+	if obj(c["legacy_takeover"])["source_protocol"] != "anytls" {
+		t.Fatalf("expected lowercased source_protocol, got %v", obj(c["legacy_takeover"])["source_protocol"])
+	}
+	if normalize(defaults(), baseBody("socks"), defaults()) {
+		t.Fatal("expected unsupported source_protocol socks to be rejected")
+	}
+
+	// Backward compatibility: empty source_protocol defaults to vmess and must NOT suppress anytls.
+	ltV1Vmess := M{"taken_over": true, "source_tag": "vmess-in", "source_fingerprint": fpVmess, "suppress_legacy_inbound": true}
+	if !SuppressesLegacy(ltV1Vmess, vmessIn) {
+		t.Fatal("expected v1 legacy_takeover without source_protocol to suppress vmess-in")
+	}
+	ltV1AnyTLS := M{"taken_over": true, "source_tag": "anytls-in", "source_fingerprint": fpAnyTLS, "suppress_legacy_inbound": true}
+	if SuppressesLegacy(ltV1AnyTLS, anytlsIn) {
+		t.Fatal("legacy_takeover without source_protocol must default to vmess and refuse anytls")
+	}
+
+	// Explicit protocol matching in SuppressesLegacy & validate().
+	for _, tc := range []struct {
+		proto string
+		in    M
+	}{
+		{"anytls", anytlsIn},
+		{"trojan", trojanIn},
+		{"hysteria2", hy2In},
+	} {
+		fp := digest([]byte(canonical(tc.in)))
+		lt := M{
+			"taken_over":              true,
+			"source_tag":              tc.in["tag"],
+			"source_protocol":         tc.proto,
+			"source_fingerprint":      fp,
+			"strategy":                "isomorphic_takeover",
+			"suppress_legacy_inbound": true,
+		}
+		if !SuppressesLegacy(lt, tc.in) {
+			t.Fatalf("expected SuppressesLegacy to match %s", tc.proto)
+		}
+		wrongProto := M{
+			"taken_over":              true,
+			"source_tag":              tc.in["tag"],
+			"source_protocol":         "vmess",
+			"source_fingerprint":      fp,
+			"strategy":                "isomorphic_takeover",
+			"suppress_legacy_inbound": true,
+		}
+		if SuppressesLegacy(wrongProto, tc.in) {
+			t.Fatalf("mismatched source_protocol must not suppress %s", tc.proto)
+		}
+
+		cfg := defaults()
+		cfg["enabled"] = true
+		cfg["fqdn"] = "home.example.test"
+		cfg["cert_source"] = M{"external_chain_relpath": "chain.pem", "external_key_relpath": "key.pem"}
+		cfg["endpoints"] = []any{M{
+			"id":           "home-" + tc.proto,
+			"protocol":     tc.proto,
+			"bind_address": "192.0.2.10",
+			"listen_port":  tc.in["listen_port"],
+			"public_port":  tc.in["listen_port"],
+			"family":       "ipv4",
+			"scope":        "lan_only",
+			"lan_cidrs":    []any{"192.0.2.0/24"},
+		}}
+		cfg["legacy_takeover"] = lt
+		if code := a.validate(cfg, M{}, M{"inbounds": []any{tc.in}}); code != "" {
+			t.Fatalf("validate(%s) unexpected error %s", tc.proto, code)
+		}
+		cfg["legacy_takeover"] = wrongProto
+		if code := a.validate(cfg, M{}, M{"inbounds": []any{tc.in}}); code != "RA_LEGACY_TAKEOVER_MISMATCH" {
+			t.Fatalf("validate(%s wrong proto) = %q, want RA_LEGACY_TAKEOVER_MISMATCH", tc.proto, code)
+		}
+	}
+
+	// Prepare forwards source_protocol to preflight and emits legacy_strip_targets with effective protocol.
+	sockDir, err := os.MkdirTemp("", "ra-unit-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "ctl.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotPreflightProto string
+	gwSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body M
+		json.NewDecoder(r.Body).Decode(&body)
+		gotPreflightProto = str(obj(body["legacy_takeover"]), "source_protocol")
+		json.NewEncoder(w).Encode(M{
+			"ok":                   true,
+			"staged":               true,
+			"cert_generation":      "gen-test",
+			"installed_chain_path": "/certs/chain.pem",
+			"installed_key_path":   "/certs/key.pem",
+			"cert":                 M{"valid": true},
+		})
+	})}
+	go gwSrv.Serve(ln)
+	t.Cleanup(func() { gwSrv.Close() })
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtCfg := config.Settings{
+		DataDir: st.DataDir, SecretsDir: st.SecretsDir, AdminToken: "fixture-admin",
+		Runtime: config.Runtime{GatewayDriver: "native_agent", GatewayCtlSocket: sockPath, GatewayCtlToken: "fixture-ctl"},
+	}
+	rtState := &api.State{PolicyStore: st, Config: rtCfg, Settings: config.NewRuntimeSettingsStore(rtCfg, st)}
+	svc, err := New(rtState, &gwdriver.Manager{State: rtState})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteJSON(filepath.Join(st.SecretsDir, "singbox-overlay.json"), M{"inbounds": []any{vmessIn, anytlsIn}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		srcProto  string
+		wantProto string
+		tag       string
+		fp        string
+		port      float64
+	}{
+		{"anytls", "anytls", "anytls-in", fpAnyTLS, 10444},
+		{"", "vmess", "vmess-in", fpVmess, 10443},
+	} {
+		gotPreflightProto = ""
+		cfg := defaults()
+		cfg["enabled"] = true
+		cfg["fqdn"] = "home.example.test"
+		cfg["cert_source"] = M{"external_chain_relpath": "chain.pem", "external_key_relpath": "key.pem"}
+		cfg["endpoints"] = []any{M{
+			"id":           "home-ep",
+			"protocol":     tc.wantProto,
+			"bind_address": "192.0.2.10",
+			"listen_port":  tc.port,
+			"public_port":  tc.port,
+			"family":       "ipv4",
+			"scope":        "lan_only",
+			"lan_cidrs":    []any{"192.0.2.0/24"},
+		}}
+		cfg["legacy_takeover"] = M{
+			"taken_over":              true,
+			"source_tag":              tc.tag,
+			"source_protocol":         tc.srcProto,
+			"source_fingerprint":      tc.fp,
+			"strategy":                "isomorphic_takeover",
+			"suppress_legacy_inbound": true,
+		}
+		if err := svc.save("draft", cfg); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := svc.Prepare(context.Background(), false, M{})
+		if err != nil {
+			t.Fatalf("Prepare(%s) failed: %v", tc.wantProto, err)
+		}
+		if gotPreflightProto != tc.wantProto {
+			t.Fatalf("preflight source_protocol = %q, want %q", gotPreflightProto, tc.wantProto)
+		}
+		targets, _ := plan.Server["legacy_strip_targets"].([]M)
+		if len(targets) != 1 || targets[0]["tag"] != tc.tag || targets[0]["type"] != tc.wantProto || targets[0]["source_fingerprint"] != tc.fp {
+			t.Fatalf("unexpected legacy_strip_targets for %s: %+v", tc.wantProto, targets)
+		}
 	}
 }

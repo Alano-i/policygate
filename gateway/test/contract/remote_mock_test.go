@@ -38,6 +38,8 @@ type fixture struct {
 	wanProbes, applies                             atomic.Int32
 	mu                                             sync.Mutex
 	endpoint, socket, gen, hash, txt, leaf, source string
+	lastPreflight                                  object
+	lastConfig                                     string
 	keys                                           map[string]*ecdsa.PublicKey
 	challenge, publicWAN                           bool
 	address                                        string
@@ -116,6 +118,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 			"cert_status":                     object{"mode": f.mode, "fqdn": fq, "leaf_sha256": f.leaf, "source_generation": f.source, "status": "valid"},
 		}
 	case "/v1/remote-access/preflight":
+		f.lastPreflight = b
 		out["staged"] = true
 		out["cert_generation"] = "external-fixture"
 		out["ports"] = []any{}
@@ -172,6 +175,7 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 		out["warnings"] = []any{}
 	case "/v1/apply":
 		f.applies.Add(1)
+		f.lastConfig, _ = b["config_json"].(string)
 		if f.rejectEvict && b["commit_sha"] == "ra:eviction" {
 			w.WriteHeader(409)
 			return
