@@ -9,6 +9,7 @@ export const eventNames: Record<string, string> = {
   vps_quota_warn: "VPS 配额预警", vps_quota_offload: "配额护航降级", vps_quota_restore: "原出口恢复",
   vps_fuse_trip: "阿里云流量熔断", vps_fuse_release: "阿里云熔断解除", vps_fuse_failed: "阿里云熔断异常",
   sub_sync_failed: "订阅同步或发布失败", cert_expiring: "证书到期或续签异常", gateway_health: "网关健康异常",
+  ha_failover: "高可用主备切换", ha_flapping: "高可用频繁切换防抖", ha_standby_offline: "备用网关离线",
   test: "测试通知",
 };
 

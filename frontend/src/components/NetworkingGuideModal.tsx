@@ -23,6 +23,7 @@ import type { DeploymentMode, DnsProvider, GatewayNetworkInfo } from "../types";
 import { copyToClipboard } from "../utils/settingsMeta";
 import {
   AIO_TO_SPLIT_MIGRATION_STEPS,
+  HA_FLOATING_VIP_GUIDE,
   OFFLINE_TRIAGE_CARDS,
   ROUTER_CAPABILITY_BANNER,
   ROUTER_GUIDES,
@@ -39,6 +40,7 @@ import {
   type RouterPlatformId,
 } from "../utils/networkingGuideData";
 import { NetworkingTopologySvg, RouterMiniDiagramSvg } from "./NetworkingTopologySvg";
+import { SmoothCollapse } from "./SmoothCollapse";
 
 export interface NetworkingGuideModalProps {
   open: boolean;
@@ -163,11 +165,13 @@ export function NetworkingGuideModal({
   const [gwIpInput, setGwIpInput] = useState("");
   const [transitInput, setTransitInput] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [haGuideOpen, setHaGuideOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
     setEnvExpanded(false);
+    setHaGuideOpen(false);
     if (activeRuntimeMode) {
       setSelectedMode(activeRuntimeMode);
     }
@@ -726,6 +730,47 @@ export function NetworkingGuideModal({
               >
                 <Info size={13} className="shrink-0 mt-0.5" style={{ color: "var(--accent)" }} />
                 <span className="min-w-0 break-words">{ROUTER_CAPABILITY_BANNER}</span>
+              </div>
+
+              {/* On-Demand Collapsed Offline Dual-Gateway HA Floating VIP Callout */}
+              <div
+                className="rounded-xl px-3 py-2 text-[11.5px]"
+                data-testid="guide-ha-vip-callout"
+                style={{
+                  background: "var(--surface-2)",
+                  boxShadow: "inset 3px 0 0 var(--accent)",
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="guide-ha-vip-toggle"
+                  aria-expanded={haGuideOpen}
+                  onClick={() => setHaGuideOpen((prev) => !prev)}
+                  className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs" style={{ color: "var(--text-primary)" }}>
+                    {haGuideOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    {HA_FLOATING_VIP_GUIDE.title}
+                  </span>
+                  <span
+                    className="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    {HA_FLOATING_VIP_GUIDE.badge}
+                  </span>
+                </button>
+                <SmoothCollapse open={haGuideOpen}>
+                  <div className="pt-2 space-y-1.5">
+                    <p className="m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      {HA_FLOATING_VIP_GUIDE.summary}
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 m-0 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      {HA_FLOATING_VIP_GUIDE.points.map((pt, idx) => (
+                        <li key={idx}>{pt}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </SmoothCollapse>
               </div>
 
               {/* Router header + sub-mode toggle */}

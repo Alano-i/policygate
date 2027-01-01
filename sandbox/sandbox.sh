@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# PolicyGate Four-Matrix Full-Stack Isolated Sandbox Runner.
+# PolicyGate Full-Stack Isolated Sandbox Runner.
 #
 # Supported matrix combinations:
 #   1. --mode lite        --driver native_agent  (default; unprivileged native gateway + UDS)
 #   2. --mode full        --driver native_agent  (pbr_return + Exclude-NAT + TProxy + panel-down test)
 #   3. --mode side-router --driver native_agent  (single-NIC side_router + TProxy + send_redirects=0)
 #   4. --mode full        --driver legacy_ssh    (legacy OpenWrt/SSH compatibility regression)
+#   5. --mode ha-pbr / ha-side-router (dual native gateways, Compose only)
 #   (also supports --mode lite --driver legacy_ssh)
 #
 # Usage:
-#   ./sandbox.sh up     [--mode lite|full|side-router] [--driver native_agent|legacy_ssh]
-#   ./sandbox.sh smoke  [--mode lite|full|side-router] [--driver native_agent|legacy_ssh]
+#   ./sandbox.sh up     [--mode lite|full|side-router|ha-pbr|ha-side-router] [--driver native_agent|legacy_ssh]
+#   ./sandbox.sh smoke  [--mode lite|full|side-router|ha-pbr|ha-side-router] [--driver native_agent|legacy_ssh]
 #   ./sandbox.sh status
 #   ./sandbox.sh logs   [container]
 #   ./sandbox.sh down
@@ -43,11 +44,11 @@ ALL_CONTAINERS=(
 
 usage() {
   cat <<'EOF'
-PolicyGate Four-Matrix Isolated Sandbox
+PolicyGate Isolated Sandbox
 
 Usage:
-  ./sandbox.sh up    [--mode lite|full|side-router] [--driver native_agent|legacy_ssh]
-  ./sandbox.sh smoke [--mode lite|full|side-router] [--driver native_agent|legacy_ssh]
+  ./sandbox.sh up    [--mode lite|full|side-router|ha-pbr|ha-side-router] [--driver native_agent|legacy_ssh]
+  ./sandbox.sh smoke [--mode lite|full|side-router|ha-pbr|ha-side-router] [--driver native_agent|legacy_ssh]
   ./sandbox.sh status
   ./sandbox.sh logs [container]
   ./sandbox.sh down
@@ -86,9 +87,9 @@ validate_matrix() {
   local mode="$1"
   local driver="$2"
   case "$mode" in
-    lite|full|side-router) ;;
+    lite|full|side-router|ha-pbr|ha-side-router) ;;
     *)
-      echo "ERROR: Invalid --mode '$mode' (expected 'lite', 'full', or 'side-router')." >&2
+      echo "ERROR: Invalid --mode '$mode'." >&2
       exit 1
       ;;
   esac
@@ -99,13 +100,21 @@ validate_matrix() {
       exit 1
       ;;
   esac
-  if [[ "$mode" == "side-router" && "$driver" == "legacy_ssh" ]]; then
-    echo "ERROR: --mode side-router requires --driver native_agent." >&2
+  if [[ ( "$mode" == "side-router" || "$mode" == ha-* ) && "$driver" == "legacy_ssh" ]]; then
+    echo "ERROR: --mode $mode requires --driver native_agent." >&2
     exit 1
   fi
 }
 
+ha_compose() {
+  docker compose -p pg-ha-sandbox -f "$SANDBOX_DIR/docker-compose.ha.yml" "$@"
+}
+
 cleanup_containers_and_networks() {
+  if [[ -f "$RUNTIME_DIR/mode" && "$(cat "$RUNTIME_DIR/mode")" == ha-* ]]; then
+    ha_compose down -v --remove-orphans
+    return
+  fi
   if docker compose version >/dev/null 2>&1; then
     docker compose \
       -f "$SANDBOX_DIR/docker-compose.sandbox.yml" \
@@ -296,6 +305,22 @@ PYEOF
 
   chmod 700 "$RUNTIME_DIR/policygate/secrets"
   chmod 600 "$RUNTIME_DIR/policygate/secrets/"*.json
+}
+
+start_ha() {
+  (umask 077
+   openssl rand -hex 32 > "$RUNTIME_DIR/gateway/standby.token"
+   openssl rand -hex 32 > "$RUNTIME_DIR/gateway/admin.token")
+  HA_SANDBOX_ADMIN="$(cat "$RUNTIME_DIR/gateway/admin.token")"
+  export HA_SANDBOX_ADMIN
+  if [[ "$1" == ha-pbr ]]; then
+    export GATEWAY_NETWORK_MODE=pbr_return GATEWAY_TRANSIT_IFACE=eth1 GATEWAY_PBR_GW=172.28.90.254
+    export ROUTER_LAN_IP=172.28.10.254
+  else
+    export GATEWAY_NETWORK_MODE=side_router GATEWAY_TRANSIT_IFACE="" GATEWAY_PBR_GW=""
+    export ROUTER_LAN_IP=172.28.10.250
+  fi
+  ha_compose up -d --build --wait --wait-timeout 75
 }
 
 start_with_compose() {
@@ -606,9 +631,25 @@ do_up() {
   validate_matrix "$mode" "$driver"
   local engine
   engine="$(detect_engine)"
-  echo "==> Starting PolicyGate sandbox (mode=${mode}, driver=${driver}, engine=${engine}, port=127.0.0.1:${SANDBOX_PORT})"
-  cleanup_containers_and_networks
+  if [[ "$mode" == ha-* ]]; then
+    if [[ "$engine" != compose ]]; then
+      echo "ERROR: HA modes require Docker Compose." >&2
+      exit 1
+    fi
+    case "${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}" in
+      unix://*|npipe://*) ;;
+      *) echo "ERROR: HA smoke requires a local Docker socket." >&2; exit 1 ;;
+    esac
+  fi
+  echo "==> Starting PolicyGate sandbox (mode=${mode}, driver=${driver}, engine=${engine})"
+  if [[ "$mode" != ha-* || -f "$RUNTIME_DIR/mode" ]]; then
+    cleanup_containers_and_networks
+  fi
   prepare_runtime "$mode" "$driver"
+  if [[ "$mode" == ha-* ]]; then
+    start_ha "$mode"
+    return
+  fi
   if [[ "$engine" == "compose" ]]; then
     start_with_compose "$mode" "$driver"
   else
@@ -693,14 +734,18 @@ case "$cmd" in
     if [[ -f "$RUNTIME_DIR/driver" ]]; then
       cur_driver="$(cat "$RUNTIME_DIR/driver")"
     fi
-    echo "Sandbox mode: ${cur_mode}, driver: ${cur_driver} (port: 127.0.0.1:${SANDBOX_PORT})"
+    if [[ "$cur_mode" == ha-* ]]; then
+      echo "Sandbox mode: ${cur_mode}, driver: ${cur_driver} (internal bridges only)"
+    else
+      echo "Sandbox mode: ${cur_mode}, driver: ${cur_driver} (port: 127.0.0.1:${SANDBOX_PORT})"
+    fi
     docker ps -a --filter "name=sandbox-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
     ;;
   logs)
     if [[ -n "$EXTRA_ARG" ]]; then
       docker logs -f --tail 100 "$EXTRA_ARG"
     else
-      for c in "${ALL_CONTAINERS[@]}"; do
+      for c in "${ALL_CONTAINERS[@]}" sandbox-gateway-a sandbox-gateway-b sandbox-upstream; do
         if docker inspect "$c" >/dev/null 2>&1; then
           echo "===== ${c} ====="
           docker logs --tail 30 "$c" 2>&1 || true
@@ -724,6 +769,11 @@ case "$cmd" in
       fi
     fi
     validate_matrix "$MODE" "$DRIVER"
+    if [[ "$MODE" == ha-* ]]; then
+      # Enrollment and fault injection need an unused cluster on every run.
+      do_up "$MODE" "$DRIVER"
+      exec python3 -u "$SANDBOX_DIR/ha_smoke_test.py" --mode "$MODE"
+    fi
     if ! is_matching_sandbox_running "$MODE" "$DRIVER"; then
       echo "==> Matching sandbox (mode=${MODE}, driver=${DRIVER}) not running; starting automatically..."
       do_up "$MODE" "$DRIVER"

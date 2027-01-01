@@ -20,7 +20,16 @@ import { RulesWorkbench } from "./pages/RulesWorkbench";
 import { ScenesRegions } from "./pages/ScenesRegions";
 import { SystemSettings } from "./pages/SystemSettings";
 import { TrafficDashboard } from "./pages/TrafficDashboard";
-import type { FeatureFlags, NodesResponse, PolicyResponse, SetupStatusResponse, SystemStatus } from "./types";
+import type {
+  FeatureFlags,
+  GatewayPoolResponse,
+  HAStatus,
+  NodesResponse,
+  PolicyResponse,
+  SetupStatusResponse,
+  SystemStatus,
+} from "./types";
+import { formatTopbarHaIndicator, HA_CHANGED_EVENT } from "./utils/haCluster";
 import {
   createPolicyMutationCoordinator,
   executeCoordinatedPolicyMutation,
@@ -252,6 +261,8 @@ function Panel({
   const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
   const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [haStatus, setHaStatus] = useState<HAStatus | null>(null);
+  const [haPool, setHaPool] = useState<GatewayPoolResponse | null>(null);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
   const [showWizardManual, setShowWizardManual] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -563,6 +574,51 @@ function Panel({
     setStatus((prev) => (prev ? { ...prev, features: { ...prev.features, ...latest } } : prev));
   }, []);
 
+  const isAdmin = Boolean(onLogout);
+  const isClientOnly = status?.features?.deployment_mode === "client_only";
+  const haPollGenerationRef = useRef(0);
+
+  const refreshHaStatus = useCallback(async () => {
+    if (!isAdmin || isClientOnly) {
+      haPollGenerationRef.current += 1;
+      setHaStatus(null);
+      setHaPool(null);
+      return;
+    }
+    const gen = ++haPollGenerationRef.current;
+    try {
+      const next = await api.getHaStatus();
+      if (!panelMountedRef.current || gen !== haPollGenerationRef.current) return;
+      if (next.config?.enabled) {
+        const pool = await api.getGateways().catch(() => null);
+        if (!panelMountedRef.current || gen !== haPollGenerationRef.current) return;
+        setHaPool(pool);
+      } else {
+        setHaPool(null);
+      }
+      setHaStatus(next);
+    } catch {
+      // ignore HA status errors on topbar background check
+    }
+  }, [isAdmin, isClientOnly]);
+
+  useEffect(() => {
+    if (!isAdmin || isClientOnly || showWizard || loading || loadErr || onDashboard) return;
+    void refreshHaStatus();
+    const onHaChanged = () => void refreshHaStatus();
+    window.addEventListener(HA_CHANGED_EVENT, onHaChanged);
+    const timer = window.setInterval(() => void refreshHaStatus(), 15_000);
+    return () => {
+      window.removeEventListener(HA_CHANGED_EVENT, onHaChanged);
+      window.clearInterval(timer);
+    };
+  }, [isAdmin, isClientOnly, showWizard, loading, loadErr, onDashboard, refreshHaStatus]);
+
+  const topbarHaIndicator = useMemo(
+    () => formatTopbarHaIndicator(haStatus, haPool),
+    [haStatus, haPool]
+  );
+
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
   const hasLive = status?.has_live ?? policyData?.has_live ?? false;
   const appVersionRaw = status?.app_version?.trim() || "";
@@ -603,7 +659,7 @@ function Panel({
           />
         }
       >
-        <Dashboard onExit={() => navigateTab("overview")} />
+        <Dashboard admin={isAdmin} onExit={() => navigateTab("overview")} />
       </React.Suspense>
     );
   }
@@ -644,6 +700,7 @@ function Panel({
         dirty={dirty}
         hasLive={hasLive}
         liveShortSha={status?.live?.short_sha}
+        haIndicator={topbarHaIndicator}
         dark={dark}
         routeTraceEnabled={routeTraceEnabled}
         mobileActionsInBottomNav
@@ -846,6 +903,7 @@ function Panel({
                 {tab === "settings" && (
                   <SystemSettings
                     admin={Boolean(onLogout)}
+                    gatewayNetwork={status?.gateway_network}
                     onLogoutAll={onLogoutAll}
                     onSettingsChanged={refreshAll}
                     onOpenWizard={() => setShowWizardManual(true)}

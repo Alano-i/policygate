@@ -7,20 +7,22 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 type NetworkTopology struct {
-	NetworkMode   string `json:"network_mode,omitempty"`
-	LANIface      string `json:"lan_iface,omitempty"`
-	LANIP         string `json:"lan_ip,omitempty"`
-	LANSubnet     string `json:"lan_subnet,omitempty"`
-	LANGatewayIP  string `json:"lan_gateway_ip,omitempty"`
-	TransitIface  string `json:"transit_iface,omitempty"`
-	TransitIP     string `json:"transit_ip,omitempty"`
-	TransitSubnet string `json:"transit_subnet,omitempty"`
-	PBRGW         string `json:"pbr_gw,omitempty"`
+	HAVIPs        []string `json:"ha_vips"`
+	NetworkMode   string   `json:"network_mode,omitempty"`
+	LANIface      string   `json:"lan_iface,omitempty"`
+	LANIP         string   `json:"lan_ip,omitempty"`
+	LANSubnet     string   `json:"lan_subnet,omitempty"`
+	LANGatewayIP  string   `json:"lan_gateway_ip,omitempty"`
+	TransitIface  string   `json:"transit_iface,omitempty"`
+	TransitIP     string   `json:"transit_ip,omitempty"`
+	TransitSubnet string   `json:"transit_subnet,omitempty"`
+	PBRGW         string   `json:"pbr_gw,omitempty"`
 }
 
 func parseDefaultGatewayFromProcRoute(r io.Reader) (iface, gateway string) {
@@ -50,7 +52,7 @@ func parseDefaultGatewayFromProcRoute(r io.Reader) (iface, gateway string) {
 	return
 }
 
-func interfaceNetwork(name string) (string, string) {
+func interfaceNetwork(name string, exclude ...string) (string, string) {
 	if name == "" {
 		return "", ""
 	}
@@ -60,7 +62,7 @@ func interfaceNetwork(name string) (string, string) {
 	}
 	addrs, _ := iface.Addrs()
 	for _, a := range addrs {
-		if p, e := netip.ParsePrefix(a.String()); e == nil && p.Addr().Is4() && p.Addr().IsPrivate() && p.Bits() > 0 {
+		if p, e := netip.ParsePrefix(a.String()); e == nil && p.Addr().Is4() && p.Addr().IsPrivate() && p.Bits() > 0 && !slices.Contains(exclude, p.Addr().String()) {
 			return p.Addr().String(), p.Masked().String()
 		}
 	}
@@ -110,7 +112,7 @@ func findInterfaceForPeer(candidates []interfacePrefix, peer netip.Addr, exclude
 	return "", "", ""
 }
 
-func (n *NetworkTopology) resolveTransit(prefixes func() []interfacePrefix) {
+func (n *NetworkTopology) resolveTransit(prefixes func() []interfacePrefix, boundVIPs ...string) {
 	pbrGW, _ := netip.ParseAddr(strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW")))
 	if pbrGW.Is4() && pbrGW.IsPrivate() {
 		n.PBRGW = pbrGW.String()
@@ -119,9 +121,12 @@ func (n *NetworkTopology) resolveTransit(prefixes func() []interfacePrefix) {
 		n.TransitIface = ""
 	}
 	if n.TransitIface != "" {
-		n.TransitIP, n.TransitSubnet = interfaceNetwork(n.TransitIface)
+		n.TransitIP, n.TransitSubnet = interfaceNetwork(n.TransitIface, boundVIPs...)
 	} else if n.PBRGW != "" {
-		n.TransitIface, n.TransitIP, n.TransitSubnet = findInterfaceForPeer(prefixes(), pbrGW, n.LANIface)
+		candidates := slices.DeleteFunc(prefixes(), func(p interfacePrefix) bool {
+			return slices.Contains(boundVIPs, p.prefix.Addr().String())
+		})
+		n.TransitIface, n.TransitIP, n.TransitSubnet = findInterfaceForPeer(candidates, pbrGW, n.LANIface)
 	}
 	if n.TransitSubnet == "" && n.PBRGW != "" {
 		n.TransitSubnet = netip.PrefixFrom(pbrGW, 24).Masked().String()
@@ -137,7 +142,7 @@ func (n *NetworkTopology) applyDefaultRoute(iface, gw string) {
 	}
 }
 
-func networkTopology(cfg Config) NetworkTopology {
+func networkTopology(cfg Config, boundVIPs ...string) NetworkTopology {
 	n := NetworkTopology{NetworkMode: cfg.NetworkMode, LANIface: cfg.LANIface, TransitIface: cfg.TransitIface}
 	if n.LANIface == "auto" {
 		n.LANIface = ""
@@ -149,8 +154,8 @@ func networkTopology(cfg Config) NetworkTopology {
 			n.applyDefaultRoute(iface, gw)
 		}
 	}
-	n.LANIP, n.LANSubnet = interfaceNetwork(n.LANIface)
-	if ip, e := netip.ParseAddr(strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP"))); e == nil && ip.Is4() && ip.IsPrivate() {
+	n.LANIP, n.LANSubnet = interfaceNetwork(n.LANIface, boundVIPs...)
+	if ip, e := netip.ParseAddr(strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP"))); e == nil && ip.Is4() && ip.IsPrivate() && !slices.Contains(boundVIPs, ip.String()) {
 		n.LANIP = ip.String()
 	}
 	if p, e := netip.ParsePrefix(strings.TrimSpace(os.Getenv("GATEWAY_LAN_SUBNET"))); e == nil && p.Addr().Is4() && p.Masked().Addr().IsPrivate() {
@@ -159,6 +164,6 @@ func networkTopology(cfg Config) NetworkTopology {
 	if n.LANGatewayIP == n.LANIP {
 		n.LANGatewayIP = ""
 	}
-	n.resolveTransit(localInterfacePrefixes)
+	n.resolveTransit(localInterfacePrefixes, boundVIPs...)
 	return n
 }

@@ -186,9 +186,16 @@ func (m *Manager) Driver(id string) (GatewayController, GatewayEntry, bool) {
 	return nil, GatewayEntry{}, false
 }
 
+// SetActiveResolver is called during panel construction, before serving requests.
+func (m *Manager) SetActiveResolver(fn func() string) { m.Holder = fn }
+
 func (m *Manager) ActiveID() string {
 	if m.Holder != nil {
-		if _, g, ok := m.Driver(m.Holder()); ok && g.Enabled && !g.Maintenance {
+		id := m.Holder()
+		if id == "" || id == PrimaryID {
+			return PrimaryID
+		}
+		if _, g, ok := m.Driver(id); ok && g.Enabled && !g.Maintenance {
 			return g.ID
 		}
 	}

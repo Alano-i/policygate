@@ -56,6 +56,12 @@ import type {
   GatewayTestResponse,
   GeositePreviewResponse,
   GroupIconValue,
+  HAConfigPut,
+  HADrill,
+  HADrillRequest,
+  HAMutation,
+  HAPreflight,
+  HAStatus,
   HistoryCommit,
   IPTVStatus,
   IssueRemoteAccessTokenRequest,
@@ -147,6 +153,7 @@ export class ApiError extends Error {
   emergencyDisablePath?: string;
   retryAfter?: number;
   nextAllowedAt?: string;
+  preflight?: HAPreflight;
   payload?: unknown;
 
   constructor(
@@ -158,6 +165,7 @@ export class ApiError extends Error {
       emergencyDisablePath?: string;
       retryAfter?: number;
       nextAllowedAt?: string;
+      preflight?: HAPreflight;
       payload?: unknown;
     }
   ) {
@@ -169,6 +177,7 @@ export class ApiError extends Error {
     this.emergencyDisablePath = opts.emergencyDisablePath;
     this.retryAfter = opts.retryAfter;
     this.nextAllowedAt = opts.nextAllowedAt;
+    this.preflight = opts.preflight;
     this.payload = opts.payload;
   }
 }
@@ -178,6 +187,7 @@ const REMOTE_ACCESS_CSRF_HEADERS: Record<string, string> = {
 };
 
 const GATEWAY_REAPPLY_TIMEOUT_MS = 60_000;
+const HA_OPERATION_TIMEOUT_MS = 60_000;
 
 function withGatewayQuery(path: string, gatewayId?: string): string {
   const id = (gatewayId || "").trim();
@@ -294,6 +304,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   let emergencyDisablePath: string | undefined;
   let retryAfter: number | undefined;
   let nextAllowedAt: string | undefined;
+  let preflight: HAPreflight | undefined;
   let parsedPayload: unknown;
 
   const hdrRetry = res.headers.get("Retry-After");
@@ -306,6 +317,12 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
     parsedPayload = err;
     if (err && typeof err === "object") {
       const top = err as Record<string, unknown>;
+      if (top.preflight && typeof top.preflight === "object") {
+        const pf = top.preflight as Partial<HAPreflight>;
+        if (typeof pf.ok === "boolean" && Array.isArray(pf.checks)) {
+          preflight = top.preflight as HAPreflight;
+        }
+      }
       const rawDetail = top.detail;
       if (typeof rawDetail === "string") {
         detailText = rawDetail;
@@ -330,6 +347,10 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
           nextAllowedAt = dObj.next_allowed_at;
         }
         msg = code && detailText ? `[${code}] ${detailText}` : detailText || code || `HTTP ${res.status}`;
+      } else if (typeof top.error === "string" && top.error.trim()) {
+        detailText = top.error;
+        code = typeof top.code === "string" ? top.code : "";
+        msg = detailText;
       } else {
         code = typeof top.code === "string" ? top.code : "";
         msg = JSON.stringify(err);
@@ -348,8 +369,29 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
     emergencyDisablePath,
     retryAfter,
     nextAllowedAt,
+    preflight,
     payload: parsedPayload,
   });
+}
+
+async function reqWithTimeout<T>(
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutMsg: string
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await req<T>(path, { ...init, signal: controller.signal });
+  } catch (ex) {
+    if (controller.signal.aborted) {
+      throw new Error(timeoutMsg);
+    }
+    throw ex;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
 }
 
 async function reqWithResponse<T>(path: string, init?: RequestInit): Promise<{ data: T; res: Response }> {
@@ -492,6 +534,100 @@ export const api = {
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(payload),
     }),
+
+  // Built-in Data-Plane HA (Phase 2)
+  getHaStatus: () => req<HAStatus>("/api/ha/status"),
+  saveHaConfig: (payload: HAConfigPut) => {
+    const sanitized: Record<string, unknown> = {
+      vip_bindings: payload.vip_bindings,
+    };
+    if (payload.standby_gateway_id !== undefined) {
+      sanitized.standby_gateway_id = payload.standby_gateway_id;
+    }
+    if (payload.witness_ips !== undefined) sanitized.witness_ips = payload.witness_ips;
+    if (payload.heartbeat_port !== undefined) sanitized.heartbeat_port = payload.heartbeat_port;
+    if (payload.advertise_interval_ms !== undefined) {
+      sanitized.advertise_interval_ms = payload.advertise_interval_ms;
+    }
+    if (payload.dead_interval_ms !== undefined) sanitized.dead_interval_ms = payload.dead_interval_ms;
+    if (payload.reload_hold_sec !== undefined) sanitized.reload_hold_sec = payload.reload_hold_sec;
+    if (payload.preempt !== undefined) sanitized.preempt = payload.preempt;
+    if (payload.preempt_delay_sec !== undefined) {
+      sanitized.preempt_delay_sec = payload.preempt_delay_sec;
+    }
+    return req<HAMutation>("/api/ha/config", {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(sanitized),
+    });
+  },
+  runHaPreflight: () =>
+    reqWithTimeout<HAPreflight>(
+      "/api/ha/preflight",
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify({}),
+      },
+      HA_OPERATION_TIMEOUT_MS,
+      "高可用预检超时（超过 60 秒），请刷新状态后重试"
+    ),
+  activateHa: () =>
+    reqWithTimeout<HAMutation>(
+      "/api/ha/activate",
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify({}),
+      },
+      HA_OPERATION_TIMEOUT_MS,
+      "启用高可用超时（超过 60 秒），请先刷新状态确认两端归属"
+    ),
+  deactivateHa: () =>
+    reqWithTimeout<HAMutation>(
+      "/api/ha/deactivate",
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify({}),
+      },
+      HA_OPERATION_TIMEOUT_MS,
+      "停用高可用超时（超过 60 秒），请刷新状态确认虚拟地址是否已释放"
+    ),
+  drainHa: (gatewayId: string) =>
+    req<HAMutation>("/api/ha/drain", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({ gateway_id: gatewayId }),
+    }),
+  resumeHa: (gatewayId: string) =>
+    req<HAMutation>("/api/ha/resume", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({ gateway_id: gatewayId }),
+    }),
+  switchbackHa: () =>
+    reqWithTimeout<HAMutation>(
+      "/api/ha/switchback",
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify({}),
+      },
+      HA_OPERATION_TIMEOUT_MS,
+      "切回主节点超时（超过 60 秒），请刷新状态确认当前承载节点"
+    ),
+  runHaFailoverTest: (payload: HADrillRequest = { revert_after_verify: true }) =>
+    reqWithTimeout<HADrill>(
+      "/api/ha/failover-test",
+      {
+        method: "POST",
+        headers: REMOTE_ACCESS_CSRF_HEADERS,
+        body: JSON.stringify(payload),
+      },
+      HA_OPERATION_TIMEOUT_MS,
+      "高可用切换演练超时（超过 60 秒），请刷新状态确认当前承载节点"
+    ),
 
   // Policy
   getPolicy: () => req<PolicyResponse>("/api/policy"),

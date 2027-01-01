@@ -126,6 +126,37 @@ func TestVirtualPrimaryAndManualPool(t *testing.T) {
 	}
 }
 
+func TestPoolProtectsHAMembers(t *testing.T) {
+	m, h := poolFixture(t)
+	add := func(url string) string {
+		return api.S(poolCall(t, h, "POST", "", api.M{"ctl_url": url, "ctl_token": "standby-token"}, 200), "gateway_id")
+	}
+	id := add("http://10.0.0.2:9096")
+	m.HAMember = func(gateway string) bool { return gateway == PrimaryID || gateway == id }
+	other := add("http://10.0.0.3:9096")
+	before, _ := m.Inventory()
+	for _, member := range []string{PrimaryID, id} {
+		for _, edit := range []api.M{{"enabled": false}, {"maintenance": true}, {"ctl_url": "http://10.0.0.4:9096"}} {
+			r := poolCall(t, h, "PUT", "/"+member, edit, 409)
+			if !strings.Contains(api.S(r, "detail"), "维护排空") || !strings.Contains(api.S(r, "detail"), "停用高可用") {
+				t.Fatal(r)
+			}
+		}
+	}
+	r := poolCall(t, h, "DELETE", "/"+id, nil, 409)
+	if api.S(r, "detail") != "该备用网关正处于双机高可用模式，请先停用高可用后再移除" {
+		t.Fatal(r)
+	}
+	if after, err := m.Inventory(); err != nil || before.Revision != after.Revision || m.Runtime().GatewayCtlURL != before.Gateways[0].CtlURL {
+		t.Fatal("blocked edits changed the pool", err)
+	}
+	poolCall(t, h, "PUT", "/"+id, api.M{"name": "新名称", "ctl_url": "http://10.0.0.2:9096/"}, 200)
+	poolCall(t, h, "PUT", "/"+other, api.M{"maintenance": true}, 200)
+	poolCall(t, h, "DELETE", "/"+other, nil, 200)
+	m.HAMember = nil
+	poolCall(t, h, "DELETE", "/"+id, nil, 200)
+}
+
 func TestJoinTokenLimitsAndEnrollment(t *testing.T) {
 	m, h := poolFixture(t)
 	w := httptest.NewRecorder()

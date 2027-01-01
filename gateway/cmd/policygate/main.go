@@ -36,6 +36,9 @@ func main() { os.Exit(run(filepath.Base(os.Args[0]), os.Args[1:])) }
 
 func run(name string, args []string) int {
 	gateway.Version = version
+	if len(args) > 0 && (args[0] == "ha-preflight" || args[0] == "ha-status") {
+		return gateway.HACLI(args[0], args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) >= 2 && args[0] == "gateway" && args[1] == "join" {
 		return gateway.JoinCLI(args[2:], os.Stdin, os.Stdout, os.Stderr)
 	}

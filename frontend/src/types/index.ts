@@ -954,6 +954,139 @@ export interface GatewayJoinTokenResponse {
   join_command: string;
 }
 
+// ---------------- Built-in Data-Plane HA (Phase 2) ----------------
+
+export type HAState =
+  | "disabled"
+  | "init"
+  | "shadow_standby"
+  | "standby"
+  | "pre_active"
+  | "active"
+  | "maintenance_drain"
+  | "failover_test";
+
+export type HAMode = "disabled" | "shadow_standby" | "active_standby";
+
+export interface VIPBinding {
+  iface: string;
+  vip_cidr: string;
+  role: "lan" | "transit";
+}
+
+export interface BoundVIP extends VIPBinding {
+  bound: boolean;
+  mac?: string;
+}
+
+export interface HAConfig {
+  schema_version: 1;
+  cluster_id: string;
+  enabled: boolean;
+  standby_gateway_id: string;
+  vip_bindings: VIPBinding[];
+  witness_ips: string[];
+  heartbeat_port: number;
+  advertise_interval_ms: number;
+  dead_interval_ms: number;
+  reload_hold_sec: number;
+  preempt: boolean;
+  preempt_delay_sec: number;
+  revision: number;
+}
+
+export type HAConfigPut = Pick<HAConfig, "vip_bindings"> &
+  Partial<Omit<HAConfig, "vip_bindings">> & { cluster_psk?: string };
+
+export interface AgentHAStatus {
+  state: HAState | "";
+  node_id: string;
+  mode: HAMode | "";
+  vip_bindings: BoundVIP[];
+  peer_seen_at: string | null;
+  peer_state: HAState | "";
+  witness_ok: boolean;
+  local_healthy: boolean;
+  reload_hold: boolean;
+  flap_damped: boolean;
+  last_transition_at: string | null;
+  last_error: string;
+  warning: string;
+  config_gen: number;
+}
+
+export type HANode = AgentHAStatus & {
+  gateway_id: string;
+  online: boolean;
+};
+
+export interface HAStatus {
+  config: HAConfig;
+  active_gateway_id: string;
+  gateways: HANode[];
+  degraded: boolean;
+  degraded_reason: string;
+  flap_damped: boolean;
+  last_transition_at: string | null;
+}
+
+export type HACode =
+  | "HA_CAP_NET_ADMIN"
+  | "HA_CAP_NET_RAW"
+  | "HA_IFACE_MISSING"
+  | "HA_VIP_EQUALS_HOST_IP"
+  | "HA_VIP_ARP_CONFLICT"
+  | "HA_DNS_PORT_53_READY"
+  | "HA_WITNESS_REACHABLE"
+  | "HA_PEER_HEARTBEAT_UDP"
+  | "HA_SYSCTL_CHECK"
+  | "HA_PEER_CTL_REACHABLE"
+  | "HA_CONFIG_PARITY"
+  | "HA_KERNEL_VERSION_DRIFT"
+  | "HA_TOPOLOGY_MODE_MISMATCH";
+
+export interface HACheck {
+  code: HACode;
+  gateway_id?: string;
+  status: "pass" | "warn" | "fail";
+  summary: string;
+  remediation: string;
+}
+
+export interface HAPreflight {
+  ok: boolean;
+  ready_to_activate: boolean;
+  checked_at: string;
+  summary: { pass: number; warn: number; fail: number };
+  checks: HACheck[];
+}
+
+export interface HADrillRequest {
+  target_gateway_id?: string;
+  revert_after_verify?: boolean;
+  verify_timeout_sec?: number;
+}
+
+export interface HADrill {
+  ok: boolean;
+  drill_passed: boolean;
+  reverted: boolean;
+  failover_ms: number;
+  switchback_ms: number;
+  error?: string;
+}
+
+export interface HAError {
+  ok: false;
+  error: string;
+  preflight?: HAPreflight;
+}
+
+export interface HAMutation {
+  ok: true;
+  status: HAStatus;
+}
+
 export interface GatewayPeerSync {
   ok: boolean;
   sha: string;

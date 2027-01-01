@@ -179,12 +179,11 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintf(stderr, "gateway-ctl startup failed: %v\n", err)
 		return 1
 	}
+	srv := NewServer(cfg, sup, logs, dataplane, Version)
 	if sup.certManager != nil {
 		sup.certManager.StartWatcher()
 	}
 	sup.StartDataplaneWatcher()
-
-	srv := NewServer(cfg, sup, logs, dataplane, Version)
 
 	if err := srv.dns.Start(); err != nil {
 		sup.Shutdown(context.Background())
@@ -192,12 +191,15 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 		return 1
 	}
 
+	stopShutdown()
+	srv.startHA()
 	var httpServers []*http.Server
 	errCh := make(chan error, 2)
 
 	if cfg.SocketPath != "" {
 		udsLn, err := listenUnixSocket(cfg.SocketPath)
 		if err != nil {
+			srv.ha.GracefulHandoff(2 * time.Second)
 			sup.Shutdown(context.Background())
 			fmt.Fprintf(stderr, "gateway-ctl UDS listen error (%s): %v\n", cfg.SocketPath, err)
 			return 1
@@ -219,6 +221,7 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 	if cfg.HTTPListen != "" {
 		tcpLn, err := net.Listen("tcp", cfg.HTTPListen)
 		if err != nil {
+			srv.ha.GracefulHandoff(2 * time.Second)
 			sup.BeginShutdown()
 			cleanupListeners(httpServers, cfg.SocketPath)
 			sup.Shutdown(context.Background())
@@ -247,6 +250,7 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintf(stderr, "gateway-ctl control server error: %v\n", srvErr)
 	}
 
+	srv.ha.GracefulHandoff(2 * time.Second)
 	sup.BeginShutdown()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer shutdownCancel()

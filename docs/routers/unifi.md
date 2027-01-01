@@ -3,6 +3,8 @@
 本指南适用于 UniFi Cloud Gateway（UCG-Ultra / UCG-Max / UCG-Fiber）、Dream Machine（UDM / UDM-Pro / UDM-SE）及 UniFi Gateway 系列路由器。
 
 > 示例地址：UniFi 主路由 `192.168.1.1`、LAN 网段 `192.168.1.0/24`、PolicyGate 宿主机 `192.168.1.2`、中转 VLAN 90（UniFi `10.0.0.1` ↔ PolicyGate `10.0.0.2`）、单机测试终端 `192.168.1.100`。实际部署请确保 LAN 与中转网段互不重叠。
+>
+> **高可用浮动 VIP 替换提示**：若已部署双机高可用（主 `192.168.1.2` / 备 `192.168.1.3`），UniFi 无需配置任何 VRRP 协议——只需将 DHCP 网关/DNS 中的 `192.168.1.2` 替换为 LAN 浮动 VIP `192.168.1.250`，并将 PBR 下一跳 `10.0.0.2` 替换为 Transit 浮动 VIP `10.0.0.250`；PBR 源地址须同时排除两台网关固定 IP（`192.168.1.2` 与 `192.168.1.3`），详见 [双网关高可用运维手册](../HA-BY-AGENT.md)。
 
 ---
 

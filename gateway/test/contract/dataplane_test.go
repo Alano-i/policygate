@@ -21,7 +21,7 @@ apply_sysctls() { :; }
 ip() {
  case "$*" in
  *"rule del"*) echo "No such process" >&2; return 1 ;;
- "-4 -o addr show dev transit0")
+ "-4 -o addr show dev transit0 primary")
    [ -n "${TRANSIT_ADDRS:-}" ] || return 1
    printf '%s\n' "$TRANSIT_ADDRS" ;;
  esac
@@ -77,6 +77,10 @@ func TestDataplanePBRPeerDNS(t *testing.T) {
 		env                  []string
 		wantPeer             bool
 	}{
+		{"floating address first", "1053", "udp", []string{"TRANSIT_ADDRS=2: transit0 inet 192.0.2.250/32 scope global noprefixroute transit0\n2: transit0 inet 192.0.2.2/24 scope global transit0"}, true},
+		{"NetworkManager after floating address", "1053", "udp", []string{"TRANSIT_ADDRS=2: transit0 inet 192.0.2.250/32 scope global noprefixroute transit0\n2: transit0 inet 192.0.2.2/24 brd 192.0.2.255 scope global noprefixroute transit0"}, true},
+		{"prefer ordinary primary", "1053", "udp", []string{"TRANSIT_ADDRS=2: transit0 inet 192.0.2.250/24 scope global noprefixroute transit0\n2: transit0 inet 192.0.2.2/24 scope global transit0"}, true},
+		{"only host route", "1053", "udp", []string{"TRANSIT_ADDRS=2: transit0 inet 192.0.2.2/32 scope global noprefixroute transit0"}, true},
 		{"builtin", "53", "{ udp, tcp }", []string{addrs, "GATEWAY_BUILTIN_DNS_ENABLED=1", "PBR_PEER_IP=192.0.2.1"}, true},
 		{"gateway peer", "1053", "udp", []string{addrs}, true},
 		{"custom port", "5353", "udp", []string{addrs, "GATEWAY_DNS_PORT=5353"}, true},

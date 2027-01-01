@@ -148,6 +148,16 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build -
    - 在 **「系统设置 → 2. 代理网关与模板」** 确认显示 **`分离部署`** 徽标，点击 **「探测原生网关」** 与 **「测试 Clash API」** 均返回成功；
    - 如 **「预演与发布」** 提示「网关未同步」，点击 **「重新下发」** 即可原子同步原有线上配置，无需重新编辑任何规则或节点。
 
+### 3.5 高可用双网关浮动 VIP 拓扑（内置 PGHA 认证单播 UDP 选举）
+
+![双机高可用浮动 VIP 拓扑图](assets/topology-ha-dual-gateway.svg)
+
+在单机稳定运行后，可在同一二层局域网内增加一台独立备用原生网关（`192.168.1.3` / 中转口 `10.0.0.3`），由面板统一编排为 **主备双机浮动 VIP 集群（内置 PGHA 认证单播 UDP 选举协议，类 VRRP 浮动 VIP 机制，零外部 `keepalived`）**：
+
+- **路由器零感知切换**：无需在主路由配置任何热备/VRRP 或动态路由协议，只需将原单机网关 IP 替换为浮动 VIP——**LAN 浮动 VIP**（示例 `192.168.1.250`）承接全屋 `:53` DNS（支持 `IP_PKTINFO` 源地址精确回包）及旁路由网关；`pbr_return` 模式同步绑定 **Transit 浮动 VIP**（示例 `10.0.0.250`）作为主路由策略路由下一跳。
+- **多网卡原子组与降低脑裂风险**：LAN VIP 与 Transit VIP 由同一选举状态机原子接管或回滚（绝不跨宿主机分裂），并配合 3 连发 GARP 与主路由 L2 ARP 仲裁（`192.168.1.1`）降低网络分区脑裂风险（非数学法定人数仲裁）；主路由 PBR 源地址须同时排除主网关（`192.168.1.2`）与备用网关（`192.168.1.3`）。
+- **零风险渐进式上线**：备用网关加入并保存集群配置后进入 **影子热备** 模式，接受「备用 → 主网关」顺序校验与双机 DNS 同步；通过面板 13 类 `ha-preflight` 预检、启用高可用、单机灰度与可控切换演练确认通过后再切流。完整部署与回滚步骤见 [**双网关高可用（浮动 VIP）AI Agent 运维与演练手册**](HA-BY-AGENT.md)。
+
 ---
 
 ## 4. 断网 3 分钟离线自救手册
@@ -169,6 +179,7 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build -
 - [README.md](../README.md) — 项目概览、部署方式对比与快速开始
 - [手动安装指南](INSTALL-MANUAL.md) — 单容器 AIO、双容器分离栈与原地升级完整步骤
 - [AI 助手辅助安装手册](INSTALL-BY-AGENT.md) — 面向运维 Agent 的分阶段预检、部署与验收 Runbook
+- [双网关高可用（浮动 VIP）运维手册](HA-BY-AGENT.md) — 备用网关部署、Join Token 接入、13 类预检与可控切换演练
 - [Agent 运维技能规范](../skills/policygate-ops/SKILL.md) — 可复用的标准化运维 Agent Skill
 - [原生 `sing-box` 网关栈指南](NATIVE-GATEWAY-STACK.md) — 权限矩阵、双模式、内核升级与非特权 LXC 验收
 - [UniFi PBR 底层原理解析](UNIFI-PBR-TOPOLOGY.md) — Exclude NAT、RealIP DNS 与对称回程深入说明

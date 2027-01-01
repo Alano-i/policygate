@@ -52,6 +52,7 @@ import type {
   GatewayAccessType,
   GatewayCapabilitiesResponse,
   GatewayDriverKind,
+  GatewayNetworkInfo,
   GatewayOverlayDetectResponse,
   GatewayTestResponse,
   OverlayPreset,
@@ -120,6 +121,7 @@ import { displayVer, isKernelTask, shouldShowKernelUpdateBadge } from "../utils/
 
 interface SystemSettingsProps {
   admin: boolean;
+  gatewayNetwork?: GatewayNetworkInfo | null;
   onLogoutAll?: () => void;
   onSettingsChanged: () => void | Promise<void>;
   onOpenWizard: () => void;
@@ -143,6 +145,7 @@ function SourceBadge({ source }: { source?: SettingSource }) {
 
 export function SystemSettings({
   admin,
+  gatewayNetwork,
   onLogoutAll,
   onSettingsChanged,
   onOpenWizard,
@@ -2244,6 +2247,7 @@ export function SystemSettings({
               {canManageGatewayPool(deploymentMode, gatewayDriver) && (
                 <GatewayPoolCard
                   admin={admin}
+                  gatewayNetwork={gatewayNetwork}
                   versionDriftWarning={kernelCaps?.version_drift_warning}
                   refreshSignal={poolRefreshSignal}
                   onPoolChanged={async () => {
@@ -4118,7 +4122,7 @@ export function SystemSettings({
         </SubSection>
       </SectionCard>
 
-      <NotificationsCard key={`alerts-${raRefreshSignal}`} />
+      <NotificationsCard key={`alerts-${raRefreshSignal}`} admin={admin} />
       {admin && <BackupRestoreCard onGoPublish={onGoPublish} onRestored={async () => {
         setRaRefreshSignal(n => n + 1);
         await Promise.all([loadAll(true), onSettingsChanged()]);

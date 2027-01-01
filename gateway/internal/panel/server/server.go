@@ -22,6 +22,7 @@ import (
 	"policygate/gateway/internal/panel/diagnostics"
 	"policygate/gateway/internal/panel/dns"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/ha"
 	"policygate/gateway/internal/panel/iptv"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
@@ -176,13 +177,17 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	center.Register(m)
 	alerts := notify.New(state)
 	alerts.Register(m)
+	cluster := ha.New(ctx, drivers, alerts.HA)
+	drivers.HAMember = cluster.ProtectsGateway
+	cluster.Begin = pub.BeginRestore
+	cluster.Register(m)
 	snapshots := &backup.Service{
 		State:               state,
 		Version:             gateway.Version,
 		Begin:               pub.BeginRestore,
 		PauseFuses:          monitors.PauseFuses,
 		ReloadNotifications: alerts.Reload,
-		Reconnect:           func() { collector.Reconnect(); drivers.Refresh() },
+		Reconnect:           func() { collector.Reconnect(); drivers.Refresh(); cluster.Reload() },
 		ClearDevices: func() {
 			registry.Clear()
 			registry.ClearIkuai()

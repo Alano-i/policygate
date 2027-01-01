@@ -122,6 +122,11 @@ func (e *Engine) Emit(id string, event Event, preview bool) bool {
 	}
 }
 
+// HA events use the same per-event, per-cluster cooldown as gateway health.
+func (e *Engine) HA(cluster, event, message string) {
+	e.Emit(cluster, Event{Event: event, Severity: "warning", Title: "网关高可用提醒", Message: message}, false)
+}
+
 func (e *Engine) CheckGateway(ctx context.Context) {
 	m := gwdriver.Manager{State: e.state}
 	if targets := m.Targets(false); len(targets) > 1 && !e.state.AdminLocked() {

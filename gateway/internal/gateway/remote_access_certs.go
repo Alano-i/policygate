@@ -3278,6 +3278,7 @@ func (m *CertManager) activateRenewedCertLocked(
 
 	// Phase 2: Hot reload did not pick up the new cert (or pure QUIC listeners) -> execute ONE controlled
 	// internal restart strictly inside the same applyMu lock (never calling Reload which would deadlock!).
+	defer m.sup.plannedReload(verifyTimeout)()
 	restartSucceeded := false
 	restartVerStatus := ""
 	if commitErrAfterVerify == nil {
@@ -3588,7 +3589,7 @@ func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCert
 //   - Verifies active mode == "managed" and FQDN matches current active managed FQDN inside applyMu
 //   - Idempotent "unchanged" (no restart) when new leaf SHA-256 matches currently active disk leaf
 //   - Decoupled lifecycle-bounded critical section for atomic install + fresh local TLS/SNI hot-reload probe
-//     + single controlled restart (compatible with TCP & 1..N pure QUIC listeners) + dual auto-rollback!
+//   - single controlled restart (compatible with TCP & 1..N pure QUIC listeners) + dual auto-rollback!
 func (m *CertManager) InstallManagedCert(ctx context.Context, req InstallManagedCertRequest) (CertRefreshOutcome, int) {
 	if err := ctx.Err(); err != nil {
 		return CertRefreshOutcome{OK: false, Mode: "canceled", ErrorCode: "RA_CONTEXT_CANCELED", Error: err.Error()}, 408

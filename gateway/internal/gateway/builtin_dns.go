@@ -92,6 +92,11 @@ func (d *builtinDNS) Start() error {
 	if bindErr != nil {
 		return bindErr
 	}
+	if err := enableDNSPacketInfo(udp); err != nil {
+		tcp.Close()
+		udp.Close()
+		return err
+	}
 	d.tcp, d.udp = tcp, udp
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.log.entries = make([]dnsLogEntry, d.cfg.LogCapacity)
@@ -126,8 +131,9 @@ func (d *builtinDNS) serveUDP() {
 	defer d.running.Store(false)
 	slots := make(chan struct{}, 256)
 	buf := make([]byte, 65535)
+	oob := make([]byte, 128)
 	for {
-		n, addr, err := d.udp.ReadFromUDPAddrPort(buf)
+		n, addr, replyOOB, err := readDNSUDP(d.udp, buf, oob)
 		if err != nil {
 			return
 		}
@@ -140,7 +146,7 @@ func (d *builtinDNS) serveUDP() {
 				defer func() { <-slots }()
 				if out := d.resolve(pkt, addr.Addr().Unmap().String(), "udp"); out != nil {
 					d.udp.SetWriteDeadline(time.Now().Add(3 * time.Second))
-					d.udp.WriteToUDPAddrPort(out, addr)
+					writeDNSUDP(d.udp, out, replyOOB, addr)
 				}
 			}()
 		default: // bounded overload: let the client retry

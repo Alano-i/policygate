@@ -48,11 +48,36 @@ type ActiveConfigInfo struct {
 }
 
 // Supervisor manages the sing-box child process lifecycle, config state, and health probing.
+type ReloadObserver interface {
+	BeginPlannedReload(maxHold time.Duration)
+	EndPlannedReload(healthy bool)
+}
+
+// The observer spans the entire operation including any LKG recovery.
+// restartAndProbe stops the candidate on every failed readiness check.
+func (s *Supervisor) plannedReload(timeout time.Duration) func() {
+	o := s.reloadObserver
+	if o == nil {
+		return func() {}
+	}
+	if timeout <= 0 {
+		timeout = defaultVerifyTimeout
+	}
+	o.BeginPlannedReload(min(timeout+5*time.Second, 15*time.Second))
+	return func() {
+		s.mu.Lock()
+		healthy := s.running && !s.stopped
+		s.mu.Unlock()
+		o.EndPlannedReload(healthy)
+	}
+}
+
 type Supervisor struct {
-	cfg        Config
-	logs       *LogBuffer
-	dataplane  *DataplaneHook
-	httpClient *http.Client
+	reloadObserver ReloadObserver
+	cfg            Config
+	logs           *LogBuffer
+	dataplane      *DataplaneHook
+	httpClient     *http.Client
 
 	// applyMu serializes every start and stop, including timer callbacks.
 	// The waiter uses only mu so a stop can wait for it while holding applyMu.
@@ -691,7 +716,19 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 	}
 	hints.DHCPLeaseFilesReady = dhcpLeaseFilesReady(activePath)
 	hints.RulesetSeeds = rulesetSeeds(filepath.Join(filepath.Dir(s.cfg.ConfigPath), "rulesets"))
-	topology := networkTopology(s.cfg)
+	configured := []string{}
+	var bound []string
+	if h, ok := s.reloadObserver.(*HAController); ok {
+		for _, v := range h.Status().VIPBindings {
+			ip := v.ip().String()
+			configured = append(configured, ip)
+			if v.Bound {
+				bound = append(bound, ip)
+			}
+		}
+	}
+	topology := networkTopology(s.cfg, bound...)
+	topology.HAVIPs = configured
 	hints.LANPrefix = topology.LANSubnet
 	verInfo.Runtime = &hints
 
@@ -702,6 +739,7 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 
 	return map[string]any{
 		"network_topology": topology,
+		"ha_vips":          topology.HAVIPs,
 		"agent_version":    agentVersion,
 		"arch":             arch,
 		"network_mode":     s.cfg.NetworkMode,

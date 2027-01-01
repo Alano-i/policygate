@@ -15,6 +15,7 @@ import {
   Network,
   Plus,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   Settings2,
@@ -42,6 +43,7 @@ import type {
   DnsStatusResponse,
   FeatureFlags,
   GatewayPoolResponse,
+  HAStatus,
   RuntimeFallbackState,
   RuntimeGroup,
   RuntimeOverview,
@@ -53,6 +55,15 @@ import {
   isMultiGatewayPool,
   maskGatewayControlEndpoint,
 } from "../utils/gatewayPool";
+import {
+  HA_CHANGED_EVENT,
+  announceHaChanged,
+  canSwitchbackToPrimary,
+  formatHaClusterBadge,
+  getConfirmedActiveHaNode,
+  isHaPairActive,
+  isHaStandbyHolding,
+} from "../utils/haCluster";
 import { formatLatencyMs, resolveDnsViewMode } from "../utils/dnsMode";
 import { formatGroupDisplayName, stripLeadingGroupEmoji, systemGroups, type GroupKind } from "../utils/groupIcons";
 import {
@@ -284,6 +295,8 @@ export function Overview({
   const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
   const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [haStatus, setHaStatus] = useState<HAStatus | null>(null);
+  const [switchingHaBack, setSwitchingHaBack] = useState(false);
   const [selectedGatewayId, setSelectedGatewayId] = useState<string>("");
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagRunning, setDiagRunning] = useState(false);
@@ -328,18 +341,31 @@ export function Overview({
   const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
   const dnsGeneration = useRef(0);
+  const poolGeneration = useRef(0);
+  const haGeneration = useRef(0);
+  const prevAutoActiveIdRef = useRef("");
   const diagGenerationByGw = useRef<Record<string, number>>({});
   const selectedGatewayIdRef = useRef(selectedGatewayId);
   selectedGatewayIdRef.current = selectedGatewayId;
 
   const multiGateway = isMultiGatewayPool(gatewayPool);
+  const effectiveAutoGatewayId = useMemo(() => {
+    if (!multiGateway || !gatewayPool) return "";
+    if (isHaPairActive(haStatus, gatewayPool)) {
+      const confirmedOwner = getConfirmedActiveHaNode(haStatus);
+      if (confirmedOwner && gatewayPool.gateways.some((g) => g.id === confirmedOwner.gateway_id)) {
+        return confirmedOwner.gateway_id;
+      }
+    }
+    return gatewayPool.active_gateway_id || gatewayPool.gateways[0]?.id || PRIMARY_GATEWAY_ID;
+  }, [multiGateway, gatewayPool, haStatus]);
   const activePoolGatewayId = useMemo(() => {
     if (!multiGateway || !gatewayPool) return "";
     if (selectedGatewayId && gatewayPool.gateways.some((g) => g.id === selectedGatewayId)) {
       return selectedGatewayId;
     }
-    return gatewayPool.active_gateway_id || gatewayPool.gateways[0]?.id || PRIMARY_GATEWAY_ID;
-  }, [multiGateway, gatewayPool, selectedGatewayId]);
+    return effectiveAutoGatewayId;
+  }, [multiGateway, gatewayPool, selectedGatewayId, effectiveAutoGatewayId]);
   const selectedGateway = useMemo(
     () => (activePoolGatewayId ? gatewayPool?.gateways.find((g) => g.id === activePoolGatewayId) ?? null : null),
     [activePoolGatewayId, gatewayPool]
@@ -422,12 +448,32 @@ export function Overview({
     }
   }, []);
 
+  const fetchHaStatus = useCallback(async () => {
+    if (!admin) return;
+    const gen = ++haGeneration.current;
+    try {
+      const next = await api.getHaStatus();
+      if (mountedRef.current && gen === haGeneration.current) {
+        setHaStatus(next);
+      }
+    } catch {
+      // ignore HA status errors on overview
+    }
+  }, [admin]);
+
   const fetchGatewayPool = useCallback(async () => {
     if (!admin) return;
+    const gen = ++poolGeneration.current;
     try {
       const pool = await api.getGateways();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || gen !== poolGeneration.current) return;
       setGatewayPool(pool);
+      if (isMultiGatewayPool(pool)) {
+        void fetchHaStatus();
+      } else {
+        haGeneration.current += 1;
+        setHaStatus(null);
+      }
       if (
         selectedGatewayIdRef.current &&
         !pool.gateways.some((g) => g.id === selectedGatewayIdRef.current)
@@ -449,7 +495,46 @@ export function Overview({
     } catch {
       // ignore pool read errors on overview boot
     }
-  }, [admin, fetchOverview, fetchDns]);
+  }, [admin, fetchOverview, fetchDns, fetchHaStatus]);
+
+  // Follow automatic HA failover seamlessly when the user has not explicitly pinned a gateway.
+  useEffect(() => {
+    if (!multiGateway || !effectiveAutoGatewayId) {
+      prevAutoActiveIdRef.current = "";
+      return;
+    }
+    const prev = prevAutoActiveIdRef.current;
+    prevAutoActiveIdRef.current = effectiveAutoGatewayId;
+    if (prev && prev !== effectiveAutoGatewayId && !selectedGatewayIdRef.current) {
+      overviewGeneration.current += 1;
+      dnsGeneration.current += 1;
+      setTraffic({ up: 0, down: 0 });
+      setTrafficHistory(Array.from({ length: HISTORY_POINTS }, () => ({ up: 0, down: 0 })));
+      setMemoryBytes(0);
+      setWsLive(false);
+      void Promise.all([fetchOverview(true, ""), fetchDns("")]);
+    }
+  }, [multiGateway, effectiveAutoGatewayId, fetchOverview, fetchDns]);
+
+  const handleOverviewHaSwitchback = useCallback(async () => {
+    if (switchingHaBack) return;
+    setSwitchingHaBack(true);
+    try {
+      const res = await api.switchbackHa();
+      if (mountedRef.current) {
+        haGeneration.current += 1;
+        setHaStatus(res.status);
+        flash("ok", "已将浮动 VIP 安全切回主网关");
+      }
+      announceHaChanged();
+      await Promise.all([fetchOverview(true), fetchGatewayPool()]);
+    } catch (ex) {
+      flash("error", `切回主节点失败：${ex instanceof Error ? ex.message : String(ex)}`);
+      void fetchHaStatus();
+    } finally {
+      if (mountedRef.current) setSwitchingHaBack(false);
+    }
+  }, [switchingHaBack, flash, fetchOverview, fetchGatewayPool, fetchHaStatus]);
 
   const handleSelectGateway = useCallback((nextId: string) => {
     if (!nextId || nextId === activePoolGatewayId) return;
@@ -499,11 +584,19 @@ export function Overview({
   useEffect(() => {
     void Promise.all([fetchOverview(false), fetchVps(), fetchDns()]);
     void fetchGatewayPool();
+    const onHaChanged = () => {
+      if (admin) void fetchGatewayPool();
+    };
+    window.addEventListener(HA_CHANGED_EVENT, onHaChanged);
     const poll = window.setInterval(() => {
       void fetchOverview(true);
+      if (admin) void fetchGatewayPool();
     }, 15000);
-    return () => window.clearInterval(poll);
-  }, [fetchOverview, fetchVps, fetchDns, fetchGatewayPool]);
+    return () => {
+      window.removeEventListener(HA_CHANGED_EVENT, onHaChanged);
+      window.clearInterval(poll);
+    };
+  }, [admin, fetchOverview, fetchVps, fetchDns, fetchGatewayPool]);
 
   const isClientOnly =
     features?.deployment_mode === "client_only" || overview?.deployment_mode === "client_only";
@@ -529,6 +622,7 @@ export function Overview({
   const wsGatewayQuery = scopedGatewayParam
     ? `gateway_id=${encodeURIComponent(scopedGatewayParam)}`
     : "";
+  const wsTargetKey = scopedGatewayParam || activePoolGatewayId || PRIMARY_GATEWAY_ID;
 
   // Connect /api/clash/traffic WebSocket for real-time speed + sparkline
   useEffect(() => {
@@ -578,7 +672,7 @@ export function Overview({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [gatewayActive, wsGatewayQuery]);
+  }, [gatewayActive, wsGatewayQuery, wsTargetKey]);
 
   // Connect /api/clash/memory WebSocket for live memory updates
   useEffect(() => {
@@ -622,7 +716,7 @@ export function Overview({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [gatewayActive, wsGatewayQuery]);
+  }, [gatewayActive, wsGatewayQuery, wsTargetKey]);
 
   const handleSelectMember = async (group: RuntimeGroup, target: string) => {
     if (!group.selectable || group.now === target) return;
@@ -1318,6 +1412,41 @@ export function Overview({
               />
             </div>
           )}
+          {multiGateway && subView === "overview" && isHaPairActive(haStatus, gatewayPool) && (() => {
+            const badge = formatHaClusterBadge(haStatus, gatewayPool);
+            const canBack = canSwitchbackToPrimary(haStatus, gatewayPool);
+            const onStandby = isHaStandbyHolding(haStatus);
+            return (
+              <div className="inline-flex items-center gap-1.5 flex-wrap" data-testid="overview-ha-strip">
+                <span
+                  data-testid="overview-ha-badge"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap"
+                  style={{ background: badge.bg, color: badge.fg }}
+                  title={badge.detail}
+                >
+                  <span className={`pg-status-dot ${badge.dotClass}`} />
+                  {badge.shortLabel}
+                </span>
+                {onStandby && canBack && (
+                  <button
+                    type="button"
+                    data-testid="overview-ha-switchback-btn"
+                    className="pp-btn !h-[26px] !px-2.5 !text-[11px]"
+                    style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
+                    disabled={switchingHaBack}
+                    onClick={() => void handleOverviewHaSwitchback()}
+                  >
+                    {switchingHaBack ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <RotateCcw size={11} />
+                    )}
+                    切回主节点
+                  </button>
+                )}
+              </div>
+            );
+          })()}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button

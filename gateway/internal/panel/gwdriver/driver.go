@@ -41,15 +41,16 @@ type FallbackApplier interface {
 
 type Manager struct {
 	*api.State
-	Local   *gateway.Server
-	logs    failoverCache
-	Status  PoolStatusCache
-	Holder  func() string
-	OnInfo  func(GatewayEntry, api.M)
-	Reapply func(context.Context, GatewayEntry) error
-	SyncDNS func(context.Context, GatewayEntry) error
-	Changed func()
-	tokens  joinTokens
+	Local    *gateway.Server
+	logs     failoverCache
+	Status   PoolStatusCache
+	Holder   func() string
+	HAMember func(string) bool
+	OnInfo   func(GatewayEntry, api.M)
+	Reapply  func(context.Context, GatewayEntry) error
+	SyncDNS  func(context.Context, GatewayEntry) error
+	Changed  func()
+	tokens   joinTokens
 }
 
 type NativeAgentDriver struct{ Runtime config.Runtime }
@@ -304,7 +305,7 @@ func controlResult(path string, resp *http.Response, err error, secrets ...strin
 	if err = readResponse(resp, err, &out, health); err != nil {
 		return nil, err
 	}
-	if out == nil || !health && out["ok"] == false {
+	if out == nil || !health && path != "/v1/ha/preflight" && out["ok"] == false {
 		if remote {
 			return diagnostic(out), ErrUnavailable
 		}

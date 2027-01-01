@@ -1,0 +1,185 @@
+name: pg-ha-sandbox
+
+x-forward: &forward
+  net.ipv4.ip_forward: "1"
+  net.ipv4.conf.all.rp_filter: "0"
+  net.ipv4.conf.default.rp_filter: "0"
+  net.ipv4.conf.all.send_redirects: "0"
+  net.ipv4.conf.default.send_redirects: "0"
+
+x-env: &env
+  SSL_CERT_FILE: /sandbox-tls/ca.crt
+  GATEWAY_BOOTSTRAP_CONFIG: /etc/policygate-gateway/sandbox-bootstrap.json
+  GATEWAY_NETWORK_MODE: ${GATEWAY_NETWORK_MODE:-pbr_return}
+  GATEWAY_LAN_IFACE: eth0
+  GATEWAY_LAN_SUBNET: 172.28.10.0/24
+  GATEWAY_TRANSIT_IFACE: ${GATEWAY_TRANSIT_IFACE-eth1}
+  GATEWAY_PBR_GW: ${GATEWAY_PBR_GW-172.28.90.254}
+  GATEWAY_BUILTIN_DNS_ENABLED: "1"
+  GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS: 172.28.10.60:5353
+  GATEWAY_BYPASS_CIDRS: 127.0.0.0/8,172.28.0.0/16,224.0.0.0/4,255.255.255.255
+
+x-gateway: &gateway
+  image: pg-ha-sandbox-gateway:local
+  depends_on: [sandbox-upstream, sandbox-mock-proxy]
+  cap_drop: [ALL]
+  cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]
+  sysctls: *forward
+  # Give auto_detect_interface a route on the internal-only bridge.
+  entrypoint: ["/bin/sh", "-ec"]
+  command:
+    - |
+      ip route replace default via 172.28.10.1
+      if test -f /tmp/seed-stale; then
+        # Model an agent crash with retained kernel addresses. Prevent this
+        # cold node from claiming either VIP on the wire during the fixture.
+        rm /tmp/seed-stale
+        ip link set eth0 arp off
+        ip link set eth1 arp off
+        ip addr add 172.28.10.250/24 dev eth0 noprefixroute
+        if test "$$GATEWAY_NETWORK_MODE" = pbr_return; then
+          ip addr add 172.28.90.250/24 dev eth1 noprefixroute
+        fi
+        ip -j -4 addr show > /tmp/before-restart.json
+      fi
+      exec policygate --role=gateway
+
+services:
+  sandbox-gateway-a:
+    <<: *gateway
+    build:
+      context: ..
+      target: gateway
+    container_name: sandbox-gateway-a
+    environment:
+      <<: *env
+      GATEWAY_LAN_IP: 172.28.10.2
+      GATEWAY_CTL_LISTEN: 172.28.10.2:9096
+    volumes:
+      - state-a:/var/lib/policygate-gateway
+      - ctl:/run/policygate
+      - ./.runtime/policygate/secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro
+      - &bootstrap ./.runtime/gateway/bootstrap-config.json:/etc/policygate-gateway/sandbox-bootstrap.json:ro
+      - &ca ./.runtime/tls/ca.crt:/sandbox-tls/ca.crt:ro
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.2, interface_name: eth0}
+      sandbox_transit: {ipv4_address: 172.28.90.2, interface_name: eth1}
+
+  sandbox-gateway-b:
+    <<: *gateway
+    container_name: sandbox-gateway-b
+    pull_policy: never
+    environment:
+      <<: *env
+      GATEWAY_LAN_IP: 172.28.10.4
+      GATEWAY_CTL_LISTEN: 172.28.10.4:9096
+    volumes:
+      - state-b:/var/lib/policygate-gateway
+      - ./.runtime/gateway/standby.token:/run/secrets/gateway-ctl/token:ro
+      - *bootstrap
+      - *ca
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.4, interface_name: eth0}
+      sandbox_transit: {ipv4_address: 172.28.90.4, interface_name: eth1}
+
+  sandbox-policygate:
+    container_name: sandbox-policygate
+    build:
+      context: ..
+      target: panel
+    image: pg-ha-sandbox-panel:local
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [sandbox-gateway-a]
+    environment:
+      ADMIN_TOKEN: ${HA_SANDBOX_ADMIN:-}
+      GATEWAY_DRIVER: native_agent
+      GATEWAY_CTL_SOCKET: /run/policygate/gateway-ctl.sock
+      GATEWAY_CTL_TOKEN_FILE: /run/secrets/gateway-ctl/token
+      GATEWAY_API_URL: http://172.28.10.2:9095
+      DNS_PROVIDER: builtin
+      SUB_BASE_URL: http://172.28.10.50:8080
+      SUBSCRIPTION_ALLOW_PRIVATE_CIDRS: 172.28.10.60/32
+      CONN_AGENTS: 172.28.10.50=http://172.28.10.60:9105
+      DELAY_TEST_URL: http://echo.sandbox.test/generate_204
+      DIAG_DOMESTIC_DOMAIN: domestic.sandbox.test
+      DIAG_OVERSEAS_DOMAIN: overseas.sandbox.test
+      DIAG_PBR_PROBE_ENABLED: "1"
+      AUTO_WARMUP_RULESETS: "0"
+      RULESET_AUTO_REFRESH: "0"
+      VPS_AUTO_REFRESH: "0"
+      SUB_AUTO_REFRESH: "0"
+    volumes:
+      - ./.runtime/policygate/data:/data
+      - ./.runtime/policygate/secrets:/secrets
+      - ./.runtime/policygate/secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro
+      - ctl:/run/policygate
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.50}
+
+  sandbox-upstream:
+    container_name: sandbox-upstream
+    build: ./mock-services
+    image: pg-ha-sandbox-upstream:local
+    volumes:
+      - ./.runtime/tls/gstatic.crt:/sandbox-tls/gstatic.crt:ro
+      - ./.runtime/tls/gstatic.key:/sandbox-tls/gstatic.key:ro
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.60}
+
+  sandbox-mock-proxy:
+    container_name: sandbox-mock-proxy
+    build: ./mock-proxy
+    image: pg-ha-sandbox-proxy:local
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.61}
+
+  sandbox-router:
+    container_name: sandbox-router
+    build:
+      context: ./router
+      dockerfile_inline: |
+        FROM python:3.12-alpine
+        RUN apk add --no-cache iproute2 nftables
+    image: pg-ha-sandbox-probe:local
+    cap_add: [NET_ADMIN, NET_RAW]
+    sysctls: *forward
+    environment:
+      GATEWAY_TRANSIT_IP: 172.28.90.250
+    volumes:
+      - ./router/entrypoint.sh:/router.sh:ro
+    entrypoint: ["/bin/sh", "/router.sh"]
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.254, interface_name: eth0}
+      sandbox_transit: {ipv4_address: 172.28.90.254, interface_name: eth1}
+
+  sandbox-client:
+    container_name: sandbox-client
+    image: pg-ha-sandbox-probe:local
+    pull_policy: never
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER_LAN_IP: ${ROUTER_LAN_IP:-172.28.10.254}
+      AGH_IP: 172.28.10.250
+    volumes:
+      - ./client/entrypoint.sh:/client.sh:ro
+    entrypoint: ["/bin/sh", "/client.sh"]
+    networks:
+      sandbox_lan: {ipv4_address: 172.28.10.88, interface_name: eth0}
+
+networks:
+  sandbox_lan:
+    driver: bridge
+    internal: true
+    ipam:
+      config: [{subnet: 172.28.10.0/24}]
+  sandbox_transit:
+    driver: bridge
+    internal: true
+    ipam:
+      config: [{subnet: 172.28.90.0/24}]
+
+volumes:
+  state-a:
+  state-b:
+  ctl:

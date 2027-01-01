@@ -54,6 +54,7 @@ import type {
   DomainTestResponse,
   EffectiveDnsProvider,
   GatewayPoolResponse,
+  HAStatus,
   PolicyResponse,
 } from "../types";
 import {
@@ -64,6 +65,7 @@ import {
   sanitizeDnsGatewayScope,
   summarizeDnsSyncState,
 } from "../utils/gatewayPool";
+import { getLanVipAddress, isHaPairActive } from "../utils/haCluster";
 import {
   BUILTIN_DNS_ENABLE_ENV,
   DNS_PROVIDER_OPTIONS,
@@ -140,6 +142,7 @@ export function DnsManager({
   const [status, setStatus] = useState<DnsStatusResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [haStatus, setHaStatus] = useState<HAStatus | null>(null);
   const [fullDnsSyncDelivery, setFullDnsSyncDelivery] = useState<Record<string, DnsSyncDelivery> | null>(null);
   const [partialConfigFailures, setPartialConfigFailures] = useState<Record<string, DnsSyncDelivery>>({});
   const [cacheClearFailures, setCacheClearFailures] = useState<DnsOperationFailureItem[]>([]);
@@ -213,6 +216,7 @@ export function DnsManager({
 
   const mountedRef = useRef(true);
   const querylogReqSeqRef = useRef(0);
+  const poolReqSeqRef = useRef(0);
   const gatewayPoolRef = useRef<GatewayPoolResponse | null>(gatewayPool);
   gatewayPoolRef.current = gatewayPool;
   const logGatewayFilterRef = useRef(logGatewayFilter);
@@ -224,17 +228,22 @@ export function DnsManager({
     return () => {
       mountedRef.current = false;
       querylogReqSeqRef.current += 1;
+      poolReqSeqRef.current += 1;
     };
   }, []);
 
   const fetchGatewayPool = useCallback(async () => {
     if (!admin) return null;
+    const reqSeq = ++poolReqSeqRef.current;
     try {
-      const pool = await api.getGateways();
-      if (mountedRef.current) {
-        gatewayPoolRef.current = pool;
-        setGatewayPool(pool);
-      }
+      const [pool, ha] = await Promise.all([
+        api.getGateways(),
+        api.getHaStatus().catch(() => null),
+      ]);
+      if (!mountedRef.current || reqSeq !== poolReqSeqRef.current) return null;
+      gatewayPoolRef.current = pool;
+      setGatewayPool(pool);
+      setHaStatus(ha);
       return pool;
     } catch {
       return null;
@@ -993,6 +1002,10 @@ export function DnsManager({
   effectiveProviderRef.current = dnsViewMode.effectiveProvider;
   const multiGateway = isMultiGatewayPool(gatewayPool);
   const showMultiGatewayDns = multiGateway && dnsViewMode.isBuiltin && dnsViewMode.activeReady;
+  const haLanVip =
+    showMultiGatewayDns && isHaPairActive(haStatus, gatewayPool)
+      ? getLanVipAddress(haStatus, gatewayPool)
+      : "";
   const dnsPoolSummary = useMemo(
     () => summarizeDnsSyncState(gatewayPool, fullDnsSyncDelivery, partialConfigFailures),
     [gatewayPool, fullDnsSyncDelivery, partialConfigFailures]
@@ -1056,6 +1069,16 @@ export function DnsManager({
                   style={{ background: dnsPoolSummary.allSynced ? "var(--good)" : "var(--warning)" }}
                 />
                 {dnsPoolSummary.badgeLabel}
+              </span>
+            )}
+            {!loadingStatus && haLanVip && (
+              <span
+                data-testid="dns-ha-vip-pill"
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold mono"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                title="双机高可用已启用，局域网设备可将此浮动 VIP 设为 DNS 服务器"
+              >
+                浮动 VIP DNS: {haLanVip}
               </span>
             )}
             {!loadingStatus && dnsViewMode.isAdguard && status?.configured && (

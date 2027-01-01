@@ -18,14 +18,22 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { Modal } from "./Modal";
+import { HaClusterPanel } from "./HaClusterPanel";
 import { useToast } from "./ToastProvider";
 import { SecretInput, SegmentedControl } from "./ui";
 import type {
   GatewayJoinTokenResponse,
+  GatewayNetworkInfo,
   GatewayPoolEditInput,
   GatewayPoolEntry,
   GatewayPoolResponse,
+  HAStatus,
 } from "../types";
+import {
+  HA_CHANGED_EVENT,
+  isGatewayLockedByHa,
+  shouldRenderHaClusterPanel,
+} from "../utils/haCluster";
 import {
   PRIMARY_GATEWAY_ID,
   formatGatewayRoleLabel,
@@ -40,6 +48,7 @@ import { copyToClipboard } from "../utils/settingsMeta";
 
 export interface GatewayPoolCardProps {
   admin: boolean;
+  gatewayNetwork?: GatewayNetworkInfo | null;
   versionDriftWarning?: string | null;
   refreshSignal?: number;
   onPoolChanged?: () => void | Promise<void>;
@@ -56,6 +65,7 @@ function gatewayOnlineDotClass(entry: GatewayPoolEntry): string {
 
 export function GatewayPoolCard({
   admin,
+  gatewayNetwork,
   versionDriftWarning,
   refreshSignal = 0,
   onPoolChanged,
@@ -64,6 +74,10 @@ export function GatewayPoolCard({
   const [pool, setPool] = useState<GatewayPoolResponse | null>(null);
   const [poolLoadError, setPoolLoadError] = useState("");
   const [refreshingPool, setRefreshingPool] = useState(false);
+  const [haStatus, setHaStatus] = useState<HAStatus | null>(null);
+  const [haActivating, setHaActivating] = useState(false);
+  const [haActivatingStandbyId, setHaActivatingStandbyId] = useState<string>("");
+  const [haActivationUncertain, setHaActivationUncertain] = useState(false);
 
   // Per-row action loading states
   const [probingId, setProbingId] = useState<string | null>(null);
@@ -106,6 +120,7 @@ export function GatewayPoolCard({
 
   const mountedRef = useRef(true);
   const poolReadSeqRef = useRef(0);
+  const haReadSeqRef = useRef(0);
   const latestPoolRevisionRef = useRef(-1);
   const joinRequestSeqRef = useRef(0);
   const addModalOpenRef = useRef(false);
@@ -116,6 +131,7 @@ export function GatewayPoolCard({
     return () => {
       mountedRef.current = false;
       poolReadSeqRef.current += 1;
+      haReadSeqRef.current += 1;
       joinRequestSeqRef.current += 1;
       addModalOpenRef.current = false;
       setJoinTokenResult(null);
@@ -125,6 +141,19 @@ export function GatewayPoolCard({
       setEditApiSecret("");
     };
   }, []);
+
+  const loadHaSnapshot = useCallback(async () => {
+    if (!admin) return null;
+    const reqSeq = ++haReadSeqRef.current;
+    try {
+      const next = await api.getHaStatus();
+      if (!mountedRef.current || reqSeq !== haReadSeqRef.current) return null;
+      setHaStatus(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, [admin]);
 
   const loadPool = useCallback(async (silent = false, allowLowerRevision = false) => {
     if (!admin) return null;
@@ -165,13 +194,46 @@ export function GatewayPoolCard({
   useEffect(() => {
     if (!admin) {
       poolReadSeqRef.current += 1;
+      haReadSeqRef.current += 1;
       latestPoolRevisionRef.current = -1;
       setPool(null);
       setPoolLoadError("");
+      setHaStatus(null);
+      setHaActivating(false);
+      setHaActivatingStandbyId("");
+      setHaActivationUncertain(false);
       return;
     }
     void loadPool(true);
-  }, [admin, loadPool, refreshSignal]);
+    void loadHaSnapshot();
+    const onHaChanged = () => void loadHaSnapshot();
+    window.addEventListener(HA_CHANGED_EVENT, onHaChanged);
+    return () => window.removeEventListener(HA_CHANGED_EVENT, onHaChanged);
+  }, [admin, loadPool, loadHaSnapshot, refreshSignal]);
+
+  const handleHaStatusSync = useCallback(
+    (next: HAStatus | null, uncertain: boolean) => {
+      haReadSeqRef.current += 1;
+      setHaStatus(next);
+      setHaActivationUncertain(uncertain);
+    },
+    []
+  );
+
+  const handleHaActivatingChange = useCallback((active: boolean, standbyId?: string) => {
+    setHaActivating(active);
+    setHaActivatingStandbyId(active ? standbyId || "" : "");
+  }, []);
+
+  // Automatically exit inline remove confirmation if the targeted gateway becomes HA-locked.
+  useEffect(() => {
+    if (
+      confirmRemoveId &&
+      isGatewayLockedByHa(confirmRemoveId, haStatus, haActivating, haActivatingStandbyId)
+    ) {
+      setConfirmRemoveId(null);
+    }
+  }, [confirmRemoveId, haStatus, haActivating, haActivatingStandbyId]);
 
   // Countdown tick ONLY while add modal is open with an active join token
   useEffect(() => {
@@ -401,6 +463,10 @@ export function GatewayPoolCard({
   };
 
   const handleToggleMaintenance = async (entry: GatewayPoolEntry) => {
+    if (isGatewayLockedByHa(entry.id, haStatus, haActivating, haActivatingStandbyId)) {
+      flash("warn", "该网关正参与双机高可用，请先在下方使用「维护排空」或「停用高可用」");
+      return;
+    }
     const nextMaint = !entry.maintenance;
     setTogglingMaintId(entry.id);
     try {
@@ -424,6 +490,11 @@ export function GatewayPoolCard({
 
   const handleRemove = async (entry: GatewayPoolEntry) => {
     if (entry.id === PRIMARY_GATEWAY_ID || entry.role === "primary") return;
+    if (isGatewayLockedByHa(entry.id, haStatus, haActivating, haActivatingStandbyId)) {
+      setConfirmRemoveId(null);
+      flash("warn", "该网关正参与双机高可用，请先在下方「停用高可用」后再移除");
+      return;
+    }
     setRemovingId(entry.id);
     try {
       await api.deleteGateway(entry.id);
@@ -469,21 +540,29 @@ export function GatewayPoolCard({
       setEditError("优先级需为 1 至 254 的整数");
       return;
     }
+    const editingHaLocked = isGatewayLockedByHa(
+      editingGateway.id,
+      haStatus,
+      haActivating,
+      haActivatingStandbyId
+    );
     const payload: GatewayPoolEditInput = {
       name: editName.trim() || undefined,
       ha_priority: prioNum,
     };
     if (editingGateway.role === "standby") {
-      if (!editCtlUrl.trim()) {
-        setEditError("控制接口地址不能为空");
-        return;
+      if (!editingHaLocked) {
+        if (!editCtlUrl.trim()) {
+          setEditError("控制接口地址不能为空");
+          return;
+        }
+        payload.ctl_url = editCtlUrl.trim();
+        payload.enabled = editEnabled;
+        payload.maintenance = editMaintenance;
       }
-      payload.ctl_url = editCtlUrl.trim();
       if (editCtlToken.trim()) payload.ctl_token = editCtlToken.trim();
       payload.api_url = editApiUrl.trim();
       if (editApiSecret.trim()) payload.api_secret = editApiSecret.trim();
-      payload.enabled = editEnabled;
-      payload.maintenance = editMaintenance;
     }
     setEditError("");
     setSavingEdit(true);
@@ -650,13 +729,19 @@ export function GatewayPoolCard({
 
             {gateways.map((gw) => {
               const isPrimary = gw.id === PRIMARY_GATEWAY_ID || gw.role === "primary";
+              const haLocked = isGatewayLockedByHa(
+                gw.id,
+                haStatus,
+                haActivating,
+                haActivatingStandbyId
+              );
               const syncBadge = formatGatewaySyncBadge(gw);
               const showReapply = needsGatewayReapply(gw);
               const isProbing = probingId === gw.id;
               const isReapplying = reapplyingId === gw.id;
               const isTogglingMaint = togglingMaintId === gw.id;
               const isRemoving = removingId === gw.id;
-              const isConfirmingRemove = confirmRemoveId === gw.id;
+              const isConfirmingRemove = confirmRemoveId === gw.id && !haLocked;
               const rowBusy = isProbing || isReapplying || isTogglingMaint || isRemoving;
               const endpointLabel = maskGatewayControlEndpoint(gw.ctl_url, gw.transport);
               const monitorEndpoint = gw.api_url
@@ -825,9 +910,16 @@ export function GatewayPoolCard({
                             <button
                               type="button"
                               className={`pg-text-btn${gw.maintenance ? " active" : ""}`}
-                              disabled={rowBusy}
+                              data-testid={`gateway-pool-maint-${gw.id}`}
+                              disabled={rowBusy || haLocked}
                               onClick={() => void handleToggleMaintenance(gw)}
-                              title={gw.maintenance ? "退出维护并恢复参与发布同步" : "进入维护模式，发布时自动跳过"}
+                              title={
+                                haLocked
+                                  ? "该网关正参与双机高可用，请先在下方使用「维护排空」或「停用高可用」"
+                                  : gw.maintenance
+                                  ? "退出维护并恢复参与发布同步"
+                                  : "进入维护模式，发布时自动跳过"
+                              }
                             >
                               {isTogglingMaint ? (
                                 <Loader2 size={12} className="animate-spin" />
@@ -852,8 +944,14 @@ export function GatewayPoolCard({
                             <button
                               type="button"
                               className="pg-text-btn"
-                              style={{ color: "var(--critical-ink)" }}
-                              disabled={rowBusy}
+                              data-testid={`gateway-pool-remove-${gw.id}`}
+                              style={{ color: haLocked ? "var(--text-muted)" : "var(--critical-ink)" }}
+                              disabled={rowBusy || haLocked}
+                              title={
+                                haLocked
+                                  ? "该网关正参与双机高可用，请先在下方「停用高可用」后再移除"
+                                  : "从网关池移除该备用网关"
+                              }
                               onClick={() => setConfirmRemoveId(gw.id)}
                             >
                               <Trash2 size={12} />
@@ -882,6 +980,20 @@ export function GatewayPoolCard({
             })}
           </div>
         </>
+      )}
+
+      {shouldRenderHaClusterPanel(pool, admin, haStatus, haActivationUncertain) && (
+        <HaClusterPanel
+          admin={admin}
+          pool={pool}
+          gatewayNetwork={gatewayNetwork}
+          onStatusSync={handleHaStatusSync}
+          onActivatingChange={handleHaActivatingChange}
+          onHaChanged={async () => {
+            await loadPool(true);
+            await onPoolChanged?.();
+          }}
+        />
       )}
 
       {/* Pool inventory / persistence error surfaced even when gateways.length <= 1 */}
@@ -1234,7 +1346,14 @@ export function GatewayPoolCard({
         onClose={closeEditModal}
         maxWidth="max-w-lg"
       >
-        {editingGateway && (
+        {editingGateway && (() => {
+          const editingHaLocked = isGatewayLockedByHa(
+            editingGateway.id,
+            haStatus,
+            haActivating,
+            haActivatingStandbyId
+          );
+          return (
           <form onSubmit={handleSaveEdit} className="space-y-3.5 text-xs">
             {editError && (
               <div
@@ -1247,6 +1366,23 @@ export function GatewayPoolCard({
               >
                 <AlertTriangle size={14} className="shrink-0 mt-0.5" />
                 <span>{editError}</span>
+              </div>
+            )}
+
+            {editingHaLocked && (
+              <div
+                data-testid="gateway-edit-ha-locked-notice"
+                className="rounded-lg px-3 py-2 text-[11.5px] flex items-start gap-2"
+                style={{
+                  background: "var(--warning-soft)",
+                  color: "var(--warning-ink)",
+                  border: "1px solid var(--warning)",
+                }}
+              >
+                <Lock size={13} className="shrink-0 mt-0.5" />
+                <span>
+                  该网关正参与双机高可用：已锁定控制地址、启用状态与维护开关，请先在「双机高可用」面板执行「维护排空」或「停用高可用」。
+                </span>
               </div>
             )}
 
@@ -1298,6 +1434,12 @@ export function GatewayPoolCard({
                     type="text"
                     className="pp-input w-full mono"
                     placeholder="http://192.168.1.3:9096"
+                    disabled={savingEdit || editingHaLocked}
+                    title={
+                      editingHaLocked
+                        ? "高可用启用期间禁止替换控制地址，请先停用高可用"
+                        : undefined
+                    }
                     value={editCtlUrl}
                     onChange={(e) => setEditCtlUrl(e.target.value)}
                     required
@@ -1358,22 +1500,34 @@ export function GatewayPoolCard({
 
                 <div className="flex flex-wrap items-center gap-5 pt-1">
                   <label
-                    className="inline-flex items-center gap-2 cursor-pointer select-none"
+                    className={`inline-flex items-center gap-2 select-none ${editingHaLocked ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
                     style={{ color: "var(--text-secondary)" }}
+                    title={
+                      editingHaLocked
+                        ? "高可用启用期间不可禁用成员网关，请先停用高可用"
+                        : undefined
+                    }
                   >
                     <input
                       type="checkbox"
+                      disabled={savingEdit || editingHaLocked}
                       checked={editEnabled}
                       onChange={(e) => setEditEnabled(e.target.checked)}
                     />
                     <span>启用该备用网关</span>
                   </label>
                   <label
-                    className="inline-flex items-center gap-2 cursor-pointer select-none"
+                    className={`inline-flex items-center gap-2 select-none ${editingHaLocked ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
                     style={{ color: "var(--text-secondary)" }}
+                    title={
+                      editingHaLocked
+                        ? "高可用启用期间请使用下方高可用「维护排空」替代池维护开关"
+                        : undefined
+                    }
                   >
                     <input
                       type="checkbox"
+                      disabled={savingEdit || editingHaLocked}
                       checked={editMaintenance}
                       onChange={(e) => setEditMaintenance(e.target.checked)}
                     />
@@ -1405,7 +1559,8 @@ export function GatewayPoolCard({
               </button>
             </div>
           </form>
-        )}
+          );
+        })()}
       </Modal>
     </div>
   );

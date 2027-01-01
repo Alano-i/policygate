@@ -17,6 +17,7 @@ import (
 
 // Server wires all /v1/* HTTP/UDS endpoints for gateway-ctl.
 type Server struct {
+	ha           *HAController
 	localUDS     *http.Server
 	dns          *builtinDNS
 	cfg          Config
@@ -43,6 +44,10 @@ func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *Dataplan
 		agentVersion: agentVersion,
 		mux:          http.NewServeMux(),
 	}
+	s.ha = newHA(haPath(cfg), s.haHealth)
+	if sup != nil {
+		sup.reloadObserver = s.ha
+	}
 	s.registerRoutes()
 	return s
 }
@@ -68,6 +73,7 @@ func (s *Server) Handler(kind transportKind) http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.registerDNSRoutes()
+	s.registerHA()
 	s.mux.HandleFunc("/v1/probe/exit", s.handleExitProbe)
 	s.mux.HandleFunc("/v1/probe/trace", s.handleRouteTrace)
 	s.mux.HandleFunc("/v1/readyz", s.handleHealthz)

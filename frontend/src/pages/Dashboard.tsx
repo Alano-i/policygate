@@ -32,8 +32,10 @@ import type {
   DashboardSummaryResponse as Summary,
   DashboardLatencyHistoryResponse as History,
   DiagnosticsRunResponse,
+  HAStatus,
   VPSMonitor,
 } from "../types";
+import { formatDashboardHaTag } from "../utils/haCluster";
 import { BrandLogo } from "../components/BrandLogo";
 import { DashboardGlobe } from "../components/DashboardGlobe";
 import { DashboardDrawer, checkStatus } from "../components/DashboardDrawer";
@@ -763,8 +765,15 @@ function cityRange(p: Pop) {
   return lo === hi ? ms(lo) : lo + "–" + ms(hi);
 }
 
-export default function Dashboard({ onExit }: { onExit: () => void }) {
+export default function Dashboard({
+  onExit,
+  admin = false,
+}: {
+  onExit: () => void;
+  admin?: boolean;
+}) {
   const [data, setData] = useState<Summary>(),
+    [haStatus, setHaStatus] = useState<HAStatus | null>(null),
     [failed, setFailed] = useState(false);
   const [selected, open] = useState(""),
     [highlight, onHover] = useState("");
@@ -785,6 +794,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
   const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const root = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
+  const haGeneration = useRef(0);
   const [originRevision, setOriginRevision] = useState(0);
   function originChanged(origin?: DashboardGeoEntry) {
     generation.current++;
@@ -800,7 +810,7 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
   useEffect(() => {
     let active = true;
     async function load() {
-      const token = generation.current;
+      const token = ++generation.current;
       try {
         const next = await api.getDashboardSummary();
         if (active && token === generation.current) {
@@ -820,10 +830,37 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
     document.addEventListener("fullscreenchange", change);
     return () => {
       active = false;
+      generation.current++;
       clearInterval(timer);
       document.removeEventListener("fullscreenchange", change);
     };
   }, [originRevision]);
+  useEffect(() => {
+    if (!admin) {
+      haGeneration.current++;
+      setHaStatus(null);
+      return;
+    }
+    let active = true;
+    async function loadHa() {
+      const token = ++haGeneration.current;
+      try {
+        const ha = await api.getHaStatus();
+        if (active && token === haGeneration.current) {
+          setHaStatus(ha);
+        }
+      } catch {
+        // Ignore optional HA status errors on dashboard so summary never degrades.
+      }
+    }
+    void loadHa();
+    const timer = setInterval(loadHa, 15000);
+    return () => {
+      active = false;
+      haGeneration.current++;
+      clearInterval(timer);
+    };
+  }, [admin]);
   async function run() {
     const diagnostics = await api.runDiagnostics();
     generation.current++;
@@ -1062,6 +1099,21 @@ export default function Dashboard({ onExit }: { onExit: () => void }) {
                   : g?.driver === "legacy_ssh" && online
                     ? "外部网关托管"
                     : "运行时长 —"}
+                {(() => {
+                  const haTag = admin ? formatDashboardHaTag(haStatus, data?.gateway_pool) : null;
+                  if (!haTag) return null;
+                  return (
+                    <>
+                      <em />
+                      <b
+                        data-testid="dashboard-ha-tag"
+                        style={haTag.warn ? { color: "var(--pgd-amber)" } : undefined}
+                      >
+                        {haTag.label}
+                      </b>
+                    </>
+                  );
+                })()}
               </div>
             </button>
           </aside>

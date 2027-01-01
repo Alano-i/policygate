@@ -27,6 +27,7 @@ import (
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/ha"
 	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/store"
 )
@@ -38,7 +39,7 @@ const tokens = "secrets/tokens.json"
 const runtimeFile = "secrets/runtime_settings.json"
 
 var paths = []string{
-	"data/policy.yaml", "data/quota_guard.json", "data/dns_rewrites.json", "data/dns_upstreams.json", "secrets/gateways.json",
+	"data/policy.yaml", "data/quota_guard.json", "data/dns_rewrites.json", "data/dns_upstreams.json", "secrets/gateways.json", "secrets/ha_cluster.json",
 	"secrets/nodes.json", "secrets/subscriptions.json", runtimeFile, tokens,
 	"secrets/notifications.json", "secrets/vps_monitors.json", "secrets/home-wg.json",
 	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
@@ -381,6 +382,10 @@ func (s *Service) validate(b Bundle) (api.M, error) {
 			}
 			m := api.Obj(doc)
 			switch name {
+			case "secrets/ha_cluster.json":
+				if !ha.Validate(raw) {
+					return nil, invalid
+				}
 			case "secrets/gateways.json":
 				if !gwdriver.ValidatePool(raw) {
 					return nil, invalid

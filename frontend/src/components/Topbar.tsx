@@ -12,6 +12,7 @@ import {
   normalizeMatchDetailText,
 } from "../utils/domainTest";
 import { normalizeTraceTarget } from "../utils/traceTarget";
+import type { TopbarHaIndicator } from "../utils/haCluster";
 import { BrandLogo } from "./BrandLogo";
 import { Modal } from "./Modal";
 import { ModeSwitch, type ModeControl } from "./ModeSwitch";
@@ -24,6 +25,7 @@ interface TopbarProps {
   dirty: boolean;
   hasLive: boolean;
   liveShortSha?: string;
+  haIndicator?: TopbarHaIndicator | null;
   dark: boolean;
   hideQuickSearch?: boolean;
   routeTraceEnabled?: boolean;
@@ -43,6 +45,7 @@ export function Topbar({
   dirty,
   hasLive,
   liveShortSha,
+  haIndicator,
   dark,
   hideQuickSearch = false,
   routeTraceEnabled = false,
@@ -700,6 +703,37 @@ export function Topbar({
         {/* Status pill & utility buttons */}
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 ml-auto md:ml-0">
           <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
+          {haIndicator?.visible && onGoSettings && (
+            <button
+              type="button"
+              data-testid="topbar-ha-indicator"
+              onClick={onGoSettings}
+              className="inline-flex items-center gap-1.5 px-2 2xl:px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition whitespace-nowrap"
+              style={
+                haIndicator.tone === "critical"
+                  ? {
+                      background: "var(--critical-soft)",
+                      border: "1px solid var(--critical)",
+                      color: "var(--critical-ink)",
+                    }
+                  : {
+                      background: "var(--warning-soft)",
+                      border: "1px solid var(--warning)",
+                      color: "var(--warning-ink)",
+                    }
+              }
+              title={haIndicator.title}
+            >
+              <span
+                className="w-2 h-2 rounded-full inline-block shrink-0"
+                style={{
+                  background:
+                    haIndicator.tone === "critical" ? "var(--critical)" : "var(--warning)",
+                }}
+              />
+              <span>{haIndicator.label}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onGoPublish}

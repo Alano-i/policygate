@@ -32,15 +32,18 @@ func StartEmbedded(ctx context.Context, cfg Config) (*Server, error) {
 	if err := sup.startGateway(); err != nil {
 		return nil, err
 	}
+	s := NewServer(cfg, sup, logs, dp, Version)
 	if sup.certManager != nil {
 		sup.certManager.StartWatcher()
 	}
 	sup.StartDataplaneWatcher()
-	s := NewServer(cfg, sup, logs, dp, Version)
 	if err := s.dns.Start(); err != nil {
 		sup.Shutdown(context.Background())
 		return nil, err
 	}
+	stop()
+	s.startHA()
+	context.AfterFunc(ctx, func() { s.ha.GracefulHandoff(2 * time.Second) })
 	if os.Getenv("GATEWAY_CTL_SOCKET") != "" && cfg.SocketPath != "" && os.Getenv("GATEWAY_CTL_SOCKET") == cfg.SocketPath {
 		ln, e := listenUnixSocket(cfg.SocketPath)
 		if e != nil {
@@ -58,6 +61,7 @@ func (s *Server) DispatchLocal(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTransportKindKey, transportUDS)))
 }
 func (s *Server) StopEmbedded() {
+	s.ha.GracefulHandoff(2 * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	if s.localUDS != nil {

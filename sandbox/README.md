@@ -1,8 +1,8 @@
-# PolicyGate 四矩阵全栈隔离沙箱 (`sandbox/`)
+# PolicyGate 单网关与双网关隔离沙箱 (`sandbox/`)
 
-沙箱使用 v2.0 的 Go 面板（`target: panel`）。冒烟脚本在宿主机运行，需要 Python 3。UDS 检查借用模拟服务镜像，面板镜像不含 Python。
+沙箱从当前工作区构建 Go 面板（`target: panel`）。冒烟脚本在宿主机运行，需要 Python 3。UDS 检查借用模拟服务镜像，面板镜像不含 Python。
 
-## 四矩阵编排说明
+## 单网关编排说明
 
 | 矩阵组合 | 运行命令 | Compose 叠加文件 | 核心验证目标 |
 | :--- | :--- | :--- | :--- |
@@ -13,7 +13,7 @@
 
 > `sandbox.sh` 默认使用 `docker compose`，若宿主机未安装 Compose 插件则自动回退至原生 `docker` 命令编排。直接执行 `./sandbox.sh smoke ...` 时，如对应矩阵未运行会自动先启动沙箱。
 
-## 隔离拓扑与安全边界
+## 单网关隔离拓扑与安全边界
 
 - **独立隔离网段**：仅使用私有桥接网段 `172.28.10.0/24`（`policygate_sandbox_lan`）与 `172.28.90.0/24`（`policygate_sandbox_transit`，仅 `full` 模式），模拟公网目标使用 RFC5737 `198.51.100.0/24` 与 `203.0.113.0/24`，绝不触碰宿主机局域网。
 - **仅本机回环暴露**：Web 控制台仅绑定 `127.0.0.1:18080`（可通过 `SANDBOX_PORT` 覆盖）。
@@ -34,7 +34,44 @@
 | `sandbox-router` (`full`) | `172.28.10.254` | `172.28.90.254` | PBR Exclude NAT 模拟主路由（无 SNAT/MASQUERADE） |
 | `sandbox-client` (`full` / `side-router`) | `172.28.10.88` | — | 测试终端（`full` 默认路由指向 `172.28.10.254`；`side-router` 直指 `172.28.10.2`；DNS 指向 `172.28.10.3`） |
 
-## 常用命令
+## 双网关高可用沙箱（`docker-compose.ha.yml`）
+
+在本机 Docker 上运行。需要 Python 3.11+、OpenSSL、支持 `interface_name` 和 `--wait` 的 Docker Compose 插件，以及支持 TProxy、原始套接字和 nftables `netdev` 出入方向钩子的 Linux 内核。HA 模式仅支持 `native_agent`，每次 `smoke` 都会重建沙箱，清空上轮沙箱数据。各模式共用容器名和 `.runtime/`，请串行运行。
+
+```bash
+cd sandbox
+./sandbox.sh smoke --mode ha-pbr
+./sandbox.sh down
+./sandbox.sh smoke --mode ha-side-router
+./sandbox.sh down
+```
+
+`up --mode ha-pbr` 或 `up --mode ha-side-router` 仅启动未接入的节点，便于排查。项目名为 `pg-ha-sandbox`，两个网桥均设置 `internal: true`，不映射宿主机端口。镜像构建可能需要下载依赖，运行期的订阅、DNS、代理和回显都在容器内完成。测试结束后可用 `./sandbox.sh status`、`./sandbox.sh logs sandbox-gateway-b` 检查状态。`./sandbox.sh down` 删除项目容器、网络、卷和临时凭据，保留本地构建镜像供复用。
+
+| 角色 | LAN（`eth0`） | Transit（`eth1`） | 行为 |
+| :--- | :--- | :--- | :--- |
+| `sandbox-gateway-a` | `172.28.10.2` | `172.28.90.2` | 主网关，UDS 与面板共享 |
+| `sandbox-gateway-b` | `172.28.10.4` | `172.28.90.4` | 备用网关，独立令牌和持久卷 |
+| 浮动地址 | `172.28.10.250/24` | `172.28.90.250/24` | 两种模式均由 LAN VIP 提供内置 DNS，只有 `ha-pbr` 绑定 Transit VIP |
+| `sandbox-policygate` | `172.28.10.50:8080` | — | 丢弃全部能力，主控走 UDS，备用走 HTTP |
+| `sandbox-router` | `172.28.10.254` | `172.28.90.254` | LAN 上的 ARP 见证，PBR 下一跳为 Transit VIP，不做源地址转换 |
+| `sandbox-client` | `172.28.10.88` | — | `ha-pbr` 默认经路由器，`ha-side-router` 默认经 LAN VIP |
+| `sandbox-upstream`、`sandbox-mock-proxy` | `172.28.10.60`、`172.28.10.61` | — | 复用单机测试服务与代理 |
+
+两台网关仅增加 `NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE`，各自提供控制口 `:9096`、Clash API `:9095`、DNS `:53`。宿主机的 `ha_smoke_test.py` 通过 `docker exec` 在客户端发起请求。管理令牌和一次性接入令牌仅通过标准输入传给探针或接入命令。
+
+### 双网关八项验收
+
+1. 发布初始策略，使用一次性令牌接入 B，核对动态 ID、首次策略和 DNS 同步、零 VIP 与独立五环体检。
+2. 两个固定地址均返回同一条 DNS 重写。临时撤销 B 上校验程序的执行权限，验证发布中止且 A 的 PID、配置摘要和 DNS 不变。恢复后核对先备后主的应用时间和两端配置摘要。
+3. 保存配置进入影子模式。临时把 LAN VIP 加到客户端，核对两端冲突 MAC、激活 409 及只读预检。移除冲突后激活，用内核地址列表核对归属，在路由器抓取每个 VIP 的三组 GARP 请求与响应。
+4. 客户端用 UDP `recvfrom()` 校验答案、精确的源地址与端口，通过新增日志核对客户端 IP，再按实际下一跳经 TProxy 请求回显。
+5. 发布新策略期间持续查询 DNS，核对重载保护、成功率、A 的状态和最后切换时间。
+6. 执行切换并回切，随后用 B 上的 nftables 阻断面板对 VIP 的 DNS 验证，确认失败也能自动回切。
+7. 从发出 Docker 停机命令计时，直到 B 的内核拥有整组地址且客户端收到正确的 DNS 响应。要求 SIGTERM 小于 1.5 秒、SIGKILL 小于 5 秒。验证重启 5 秒不抢回、手动回切和末次心跳后的 3 秒超时。Docker 会销毁原网络命名空间，因此硬杀后在 A 再次执行网关进程前关闭 ARP 并预挂残留 VIP，确认启动时清除后才恢复 ARP。
+8. 在 B 上阻断见证 ARP 请求与双向 UDP 心跳超过 5 秒，核对丢包计数、见证失败和零接管。解除后核对见证、心跳和健康待命状态。
+
+## 单网关常用命令
 
 ```bash
 cd sandbox

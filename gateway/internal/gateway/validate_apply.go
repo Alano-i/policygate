@@ -538,6 +538,7 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	}
 
 	// Steps 2–3: verify a recoverable snapshot before replacing any active bytes.
+	defer s.plannedReload(verifyTimeout)()
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
 	hadConfigFile := fileExists(s.cfg.ConfigPath)
@@ -772,6 +773,7 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		return ApplyResponse{OK: false, ActiveSHA256: s.currentCommittedSHA256(), Generation: s.currentCommittedGeneration(), PID: s.CurrentPID(), ErrorCode: valRes.ErrorCode, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 422
 	}
 
+	defer s.plannedReload(verifyTimeout)()
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
 
@@ -894,6 +896,7 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 		}
 	}
 
+	defer s.plannedReload(verifyTimeout)()
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
 

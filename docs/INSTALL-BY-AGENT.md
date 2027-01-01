@@ -21,7 +21,8 @@ v2.0 的三个镜像共用 Go 程序 `policygate`。默认不包含 Python、Nod
 | 支持级别 | 部署方式与架构 | 说明与编排入口 |
 | :--- | :--- | :--- |
 | **推荐：双容器分离** | 方式一，`--role=panel`（约 24 MB）与 `--role=gateway`（含内置 `:53` DNS） | `docker-compose.stack.yml` + `.env.stack`。默认仅启动 `gateway` + `panel` 双容器，UDS + 令牌鉴权；单独重建 `panel`（保留 `--env-file .env.stack` + `--no-deps --force-recreate panel`）不中断转发和 DNS。外接 AdGuard Home 用 `--profile agh`，容器探针用 `--profile conn-agent`。 |
-| 原生二进制 | Linux amd64 / arm64，systemd | [无 Docker 部署与验收](SYSTEMD-INSTALL.md)。默认 gateway 与 panel 分离，也可选 AIO。 |
+| 原生二进制 | Linux amd64 / arm64，systemd | [无 Docker 部署与验收](SYSTEMD-INSTALL.md)。默认 gateway 与 panel 分离，也可选 AIO，或使用 `--mode gateway` 仅部署备用网关。 |
+| 独立备用网关 | Docker 备用节点，`--role=gateway` | `docker-compose.gateway.yml`。用于双机高可用备用宿主机，无需部署面板，完整步骤见 [双网关高可用运维手册](HA-BY-AGENT.md)。 |
 | 单容器 | AIO，`--role=aio`，约 120 MB | `docker-compose.aio.yml` + `.env.aio`。两个常驻进程（PolicyGate 和 sing-box 1.14.9），进程内控制无需网关令牌，内置 Go DNS 监听 TCP/UDP `:53`。容器重启期间转发与 DNS 均中断。 |
 | 外部网关 / 纯订阅 | 方式二，`--role=panel` | `docker-compose.yml`。使用纯 Go SSH 接入 OpenWrt / Linux（`legacy_ssh`），或仅提供订阅（`client_only`）。 |
 | 暂不支持 | FakeIP 静态路由、纯 Mihomo 透明代理主网关 | 原生网关采用 RealIP。 |
@@ -78,6 +79,7 @@ Agent 接手任务后，第一步向用户发送如下精简问卷（若用户�
 1. `[AUTO]` 按 [systemd 手册](SYSTEMD-INSTALL.md)核对 Release 与 SHA256 后执行 `sudo bash policygate-systemd.sh preflight`。记录架构、LXC 网络权限和 53 端口占用进程，提供 `--disable-dns` 选项。
 2. `[NEED_HUMAN]` 说明 sysctl、DNS 监听范围及回退计划。确认后执行 `sudo bash policygate-systemd.sh install --mode stack`，从 `none` 起步。只报告 `sudo policygate-manage status` 和面板原生网关连接测试结果，禁止回显环境文件或令牌。
 3. 分离模式仅升级面板用 `sudo policygate-manage upgrade --panel-only`，前后比对网关 PID。全栈升级、手动 `rollback` 或卸载须安排维护窗口。卸载用 `uninstall --keep-data`，不得自动清理策略数据。
+4. 如需为双机高可用部署独立备用网关，在第二台宿主机按主网关同一网络模式执行 `sudo bash policygate-systemd.sh install --mode gateway --gateway-network-mode side-router`（或 `--gateway-network-mode pbr-return --pbr-gw <主路由中转IP>`），随后按 [双网关高可用 AI Agent 运维手册](HA-BY-AGENT.md) 使用 `/opt/policygate/current/bin/policygate` 完成 Join Token 接入、13 类预检与可控切换演练。
 
 ## Phase 1 `[AUTO]` — 只读环境预检
 
@@ -352,7 +354,8 @@ Agent 输出简洁验收报告：
 ## 相关文档
 
 - [README.md](../README.md) — 项目概览、部署方式与兼容矩阵
-- [**运维 Agent 标准化技能 (`policygate-ops`)**](../skills/policygate-ops/SKILL.md) — 可复用自动化部署、升级、迁移与非破坏性排障 Skill
+- [**双网关高可用（浮动 VIP）AI Agent 运维与演练手册**](HA-BY-AGENT.md) — 备用网关部署（`docker-compose.gateway.yml` / `--mode gateway`）、Join Token 接入、13 项预检与切换演练
+- [**运维 Agent 标准化技能 (`policygate-ops`)**](../skills/policygate-ops/SKILL.md) — 可复用自动化部署、升级、迁移、双机高可用与非破坏性排障 Skill
 - [**图文组网、双容器分离与断网自救手册**](NETWORKING-GUIDE.md) — 3 种组网模式 SVG 图解、零断流升级与离线自救
 - **六大路由器分步配置指南**：[UniFi](routers/unifi.md) · [爱快 iKuai](routers/ikuai.md) · [OpenWrt](routers/openwrt.md) · [RouterOS v7](routers/routeros.md) · [OPNsense / pfSense](routers/opnsense.md) · [普通家用硬路由](routers/consumer-router.md)
 - [原生 `sing-box` 网关栈指南](NATIVE-GATEWAY-STACK.md) — 原生栈详细配置、内核升级、迁移与 LXC 旁挂验收

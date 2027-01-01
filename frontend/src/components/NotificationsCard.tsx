@@ -1,21 +1,27 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bell, ChevronDown, ChevronRight, History, RefreshCw, Send } from "lucide-react";
 import { api } from "../api/client";
 import {
   channelNames, channels, eventNames, inputs, notificationPayload,
   type Channel, type HistoryItem, type NotificationConfig,
 } from "../utils/automation";
+import {
+  HA_CHANGED_EVENT,
+  getVisibleNotificationEvents,
+  shouldShowHaNotificationEvents,
+} from "../utils/haCluster";
 import { useToast } from "./ToastProvider";
 
 const eventOrder = [
   "vps_quota_warn", "vps_quota_offload", "vps_quota_restore",
   "vps_fuse_trip", "vps_fuse_release", "vps_fuse_failed",
   "sub_sync_failed", "cert_expiring", "gateway_health",
+  "ha_failover", "ha_flapping", "ha_standby_offline",
 ];
 const muted = { color: "var(--text-muted)" };
 const panel = { background: "var(--surface-2)", border: "1px solid var(--border)" };
 
-export function NotificationsCard() {
+export function NotificationsCard({ admin = false }: { admin?: boolean }) {
   const { flash } = useToast();
   const [open, setOpen] = useState(false);
   const [config, setConfig] = useState<NotificationConfig>();
@@ -26,6 +32,8 @@ export function NotificationsCard() {
   const [channel, setChannel] = useState<Channel | "all">("all");
   const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>();
+  const [showHaEvents, setShowHaEvents] = useState(false);
+  const haVisSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open || config) return;
@@ -35,6 +43,32 @@ export function NotificationsCard() {
     }).catch(err => { if (active) setError(err.message); });
     return () => { active = false; };
   }, [open, config]);
+
+  useEffect(() => {
+    if (!open || !admin) {
+      haVisSeqRef.current += 1;
+      if (!admin) setShowHaEvents(false);
+      return;
+    }
+    let active = true;
+    const refreshHaVisibility = () => {
+      const seq = ++haVisSeqRef.current;
+      void Promise.all([
+        api.getGateways().catch(() => null),
+        api.getHaStatus().catch(() => null),
+      ]).then(([pool, ha]) => {
+        if (!active || seq !== haVisSeqRef.current) return;
+        setShowHaEvents(shouldShowHaNotificationEvents(pool, ha));
+      });
+    };
+    refreshHaVisibility();
+    window.addEventListener(HA_CHANGED_EVENT, refreshHaVisibility);
+    return () => {
+      active = false;
+      haVisSeqRef.current += 1;
+      window.removeEventListener(HA_CHANGED_EVENT, refreshHaVisibility);
+    };
+  }, [open, admin]);
 
   const update = (changes: Partial<NotificationConfig>) => {
     setConfig(current => current && { ...current, ...changes });
@@ -75,6 +109,7 @@ export function NotificationsCard() {
   };
 
   const enabled = channels.filter(key => config?.[key].enabled);
+  const visibleEvents = getVisibleNotificationEvents(eventOrder, showHaEvents);
   return (
     <section className="pp-card p-4 sm:p-5 space-y-4 min-w-0" data-testid="notifications-card">
       <button type="button" className="w-full flex items-center gap-2 cursor-pointer text-left"
@@ -147,7 +182,7 @@ export function NotificationsCard() {
             </label>
           </div>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {eventOrder.map(event => (
+            {visibleEvents.map(event => (
               <label key={event} className="flex gap-2 items-center cursor-pointer">
                 <input type="checkbox" checked={!!config.events[event]}
                   onChange={e => update({ events: { ...config.events, [event]: e.target.checked } })} />

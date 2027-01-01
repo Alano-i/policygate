@@ -3,6 +3,8 @@
 本指南适用于以 **OPNsense**（24.x / 25.x）或 **pfSense**（CE / Plus）作为主路由的网络环境，涵盖 DHCPv4 单网口旁路由与 Gateway + LAN Policy Routing 策略路由两种方案。
 
 > 示例地址：OPNsense/pfSense 主路由 `192.168.1.1`、LAN 网段 `192.168.1.0/24`、PolicyGate 宿主机 `192.168.1.2`、中转接口 `TRANSIT_PG`（主路由 `10.0.0.1` ↔ PolicyGate `10.0.0.2`，网段 `10.0.0.0/24`）、测试终端 `192.168.1.100`。
+>
+> **高可用浮动 VIP 替换提示**：若已部署双机高可用（主 `192.168.1.2` / 备 `192.168.1.3`），OPNsense/pfSense 无需配置 CARP/VRRP——只需将 DHCPv4 网关/DNS 中的 `192.168.1.2` 替换为 LAN 浮动 VIP `192.168.1.250`，并将 `PolicyGate_GW` 网关地址与 Monitor IP 由 `10.0.0.2` 改为 Transit 浮动 VIP `10.0.0.250`；`PG_HOST` 别名须同时纳入 `192.168.1.2` 与 `192.168.1.3`，详见 [双网关高可用运维手册](../HA-BY-AGENT.md)。
 
 ---
 

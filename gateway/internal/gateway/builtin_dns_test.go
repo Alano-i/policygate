@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1561,5 +1562,36 @@ func TestBuiltinDNSQueryLogStatusFilters(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDNSLoopbackAliasSource(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux packet info")
+	}
+	for _, listen := range []string{"0.0.0.0:0", ":0"} {
+		t.Run(listen, func(t *testing.T) { testDNSLoopbackAliasSource(t, listen) })
+	}
+}
+
+func testDNSLoopbackAliasSource(t *testing.T, listen string) {
+	f := startFakeDNS(t)
+	d := newBuiltinDNS(builtinDNSConfig{Enabled: true, Listen: listen, Upstream: f.addr, Timeout: time.Second, LogCapacity: 10})
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Shutdown(context.Background())
+	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.42"), Port: d.udp.LocalAddr().(*net.UDPAddr).Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err = c.Write(dnsTestQuery("alias-source.test", 1, false)); err != nil {
+		t.Fatal(err)
+	}
+	// A connected UDP client rejects replies from the primary loopback IP.
+	if n, err := c.Read(make([]byte, 512)); err != nil || n < 12 {
+		t.Fatalf("reply %d %v", n, err)
 	}
 }

@@ -22,6 +22,7 @@ import {
 import type {
   GatewayPoolResponse,
   GatewaySyncMap,
+  HAStatus,
   HistoryCommit,
   PipelineDegradation,
   PipelineLog,
@@ -38,6 +39,7 @@ import {
   isMultiGatewayPool,
   resolveStep5GatewaySyncEntries,
 } from "../utils/gatewayPool";
+import { isHaPairActive } from "../utils/haCluster";
 import {
   DRAFT_STALE_BLOCK_MESSAGE,
   POLICY_BUSY_BLOCK_MESSAGE,
@@ -123,6 +125,7 @@ export function PublishHistory({
   const [diff, setDiff] = useState<StructuredDiff | null>(null);
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
   const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [haStatus, setHaStatus] = useState<HAStatus | null>(null);
   const [deliveryOverride, setDeliveryOverride] = useState<{
     sha: string;
     syncs: GatewaySyncMap;
@@ -187,10 +190,11 @@ export function PublishHistory({
     const generation = ++requestGeneration.current;
     const historyRequest = ++historyGeneration.current;
     try {
-      const [d, h, pool] = await Promise.all([
+      const [d, h, pool, ha] = await Promise.all([
         api.getPublishDiff(),
         api.listHistory(),
         admin ? api.getGateways().catch(() => null) : Promise.resolve(null),
+        admin ? api.getHaStatus().catch(() => null) : Promise.resolve(null),
       ]);
       if (historyRequest === historyGeneration.current) setCommits(h.commits);
       if (generation !== requestGeneration.current) return;
@@ -201,6 +205,7 @@ export function PublishHistory({
         prev && latestLiveSha && prev.sha === latestLiveSha ? prev : null
       );
       if (pool) setGatewayPool(pool);
+      setHaStatus(ha);
     } catch {
       // ignore
     }
@@ -872,6 +877,18 @@ export function PublishHistory({
                       );
                     })}
                   </div>
+                </div>
+              )}
+              {st.step === 5 && isHaPairActive(haStatus, gatewayPool) && (
+                <div
+                  data-testid="publish-step5-ha-hold-hint"
+                  className={showMultiGatewaySync ? "text-[10px] leading-snug pt-0.5" : "pt-1.5 mt-1 text-[10px] leading-snug"}
+                  style={{
+                    borderTop: showMultiGatewaySync ? undefined : "1px solid var(--grid)",
+                    color: "var(--good-ink)",
+                  }}
+                >
+                  热重载保护已就绪，发布期间浮动 VIP 保持不切换
                 </div>
               )}
             </div>

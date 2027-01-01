@@ -14,6 +14,11 @@ import (
 	"policygate/gateway/internal/panel/store"
 )
 
+var (
+	errHADelete = errors.New("该备用网关正处于双机高可用模式，请先停用高可用后再移除")
+	errHAUpdate = errors.New("该网关正处于双机高可用模式，请使用高可用的维护排空功能，或先停用高可用再修改网关")
+)
+
 func (m *Manager) view(g GatewayEntry) api.M {
 	return api.M{
 		"id": g.ID, "name": g.Name, "driver": g.Driver, "role": g.Role,
@@ -47,6 +52,9 @@ func (m *Manager) Register(mux *http.ServeMux) {
 		api.Bind(mux, path, func(r *http.Request, b api.M) (api.M, *api.Failure) {
 			g, err := m.change(r.Method, r.PathValue("id"), b)
 			if err != nil {
+				if errors.Is(err, errHADelete) || errors.Is(err, errHAUpdate) {
+					return api.Fail(http.StatusConflict, err.Error())
+				}
 				return api.Bad(err.Error())
 			}
 			if b["probe"] == true && r.Method != "DELETE" {
@@ -149,14 +157,21 @@ func (m *Manager) change(method, id string, b api.M) (GatewayEntry, error) {
 	} else {
 		g = p.Gateways[i]
 	}
+	protected := method != "POST" && m.HAMember != nil && m.HAMember(g.ID)
 	if method == "DELETE" {
 		if i == 0 {
 			return g, errors.New("主网关不可删除")
+		}
+		if protected {
+			return g, errHADelete
 		}
 		p.Gateways = slices.Delete(p.Gateways, i, i+1)
 	} else {
 		if err := edit(&g, b); err != nil {
 			return g, err
+		}
+		if protected && (b["enabled"] == false || b["maintenance"] == true || g.CtlURL != p.Gateways[i].CtlURL) {
+			return g, errHAUpdate
 		}
 		p.Gateways[i] = g
 	}

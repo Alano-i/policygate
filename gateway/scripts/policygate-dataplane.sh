@@ -251,7 +251,7 @@ build_dns_bypass_rules() {
 
 build_pbr_peer_dns_rule() {
   case "$PBR_PEER_IP" in ''|*[!0-9.]*) return 0 ;; esac
-  addrs="$(ip -4 -o addr show dev "$TRANSIT_IFACE" 2>/dev/null)" || return 0
+  addrs="$(ip -4 -o addr show dev "$TRANSIT_IFACE" primary 2>/dev/null)" || return 0
   PBR_LOCAL_IP="$(printf '%s\n' "$addrs" | awk -v peer="$PBR_PEER_IP" '
     function unicast(ip, octet, i) {
       if (split(ip, octet, /[.]/) != 4) return 0
@@ -262,7 +262,17 @@ build_pbr_peer_dns_rule() {
     BEGIN { if (!unicast(peer)) exit }
     $3 == "inet" {
       split($4, addr, "/")
-      if (unicast(addr[1])) { print addr[1]; exit }
+      if (!unicast(addr[1])) next
+      if (!first) first = addr[1]
+      if (addr[2] == 32) next
+      # NetworkManager also marks ordinary host addresses noprefixroute.
+      if (!subnet) subnet = addr[1]
+      if (!/ noprefixroute( |$)/) { preferred = addr[1]; exit }
+    }
+    END {
+      if (preferred) print preferred
+      else if (subnet) print subnet
+      else if (first) print first
     }')"
   [ -n "$PBR_LOCAL_IP" ] && [ "$PBR_LOCAL_IP" != "$PBR_PEER_IP" ] || return 0
   # Match the reply source of a wildcard DNS listener so conntrack can reverse the DNAT.

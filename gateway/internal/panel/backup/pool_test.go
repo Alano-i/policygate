@@ -44,3 +44,43 @@ func TestPoolBackupRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestHAClusterBackupRoundTrip(t *testing.T) {
+	_, s, st := newBackupHTTPTestEnv(t)
+	const key = "secrets/ha_cluster.json"
+	path := filepath.Join(st.SecretsDir, "ha_cluster.json")
+	raw := []byte(`{"schema_version":1,"cluster_id":"cluster","cluster_psk":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","standby_gateway_id":"gw-backup","revision":1,"heartbeat_port":5394,"advertise_interval_ms":1000,"dead_interval_ms":3000,"reload_hold_sec":10,"preempt_delay_sec":300,"vip_bindings":[{"iface":"eth0","vip_cidr":"192.0.2.250/24","role":"lan"}]}`)
+	if e := store.AtomicWrite(path, raw); e != nil {
+		t.Fatal(e)
+	}
+	for _, secrets := range []bool{false, true} {
+		b, e := s.export(secrets)
+		if e != nil || (b.Files[key] != "") != secrets {
+			t.Fatal("backup secret gate", e)
+		}
+		if _, e = s.validate(b); e != nil {
+			t.Fatal(e)
+		}
+		if secrets {
+			if e = os.Remove(path); e != nil {
+				t.Fatal(e)
+			}
+			if _, e = s.restore(b, true, true); e != nil {
+				t.Fatal(e)
+			}
+			got, e := os.ReadFile(path)
+			if e != nil || string(got) != string(raw) {
+				t.Fatal("roundtrip", e)
+			}
+			st, e := os.Stat(path)
+			if e != nil || st.Mode().Perm() != 0600 {
+				t.Fatal("mode")
+			}
+			b.Files[key] = `{"schema_version":2}`
+			b.Hash = checksum(b.Files)
+			if _, e := s.validate(b); e == nil {
+				t.Fatal("invalid schema accepted")
+			}
+		}
+	}
+}

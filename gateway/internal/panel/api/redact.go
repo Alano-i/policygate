@@ -37,7 +37,7 @@ func RedactChanged(v any, secrets ...string) (any, bool) {
 		for key, value := range x {
 			sensitive := false
 			switch strings.ToLower(key) {
-			case "pg_session", "auth_key", "secret", "token", "password", "api_key", "api_hash", "private_key", "key_pem", "authorization", "gateway_ctl_token", "gateway_api_secret":
+			case "cluster_psk", "pg_session", "auth_key", "secret", "token", "password", "api_key", "api_hash", "private_key", "key_pem", "authorization", "gateway_ctl_token", "gateway_api_secret":
 				sensitive = true
 			}
 			for _, sec := range secrets {

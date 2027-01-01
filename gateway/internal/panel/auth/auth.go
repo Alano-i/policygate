@@ -224,7 +224,7 @@ func tracePath(path string) bool {
 }
 
 func systemAdminPath(path string) bool {
-	return path == "/api/dns/sync" || path == "/api/gateways" || strings.HasPrefix(path, "/api/gateways/") || path == "/api/system/update" || strings.HasPrefix(path, "/api/system/update/") ||
+	return strings.HasPrefix(path, "/api/ha/") || path == "/api/dns/sync" || path == "/api/gateways" || strings.HasPrefix(path, "/api/gateways/") || path == "/api/system/update" || strings.HasPrefix(path, "/api/system/update/") ||
 		path == "/api/system/kernel" || strings.HasPrefix(path, "/api/system/kernel/")
 }
 

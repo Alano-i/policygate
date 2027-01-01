@@ -267,3 +267,17 @@ func TestSubscriptionFailureDoesNotWaitForDelivery(t *testing.T) {
 		t.Fatal("sync blocked")
 	}
 }
+
+func TestHAEventCooldown(t *testing.T) {
+	e := fixture(t)
+	if _, fail := e.save(M{"telegram": M{"enabled": true, "chat_id": "42", "bot_token": "fixture"}}); fail != nil {
+		t.Fatal(fail)
+	}
+	for _, event := range []string{"ha_flapping", "ha_failover", "ha_standby_offline"} {
+		e.HA("cluster", event, "切换")
+		e.HA("cluster", event, "切换")
+	}
+	if len(e.queue) != 3 {
+		t.Fatal("HA cooldown", len(e.queue))
+	}
+}

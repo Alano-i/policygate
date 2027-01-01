@@ -3,6 +3,8 @@
 本指南适用于运行 **RouterOS v7** 的 MikroTik 路由器（RB5009 / CCR / hAP / CHR 等），提供 DHCP 单网口旁路由与 `/routing table` + mangle 策略路由 PBR 两种完整方案。
 
 > 示例地址：RouterOS 主路由 `192.168.1.1`、LAN 网段 `192.168.1.0/24`、PolicyGate 宿主机 `192.168.1.2`、中转 VLAN 90（RouterOS `10.0.0.1` ↔ PolicyGate `10.0.0.2`，网段 `10.0.0.0/24`）、单机测试终端 `192.168.1.100`。
+>
+> **高可用浮动 VIP 替换提示**：若已部署双机高可用（主 `192.168.1.2` / 备 `192.168.1.3`），RouterOS 无需配置 VRRP——只需将 DHCP `gateway`/`dns-server` 中的 `192.168.1.2` 替换为 LAN 浮动 VIP `192.168.1.250`，并将路由表 `to-policygate` 下一跳 `10.0.0.2` 替换为 Transit 浮动 VIP `10.0.0.250`；`pg-exclude` 地址表须同时排除 `192.168.1.2` 与 `192.168.1.3`，详见 [双网关高可用运维手册](../HA-BY-AGENT.md)。
 
 ---
 
