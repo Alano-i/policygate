@@ -16,6 +16,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/pkg/render"
 )
@@ -139,8 +140,15 @@ func (c *Result) bad(s string, a ...any) { c.Errors = append(c.Errors, fmt.Sprin
 
 // NodeDetours supplies the node editor with the same normalized groups used
 // for publishing, independently of unrelated draft validation errors.
-func NodeDetours(p api.M, nodes []api.M) render.DetourReport {
-	return render.AnalyzeDetours(Compile(p).Rules, nodes)
+func NodeDetours(p api.M, nodes []api.M, targetCompat ...any) render.DetourReport {
+	return render.AnalyzeDetours(Compile(p).Rules, nodes, targetCompat...)
+}
+
+// NodeDetoursFor binds NodeDetours to the last confirmed gateway compatibility snapshot.
+func NodeDetoursFor(s *api.State) func(api.M, []api.M) render.DetourReport {
+	return func(p api.M, nodes []api.M) render.DetourReport {
+		return NodeDetours(p, nodes, kernelcaps.CachedCompat(s))
+	}
 }
 
 func (c *Result) list(m api.M, k string, required bool) []any {
@@ -380,7 +388,7 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 	return compile(p, &nodeparser.Inventory{Nodes: snapshot[0]})
 }
 
-func compile(p api.M, snapshot *nodeparser.Inventory) Result {
+func compile(p api.M, snapshot *nodeparser.Inventory, targetCompat ...any) Result {
 	c := Result{Errors: []string{}, Warnings: []string{}}
 	var icons api.M
 	if err := ValidateGroupIcons(p); err != nil {
@@ -755,7 +763,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			_, ok := n["detour"]
 			return ok
 		}) {
-			report := render.AnalyzeDetours(c.Rules, nodes)
+			report := render.AnalyzeDetours(c.Rules, nodes, targetCompat...)
 			c.downloadOptions = report.Targets
 			skipped := 0
 			for _, n := range nodes {
@@ -776,7 +784,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			}
 			c.Warnings = append(c.Warnings, report.Warnings...)
 		} else {
-			c.downloadOptions = render.ResolveDownloadTargets(c.Rules, nodes)
+			c.downloadOptions = render.ResolveDownloadTargets(c.Rules, nodes, targetCompat...)
 		}
 	}
 	if d != "" && norm(d) != direct {

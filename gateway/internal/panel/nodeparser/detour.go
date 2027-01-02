@@ -89,12 +89,12 @@ func nodeView(records []api.M, merged Inventory, report render.DetourReport) det
 	return v
 }
 
-func (v detourView) mask(records []api.M, regions map[string][]string) []api.M {
+func (v detourView) mask(records []api.M, regions map[string][]string, targetCompat ...any) []api.M {
 	result := []api.M{}
 	for _, n := range records {
 		o := api.Obj(n["outbound"])
 		tag := api.Or(v.tags[api.S(n, "id")], api.S(o, "tag"))
-		m := Mask(o, regions[tag])
+		m := Mask(o, regions[tag], targetCompat...)
 		maps.Copy(m, api.Copy(n, "id", "note", "tier", "tags", "enabled"))
 		if tag != api.S(o, "tag") {
 			m["effective_tag"] = tag

@@ -60,6 +60,13 @@ func TestShadowTLSChainValidation(t *testing.T) {
 	if _, err := (Request{TargetTag: "bad-ss", Outbounds: []map[string]any{badSS, relay}}).chain(); err == nil {
 		t.Error("expected endpointless shadowsocks detoured to non-shadowtls to be rejected")
 	}
+
+	// Allow native sing-box 1.14+ snell outbound in exitprobe chain.
+	snellNode := map[string]any{"tag": "uk-snell", "type": "snell", "server": "198.51.100.25", "server_port": 47781, "psk": "snell-secret", "version": 4}
+	snellChain, err := (Request{TargetTag: "uk-snell", Outbounds: []map[string]any{snellNode}}).chain()
+	if err != nil || len(snellChain) != 1 || snellChain[0]["type"] != "snell" {
+		t.Fatalf("expected snell outbound to be accepted in exitprobe chain, got err=%v chain=%+v", err, snellChain)
+	}
 }
 
 func TestSOCKSConnect(t *testing.T) {

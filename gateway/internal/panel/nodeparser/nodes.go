@@ -293,7 +293,12 @@ func snellSpecFromMap(o api.M) render.SnellSpec {
 	tag, okT := rawStringCheck(o, "tag")
 	srv, okSrv := rawStringCheck(o, "server")
 	psk, okP := rawStringCheck(o, "psk")
-	ob, okOb := rawStringCheck(o, "obfs")
+	userKey, okUK := rawStringCheck(o, "userkey")
+	ob, okOb1 := rawStringCheck(o, "obfs")
+	obMode, okOb2 := rawStringCheck(o, "obfs_mode")
+	if ob == "" {
+		ob = obMode
+	}
 	obHost, okOh := rawStringCheck(o, "obfs_host")
 	obURI, okOu := rawStringCheck(o, "obfs_uri")
 	mode, okM := rawStringCheck(o, "mode")
@@ -315,15 +320,26 @@ func snellSpecFromMap(o api.M) render.SnellSpec {
 		reuseVal, okR = v.(bool)
 		hasReuse = okR
 	}
-	tfoVal, okTFO := false, true
+	tfoVal, okTFO1, okTFO2 := false, true, true
+	hasTFO1 := false
 	if v, exists := o["tfo"]; exists && v != nil {
-		tfoVal, okTFO = v.(bool)
+		tfoVal, okTFO1 = v.(bool)
+		hasTFO1 = okTFO1
 	}
+	if v, exists := o["tcp_fast_open"]; exists && v != nil {
+		var tfo2 bool
+		tfo2, okTFO2 = v.(bool)
+		if !hasTFO1 {
+			tfoVal = tfo2
+		}
+	}
+	hasUnexpectedLayer := o != nil && (o["tls"] != nil || o["transport"] != nil)
 	return render.SnellSpec{
 		Tag:             tag,
 		Server:          srv,
 		Port:            o["server_port"],
 		PSK:             psk,
+		UserKey:         userKey,
 		Version:         ver,
 		HasReuse:        hasReuse,
 		Reuse:           reuseVal,
@@ -334,11 +350,11 @@ func snellSpecFromMap(o api.M) render.SnellSpec {
 		ObfsURI:         obURI,
 		Mode:            mode,
 		DNSIPPreference: pref,
-		InvalidType:     !okT || !okSrv || !okP || !okOb || !okOh || !okOu || !okM || !okPref || !okPin || !okV || !okUP || !okR || !okTFO || strings.TrimSpace(pin) != "",
+		InvalidType:     !okT || !okSrv || !okP || !okUK || !okOb1 || !okOb2 || !okOh || !okOu || !okM || !okPref || !okPin || !okV || !okUP || !okR || !okTFO1 || !okTFO2 || hasUnexpectedLayer || strings.TrimSpace(pin) != "",
 	}
 }
 
-func Compat(o api.M) api.M {
+func Compat(o api.M, targetCompat ...any) api.M {
 	t := strings.ToLower(api.S(o, "type"))
 	trObj := api.Obj(o["transport"])
 	tr := strings.ToLower(api.S(trObj, "type"))
@@ -394,8 +410,18 @@ func Compat(o api.M) api.M {
 			render.ClashShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
 	}
 	pin := api.S(o, "_tls_pin_sha256") != ""
+	snellSingboxOK := false
+	if t == "snell" {
+		specOK := render.SingboxSnellCompatible(snellSpecFromMap(o))
+		if len(targetCompat) == 0 {
+			snellSingboxOK = specOK
+		} else {
+			snellSingboxOK = specOK && render.SingboxSnellEnabled(targetCompat[0])
+		}
+	}
 	singboxOK := (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||
-		(t == "socks" && api.Obj(o["tls"])["enabled"] != true)) &&
+		(t == "socks" && api.Obj(o["tls"])["enabled"] != true) ||
+		snellSingboxOK) &&
 		(!pin || api.Obj(o["tls"])["insecure"] == true)
 	if t == "shadowsocks" && render.IsShadowTLSPlugin(api.S(o, "plugin")) {
 		singboxOK = singboxOK && render.SingboxShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
@@ -403,13 +429,13 @@ func Compat(o api.M) api.M {
 	return api.M{"singbox": singboxOK, "clash": clash, "surge": surge && !pin}
 }
 
-func Match(region api.M, obs []api.M, client string) []string {
+func Match(region api.M, obs []api.M, client string, targetCompat ...any) []string {
 	filter, _ := render.Filter(api.S(region, "filter"))
 	prefer, valid := render.Filter(api.S(region, "prefer"))
 	head, tail := []string{}, []string{}
 	for _, o := range obs {
 		tag := api.S(o, "tag")
-		if filter(tag) && Compat(o)[client] == true {
+		if filter(tag) && Compat(o, targetCompat...)[client] == true {
 			if valid && prefer(tag) {
 				head = append(head, tag)
 			} else {
@@ -420,23 +446,23 @@ func Match(region api.M, obs []api.M, client string) []string {
 	return append(head, tail...)
 }
 
-func Regions(p api.M, obs []api.M) ([]api.M, map[string][]string) {
-	return regions(p, obs, nil)
+func Regions(p api.M, obs []api.M, targetCompat ...any) ([]api.M, map[string][]string) {
+	return regions(p, obs, nil, targetCompat...)
 }
 
-func regions(p api.M, obs []api.M, surge map[string]bool) ([]api.M, map[string][]string) {
+func regions(p api.M, obs []api.M, surge map[string]bool, targetCompat ...any) ([]api.M, map[string][]string) {
 	preview := []api.M{}
 	by := map[string][]string{}
 	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
 		r := api.Obj(x)
 		name := api.S(r, "name")
-		all := Match(r, obs, "singbox")
+		all := Match(r, obs, "singbox", targetCompat...)
 		seenInRegion := map[string]bool{}
 		for _, t := range all {
 			by[t] = append(by[t], name)
 			seenInRegion[t] = true
 		}
-		compatible := Match(r, obs, "surge")
+		compatible := Match(r, obs, "surge", targetCompat...)
 		if surge != nil {
 			compatible = slices.DeleteFunc(compatible, func(tag string) bool { return !surge[tag] })
 		}
@@ -446,7 +472,7 @@ func regions(p api.M, obs []api.M, surge map[string]bool) ([]api.M, map[string][
 				seenInRegion[t] = true
 			}
 		}
-		for _, t := range Match(r, obs, "clash") {
+		for _, t := range Match(r, obs, "clash", targetCompat...) {
 			if !seenInRegion[t] {
 				by[t] = append(by[t], name)
 				seenInRegion[t] = true
@@ -457,7 +483,7 @@ func regions(p api.M, obs []api.M, surge map[string]bool) ([]api.M, map[string][
 	return preview, by
 }
 
-func Mask(o api.M, regions []string) api.M {
+func Mask(o api.M, regions []string, targetCompat ...any) api.M {
 	tls, tr := api.Obj(o["tls"]), api.Obj(o["transport"])
 	real := api.Obj(tls["reality"])["enabled"] == true
 	typ := strings.ToLower(api.S(o, "type"))
@@ -471,7 +497,7 @@ func Mask(o api.M, regions []string) api.M {
 		mode = "tls"
 	}
 	mask := ""
-	if api.S(o, "password") != "" || api.S(o, "uuid") != "" || api.S(o, "username") != "" || api.S(o, "psk") != "" {
+	if api.S(o, "password") != "" || api.S(o, "uuid") != "" || api.S(o, "username") != "" || api.S(o, "psk") != "" || api.S(o, "userkey") != "" {
 		mask = "••••••••"
 	}
 	snellVer := 0
@@ -518,13 +544,13 @@ func Mask(o api.M, regions []string) api.M {
 		"dns_ip_preference":          api.S(o, "dns_ip_preference"),
 		"has_secret":                 mask != "",
 		"secret_masked":              mask,
-		"client_compat":              Compat(o),
+		"client_compat":              Compat(o, targetCompat...),
 		"matched_regions":            append([]string{}, regions...),
 		"has_obfs":                   (o["obfs"] != nil && o["obfs"] != "") || o["plugin"] != nil,
 	}
 }
 
-func Register(m *http.ServeMux, s *api.State, analyze detourAnalyzer) {
+func Register(m *http.ServeMux, s *api.State, analyze detourAnalyzer, compatFn ...func() any) {
 	for _, path := range []string{
 		"GET /api/nodes",
 		"POST /api/nodes",
@@ -632,8 +658,12 @@ func Register(m *http.ServeMux, s *api.State, analyze detourAnalyzer) {
 					return api.Fail(500, "节点保存失败")
 				}
 			}
-			preview, by := regions(p, merged.Nodes, view.Surge)
-			masked := view.mask(a, by)
+			var targetCompat []any
+			if len(compatFn) > 0 && compatFn[0] != nil {
+				targetCompat = []any{compatFn[0]()}
+			}
+			preview, by := regions(p, merged.Nodes, view.Surge, targetCompat...)
+			masked := view.mask(a, by, targetCompat...)
 			for i, tag := range disabledProbeTags(a, merged.Nodes) {
 				if tag != api.S(masked[i], "tag") {
 					masked[i]["probe_tag"] = tag

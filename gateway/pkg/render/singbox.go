@@ -11,7 +11,11 @@ import (
 	"strings"
 )
 
-func (j *job) resolveSingbox() map[string]string {
+func (j *job) resolveSingbox(tc ...compat) map[string]string {
+	c := compatibility(nil)
+	if len(tc) > 0 {
+		c = tc[0]
+	}
 	var active []obj
 	for _, n := range j.nodes {
 		if _, ok := n.get("server").(string); !ok && n.has("server") {
@@ -29,7 +33,16 @@ func (j *job) resolveSingbox() map[string]string {
 			continue
 		}
 		if n.low("type") == "snell" {
-			j.degrade("snell_outbound", "omit_safely", n.s("tag"), "sing-box 不支持 Surge Snell 协议，已跳过节点 "+n.s("tag"))
+			spec := snellSpecFromObj(n)
+			if !SingboxSnellCompatible(spec) {
+				j.degrade("snell_outbound", "omit_safely", n.s("tag"), "sing-box 仅支持标准 Snell v4–v6 出站（不支持 v1–v3 或独立 udp-port / obfs-uri），已跳过节点 "+n.s("tag"))
+				continue
+			}
+			if !c.snell {
+				j.degrade("snell_outbound", "omit_safely", n.s("tag"), c.prefix()+" 低于 1.14.0 或尚未确认内核版本，不支持 Snell 出站，已跳过节点 "+n.s("tag"))
+				continue
+			}
+			active = append(active, singboxSnellOutbound(n))
 			continue
 		}
 		if n.low("type") == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
@@ -53,8 +66,8 @@ func (j *job) resolveSingbox() map[string]string {
 	return problems
 }
 
-func (j job) outbounds() []obj {
-	j.resolveSingbox()
+func (j job) outbounds(tc ...compat) []obj {
+	j.resolveSingbox(tc...)
 	regions, groups, _ := j.groups()
 	var out []obj
 	aux := []string{direct}
@@ -270,7 +283,7 @@ func (j job) singbox(version any, ra, ts obj) obj {
 
 func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 	c := compatibility(version)
-	outbound := j.outbounds()
+	outbound := j.outbounds(c)
 	valid := names(tags(outbound)...)
 	dns, route := j.cfg.sub("dns"), j.cfg.sub("route")
 	servers := dns.sub("servers")

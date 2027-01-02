@@ -18,6 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
@@ -405,7 +406,7 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			res["policy"] = p
 			res["raw_yaml"] = raw
 			inventory, errNodes := nodeparser.SnapshotWithSources(s)
-			compiled := compile(p, &inventory)
+			compiled := compile(p, &inventory, kernelcaps.CachedCompat(s))
 			if errNodes != nil {
 				compiled.bad("节点读取失败")
 				compiled.OK = false
@@ -841,8 +842,8 @@ func ForPublish(p api.M, nodes []api.M) Result {
 }
 
 // ForPublishInventory preserves final tag provenance throughout preflight.
-func ForPublishInventory(p api.M, inventory nodeparser.Inventory) Result {
-	c := compile(p, &inventory)
+func ForPublishInventory(p api.M, inventory nodeparser.Inventory, targetCompat ...any) Result {
+	c := compile(p, &inventory, targetCompat...)
 	_, issues := analyze(p)
 	for _, m := range issues {
 		if m["severity"] == "error" {

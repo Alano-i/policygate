@@ -312,7 +312,7 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 		verOK := slices.Compare(v[:], minimum[:]) >= 0
 		// An override may cap compatibility, but cannot grant a feature
 		// absent on the actual gateway (or on an unprobed target).
-		if id == "tailscale_endpoint" || id == "ruleset_initial_path" {
+		if id == "tailscale_endpoint" || id == "ruleset_initial_path" || id == "snell_outbound" {
 			actual, av := version(detected)
 			verOK = verOK && !expired && rt.DeploymentMode != "client_only" && slices.Compare(av[:], minimum[:]) >= 0 &&
 				!strings.HasPrefix(actual, api.S(c, "min_version")+"-")

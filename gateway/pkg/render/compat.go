@@ -1,6 +1,8 @@
 package render
 
 import (
+	"bytes"
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
@@ -10,7 +12,7 @@ type compat struct {
 	version                                       string
 	versionKnown                                  bool
 	seeds                                         obj
-	tailscale, anytls, exitDomainResolve          bool
+	tailscale, anytls, snell, exitDomainResolve   bool
 	modern, typed, resolver, tunArray             bool
 	removeInbound, removeOutbound                 bool
 	removeStrategy, removeDNSOutbound, removeRDRC bool
@@ -63,8 +65,33 @@ func anytlsSupported(major, minor int, rawVersion string) bool {
 	return anytlsPrereleaseSupported(m[4])
 }
 
+func snellSupported(major, minor int, rawVersion string) bool {
+	if major != 1 {
+		return major > 1
+	}
+	if minor != 14 {
+		return minor > 14
+	}
+	m := versionPattern.FindStringSubmatch(strings.TrimSpace(rawVersion))
+	return len(m) < 5 || m[4] == "" || (m[3] != "" && m[3] != "0")
+}
+
+// SingboxSnellEnabled 报告给定目标内核兼容快照（或版本字符串）是否已确认支持原生 Snell 出站（sing-box >= 1.14.0）。
+func SingboxSnellEnabled(targetCompat any) bool {
+	return compatibility(targetCompat).snell
+}
+
 func compatibility(v any) compat {
 	input := asObj(v)
+	if input == nil && v != nil {
+		if _, isStr := v.(string); !isStr {
+			if raw, err := json.Marshal(v); err == nil {
+				if decoded, err := decode(json.NewDecoder(bytes.NewReader(raw)), 0); err == nil {
+					input = asObj(decoded)
+				}
+			}
+		}
+	}
 	version := input.trim("semver")
 	if s, ok := v.(string); ok {
 		version = versionPattern.FindString(s)
@@ -136,6 +163,7 @@ func compatibility(v any) compat {
 		seeds:             input.sub("options").sub("ruleset_seeds"),
 		tailscale:         ge(12) && m != nil && tags["with_tailscale"] && flag("tailscale_endpoint", true),
 		anytls:            anytlsSupported(major, minor, rawVersion),
+		snell:             versionKnown && snellSupported(major, minor, rawVersion) && flag("snell_outbound", true),
 		exitDomainResolve: versionKnown && ge(12) && typed && resolver,
 		tags:              tags,
 		tagsKnown:         len(tags) > 0 || input.yes("tags_known"),

@@ -19,7 +19,7 @@ type DetourReport struct {
 // AnalyzeDetours runs the actual renderer's resolution on an isolated copy of
 // the enabled snapshot. Preserve the first reason each chain was removed so
 // the editor and publisher can reject it before rendering a partial config.
-func AnalyzeDetours(config map[string]any, proxies []map[string]any) DetourReport {
+func AnalyzeDetours(config map[string]any, proxies []map[string]any, targetCompat ...any) DetourReport {
 	j := snapshotJob(config, proxies)
 	client := func(target string) set {
 		c := job{target: target, cfg: j.cfg}
@@ -33,7 +33,7 @@ func AnalyzeDetours(config map[string]any, proxies []map[string]any) DetourRepor
 	}
 	r := DetourReport{Surge: client("surge"), Clash: client("clash")}
 	nodes := j.nodes
-	r.Problems = j.resolveSingbox()
+	r.Problems = j.resolveSingbox(optionalCompat(targetCompat))
 	regions, scenes, _ := j.groups()
 	r.Targets = j.downloadOptions(regions, scenes)
 	// A scene reaching either selector always contains the landing node.

@@ -328,3 +328,53 @@ func TestInvalidateAndRefreshRejectsStaleInFlightLocalProbe(t *testing.T) {
 		t.Fatalf("unexpected cached local version after refresh: got %v, want 1.14.5", after["local_panel_version"])
 	}
 }
+
+func TestSnellOutboundRequiresConfirmed114Gateway(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir:    st.DataDir,
+		SecretsDir: st.SecretsDir,
+		Runtime:    config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlSocket: "/run/fixture.sock"},
+	}
+	s := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	k := Resolver{
+		State:   s,
+		Drivers: &gwdriver.Manager{State: s},
+		probeFn: func(string) api.M { return nil },
+	}
+
+	// 1. 未探测网关版本时，即使手动将 target_singbox_version 覆盖为 1.14，也不得对未确认网关放行 snell_outbound。
+	if err := s.Settings.SavePanelData(api.M{"target_singbox_version": "1.14"}); err != nil {
+		t.Fatal(err)
+	}
+	if api.Obj(k.Resolve(false, false)["effective_map"])["snell_outbound"] == true {
+		t.Fatal("expected snell_outbound=false on unprobed gateway even with manual 1.14 override")
+	}
+
+	// 2. 实际探测到网关为 1.14.13 后，snell_outbound 解锁；若用户手动降级到 1.13 则尊重降级关闭。
+	cache := filepath.Join(st.DataDir, file)
+	if err := store.WriteJSON(cache, api.M{
+		"cache_key":        k.key(s.Runtime()),
+		"source":           "native_agent_live",
+		"detected_version": "1.14.13",
+		"probed_epoch":     time.Now().Unix(),
+		"tags_known":       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Settings.SavePanelData(api.M{"target_singbox_version": "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if api.Obj(k.Resolve(false, false)["effective_map"])["snell_outbound"] != true {
+		t.Fatal("expected snell_outbound=true on confirmed sing-box 1.14.13 gateway")
+	}
+	if err := s.Settings.SavePanelData(api.M{"target_singbox_version": "1.13"}); err != nil {
+		t.Fatal(err)
+	}
+	if api.Obj(k.Resolve(false, false)["effective_map"])["snell_outbound"] == true {
+		t.Fatal("expected manual 1.13 target cap to disable snell_outbound")
+	}
+}

@@ -101,7 +101,8 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		})
 	}
 	state := &api.State{PolicyStore: st, Config: cfg, Settings: rt}
-	nodeparser.Register(m, state, compiler.NodeDetours)
+	cachedCompat := func() any { return kernelcaps.CachedCompat(state) }
+	nodeparser.Register(m, state, compiler.NodeDetoursFor(state), cachedCompat)
 	drivers := &gwdriver.Manager{State: state}
 	if len(core) > 0 {
 		drivers.Local = core[0]
@@ -210,6 +211,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	guard.Drivers = drivers
 	guard.Register(m)
 	subs := subscriptions.Register(m, state, pub.Auto)
+	subs.Compat = cachedCompat
 	subs.NotifyFailure = func(id string, publish bool) {
 		message := "外部订阅同步失败，请在节点与订阅中查看详情。"
 		if publish {

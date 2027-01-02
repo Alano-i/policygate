@@ -5,6 +5,7 @@ import {
   applySnellVersionChange,
   buildSnellPayloadFields,
   isSnellClashCompatible,
+  isSnellSingboxCompatible,
   normalizeSnellVersion,
   validateSnellForm,
 } from "../src/utils/snellForm.ts";
@@ -24,13 +25,11 @@ test("applySnellVersionChange cleans incompatible fields across v1-v3, v4-v5, an
     snell_obfs: "tls",
     obfs_host: "cdn.example.com",
   };
-  // v3 -> v4: TLS obfs is not supported in v4/v5 and must be cleared
   const toV4 = applySnellVersionChange(v3Tls, 4);
   assert.equal(toV4.snell_version, 4);
   assert.equal(toV4.snell_obfs, "");
   assert.equal(toV4.obfs_host, "");
 
-  // v5 http -> v6: all obfs fields must be cleared
   const v5Http = {
     ...DEFAULT_SNELL_FIELDS,
     snell_version: 5,
@@ -44,7 +43,6 @@ test("applySnellVersionChange cleans incompatible fields across v1-v3, v4-v5, an
   assert.equal(toV6.obfs_host, "");
   assert.equal(toV6.obfs_uri, "");
 
-  // v6 -> v5: v6-only mode and dns_ip_preference must be cleared
   const v6WithMode = {
     ...toV6,
     snell_mode: "unshaped",
@@ -56,12 +54,9 @@ test("applySnellVersionChange cleans incompatible fields across v1-v3, v4-v5, an
 });
 
 test("validateSnellForm enforces v6 12-255 byte PSK, comma injection guard, and UDP port range", () => {
-  // Missing PSK on create
   assert.match(validateSnellForm(DEFAULT_SNELL_FIELDS, false, false) || "", /PSK/);
-  // Empty PSK allowed when editing existing Snell node with saved secret
   assert.equal(validateSnellForm(DEFAULT_SNELL_FIELDS, true, true), null);
 
-  // v6 requires 12-255 UTF-8 bytes after trimming whitespace
   assert.match(
     validateSnellForm({ ...DEFAULT_SNELL_FIELDS, snell_version: 6, psk: "   short11byte   " }, false, false) || "",
     /12～255/
@@ -74,20 +69,14 @@ test("validateSnellForm enforces v6 12-255 byte PSK, comma injection guard, and 
     validateSnellForm({ ...DEFAULT_SNELL_FIELDS, snell_version: 6, psk: "x".repeat(256) }, false, false) || "",
     /12～255/
   );
-
-  // v5 accepts shorter PSK
   assert.equal(
     validateSnellForm({ ...DEFAULT_SNELL_FIELDS, snell_version: 5, psk: "short" }, false, false),
     null
   );
-
-  // Comma injection blocked
   assert.match(
     validateSnellForm({ ...DEFAULT_SNELL_FIELDS, snell_version: 6, psk: "abcdefghijkl,tfo=true" }, false, false) || "",
     /逗号/
   );
-
-  // UDP port validation
   assert.match(
     validateSnellForm({ ...DEFAULT_SNELL_FIELDS, psk: "Valid12Bytes", udp_port: "70000" }, false, false) || "",
     /UDP/
@@ -98,7 +87,7 @@ test("validateSnellForm enforces v6 12-255 byte PSK, comma injection guard, and 
   );
 });
 
-test("isSnellClashCompatible and buildSnellPayloadFields reflect protocol capabilities", () => {
+test("isSnellClashCompatible, isSnellSingboxCompatible, and buildSnellPayloadFields reflect v1-v6 capabilities", () => {
   const v3 = {
     ...DEFAULT_SNELL_FIELDS,
     psk: "  v3SecretKey  ",
@@ -109,8 +98,18 @@ test("isSnellClashCompatible and buildSnellPayloadFields reflect protocol capabi
     obfs_host: " cdn.example.com ",
   };
   assert.equal(isSnellClashCompatible(v3), true);
-  assert.equal(isSnellClashCompatible({ ...v3, udp_port: "6161" }), false);
-  assert.equal(isSnellClashCompatible({ ...v3, snell_version: 4, snell_obfs: "" }), false);
+  assert.equal(isSnellSingboxCompatible(v3, true), false);
+
+  const v5 = { ...DEFAULT_SNELL_FIELDS, psk: "v5Secret", snell_version: 5 };
+  assert.equal(isSnellClashCompatible(v5), true);
+  assert.equal(isSnellSingboxCompatible(v5, true), true);
+  assert.equal(isSnellSingboxCompatible(v5, false), false);
+  assert.equal(isSnellClashCompatible({ ...v5, udp_port: "6161" }), false);
+  assert.equal(isSnellSingboxCompatible({ ...v5, udp_port: "6161" }, true), false);
+
+  const v6 = { ...DEFAULT_SNELL_FIELDS, psk: "Valid12Bytes", snell_version: 6, snell_mode: "unshaped" };
+  assert.equal(isSnellClashCompatible(v6), true);
+  assert.equal(isSnellSingboxCompatible(v6, true), true);
 
   const payload = buildSnellPayloadFields(v3);
   assert.deepEqual(payload, {

@@ -29,6 +29,7 @@ type Publish func(context.Context, string) api.M
 type service struct {
 	*api.State
 	publish       Publish
+	Compat        func() any
 	NotifyFailure func(id string, publish bool)
 	inflight      sync.Map // subscription ID -> completion channel
 }
@@ -94,6 +95,9 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 					continue
 				}
 				candidate := o
+				if strings.EqualFold(api.S(o, "type"), "snell") {
+					candidate = nodeparser.NormalizeSingboxSnellOutbound(o)
+				}
 				stlsTag := ""
 				if strings.EqualFold(api.S(o, "type"), "shadowsocks") && api.S(o, "plugin") == "" {
 					if via := api.S(o, "detour"); via != "" {
@@ -451,10 +455,14 @@ func (s *service) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 				}
 			}
 		}
-		_, by := nodeparser.Regions(p, plan.nodes)
+		var targetCompat []any
+		if s.Compat != nil {
+			targetCompat = []any{s.Compat()}
+		}
+		_, by := nodeparser.Regions(p, plan.nodes, targetCompat...)
 		nodes := make([]api.M, 0, len(plan.nodes))
 		for _, o := range plan.nodes {
-			row := api.Copy(nodeparser.Mask(o, by[api.S(o, "tag")]), "tag", "type", "proto_label", "server", "server_port", "transport_type", "has_obfs", "client_compat", "matched_regions")
+			row := api.Copy(nodeparser.Mask(o, by[api.S(o, "tag")], targetCompat...), "tag", "type", "proto_label", "server", "server_port", "transport_type", "has_obfs", "client_compat", "matched_regions")
 			if tag := original[api.S(o, "tag")]; tag != "" && tag != row["tag"] {
 				row["effective_tag"], row["tag"] = row["tag"], tag
 			}

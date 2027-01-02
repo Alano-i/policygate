@@ -70,6 +70,7 @@ import {
   applySnellVersionChange,
   buildSnellPayloadFields,
   isSnellClashCompatible,
+  isSnellSingboxCompatible,
   normalizeSnellVersion,
   validateSnellForm,
   type SnellDnsIpPrefChoice,
@@ -338,7 +339,9 @@ export function NodesManager({
     const reason = disabledFeed
       ? "请先启用该订阅"
       : !node.client_compat.singbox
-        ? "当前协议仅客户端（Surge / Mihomo）可用，不支持网关 sing-box 出口体检"
+        ? node.type === "snell"
+          ? "Snell 节点出口体检需网关 sing-box >= 1.14.0 且为标准 v4–v6 节点（不含独立 UDP 端口或 obfs-uri）"
+          : "当前协议仅客户端（Surge / Mihomo）可用，不支持网关 sing-box 出口体检"
         : features?.nexttrace_available
           ? ""
           : exitReason;
@@ -2731,12 +2734,12 @@ export function NodesManager({
                       setForm(applySnellVersionChange(form, normalizeSnellVersion(e.target.value, 6) as SnellVersion))
                     }
                   >
-                    <option value={6}>v6（最新，PSK 自动派生特征）</option>
-                    <option value={5}>v5（动态端口增强）</option>
-                    <option value={4}>v4</option>
-                    <option value={3}>v3（兼容 Mihomo / Clash）</option>
-                    <option value={2}>v2（兼容 Mihomo / Clash）</option>
-                    <option value={1}>v1（兼容 Mihomo / Clash）</option>
+                    <option value={6}>v6（最新，三端通用：sing-box 1.14+ / Mihomo / Surge）</option>
+                    <option value={5}>v5（三端通用：sing-box 1.14+ / Mihomo / Surge）</option>
+                    <option value={4}>v4（三端通用：sing-box 1.14+ / Mihomo / Surge）</option>
+                    <option value={3}>v3（兼容 Mihomo / Surge）</option>
+                    <option value={2}>v2（兼容 Mihomo / Surge）</option>
+                    <option value={1}>v1（兼容 Mihomo / Surge）</option>
                   </select>
                 </div>
                 <div>
@@ -2898,13 +2901,25 @@ export function NodesManager({
             )}
           </div>
 
-          {form.type === "snell" && (
-            <StatusBanner tone="info" compact>
-              {isSnellClashCompatible(form)
-                ? "Snell v1–v3 节点将同步下发至 Surge 与 Mihomo (Clash) 订阅；代理网关 sing-box 内核不支持私有 Snell 协议，编译网关配置时会自动安全跳过。"
-                : "Snell v4–v6（及独立 UDP 端口 / obfs-uri）为 Surge 专属协议特性，将原样下发至 Surge 订阅；网关 sing-box 与 Mihomo (Clash) 编译时会自动安全跳过。"}
-            </StatusBanner>
-          )}
+          {form.type === "snell" && (() => {
+            const gwKernel = features?.gateway_kernel;
+            const gwSupportsSnell =
+              features?.deployment_mode !== "client_only" &&
+              Boolean(gwKernel && (gwKernel.unlocked_features || []).includes("snell_outbound"));
+            const sbOk = isSnellSingboxCompatible(form, gwSupportsSnell);
+            const clashOk = isSnellClashCompatible(form);
+            return (
+              <StatusBanner tone="info" compact>
+                {sbOk
+                  ? "当前 Snell v4–v6 节点兼容 sing-box 1.14+、Mihomo 与 Surge 三端，发布后将在代理网关与各客户端订阅同步生效。"
+                  : clashOk
+                    ? form.snell_version <= 3
+                      ? "Snell v1–v3 节点将同步下发至 Surge 与 Mihomo 订阅；代理网关 sing-box 1.14+ 仅支持 Snell v4–v6，网关侧会自动安全跳过。"
+                      : "当前网关尚未确认 sing-box >= 1.14.0（或处于仅客户端模式），节点将下发至 Surge 与 Mihomo 订阅，网关侧自动安全跳过。"
+                    : "配置了独立 UDP 端口或自定义 obfs-uri 时为 Surge 专属参数，将原样下发至 Surge 订阅，网关 sing-box 与 Mihomo 编译时会自动安全跳过。"}
+              </StatusBanner>
+            );
+          })()}
 
           {form.type === "vless" && (
             <div className="p-3 rounded-lg space-y-2.5" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>

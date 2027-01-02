@@ -36,11 +36,18 @@ type DownloadOptions struct {
 	Nodes  []string `json:"nodes"`
 }
 
+func optionalCompat(v []any) compat {
+	if len(v) > 0 {
+		return compatibility(v[0])
+	}
+	return compatibility(nil)
+}
+
 // ResolveDownloadTargets uses the same eligible nodes and pruned group graph
 // as sing-box. The caller supplies a merged snapshot of enabled outbounds.
-func ResolveDownloadTargets(config map[string]any, proxies []map[string]any) DownloadOptions {
+func ResolveDownloadTargets(config map[string]any, proxies []map[string]any, targetCompat ...any) DownloadOptions {
 	j := snapshotJob(config, proxies)
-	j.resolveSingbox()
+	j.resolveSingbox(optionalCompat(targetCompat))
 	regions, groups, _ := j.groups()
 	return j.downloadOptions(regions, groups)
 }
@@ -97,8 +104,8 @@ func (o DownloadOptions) DownloadTarget(tag string) (valid, singleNode bool) {
 }
 
 // DownloadTarget checks a single tag without retaining the resolved options.
-func DownloadTarget(config map[string]any, proxies []map[string]any, tag string) (valid, singleNode bool) {
-	return ResolveDownloadTargets(config, proxies).DownloadTarget(tag)
+func DownloadTarget(config map[string]any, proxies []map[string]any, tag string, targetCompat ...any) (valid, singleNode bool) {
+	return ResolveDownloadTargets(config, proxies, targetCompat...).DownloadTarget(tag)
 }
 
 func renderOne(input, options, meta obj) string {

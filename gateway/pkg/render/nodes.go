@@ -63,12 +63,13 @@ func plugin(n obj) (string, obj) {
 
 var clashTypes = names("shadowsocks", "vmess", "trojan", "vless", "hysteria2", "tuic", "anytls", "socks", "snell")
 
-// SnellSpec 描述校验 Surge Snell (v1-v6) 与 Mihomo Snell (v1-v3) 导出兼容性的归一化字段。
+// SnellSpec 描述校验 sing-box 1.14+ (v4-v6)、Mihomo (v1-v6) 与 Surge (v1-v6) 导出兼容性的归一化字段。
 type SnellSpec struct {
 	Tag             string
 	Server          string
 	Port            any
 	PSK             string
+	UserKey         string
 	Version         int
 	HasReuse        bool
 	Reuse           bool
@@ -82,9 +83,90 @@ type SnellSpec struct {
 	InvalidType     bool
 }
 
+func validSnellV6Mode(mode string) bool {
+	switch mode {
+	case "", "default", "unshaped", "unsafe-raw":
+		return true
+	default:
+		return false
+	}
+}
+
+func validSnellDNSIPPref(pref string) bool {
+	switch pref {
+	case "", "default", "prefer-ipv4", "prefer-ipv6", "ipv4-only", "ipv6-only":
+		return true
+	default:
+		return false
+	}
+}
+
+func snellNoControlChars(values ...string) bool {
+	for _, s := range values {
+		if strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func validSnellEndpointAndPSK(server, psk string) bool {
+	srv := strings.TrimSpace(server)
+	if srv == "" || srv != server || strings.ContainsAny(srv, " \t") {
+		return false
+	}
+	return strings.TrimSpace(psk) != "" && strings.TrimSpace(psk) == psk
+}
+
+// SingboxSnellCompatible 按 SagerNet/sing-box 1.14+ (option.SnellOutboundOptions) 校验节点规格兼容性。
+// sing-box 原生支持 Snell v4 与 v6（Snell v5 服务端向下兼容 v4 客户端握手），不支持 v1-v3、独立 udp-port 或 obfs-uri。
+func SingboxSnellCompatible(s SnellSpec) bool {
+	if s.InvalidType || !validSnellEndpointAndPSK(s.Server, s.PSK) || portNumber(s.Port) == 0 {
+		return false
+	}
+	if !snellNoControlChars(s.Tag, s.Server, s.PSK, s.UserKey, s.Obfs, s.ObfsHost, s.Mode, s.DNSIPPreference) {
+		return false
+	}
+	if s.Version < 4 || s.Version > 6 {
+		return false
+	}
+	if s.UDPPort != 0 || strings.TrimSpace(s.ObfsURI) != "" {
+		return false
+	}
+	if len(s.UserKey) > 255 || (s.UserKey != "" && s.Version != 6) {
+		return false
+	}
+	ob := strings.ToLower(strings.TrimSpace(s.Obfs))
+	host := strings.TrimSpace(s.ObfsHost)
+	mode := strings.ToLower(strings.TrimSpace(s.Mode))
+	pref := strings.ToLower(strings.TrimSpace(s.DNSIPPreference))
+	if s.Version == 6 {
+		if len(s.PSK) < 12 || len(s.PSK) > 255 {
+			return false
+		}
+		if (ob != "" && ob != "none") || host != "" {
+			return false
+		}
+		return validSnellV6Mode(mode) && validSnellDNSIPPref(pref)
+	}
+	if mode != "" || pref != "" {
+		return false
+	}
+	if ob != "" && ob != "none" && ob != "http" && ob != "tls" {
+		return false
+	}
+	if (ob == "" || ob == "none") && host != "" {
+		return false
+	}
+	return true
+}
+
 // SurgeSnellCompatible 按 Surge 官方手册校验 Snell v1-v6 字段合法性、版本专属参数边界及防行注入约束。
 func SurgeSnellCompatible(s SnellSpec) bool {
-	if s.InvalidType || strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 || strings.TrimSpace(s.PSK) == "" || strings.TrimSpace(s.PSK) != s.PSK {
+	if s.InvalidType || !validSnellEndpointAndPSK(s.Server, s.PSK) || portNumber(s.Port) == 0 {
+		return false
+	}
+	if s.UserKey != "" {
 		return false
 	}
 	if s.Version < 1 || s.Version > 6 {
@@ -112,10 +194,7 @@ func SurgeSnellCompatible(s SnellSpec) bool {
 		if ob != "" || host != "" || uri != "" {
 			return false
 		}
-		if mode != "" && mode != "default" && mode != "unshaped" && mode != "unsafe-raw" {
-			return false
-		}
-		if pref != "" && pref != "default" && pref != "prefer-ipv4" && pref != "prefer-ipv6" && pref != "ipv4-only" && pref != "ipv6-only" {
+		if !validSnellV6Mode(mode) || !validSnellDNSIPPref(pref) {
 			return false
 		}
 	case s.Version == 4 || s.Version == 5:
@@ -145,22 +224,43 @@ func SurgeSnellCompatible(s SnellSpec) bool {
 	return true
 }
 
-// ClashSnellCompatible 校验 Snell 节点是否可无损导出为 Mihomo / Clash snell 代理（仅支持 v1-v3）。
+// ClashSnellCompatible 按 MetaCubeX/mihomo 源码 (adapter/outbound/snell.go) 校验 Snell v1-v6 兼容性。
 func ClashSnellCompatible(s SnellSpec) bool {
-	if s.InvalidType || strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 || strings.TrimSpace(s.PSK) == "" {
+	if s.InvalidType || !validSnellEndpointAndPSK(s.Server, s.PSK) || portNumber(s.Port) == 0 {
 		return false
 	}
-	if s.Version < 1 || s.Version > 3 {
+	if !snellNoControlChars(s.Tag, s.Server, s.PSK, s.UserKey, s.Obfs, s.ObfsHost, s.Mode, s.DNSIPPreference) {
 		return false
 	}
-	if s.UDPPort != 0 || strings.TrimSpace(s.ObfsURI) != "" || strings.TrimSpace(s.Mode) != "" || strings.TrimSpace(s.DNSIPPreference) != "" {
+	if s.Version < 1 || s.Version > 6 {
+		return false
+	}
+	if s.UDPPort != 0 || strings.TrimSpace(s.ObfsURI) != "" {
+		return false
+	}
+	if len(s.UserKey) > 255 || (s.UserKey != "" && s.Version != 6) {
 		return false
 	}
 	ob := strings.ToLower(strings.TrimSpace(s.Obfs))
-	if ob != "" && ob != "http" && ob != "tls" {
+	host := strings.TrimSpace(s.ObfsHost)
+	mode := strings.ToLower(strings.TrimSpace(s.Mode))
+	pref := strings.ToLower(strings.TrimSpace(s.DNSIPPreference))
+	if s.Version == 6 {
+		if len(s.PSK) < 12 || len(s.PSK) > 255 {
+			return false
+		}
+		if (ob != "" && ob != "none") || host != "" {
+			return false
+		}
+		return validSnellV6Mode(mode) && validSnellDNSIPPref(pref)
+	}
+	if mode != "" || pref != "" {
 		return false
 	}
-	if ob == "" && strings.TrimSpace(s.ObfsHost) != "" {
+	if ob != "" && ob != "none" && ob != "http" && ob != "tls" {
+		return false
+	}
+	if (ob == "" || ob == "none") && host != "" {
 		return false
 	}
 	return true
@@ -202,7 +302,12 @@ func snellSpecFromObj(n obj) SnellSpec {
 	tag, okT := socks5StringField(n, "tag")
 	srv, okSrv := socks5StringField(n, "server")
 	psk, okP := socks5StringField(n, "psk")
-	ob, okOb := socks5StringField(n, "obfs")
+	userKey, okUK := socks5StringField(n, "userkey")
+	ob, okOb1 := socks5StringField(n, "obfs")
+	obMode, okOb2 := socks5StringField(n, "obfs_mode")
+	if ob == "" {
+		ob = obMode
+	}
 	obHost, okOh := socks5StringField(n, "obfs_host")
 	obURI, okOu := socks5StringField(n, "obfs_uri")
 	mode, okM := socks5StringField(n, "mode")
@@ -216,12 +321,19 @@ func snellSpecFromObj(n obj) SnellSpec {
 		}
 	}
 	reuseVal, hasReuse, okR := snellBoolField(n, "reuse")
-	tfoVal, _, okTFO := snellBoolField(n, "tfo")
+	tfo1, hasTFO1, okTFO1 := snellBoolField(n, "tfo")
+	tfo2, _, okTFO2 := snellBoolField(n, "tcp_fast_open")
+	tfoVal := tfo1
+	if !hasTFO1 {
+		tfoVal = tfo2
+	}
+	hasUnexpectedLayer := n != nil && ((n.has("tls") && n.get("tls") != nil) || (n.has("transport") && n.get("transport") != nil))
 	return SnellSpec{
 		Tag:             tag,
 		Server:          srv,
 		Port:            n.get("server_port"),
 		PSK:             psk,
+		UserKey:         userKey,
 		Version:         ver,
 		HasReuse:        hasReuse,
 		Reuse:           reuseVal,
@@ -232,8 +344,57 @@ func snellSpecFromObj(n obj) SnellSpec {
 		ObfsURI:         obURI,
 		Mode:            mode,
 		DNSIPPreference: pref,
-		InvalidType:     !okT || !okSrv || !okP || !okOb || !okOh || !okOu || !okM || !okPref || !okV || !okUP || !okR || !okTFO,
+		InvalidType:     !okT || !okSrv || !okP || !okUK || !okOb1 || !okOb2 || !okOh || !okOu || !okM || !okPref || !okV || !okUP || !okR || !okTFO1 || !okTFO2 || hasUnexpectedLayer,
 	}
+}
+
+// singboxSnellOutbound 按 sing-box 1.14+ option.SnellOutboundOptions 白名单构造原生出站对象，
+// 将 Snell v5 归一化为线级兼容的 version: 4，并转换 obfs_mode / tcp_fast_open / domain_strategy。
+func singboxSnellOutbound(n obj) obj {
+	spec := snellSpecFromObj(n)
+	ver := spec.Version
+	if ver == 5 {
+		ver = 4
+	}
+	out := newObj(
+		"type", "snell",
+		"tag", n.s("tag"),
+		"server", n.s("server"),
+		"server_port", portNumber(n.get("server_port")),
+		"psk", n.s("psk"),
+		"version", ver,
+	)
+	if ver == 6 && spec.UserKey != "" {
+		out.set("userkey", spec.UserKey)
+	}
+	if spec.HasReuse {
+		out.set("reuse", spec.Reuse)
+	}
+	if spec.TFO {
+		out.set("tcp_fast_open", true)
+	}
+	if ver == 4 {
+		if ob := strings.ToLower(strings.TrimSpace(spec.Obfs)); ob != "" && ob != "none" {
+			out.set("obfs_mode", ob)
+			if host := strings.TrimSpace(spec.ObfsHost); host != "" {
+				out.set("obfs_host", host)
+			}
+		}
+	} else if ver == 6 {
+		if mode := strings.ToLower(strings.TrimSpace(spec.Mode)); mode != "" {
+			out.set("mode", mode)
+		}
+	}
+	if pref := strings.ToLower(strings.TrimSpace(spec.DNSIPPreference)); pref != "" && pref != "default" {
+		out.set("domain_strategy", strings.ReplaceAll(pref, "-", "_"))
+	}
+	for _, k := range append([]string{"detour"}, DirectDialOptionKeys()...) {
+		if k == "tcp_fast_open" || (k == "domain_strategy" && out.has("domain_strategy")) {
+			continue
+		}
+		out.optional(k, n, k)
+	}
+	return out
 }
 
 // SOCKS5Spec 描述校验 SOCKS 节点向 Clash / Surge 导出兼容性所需的归一化字段。
@@ -399,20 +560,39 @@ func clashProxy(n obj) obj {
 			p.set("username", n.s("username"), "password", n.s("password"))
 		}
 	case "snell":
-		ver, _ := snellIntField(n, "version", 1)
-		p.set("psk", n.s("psk"), "version", ver, "udp", true)
-		if b, present, ok := snellBoolField(n, "reuse"); ok && present {
-			p.set("reuse", b)
+		spec := snellSpecFromObj(n)
+		ver := spec.Version
+		// Mihomo 源码规定 Snell v1/v2 不支持 UDP（写 udp: true 会报错拒绝加载），v3-v6 原生支持 UDP over TCP。
+		p.set("psk", n.s("psk"), "version", ver, "udp", ver >= 3)
+		if ver == 6 && spec.UserKey != "" {
+			p.set("userkey", spec.UserKey)
 		}
-		if n.truth("tfo") {
+		if spec.HasReuse {
+			p.set("reuse", spec.Reuse)
+		}
+		if spec.TFO {
 			p.set("tfo", true)
 		}
-		if ob := strings.ToLower(strings.TrimSpace(n.s("obfs"))); ob != "" {
-			opts := newObj("mode", ob)
-			if host := strings.TrimSpace(n.s("obfs_host")); host != "" {
-				opts.set("host", host)
+		if ver <= 5 {
+			if ob := strings.ToLower(strings.TrimSpace(spec.Obfs)); ob != "" && ob != "none" {
+				opts := newObj("mode", ob)
+				if host := strings.TrimSpace(spec.ObfsHost); host != "" {
+					opts.set("host", host)
+				}
+				p.set("obfs-opts", opts)
 			}
-			p.set("obfs-opts", opts)
+		} else if ver == 6 {
+			if mode := strings.ToLower(strings.TrimSpace(spec.Mode)); mode != "" {
+				p.set("mode", mode)
+			}
+		}
+		if ipVer := map[string]string{
+			"prefer-ipv4": "ipv4-prefer",
+			"prefer-ipv6": "ipv6-prefer",
+			"ipv4-only":   "ipv4",
+			"ipv6-only":   "ipv6",
+		}[strings.ToLower(strings.TrimSpace(spec.DNSIPPreference))]; ipVer != "" {
+			p.set("ip-version", ipVer)
 		}
 	default:
 		if t == "hysteria2" {

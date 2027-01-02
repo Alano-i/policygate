@@ -85,7 +85,7 @@ func validationSecrets(doc map[string]any) []string {
 		case map[string]any:
 			for key, item := range v {
 				switch strings.ToLower(key) {
-				case "auth_key", "secret", "password", "token", "authorization", "private_key", "uuid":
+				case "auth_key", "secret", "password", "token", "authorization", "private_key", "uuid", "psk", "userkey":
 					if str, ok := item.(string); ok && str != "" {
 						values = append(values, str)
 					}

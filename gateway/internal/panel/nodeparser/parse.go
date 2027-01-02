@@ -801,6 +801,26 @@ func Clash(p api.M) api.M {
 		}
 		if rawPref := api.Default(p["dns-ip-preference"], p["dns_ip_preference"]); rawPref != nil {
 			m["dns_ip_preference"] = rawPref
+		} else if rawIPVer := api.Default(p["ip-version"], p["ip_version"]); rawIPVer != nil {
+			if mapped := map[string]string{
+				"ipv4-prefer": "prefer-ipv4",
+				"ipv6-prefer": "prefer-ipv6",
+				"ipv4":        "ipv4-only",
+				"ipv6":        "ipv6-only",
+				"dual":        "default",
+			}[strings.ToLower(strings.TrimSpace(api.Str(rawIPVer)))]; mapped != "" {
+				m["dns_ip_preference"] = mapped
+			}
+		}
+		if v, exists := p["userkey"]; exists && v != nil {
+			switch x := v.(type) {
+			case string:
+				m["userkey"] = x
+			case int, int64, uint64, float64:
+				m["userkey"] = scalarString(x)
+			default:
+				return nil
+			}
 		}
 		if rawObfs := api.Default(p["obfs-opts"], p["obfs_opts"]); rawObfs != nil {
 			ob := api.Obj(rawObfs)
@@ -1158,6 +1178,14 @@ func buildSnellFields(o, m, old api.M) bool {
 	put(o, "obfs_uri", obURI)
 
 	canInheritV6 := ver == 6
+	userKey, ok := pickStr([]string{"userkey"}, "userkey", canInheritV6)
+	if !ok {
+		return false
+	}
+	if userKey != "" && (!canInheritV6 || len(userKey) > 255) {
+		return false
+	}
+	put(o, "userkey", userKey)
 	mode, ok := pickStr([]string{"snell_mode", "mode"}, "mode", canInheritV6)
 	if !ok {
 		return false
@@ -1169,5 +1197,50 @@ func buildSnellFields(o, m, old api.M) bool {
 	put(o, "mode", strings.ToLower(mode))
 	put(o, "dns_ip_preference", strings.ToLower(pref))
 
+	if userKey != "" {
+		return render.SingboxSnellCompatible(snellSpecFromMap(o)) || render.ClashSnellCompatible(snellSpecFromMap(o))
+	}
 	return render.SurgeSnellCompatible(snellSpecFromMap(o))
+}
+
+// NormalizeSingboxSnellOutbound 将外部 sing-box JSON 订阅中的原生 snell 出站字段
+// （obfs_mode / tcp_fast_open / domain_strategy）归一化为面板统一存储结构。
+func NormalizeSingboxSnellOutbound(o api.M) api.M {
+	if o == nil || !strings.EqualFold(api.S(o, "type"), "snell") {
+		return o
+	}
+	out := maps.Clone(o)
+	out["type"] = "snell"
+	if out["obfs"] == nil && out["obfs_mode"] != nil {
+		if ob, ok := out["obfs_mode"].(string); ok {
+			ob = strings.ToLower(strings.TrimSpace(ob))
+			if ob != "" && ob != "none" {
+				out["obfs"] = ob
+			}
+			delete(out, "obfs_mode")
+		}
+	}
+	if out["tfo"] == nil && out["tcp_fast_open"] != nil {
+		if b, ok := out["tcp_fast_open"].(bool); ok {
+			if b {
+				out["tfo"] = true
+			}
+			delete(out, "tcp_fast_open")
+		}
+	}
+	if ver, ok := parseStrictInt(out["version"]); ok && ver == 6 && out["dns_ip_preference"] == nil {
+		rawStrat := api.S(out, "domain_strategy")
+		if rawStrat == "" {
+			rawStrat = api.S(api.Obj(out["domain_resolver"]), "strategy")
+		}
+		if mapped := map[string]string{
+			"prefer_ipv4": "prefer-ipv4",
+			"prefer_ipv6": "prefer-ipv6",
+			"ipv4_only":   "ipv4-only",
+			"ipv6_only":   "ipv6-only",
+		}[strings.ToLower(strings.TrimSpace(rawStrat))]; mapped != "" {
+			out["dns_ip_preference"] = mapped
+		}
+	}
+	return out
 }

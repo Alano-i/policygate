@@ -78,7 +78,9 @@ func (s *Service) compile() *batch {
 }
 func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
 	inventory, err := nodeparser.SnapshotWithSources(s.State)
-	c := compiler.ForPublishInventory(p, inventory)
+	snapshot := s.Kernel.Resolve(false, false)
+	compat := kernelcaps.Compat(snapshot)
+	c := compiler.ForPublishInventory(p, inventory, compat)
 	if err != nil {
 		c.Errors = append(c.Errors, "节点读取失败")
 		c.OK = false
@@ -87,13 +89,12 @@ func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
 		c.Errors = append(c.Errors, "草稿读取失败")
 		c.OK = false
 	}
-	snapshot := s.Kernel.Resolve(false, false)
 	return &batch{
 		nodes:  inventory.Nodes,
 		raw:    raw,
 		policy: p,
 		result: c,
-		compat: kernelcaps.Compat(snapshot),
+		compat: compat,
 		kernel: api.Copy(snapshot, "driver", "effective_version", "effective_profile", "detected_version", "version_override", "source", "stale", "tags_known", "tags", "version_drift_warning"),
 	}
 }

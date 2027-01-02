@@ -116,11 +116,22 @@ export function validateSnellForm(
   return null;
 }
 
-// 判断当前 Snell 表单参数是否同时兼容 Mihomo (Clash)。
+// 判断当前 Snell 表单参数是否兼容 Mihomo (Clash)：支持 v1-v6（无独立 udp-port 与自定义 obfs-uri）。
 export function isSnellClashCompatible(fields: SnellFormFields): boolean {
   return (
     fields.snell_version >= 1 &&
-    fields.snell_version <= 3 &&
+    fields.snell_version <= 6 &&
+    fields.udp_port.trim() === "" &&
+    (fields.snell_obfs !== "http" || fields.obfs_uri.trim() === "")
+  );
+}
+
+// 判断当前 Snell 表单参数是否兼容 sing-box 1.14+ 原生 snell 出站：支持 v4-v6（无独立 udp-port 与自定义 obfs-uri）。
+export function isSnellSingboxCompatible(fields: SnellFormFields, gatewaySupportsSnell = true): boolean {
+  return (
+    gatewaySupportsSnell &&
+    fields.snell_version >= 4 &&
+    fields.snell_version <= 6 &&
     fields.udp_port.trim() === "" &&
     (fields.snell_obfs !== "http" || fields.obfs_uri.trim() === "")
   );

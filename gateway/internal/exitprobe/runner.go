@@ -76,7 +76,7 @@ func (r Request) chain() ([]map[string]any, error) {
 		}
 		typ, _ := o["type"].(string)
 		switch typ {
-		case "shadowsocks", "shadowtls", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls", "http", "socks":
+		case "shadowsocks", "shadowtls", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls", "http", "socks", "snell":
 		default:
 			return nil, ErrInvalid
 		}

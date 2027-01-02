@@ -8,8 +8,9 @@ import (
 // ExitOutbounds uses the publishing graph but emits only the requested
 // landing node and its concrete relays. Never start a selector or urltest.
 func ExitOutbounds(config map[string]any, proxies []map[string]any, target, version string) ([]map[string]any, error) {
+	c := compatibility(version)
 	j := snapshotJob(config, proxies)
-	problems := j.resolveSingbox()
+	problems := j.resolveSingbox(c)
 	regions, groups, _ := j.groups()
 	nodes := map[string]obj{}
 	for _, node := range j.nodes {
@@ -79,7 +80,6 @@ func ExitOutbounds(config map[string]any, proxies []map[string]any, target, vers
 		expanded = append(expanded, node)
 	}
 	chain = expanded
-	c := compatibility(version)
 	// All supported versions accept typed resolvers. Never refer to DNS
 	// tags owned by a live gateway or emit deprecated domain_strategy.
 	c.removeStrategy = true
