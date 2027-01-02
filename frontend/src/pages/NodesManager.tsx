@@ -2922,7 +2922,7 @@ export function NodesManager({
                         : "当前网关尚未确认 sing-box >= 1.14.0（或处于仅客户端模式），节点将下发至 Surge 与 Mihomo 订阅，网关侧自动安全跳过。"
                       : surgeOk
                         ? "配置了独立 UDP 端口或自定义 obfs-uri 时为 Surge 专属参数，将原样下发至 Surge 订阅，网关 sing-box 与 Mihomo 编译时会自动安全跳过。"
-                        : "当前 Snell 版本与混淆组合无效，请检查版本专属混淆参数。"}
+                        : "当前 Snell 参数组合无效，请检查版本专属混淆参数或独立 UDP 端口范围（1–65535）。"}
               </StatusBanner>
             );
           })()}

@@ -107,6 +107,9 @@ test("isSnellClashCompatible, isSnellSingboxCompatible, and buildSnellPayloadFie
   assert.equal(isSnellSingboxCompatible(v5, false), false);
   assert.equal(isSnellClashCompatible({ ...v5, udp_port: "6161" }), false);
   assert.equal(isSnellSingboxCompatible({ ...v5, udp_port: "6161" }, true), false);
+  assert.equal(isSnellSurgeCompatible({ ...v5, udp_port: "6161" }), true);
+  assert.equal(isSnellSurgeCompatible({ ...v5, udp_port: "70000" }), false);
+  assert.equal(isSnellSurgeCompatible({ ...v5, udp_port: "abc" }), false);
 
   const v6 = { ...DEFAULT_SNELL_FIELDS, psk: "Valid12Bytes", snell_version: 6, snell_mode: "unshaped" };
   assert.equal(isSnellClashCompatible(v6), true);
