@@ -58,6 +58,8 @@ BYPASS_MARK="0x0200"
 PBR_TABLE="${PBR_RETURN_TABLE:-${PBR_TABLE:-90}}"
 PBR_MARK="0x1000"
 PBR_PREF="${PBR_PREF:-2000}"
+IFACE_STATE_DIR="${GATEWAY_DATAPLANE_STATE_DIR:-/run/policygate}"
+IFACE_STATE="$IFACE_STATE_DIR/dataplane-ifaces.state"
 
 PBR_READY_RETRIES="${GATEWAY_PBR_READY_RETRIES:-8}"
 case "$PBR_READY_RETRIES" in
@@ -368,7 +370,29 @@ EOF
   done
 }
 
+# Record only interfaces used by a successful full PBR apply. A missing
+# runtime file (e.g. a read-only /run) must not disable route-only repair.
+record_pbr_ifaces() {
+  [ "$MODE" = pbr_return ] || return 0
+  iface_tmp=''
+  if mkdir -p "$IFACE_STATE_DIR" &&
+     iface_tmp="$(mktemp "$IFACE_STATE.XXXXXX")" &&
+     printf '%s %s\n' "$TRANSIT_IFACE" "$LAN_IFACE" > "$iface_tmp" &&
+     mv -f "$iface_tmp" "$IFACE_STATE"; then
+    return 0
+  fi
+  [ -z "$iface_tmp" ] || rm -f "$iface_tmp" || true
+  log_info "WARN: unable to record PBR interfaces in $IFACE_STATE"
+}
+
+pbr_ifaces_unchanged() {
+  [ -r "$IFACE_STATE" ] || return 0
+  read -r old_transit old_lan < "$IFACE_STATE" || return 0
+  [ "$old_transit" = "$TRANSIT_IFACE" ] && [ "$old_lan" = "$LAN_IFACE" ]
+}
+
 clear_rules() {
+  rm -f "$IFACE_STATE" || log_info "WARN: unable to clear $IFACE_STATE"
   if is_truthy "$RA_ACL_ENABLED"; then
     clear_ra_acl
   fi
@@ -1087,7 +1111,7 @@ reconcile_dataplane() {
   validate_inputs
   case "$MODE:$ENGINE" in
     pbr_return:tproxy)
-      if nft list table inet policygate_pbr >/dev/null 2>&1 && nft list table inet policygate_tproxy >/dev/null 2>&1; then
+      if pbr_ifaces_unchanged && nft list table inet policygate_pbr >/dev/null 2>&1 && nft list table inet policygate_tproxy >/dev/null 2>&1; then
         if ! route_present -4 "$PBR_TABLE" "default via ${PBR_GW} dev ${TRANSIT_IFACE}"; then
           ip -4 route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
         fi
@@ -1108,6 +1132,7 @@ reconcile_dataplane() {
       apply_sysctls
       apply_tproxy
       apply_ra_acl
+      record_pbr_ifaces
       ;;
     side_router:tproxy)
       if nft list table inet policygate_tproxy >/dev/null 2>&1; then
@@ -1165,6 +1190,7 @@ case "${1:-apply}" in
       apply_tun_routes
     fi
     apply_ra_acl
+    record_pbr_ifaces
     ;;
   reconcile)
     reconcile_dataplane

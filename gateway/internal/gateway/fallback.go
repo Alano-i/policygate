@@ -225,41 +225,6 @@ func (st *fallbackGroupState) resetTracking() {
 	clear(st.lastSampleSeq)
 }
 
-func (st *fallbackGroupState) cloneState() *fallbackGroupState {
-	cp := *st
-	cp.evalSem = nil
-	if st.recoverSuccesses != nil {
-		cp.recoverSuccesses = make(map[string]int, len(st.recoverSuccesses))
-		for k, v := range st.recoverSuccesses {
-			cp.recoverSuccesses[k] = v
-		}
-	}
-	if st.lastSampleSeq != nil {
-		cp.lastSampleSeq = make(map[string]uint64, len(st.lastSampleSeq))
-		for k, v := range st.lastSampleSeq {
-			cp.lastSampleSeq[k] = v
-		}
-	}
-	return &cp
-}
-
-func (st *fallbackGroupState) commitFrom(src *fallbackGroupState) {
-	st.mode = src.mode
-	st.expectedNow = src.expectedNow
-	st.actualNow = src.actualNow
-	st.consecutiveFailures = src.consecutiveFailures
-	st.primaryRecoverSuccesses = src.primaryRecoverSuccesses
-	st.recoverSuccesses = src.recoverSuccesses
-	st.lastSampleSeq = src.lastSampleSeq
-	st.lastProbeAt = src.lastProbeAt
-	st.lastProbeLatencyMS = src.lastProbeLatencyMS
-	st.lastSwitchAt = src.lastSwitchAt
-	st.lastReason = src.lastReason
-	st.nextProbeAt = src.nextProbeAt
-	st.degradedLogged = src.degradedLogged
-	st.stateSeq++
-}
-
 func (st *fallbackGroupState) consumeSample(member string, seq uint64) bool {
 	if seq == 0 {
 		return true
@@ -567,10 +532,9 @@ func (c *FallbackController) StatusSnapshot() FallbackStatusSnapshot {
 	return snap
 }
 
-// Resume exits manual_override for a specific group (or all overridden groups if groupTag is empty)
-// and triggers an immediate evaluation cycle scoped to those groups.
-// Target group state is mutated only after acquiring the group's per-group evaluation lock under
-// the combined request and generation context, preserving manual_override on timeout or cancellation.
+// Resume returns the selected group (or all overridden groups) to automatic
+// management. Only the live selector snapshot is needed here. The generation's
+// background loop handles health probes and any subsequent failback.
 func (c *FallbackController) Resume(ctx context.Context, groupTag string) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -613,38 +577,7 @@ func (c *FallbackController) Resume(ctx context.Context, groupTag string) (int, 
 	evalCtx, cancelEval := bindGenerationContext(ctx, gen.ctx)
 	defer cancelEval()
 
-	var resumed int
-	var firstErr error
-
-	if len(targets) == 1 {
-		ok, err := c.resumeSingleGroup(evalCtx, gen, targets[0], groupTag != "")
-		if ok {
-			resumed = 1
-		}
-		firstErr = err
-	} else {
-		var (
-			resMu sync.Mutex
-			wg    sync.WaitGroup
-		)
-		for _, st := range targets {
-			wg.Add(1)
-			go func(target *fallbackGroupState) {
-				defer wg.Done()
-				ok, err := c.resumeSingleGroup(evalCtx, gen, target, false)
-				resMu.Lock()
-				if ok {
-					resumed++
-				}
-				if err != nil && firstErr == nil {
-					firstErr = err
-				}
-				resMu.Unlock()
-			}(st)
-		}
-		wg.Wait()
-	}
-
+	resumed, err := c.resumeGroups(evalCtx, gen, targets, groupTag != "")
 	if resumed > 0 && gen.ctx.Err() == nil {
 		if c.logs != nil {
 			if groupTag != "" {
@@ -655,102 +588,56 @@ func (c *FallbackController) Resume(ctx context.Context, groupTag string) (int, 
 		}
 		c.signalWakeForGen(gen)
 	}
-	if firstErr != nil {
-		if ctx.Err() != nil {
-			return resumed, ctx.Err()
-		}
-		return resumed, firstErr
-	}
-	return resumed, nil
+	return resumed, err
 }
 
-func (c *FallbackController) resumeSingleGroup(evalCtx context.Context, gen *fallbackGeneration, st *fallbackGroupState, explicit bool) (bool, error) {
-	if err := acquireGroupEval(evalCtx, st); err != nil {
-		return false, err
+func (c *FallbackController) resumeGroups(ctx context.Context, gen *fallbackGeneration, targets []*fallbackGroupState, explicit bool) (int, error) {
+	// Take group locks in generation order so no concurrent selection can
+	// invalidate the shared snapshot between reading it and committing it.
+	for _, st := range targets {
+		if err := acquireGroupEval(ctx, st); err != nil {
+			return 0, err
+		}
+		defer releaseGroupEval(st)
 	}
-	defer releaseGroupEval(st)
-
-	if gen.ctx.Err() != nil {
-		return false, context.Canceled
-	}
-	if err := evalCtx.Err(); err != nil {
-		return false, err
-	}
-
+	proxies, err := c.fetchProxiesForGen(ctx, gen)
 	c.mu.Lock()
-	if !explicit && st.mode != fallbackModeManualOverride {
-		c.mu.Unlock()
-		return false, nil
+	defer c.mu.Unlock()
+	if c.active != gen || gen.ctx.Err() != nil {
+		return 0, context.Canceled
 	}
-	c.mu.Unlock()
-
-	// Fetch proxies before staging or clearing manual_override so a failed or timed-out
-	// snapshot request propagates the error and leaves manual_override intact.
-	proxies, fetchErr := c.fetchProxiesForGen(evalCtx, gen)
-	if gen.ctx.Err() != nil {
-		return false, context.Canceled
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
 	}
-	if err := evalCtx.Err(); err != nil {
-		return false, err
+	if err != nil {
+		return 0, err
 	}
-	if fetchErr != nil {
-		return false, fetchErr
+	for _, st := range targets {
+		live := strings.TrimSpace(proxies[st.spec.Tag].Now)
+		if live == "" || indexOfString(st.spec.Members, live) < 0 {
+			return 0, fmt.Errorf("invalid live selection for fallback group %q", st.spec.Tag)
+		}
 	}
 
 	now := c.clock()
-	c.mu.Lock()
-	if !explicit && st.mode != fallbackModeManualOverride {
-		c.mu.Unlock()
-		return false, nil
-	}
-	staged := st.cloneState()
-	c.mu.Unlock()
-
-	// Seed expectedNow/actualNow from the freshly fetched Clash API snapshot so
-	// calling Resume immediately after a manual switch (before the next periodic
-	// tick) does not re-trigger manual_override inside evaluateGroupHeld.
-	if info, ok := proxies[st.spec.Tag]; ok {
-		if liveNow := strings.TrimSpace(info.Now); liveNow != "" {
-			staged.actualNow = liveNow
-			staged.expectedNow = liveNow
+	resumed := 0
+	for _, st := range targets {
+		if !explicit && st.mode != fallbackModeManualOverride {
+			continue
 		}
-	}
-	staged.mode = fallbackModeAuto
-	if staged.expectedNow != staged.primary {
-		staged.mode = fallbackModeFailover
-	}
-	staged.resetTracking()
-	staged.lastSwitchAt = time.Time{} // allow immediate failback on resume
-	staged.lastReason = "manual_resumed"
-	staged.nextProbeAt = now
-
-	switched, evalErr := c.evaluateGroupHeld(evalCtx, gen, proxies, staged)
-	if switched {
-		if gen.ctx.Err() == nil {
-			resumed := staged.mode != fallbackModeManualOverride
-			c.mu.Lock()
-			staged.nextProbeAt = c.clock().Add(st.interval)
-			st.commitFrom(staged)
-			c.mu.Unlock()
-			return resumed, nil
+		st.actualNow = strings.TrimSpace(proxies[st.spec.Tag].Now)
+		st.expectedNow = st.actualNow
+		st.mode = fallbackModeAuto
+		if st.actualNow != st.primary {
+			st.mode = fallbackModeFailover
 		}
-		return false, context.Canceled
+		st.resetTracking()
+		st.lastSwitchAt = time.Time{}
+		st.lastReason = "manual_resumed"
+		st.nextProbeAt = now
+		st.stateSeq++
+		resumed++
 	}
-	if gen.ctx.Err() != nil {
-		return false, context.Canceled
-	}
-	if err := evalCtx.Err(); err != nil {
-		return false, err
-	}
-	if evalErr != nil {
-		return false, evalErr
-	}
-
-	resumed := staged.mode != fallbackModeManualOverride
-	c.mu.Lock()
-	staged.nextProbeAt = c.clock().Add(st.interval)
-	st.commitFrom(staged)
-	c.mu.Unlock()
 	return resumed, nil
 }
 

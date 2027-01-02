@@ -172,6 +172,18 @@ func (m *mockClashServer) getDelayCalls(node string) int {
 	return m.delayCalls[node]
 }
 
+func waitForFallbackPrimary(t *testing.T, ctrl *FallbackController, mock *mockClashServer, group, primary string) {
+	t.Helper()
+	waitForCondition(t, 2*time.Second, "background failback of "+group, func() bool {
+		for _, st := range ctrl.StatusSnapshot().Groups {
+			if st.Tag == group {
+				return st.Mode == fallbackModeAuto && st.ActualNow == primary && st.ExpectedNow == primary && mock.getNow(group) == primary
+			}
+		}
+		return false
+	})
+}
+
 func TestFallbackControllerSteadyIPFailoverAndFailbackWithSpecialChars(t *testing.T) {
 	const (
 		secret = "test-clash-secret-token"
@@ -365,9 +377,7 @@ func TestFallbackControllerManualOverrideRescueAndResume(t *testing.T) {
 	if err != nil || resumed != 1 {
 		t.Fatalf("Resume failed: resumed=%d err=%v", resumed, err)
 	}
-	if got := mock.getNow("us-region"); got != "US-1" {
-		t.Fatalf("expected Resume to restore healthy primary US-1, got %q", got)
-	}
+	waitForFallbackPrimary(t, ctrl, mock, "us-region", "US-1")
 
 	// Manual override again -> overridden node dies -> rescue failover kicks in!
 	mock.setProxy("us-region", "Selector", "US-2")
@@ -622,6 +632,9 @@ func TestFallbackResumeScopedAndSampleDeduplicated(t *testing.T) {
 		}
 	}
 
+	waitForFallbackPrimary(t, ctrl, mock, "A", "a1")
+	waitForFallbackPrimary(t, ctrl, mock, "D", "d1")
+
 	// B must remain untouched: still on b1, failures still 1, nextProbeAt unchanged, probe count still 1.
 	ctrl.mu.Lock()
 	bNextAfter := ctrl.groups["B"].nextProbeAt
@@ -866,20 +879,21 @@ func TestFallbackGenerationFencingOnApplyAndStop(t *testing.T) {
 			mock.setDelay("A", 20)
 			mock.setDelay("B", 30)
 
-			probeStarted := make(chan struct{})
-			releaseProbe := make(chan struct{})
-			var started, released sync.Once
+			snapshotStarted := make(chan struct{})
+			releaseSnapshot := make(chan struct{})
+			var released sync.Once
+			var holdSnapshot atomic.Bool
 			var fenced atomic.Bool
 			var latePuts atomic.Int32
-			release := func() { released.Do(func() { close(releaseProbe) }) }
+			release := func() { released.Do(func() { close(releaseSnapshot) }) }
 
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet && r.URL.Path == "/proxies/A/delay" {
-					started.Do(func() { close(probeStarted) })
+				if r.Method == http.MethodGet && r.URL.Path == "/proxies" && holdSnapshot.CompareAndSwap(true, false) {
+					close(snapshotStarted)
 					select {
 					case <-r.Context().Done():
 						return
-					case <-releaseProbe:
+					case <-releaseSnapshot:
 					}
 				}
 				if r.Method == http.MethodPut && r.URL.Path == "/proxies/G" && fenced.Load() {
@@ -940,15 +954,16 @@ func TestFallbackGenerationFencingOnApplyAndStop(t *testing.T) {
 				t.Fatalf("expected manual_override, got %s", st.Mode)
 			}
 
+			holdSnapshot.Store(true)
 			resumedErr := make(chan error, 1)
 			go func() {
 				_, err := ctrl.Resume(ctx, "G")
 				resumedErr <- err
 			}()
 			select {
-			case <-probeStarted:
+			case <-snapshotStarted:
 			case <-ctx.Done():
-				t.Fatal("in-flight Resume probe for A did not start")
+				t.Fatal("in-flight Resume snapshot did not start")
 			}
 
 			// Fence old generation via Apply (reordered or disabled) or Stop.
@@ -986,8 +1001,8 @@ func TestFallbackGenerationFencingOnApplyAndStop(t *testing.T) {
 			release()
 			select {
 			case err := <-resumedErr:
-				if err == nil {
-					t.Fatalf("expected old-generation Resume to be cancelled, got nil error")
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected old-generation Resume to be cancelled, got %v", err)
 				}
 			case <-ctx.Done():
 				t.Fatal("old-generation Resume did not return")
@@ -1106,11 +1121,9 @@ func TestFallbackPerGroupResumeConcurrencyAndTimeoutConsistency(t *testing.T) {
 		if elapsed >= time.Second {
 			t.Fatalf("expected Resume(user) to complete well under 1s, took %v", elapsed)
 		}
-		if got := mock.getNow("user"); got != "b1" {
-			t.Fatalf("expected user selector switched back to primary b1, got %q", got)
-		}
-		if mode := ctrl.StatusSnapshot().Groups[2].Mode; mode != fallbackModeAuto {
-			t.Fatalf("expected user mode auto after Resume, got %s", mode)
+		st := ctrl.StatusSnapshot().Groups[2]
+		if st.Mode != fallbackModeFailover || st.ExpectedNow != "b2" || st.ActualNow != "b2" {
+			t.Fatalf("expected automatic management of b2 while the loop is busy, got %+v", st)
 		}
 	})
 
@@ -1222,13 +1235,11 @@ func TestFallbackPerGroupResumeConcurrencyAndTimeoutConsistency(t *testing.T) {
 		if err != nil || resumed != 1 {
 			t.Fatalf("subsequent Resume failed: resumed=%d err=%v", resumed, err)
 		}
-		if got := mock.getNow("user"); got != "b1" {
-			t.Fatalf("expected selector switched back to b1 after subsequent Resume, got %q", got)
-		}
+		waitForFallbackPrimary(t, ctrl, mock, "user", "b1")
 	})
 }
 
-func TestFallbackResumePreservesManualOverrideOnProbeTimeout(t *testing.T) {
+func TestFallbackResumeReturnsBeforeSlowPrimaryProbe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1237,15 +1248,15 @@ func TestFallbackResumePreservesManualOverrideOnProbeTimeout(t *testing.T) {
 		delays:     map[string]int{},
 		delayCalls: map[string]int{},
 	}
-	var slowProbe atomic.Bool
+	releaseProbe := make(chan struct{})
 	var sawProbe atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if slowProbe.Load() && r.URL.Path == "/proxies/A/delay" {
+		if r.URL.Path == "/proxies/A/delay" {
 			sawProbe.Store(true)
 			select {
 			case <-r.Context().Done():
 				return
-			case <-time.After(3 * time.Second):
+			case <-releaseProbe:
 			}
 		}
 		mock.handle(w, r)
@@ -1273,7 +1284,7 @@ func TestFallbackResumePreservesManualOverrideOnProbeTimeout(t *testing.T) {
 		}},
 	}
 	mock.setProxy("G", "Selector", "A")
-	mock.setDelay("A", 20)
+	mock.setDelay("A", 0)
 	mock.setDelay("B", 20)
 	ctrl.Apply(ctx, spec, "sha-resume-probe-timeout", clashAPIInfo{Listen: server.URL}, false)
 	for ctrl.StatusSnapshot().Groups[0].ActualNow != "A" {
@@ -1291,41 +1302,42 @@ func TestFallbackResumePreservesManualOverrideOnProbeTimeout(t *testing.T) {
 		t.Fatalf("expected manual_override, got %s", got)
 	}
 
-	slowProbe.Store(true)
-	reqCtx, closeReq := context.WithTimeout(ctx, 250*time.Millisecond)
+	ticks.Add(11) // Expire B's cached sample without making the group due.
+	reqCtx, closeReq := context.WithTimeout(ctx, 80*time.Millisecond)
 	defer closeReq()
 	req := httptest.NewRequest(http.MethodPost, "/v1/fallback/resume", strings.NewReader(`{"group":"G"}`)).WithContext(reqCtx)
 	rec := httptest.NewRecorder()
 	srv := &Server{supervisor: &Supervisor{fallback: ctrl}}
 	srv.handleFallbackResume(rec, req)
+	if rec.Code != http.StatusOK || reqCtx.Err() != nil {
+		t.Fatalf("Resume exceeded the short budget or failed: HTTP %d %v %s", rec.Code, reqCtx.Err(), rec.Body)
+	}
+	var body struct {
+		Resumed int
+		Status  FallbackStatusSnapshot
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Resumed != 1 || len(body.Status.Groups) != 1 {
+		t.Fatalf("unexpected response: %s (%v)", rec.Body, err)
+	}
+	st := body.Status.Groups[0]
+	if st.Mode != fallbackModeFailover || st.ExpectedNow != "B" || st.ActualNow != "B" || st.LastReason != "manual_resumed" {
+		t.Fatalf("expected automatic management of the live selection B, got %+v", st)
+	}
 
-	if !sawProbe.Load() {
-		t.Fatal("expected in-flight probe on A to start")
-	}
-	if rec.Code != http.StatusGatewayTimeout {
-		t.Fatalf("expected HTTP 504 on probe timeout, got %d body=%s", rec.Code, rec.Body.String())
-	}
-	st := ctrl.StatusSnapshot().Groups[0]
-	if st.Mode != fallbackModeManualOverride || st.LastReason != "manual_override" {
-		t.Fatalf("failed Resume must preserve manual_override, got mode=%s reason=%s", st.Mode, st.LastReason)
+	waitForCondition(t, time.Second, "background probe of A", sawProbe.Load)
+	<-reqCtx.Done()
+	close(releaseProbe)
+	waitForCondition(t, time.Second, "background check of B after A times out", func() bool {
+		return mock.getDelayCalls("B") == 2
+	})
+	if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeFailover || mock.getNow("G") != "B" {
+		t.Fatalf("expected healthy backup B under automatic management, got mode=%s now=%s", got, mock.getNow("G"))
 	}
 
-	// Next periodic evaluation must respect preserved manual_override and NOT failback to A.
-	slowProbe.Store(false)
+	mock.setDelay("A", 20)
 	ticks.Add(61)
-	ctrl.runOnce(ctx, false)
-	if got := mock.getNow("G"); got != "B" {
-		t.Fatalf("failed Resume caused later automatic failback to %q", got)
-	}
-	if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeManualOverride {
-		t.Fatalf("expected manual_override preserved after periodic eval, got %s", got)
-	}
-
-	// A subsequent healthy Resume must succeed and switch back to A.
-	n, err := ctrl.Resume(ctx, "G")
-	if err != nil || n != 1 || mock.getNow("G") != "A" {
-		t.Fatalf("subsequent Resume failed: n=%d err=%v selector=%s", n, err, mock.getNow("G"))
-	}
+	ctrl.runOnce(ctx, true)
+	waitForFallbackPrimary(t, ctrl, mock, "G", "A")
 }
 
 func TestFallbackResumePreservesManualOverrideOnSnapshotTimeout(t *testing.T) {
@@ -1389,6 +1401,13 @@ func TestFallbackResumePreservesManualOverrideOnSnapshotTimeout(t *testing.T) {
 		t.Fatalf("expected manual_override, got %s", got)
 	}
 
+	for _, invalid := range []string{"", "unknown"} {
+		mock.setProxy("G", "Selector", invalid)
+		if n, err := ctrl.Resume(ctx, "G"); err == nil || n != 0 || ctrl.StatusSnapshot().Groups[0].Mode != fallbackModeManualOverride {
+			t.Fatalf("invalid selection %q must preserve manual_override: n=%d err=%v", invalid, n, err)
+		}
+	}
+	mock.setProxy("G", "Selector", "B")
 	slowSnap.Store(true)
 	reqCtx, closeReq := context.WithTimeout(ctx, 5*time.Second)
 	defer closeReq()
@@ -1408,7 +1427,7 @@ func TestFallbackResumePreservesManualOverrideOnSnapshotTimeout(t *testing.T) {
 	}
 }
 
-func TestFallbackResumePreservesManualOverrideOnSelectFailure(t *testing.T) {
+func TestFallbackResumeStaysAutomaticOnBackgroundSelectFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
@@ -1417,9 +1436,10 @@ func TestFallbackResumePreservesManualOverrideOnSelectFailure(t *testing.T) {
 		delays:     map[string]int{},
 		delayCalls: map[string]int{},
 	}
-	var failSelect atomic.Bool
+	var failSelect, attempted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if failSelect.Load() && r.Method == http.MethodPut && r.URL.Path == "/proxies/G" {
+			attempted.Store(true)
 			http.Error(w, "selector write failed", http.StatusInternalServerError)
 			return
 		}
@@ -1467,13 +1487,18 @@ func TestFallbackResumePreservesManualOverrideOnSelectFailure(t *testing.T) {
 
 	failSelect.Store(true)
 	n, err := ctrl.Resume(ctx, "G")
-	if err == nil || n != 0 {
-		t.Fatalf("expected Resume to fail on PUT error, got n=%d err=%v", n, err)
+	if err != nil || n != 1 {
+		t.Fatalf("Resume failed: n=%d err=%v", n, err)
 	}
+	waitForCondition(t, time.Second, "failed background PUT", attempted.Load)
 	st := ctrl.StatusSnapshot().Groups[0]
-	if st.Mode != fallbackModeManualOverride || st.LastReason != "manual_override" {
-		t.Fatalf("select failure must preserve manual_override, got mode=%s reason=%s", st.Mode, st.LastReason)
+	if st.Mode != fallbackModeFailover || st.ActualNow != "B" || st.ExpectedNow != "B" {
+		t.Fatalf("select failure should keep B under automatic management: %+v", st)
 	}
+	failSelect.Store(false)
+	ticks.Add(61)
+	ctrl.runOnce(ctx, true)
+	waitForFallbackPrimary(t, ctrl, mock, "G", "A")
 }
 
 func TestFallbackStalePeriodicSnapshotDoesNotRevertResume(t *testing.T) {
@@ -1563,10 +1588,11 @@ func TestFallbackStalePeriodicSnapshotDoesNotRevertResume(t *testing.T) {
 		}
 
 		n, err := ctrl.Resume(ctx, "G")
-		if err != nil || n != 1 || mock.getNow("G") != "A" {
+		if err != nil || n != 1 {
 			close(release)
 			t.Fatalf("Resume failed: n=%d err=%v selector=%s", n, err, mock.getNow("G"))
 		}
+		waitForFallbackPrimary(t, ctrl, mock, "G", "A")
 		close(release)
 
 		select {
@@ -1678,9 +1704,12 @@ func TestFallbackStalePeriodicSnapshotDoesNotRevertResume(t *testing.T) {
 
 		// While Layer 0 is busy, Resume parent group P back to C.
 		n, err := ctrl.Resume(ctx, "P")
-		if err != nil || n != 1 || mock.getNow("P") != "C" {
+		if err != nil || n != 1 {
 			close(releaseChild)
 			t.Fatalf("Resume(P) failed: n=%d err=%v selector=%s", n, err, mock.getNow("P"))
+		}
+		if mode := ctrl.StatusSnapshot().Groups[1].Mode; mode == fallbackModeManualOverride {
+			t.Fatal("P still in manual_override")
 		}
 		close(releaseChild)
 
@@ -1751,9 +1780,7 @@ func TestFallbackImmediateResumeAfterManualSwitch(t *testing.T) {
 	if len(snap.Groups) != 1 || snap.Groups[0].Mode == fallbackModeManualOverride {
 		t.Fatalf("expected immediate Resume to exit manual_override in one call, got %+v", snap.Groups)
 	}
-	if mock.getNow("us-region") != "US-1" || snap.Groups[0].Mode != fallbackModeAuto {
-		t.Fatalf("expected immediate Resume to recover back to US-1/auto, got now=%q status=%+v", mock.getNow("us-region"), snap.Groups[0])
-	}
+	waitForFallbackPrimary(t, ctrl, mock, "us-region", "US-1")
 }
 
 func TestHandleFallbackResumeStrictValidation(t *testing.T) {
@@ -1919,6 +1946,7 @@ func TestHandleFallbackResumeRejectsTopLevelNullAndPreservesManualOverride(t *te
 	if code != http.StatusOK || body["resumed"] != float64(1) {
 		t.Fatalf(`POST {"group":"A"}: got %d %v, want 200 resumed=1`, code, body)
 	}
+	waitForFallbackPrimary(t, sup.fallback, mockClash, "A", "a1")
 	modes := groupModes()
 	if modes["A"] != fallbackModeAuto || modes["B"] != fallbackModeManualOverride {
 		t.Fatalf(`after {"group":"A"}: got modes %v, want A=auto B=manual_override`, modes)
@@ -1927,32 +1955,18 @@ func TestHandleFallbackResumeRejectsTopLevelNullAndPreservesManualOverride(t *te
 		t.Fatalf(`after {"group":"A"}: got selectors A=%s B=%s, want a1/b2`, mockClash.getNow("A"), mockClash.getNow("B"))
 	}
 
-	// {} -> 200, resumed=2, both groups recover to auto and primary selectors.
-	setBothManual()
-	code, body = postResume(`{}`)
-	if code != http.StatusOK || body["resumed"] != float64(2) {
-		t.Fatalf(`POST {}: got %d %v, want 200 resumed=2`, code, body)
-	}
-	modes = groupModes()
-	if modes["A"] != fallbackModeAuto || modes["B"] != fallbackModeAuto {
-		t.Fatalf(`after {}: got modes %v, want both auto`, modes)
-	}
-	if mockClash.getNow("A") != "a1" || mockClash.getNow("B") != "b1" {
-		t.Fatalf(`after {}: got selectors A=%s B=%s, want a1/b1`, mockClash.getNow("A"), mockClash.getNow("B"))
-	}
-
-	// Empty body -> 200, resumed=2, both groups recover to auto and primary selectors.
-	setBothManual()
-	code, body = postResume(``)
-	if code != http.StatusOK || body["resumed"] != float64(2) {
-		t.Fatalf(`POST "": got %d %v, want 200 resumed=2`, code, body)
-	}
-	modes = groupModes()
-	if modes["A"] != fallbackModeAuto || modes["B"] != fallbackModeAuto {
-		t.Fatalf(`after "": got modes %v, want both auto`, modes)
-	}
-	if mockClash.getNow("A") != "a1" || mockClash.getNow("B") != "b1" {
-		t.Fatalf(`after "": got selectors A=%s B=%s, want a1/b1`, mockClash.getNow("A"), mockClash.getNow("B"))
+	for _, raw := range []string{"{}", ""} {
+		setBothManual()
+		code, body = postResume(raw)
+		if code != http.StatusOK || body["resumed"] != float64(2) {
+			t.Fatalf("POST %q: got %d %v, want 200 resumed=2", raw, code, body)
+		}
+		modes = groupModes()
+		if modes["A"] == fallbackModeManualOverride || modes["B"] == fallbackModeManualOverride {
+			t.Fatalf("after %q: got modes %v, want both under automatic management", raw, modes)
+		}
+		waitForFallbackPrimary(t, sup.fallback, mockClash, "A", "a1")
+		waitForFallbackPrimary(t, sup.fallback, mockClash, "B", "b1")
 	}
 }
 

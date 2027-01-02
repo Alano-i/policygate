@@ -132,6 +132,92 @@ fi
 	}
 }
 
+func TestDataplaneWatcherSlowCheck(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GATEWAY_DATAPLANE_STATE_DIR", dir)
+	t.Setenv("GATEWAY_LAN_IP", "")
+	writeTestFile(t, filepath.Join(dir, "ip"), `#!/bin/sh
+echo "2: lan0 inet 192.168.1.1/24"
+`, 0755)
+	writeTestFile(t, filepath.Join(dir, "nft"), `#!/bin/sh
+[ "$*" = "-j list tables" ] || exit 2
+echo probe >> "$GATEWAY_DATAPLANE_STATE_DIR/probes"
+cd "$GATEWAY_DATAPLANE_STATE_DIR" || exit 1
+if [ ! -f actions ]; then
+  case "$SCENARIO" in
+    denied) echo "Operation not permitted" >&2; exit 1 ;;
+    timeout) exec sleep 8 ;;
+    invalid) echo '{}'; exit 0 ;;
+    incomplete) echo '{"nftables":[{"table":{"family":"inet"}}]}'; exit 0 ;;
+    no-pbr) echo '{"nftables":[{"table":{"family":"inet","name":"policygate_tproxy"}}]}'; exit 0 ;;
+    no-tproxy) echo '{"nftables":[{"table":{"family":"inet","name":"policygate_pbr"}},{"table":{"family":"ip","name":"policygate_tproxy"}}]}'; exit 0 ;;
+  esac
+fi
+echo '{"nftables":[{"metainfo":{"json_schema_version":1}},{"table":{"family":"inet","name":"policygate_pbr"}},{"table":{"family":"inet","name":"policygate_tproxy"}}]}'
+`, 0755)
+	hookPath := filepath.Join(dir, "hook.sh")
+	writeTestFile(t, hookPath, `#!/bin/sh
+echo "$1" >> "$GATEWAY_DATAPLANE_STATE_DIR/actions"
+echo 'transit0 lan0' > "$GATEWAY_DATAPLANE_STATE_DIR/dataplane-ifaces.state"
+`, 0755)
+	logs := NewLogBuffer(64)
+	cfg := Config{
+		SingBoxBin: writeFakeSingBox(t, dir), ConfigPath: filepath.Join(dir, "config.json"),
+		BootstrapConfig: "../../bootstrap-config.json", NetworkMode: "pbr_return", ProxyEngine: "tproxy",
+		TransitIface: "transit0", LANIface: "auto",
+	}
+	sup := NewSupervisor(cfg, logs, NewDataplaneHook(hookPath, logs))
+	sup.dataplaneReadyFn = func(context.Context, Config) bool { return true }
+	if err := sup.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer sup.Shutdown(context.Background())
+	pid := sup.CurrentPID()
+	for i := 0; i < 12; i++ {
+		if err := sup.reconcileDataplaneOnce(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "probes")); !os.IsNotExist(err) {
+		t.Fatal("fast ticks must not invoke nft")
+	}
+	for _, tc := range []struct {
+		scenario     string
+		repair, warn bool
+	}{
+		{"healthy", false, false}, {"no-pbr", true, false}, {"no-tproxy", true, false},
+		{"renamed-lan", true, false}, {"denied", false, true}, {"timeout", false, true}, {"invalid", false, true}, {"incomplete", false, true},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			t.Setenv("SCENARIO", tc.scenario)
+			actions := filepath.Join(dir, "actions")
+			_ = os.Remove(actions)
+			if tc.scenario == "renamed-lan" {
+				writeTestFile(t, filepath.Join(dir, "dataplane-ifaces.state"), "transit0 old-lan\n", 0600)
+			}
+			before := len(logs.Query("", "warn", 0))
+			if err := sup.reconcileDataplaneOnce(true); err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			if tc.repair {
+				want = "reconcile\n"
+			}
+			raw, _ := os.ReadFile(actions)
+			if string(raw) != want || pid == 0 || sup.CurrentPID() != pid {
+				t.Fatalf("actions=%q, want %q, sing-box PID %d -> %d", raw, want, pid, sup.CurrentPID())
+			}
+			if (len(logs.Query("", "warn", 0)) > before) != tc.warn {
+				t.Fatalf("expected warn=%t, logs: %+v", tc.warn, logs.Query("", "", 0))
+			}
+		})
+	}
+}
+
 func TestDataplaneWatcherFailureBackoffAndRecovery(t *testing.T) {
 	dir := t.TempDir()
 	failMarker := filepath.Join(dir, "fail_reconcile")
@@ -345,20 +431,19 @@ exit 0
 	defer sup.Shutdown(context.Background())
 
 	initialPID := sup.CurrentPID()
+	start := time.Now()
 	sup.StartDataplaneWatcher()
 
-	// Schedule with backoff for 60ms base: initial 60ms -> attempt 1 (wait 60ms) ->
-	// attempt 2 (wait 120ms) -> attempt 3 (wait 240ms). Within 300ms, exponential backoff
-	// yields at most 3 attempts (whereas flat 60ms polling without backoff would run ~5).
-	time.Sleep(300 * time.Millisecond)
-
-	raw, err := os.ReadFile(attemptsPath)
-	if err != nil {
-		t.Fatalf("read attempts: %v", err)
-	}
-	attempts := strings.Count(string(raw), "reconcile")
-	if attempts < 2 || attempts > 3 {
-		t.Fatalf("expected 2-3 backed-off reconcile attempts within 300ms, got %d", attempts)
+	// Process launch can itself take hundreds of milliseconds. Check the
+	// minimum elapsed delay for three attempts (60 + 60 + 120 ms).
+	var attempts int
+	waitUntil(t, func() bool {
+		raw, _ := os.ReadFile(attemptsPath)
+		attempts = strings.Count(string(raw), "reconcile")
+		return attempts >= 3
+	})
+	if elapsed := time.Since(start); elapsed < 4*cfg.DataplaneWatchInterval {
+		t.Fatalf("three reconcile attempts without backoff in %v", elapsed)
 	}
 
 	entries := logs.Query("", "", 0)
@@ -367,12 +452,13 @@ exit 0
 		if strings.Contains(entry.Message, "reconciled routes and rules") {
 			t.Fatalf("must not log recovery success while post-reconcile probe is still false: %q", entry.Message)
 		}
-		if entry.Level == "warn" && strings.Contains(entry.Message, "still not ready after reconcile") {
+		if entry.Level == "warn" && strings.Contains(entry.Message, "still not ready after reconcile") &&
+			strings.Contains(entry.Message, "attempt=2, retry_in=120ms") {
 			sawNotReadyWarn = true
 		}
 	}
 	if !sawNotReadyWarn {
-		t.Fatalf("expected warn log indicating dataplane still not ready after reconcile")
+		t.Fatalf("expected the second failed verification to double the retry interval")
 	}
 	if gotPID := sup.CurrentPID(); gotPID != initialPID {
 		t.Fatalf("sing-box pid changed during linkdown backoff: %d -> %d", initialPID, gotPID)
@@ -380,7 +466,7 @@ exit 0
 
 	// Simulate link coming back up; watcher should stop calling reconcile.
 	ready.Store(true)
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(5 * cfg.DataplaneWatchInterval)
 	rawAfter, _ := os.ReadFile(attemptsPath)
 	if after := strings.Count(string(rawAfter), "reconcile"); after > attempts+1 {
 		t.Fatalf("unexpected reconcile calls after link recovered: before=%d after=%d", attempts, after)

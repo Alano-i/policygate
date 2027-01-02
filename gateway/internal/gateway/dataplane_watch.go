@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	dataplaneTableCheckInterval    = time.Minute
 	dataplaneWatchInitialDelay     = 2 * time.Second
 	dataplaneWatchProbeTimeout     = 3 * time.Second
 	dataplaneWatchReconcileTimeout = 8 * time.Second
@@ -100,6 +101,7 @@ func (s *Supervisor) dataplaneWatchLoop() {
 	interval := s.cfg.DataplaneWatchInterval
 	wait := min(dataplaneWatchInitialDelay, interval)
 	consecutiveFailures := 0
+	nextTableCheck := time.Now().Add(dataplaneTableCheckInterval)
 
 	for {
 		timer := time.NewTimer(wait)
@@ -110,7 +112,11 @@ func (s *Supervisor) dataplaneWatchLoop() {
 		case <-timer.C:
 		}
 
-		err := s.reconcileDataplaneOnce()
+		checkTables := !time.Now().Before(nextTableCheck)
+		if checkTables {
+			nextTableCheck = time.Now().Add(dataplaneTableCheckInterval)
+		}
+		err := s.reconcileDataplaneOnce(checkTables)
 		if err != nil {
 			if s.lifecycle.Err() != nil {
 				return
@@ -148,29 +154,30 @@ func nextDataplaneWatchBackoff(base time.Duration, failures int) time.Duration {
 	return backoff
 }
 
-func (s *Supervisor) reconcileDataplaneOnce() error {
-	if !s.canWatchDataplane() {
-		return nil
+func (s *Supervisor) reconcileDataplaneOnce(checkTables bool) error {
+	ready := func() bool {
+		ctx, cancel := context.WithTimeout(s.lifecycle, dataplaneWatchProbeTimeout)
+		defer cancel()
+		if !s.checkDataplaneReady(ctx) {
+			return false
+		}
+		if !checkTables {
+			return true
+		}
+		drift, err := pbrDataplaneDrift(ctx, s.cfg)
+		if err != nil && s.logs != nil {
+			s.logs.Append("agent", "warn", fmt.Sprintf("dataplane table check skipped: %v", err))
+		}
+		return !drift
 	}
-
-	probeCtx, probeCancel := context.WithTimeout(s.lifecycle, dataplaneWatchProbeTimeout)
-	ready := s.checkDataplaneReady(probeCtx)
-	probeCancel()
-	if ready {
+	if !s.canWatchDataplane() || ready() {
 		return nil
 	}
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	if !s.canWatchDataplane() {
-		return nil
-	}
-
-	recheckCtx, recheckCancel := context.WithTimeout(s.lifecycle, dataplaneWatchProbeTimeout)
-	stillMissing := !s.checkDataplaneReady(recheckCtx)
-	recheckCancel()
-	if !stillMissing {
+	if !s.canWatchDataplane() || ready() {
 		return nil
 	}
 
@@ -181,10 +188,7 @@ func (s *Supervisor) reconcileDataplaneOnce() error {
 		return err
 	}
 
-	verifyCtx, verifyCancel := context.WithTimeout(s.lifecycle, dataplaneWatchProbeTimeout)
-	recovered := s.checkDataplaneReady(verifyCtx)
-	verifyCancel()
-	if !recovered {
+	if !ready() {
 		if s.lifecycle.Err() != nil {
 			return nil
 		}

@@ -180,7 +180,7 @@ write_kernel_meta() {
     local slot_dir=$1 ver=$2 sha=$3 tags_space=$4 preserve_installed=${5:-1} seed_installed_at=${6:-}
     local meta=$slot_dir/meta.json
     local now installed_at=$seed_installed_at
-    now=$(utc_now)
+    now=$(utc_now) || return 1
     if [[ -z $installed_at && $preserve_installed == 1 && -f $meta && ! -L $meta ]]; then
         installed_at=$(read_meta_field "$meta" "installed_at")
     fi
@@ -198,15 +198,18 @@ write_kernel_meta() {
     tags_json+="]"
 
     local mtmp
-    mtmp=$(mktemp "$slot_dir/.meta.XXXXXXXX")
-    printf '{"version":"%s","sha256":"%s","installed_at":"%s","last_used_at":"%s","tags":%s}\n' \
+    mtmp=$(mktemp "$slot_dir/.meta.XXXXXXXX") || return 1
+    if ! printf '{"version":"%s","sha256":"%s","installed_at":"%s","last_used_at":"%s","tags":%s}\n' \
         "$(json_escape "$ver")" \
         "$(json_escape "$sha")" \
         "$(json_escape "$installed_at")" \
         "$(json_escape "$now")" \
-        "$tags_json" > "$mtmp"
-    chmod 644 "$mtmp"
-    mv -f "$mtmp" "$meta"
+        "$tags_json" > "$mtmp" ||
+        ! chmod 644 "$mtmp" ||
+        ! mv -f "$mtmp" "$meta"; then
+        rm -f -- "$mtmp" || :
+        return 1
+    fi
 }
 
 install_kernel_slot() {
@@ -1194,8 +1197,11 @@ kernel_rollback() {
         echo "Kernel rollback activation failed for v$probed_singbox_version" >&2
         fail "Kernel rollback to v$probed_singbox_version failed readiness"
     fi
-    write_kernel_meta "$slot_dir" "$probed_singbox_version" "$probed_singbox_sha256" "$probed_singbox_tags" 1
     commit_staged_kernel_slot
+    # The verified slot is already healthy. Retention metadata is best effort.
+    if ! write_kernel_meta "$slot_dir" "$probed_singbox_version" "$probed_singbox_sha256" "$probed_singbox_tags" 1; then
+        echo "Warning: unable to refresh last_used_at for kernel v$probed_singbox_version" >&2
+    fi
     echo "Kernel rollback complete: v$probed_singbox_version"
 }
 

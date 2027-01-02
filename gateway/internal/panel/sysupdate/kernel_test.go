@@ -113,6 +113,11 @@ import (
 
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "version" {
+		if trace := os.Getenv("TEST_KERNEL_VERIFY_PATH"); trace != "" {
+			if err := os.WriteFile(trace, []byte(os.Args[0]), 0600); err != nil {
+				panic(err)
+			}
+		}
 		fmt.Printf("sing-box version %%s\n\nEnvironment: go1.23 linux/amd64\nTags: %%s\n", %q, %q)
 		return
 	}
@@ -343,6 +348,74 @@ func TestKernelCheckAndFailClosedSupplyChain(t *testing.T) {
 	}
 }
 
+func TestKernelVerifyDirAndCleanup(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restricted=%t", restricted), func(t *testing.T) {
+			app, dl := t.TempDir(), t.TempDir()
+			want := app
+			if restricted {
+				want = dl
+				if os.Geteuid() == 0 {
+					// Root bypasses mode bits. Use an unavailable app directory.
+					app = filepath.Join(app, "unavailable")
+				} else {
+					if err := os.Chmod(app, 0555); err != nil {
+						t.Fatal(err)
+					}
+					defer os.Chmod(app, 0700)
+				}
+			}
+			svc := &Service{LiveLinkPath: filepath.Join(app, "current"), Arch: "amd64"}
+			dir, err := svc.kernelVerifyDir(dl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(dir)
+			if err != nil || filepath.Dir(dir) != want || info.Mode().Perm() != 0700 {
+				t.Fatalf("expected private directory under %s, got %s (%v, %v)", want, dir, info, err)
+			}
+			bin := filepath.Join(dir, "sing-box")
+			script := "#!/bin/sh\n[ \"$1\" = version ] || exit 1\necho 'sing-box version 1.14.12'\necho 'Tags: " + strings.Join(requiredSingBoxBuildTags, ",") + "'\n"
+			if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifySingBoxVersionAndTags(context.Background(), bin, "1.14.12"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(bin, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifySingBoxVersionAndTags(context.Background(), bin, "1.14.12"); err == nil || !strings.Contains(err.Error(), "noexec") {
+				t.Fatalf("missing noexec hint: %v", err)
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+
+			// Cancel at the execution step, after extraction and ELF validation.
+			archive := filepath.Join(dl, "candidate.tar.gz")
+			content := makeTarGzBytes(t, []struct {
+				Name     string
+				Typeflag byte
+				Body     []byte
+				Linkname string
+			}{{Name: "sing-box", Typeflag: tar.TypeReg, Body: buildMinimalELF64(elf.EM_X86_64, false)}})
+			if err := os.WriteFile(archive, content, 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, _, err := svc.verifyKernelArchive(ctx, archive, "1.14.12"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation, got %v", err)
+			}
+			entries, err := os.ReadDir(want)
+			if err != nil || len(entries) != 0 && !(restricted && len(entries) == 1 && entries[0].Name() == filepath.Base(archive)) {
+				t.Fatalf("verification files left behind: %v %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux ELF 执行预检测试需在 Linux 宿主机运行")
@@ -449,6 +522,23 @@ func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
 		return svc.effectiveTask()
 	}
 
+	trace := filepath.Join(root, "verified-binary")
+	t.Setenv("TEST_KERNEL_VERIFY_PATH", trace)
+	checkVerification := func() {
+		t.Helper()
+		bin, err := os.ReadFile(trace)
+		dir := filepath.Dir(string(bin))
+		if err != nil || filepath.Dir(dir) != filepath.Dir(svc.LiveLinkPath) {
+			t.Fatalf("expected execution under the managed app directory, got %q: %v", bin, err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("verification directory was not cleaned up: %s (%v)", dir, err)
+		}
+		if err := os.Remove(trace); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Case A: 缺少必需 7 个构建标签 -> fail-closed 失败且不写 request.env
 	serveArchive.Store(missingTagArchive)
 	serveDigest.Store("sha256:" + missingArchiveSHA)
@@ -465,6 +555,8 @@ func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
 	if _, err := os.Stat(svc.requestPath()); !os.IsNotExist(err) {
 		t.Fatal("缺少构建标签时不应写出 request.env")
 	}
+
+	checkVerification()
 
 	// Case B: 下载后 SHA256 与 asset.digest 不一致 -> 失败
 	serveArchive.Store(goodArchive)
@@ -494,6 +586,8 @@ func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
 		t.Fatalf("sing-box check 失败时应透传错误并中止，实际: %+v", st)
 	}
 
+	checkVerification()
+
 	// Case D: 正常升级 -> 写出 request.env，校验互斥锁，完成后回调 OnKernelChanged
 	_ = os.WriteFile(svc.GatewayConfigPath, []byte(`{"log":{}}`), 0o600)
 	var changedCalls atomic.Int32
@@ -507,6 +601,7 @@ func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
 	if st.State != "running" || st.Progress != 40 {
 		t.Fatalf("正常预检后应交接给守护进程，实际: %+v", st)
 	}
+	checkVerification()
 	reqRaw, err := os.ReadFile(svc.requestPath())
 	if err != nil {
 		t.Fatalf("应生成 request.env: %v", err)

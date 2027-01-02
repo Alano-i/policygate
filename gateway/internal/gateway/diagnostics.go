@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -460,6 +462,56 @@ func dataplaneReady(ctx context.Context, cfg Config) bool {
 		}
 	}
 	return check(tproxyPolicy())
+}
+
+// pbrDataplaneDrift is only for the slow watcher tick. List table names once
+// instead of dumping rules or inferring absence from localized nft errors.
+func pbrDataplaneDrift(ctx context.Context, cfg Config) (bool, error) {
+	out, err := runReadOnlyCmd(ctx, "nft", "-j", "list", "tables")
+	if err != nil {
+		return false, fmt.Errorf("nft list tables: %w: %s", err, strings.TrimSpace(out))
+	}
+	var listing struct {
+		NFTables []struct {
+			Metainfo json.RawMessage
+			Table    struct{ Family, Name string }
+		}
+	}
+	if json.Unmarshal([]byte(out), &listing) != nil || listing.NFTables == nil {
+		return false, fmt.Errorf("invalid nft table listing")
+	}
+	var pbr, tproxy bool
+	for _, entry := range listing.NFTables {
+		if entry.Metainfo != nil {
+			continue
+		}
+		if entry.Table.Family == "" || entry.Table.Name == "" {
+			return false, fmt.Errorf("incomplete nft table listing")
+		}
+		if entry.Table.Family != "inet" {
+			continue
+		}
+		switch entry.Table.Name {
+		case "policygate_pbr":
+			pbr = true
+		case "policygate_tproxy":
+			tproxy = true
+		}
+	}
+	if !pbr || !tproxy {
+		return true, nil
+	}
+
+	// A renamed LAN or an already repaired route can leave stale iifname rules.
+	dir := envOrDefault("GATEWAY_DATAPLANE_STATE_DIR", "/run/policygate")
+	raw, err := os.ReadFile(filepath.Join(dir, "dataplane-ifaces.state"))
+	ifaces := strings.Fields(string(raw))
+	if err != nil || len(ifaces) != 2 {
+		return false, nil
+	}
+	cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
+	lan := resolveLANIface(ctx, cfg)
+	return cfg.TransitIface != "" && lan != "" && (cfg.TransitIface != ifaces[0] || lan != ifaces[1]), nil
 }
 
 func parsePBRTableOutput(out string) ([]string, map[string]int) {

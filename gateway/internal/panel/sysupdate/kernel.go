@@ -1213,30 +1213,11 @@ func (s *Service) runKernelUpgradePipeline(reqID string, rel KernelReleaseInfo, 
 	}
 
 	s.setInFlight(reqID, "kernel_upgrade", "running", targetTag, 28, "归档摘要校验通过，正在校验静态 musl ELF、构建标签并预检现网配置...", "manual", "")
-	extractDir := filepath.Join(dlDir, "verify")
-	if err := os.MkdirAll(extractDir, 0o700); err != nil {
-		fail("创建内核预检目录失败", err.Error())
-		return
-	}
-	binPath, binSHA, err := extractSingBoxFromArchive(archivePath, extractDir)
+	binSHA, failure, err := s.verifyKernelArchive(ctx, archivePath, rel.Version)
 	if err != nil {
-		fail("sing-box 归档安全解包失败，已拒绝安装", err.Error())
+		fail(failure, err.Error())
 		return
 	}
-	if err := validateStaticELF(binPath, s.arch()); err != nil {
-		fail("sing-box 二进制静态链接或架构校验失败", err.Error())
-		return
-	}
-	if err := verifySingBoxVersionAndTags(ctx, binPath, rel.Version); err != nil {
-		fail("sing-box 版本或必需构建标签校验失败", err.Error())
-		return
-	}
-	if err := s.preflightSingBoxConfigs(ctx, binPath); err != nil {
-		fail("现网配置预检未通过，已中止内核更新", err.Error())
-		return
-	}
-	// 仅保留经过验证的归档供 root 侧 policygate-updater.sh 独立复验与重新解包
-	_ = os.RemoveAll(extractDir)
 
 	handoffMsg := "预检通过，正在交由独立守护进程原子切换内核并仅重启网关（面板保持在线）..."
 	if restartsPanel {
@@ -1533,12 +1514,50 @@ func parseSingBoxVersionAndTags(output string) (string, []string) {
 	return ver, tags
 }
 
+// DATA_DIR may be mounted noexec. Prefer the managed application volume
+// and fall back to the private download directory on restricted installations.
+func (s *Service) kernelVerifyDir(dlDir string) (string, error) {
+	dir, err := os.MkdirTemp(filepath.Dir(s.liveLinkPath()), ".kernel-verify-")
+	if err != nil {
+		return os.MkdirTemp(dlDir, "verify-")
+	}
+	return dir, nil
+}
+
+// Remove the executable before publishing any failure or handing the verified
+// archive to the updater, which may restart this process immediately.
+func (s *Service) verifyKernelArchive(ctx context.Context, archivePath, version string) (binSHA, failure string, err error) {
+	dir, err := s.kernelVerifyDir(filepath.Dir(archivePath))
+	if err != nil {
+		return "", "创建内核预检目录失败", err
+	}
+	defer os.RemoveAll(dir)
+
+	binPath, binSHA, err := extractSingBoxFromArchive(archivePath, dir)
+	if err != nil {
+		return "", "sing-box 归档安全解包失败，已拒绝安装", err
+	}
+	if err := validateStaticELF(binPath, s.arch()); err != nil {
+		return "", "sing-box 二进制静态链接或架构校验失败", err
+	}
+	if err := verifySingBoxVersionAndTags(ctx, binPath, version); err != nil {
+		return "", "sing-box 版本或必需构建标签校验失败", err
+	}
+	if err := s.preflightSingBoxConfigs(ctx, binPath); err != nil {
+		return "", "现网配置预检未通过，已中止内核更新", err
+	}
+	return binSHA, "", nil
+}
+
 func verifySingBoxVersionAndTags(ctx context.Context, binPath, expectedVersion string) error {
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(tctx, binPath, "version").CombinedOutput()
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("无法执行 sing-box version，请检查预检目录权限及所在卷的 noexec 挂载限制: %w", err)
+	}
 	if err != nil {
-		return fmt.Errorf("执行 sing-box version 失败: %v", err)
+		return fmt.Errorf("执行 sing-box version 失败: %w", err)
 	}
 	gotVer, tags := parseSingBoxVersionAndTags(string(out))
 	if gotVer == "" {

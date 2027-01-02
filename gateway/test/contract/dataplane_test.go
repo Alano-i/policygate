@@ -3,6 +3,7 @@ package contract
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -48,6 +49,7 @@ EOF
 	cmd := exec.Command("sh", "-s", "--", action)
 	cmd.Stdin = strings.NewReader(source)
 	cmd.Env = append([]string{"PATH=/usr/bin:/bin", "GATEWAY_LAN_IFACE=lan0",
+		"GATEWAY_DATAPLANE_STATE_DIR=" + t.TempDir(),
 		"GATEWAY_TRANSIT_IFACE=transit0", "GATEWAY_PBR_GW=192.0.2.1"}, env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -299,6 +301,7 @@ func runDataplaneWithStubs(t *testing.T, action, stubs string, env ...string) (s
 	cmd.Stdin = strings.NewReader(source)
 	cmd.Env = append([]string{
 		"PATH=/usr/bin:/bin",
+		"GATEWAY_DATAPLANE_STATE_DIR=" + t.TempDir(),
 		"GATEWAY_LAN_IFACE=lan0",
 		"GATEWAY_TRANSIT_IFACE=transit0",
 		"GATEWAY_PBR_GW=192.0.2.1",
@@ -480,6 +483,8 @@ exec 3>&1
 apply_sysctls() { echo "SYSCTL" >&3; }
 ip() {
   case "$*" in
+    "-4 route get 192.0.2.1") echo "192.0.2.1 dev ${TRANSIT_DEV:-transit0}" ;;
+    "-4 -o addr show") echo "2: ${LAN_DEV:-lan0} inet 192.168.1.2/24" ;;
     "-4 -N rule show"|"-4 rule show")
       [ -n "${RULES_V4:-}" ] && printf '%s\n' "$RULES_V4"
       return 0 ;;
@@ -526,6 +531,66 @@ nft() {
   esac
 }
 `
+
+	t.Run("PBR auto interfaces survive bounce and rebuild on rename", func(t *testing.T) {
+		dir := t.TempDir()
+		state := filepath.Join(dir, "dataplane-ifaces.state")
+		run := func(action, transit, lan string) string {
+			t.Helper()
+			out, err := runDataplaneWithStubs(t, action, stubs,
+				"GATEWAY_DATAPLANE_STATE_DIR="+dir, "GATEWAY_TRANSIT_IFACE=auto", "GATEWAY_LAN_IFACE=auto",
+				"TRANSIT_DEV="+transit, "LAN_DEV="+lan, "GATEWAY_LAN_IP=192.168.1.2")
+			if err != nil {
+				t.Fatalf("%s failed: %v\n%s", action, err, out)
+			}
+			if action != "clear" {
+				if raw, err := os.ReadFile(state); err != nil || string(raw) != transit+" "+lan+"\n" {
+					t.Fatalf("%s recorded %q: %v", action, raw, err)
+				}
+			}
+			return out
+		}
+		run("apply", "transit0", "lan0")
+		for _, tc := range []struct {
+			transit, lan string
+			rebuild      bool
+		}{
+			{"transit0", "lan0", false},
+			{"br.10", "lan0", true},
+			{"br.10", "lan1", true},
+			{"br.10", "lan1", false},
+		} {
+			out := run("reconcile", tc.transit, tc.lan)
+			if !strings.Contains(out, "route replace default via 192.0.2.1 dev "+tc.transit+" table 90") ||
+				strings.Contains(out, "NFT_APPLY_BEGIN") != tc.rebuild {
+				t.Fatalf("unexpected repair for %+v:\n%s", tc, out)
+			}
+			if tc.rebuild {
+				for _, want := range []string{"table inet policygate_pbr", "table inet policygate_tproxy",
+					"iifname != \"" + tc.transit + "\" return", "dnat ip to 192.168.1.2:1053"} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("missing %q after interface change:\n%s", want, out)
+					}
+				}
+			}
+		}
+		run("clear", "br.10", "lan1")
+		run("clear", "br.10", "lan1")
+		if _, err := os.Stat(state); !os.IsNotExist(err) {
+			t.Fatalf("clear left interface state: %v", err)
+		}
+	})
+
+	t.Run("state write failure only warns", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(file, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runDataplaneWithStubs(t, "apply", stubs, "GATEWAY_DATAPLANE_STATE_DIR="+file)
+		if err != nil || !strings.Contains(out, "WARN: unable to record") {
+			t.Fatalf("apply should only warn: %v\n%s", err, out)
+		}
+	})
 
 	t.Run("pbr_return only missing table 90 route leaves healthy tproxy rule and route untouched", func(t *testing.T) {
 		out, err := runDataplaneWithStubs(t, "reconcile", stubs,
