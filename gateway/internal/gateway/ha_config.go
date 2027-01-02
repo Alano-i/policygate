@@ -79,6 +79,13 @@ func (c *HAConfig) Defaults() {
 func (c HAConfig) dead() time.Duration { return time.Duration(c.DeadIntervalMS) * time.Millisecond }
 func (c HAConfig) hold() time.Duration { return time.Duration(c.ReloadHoldSec) * time.Second }
 
+// Leave room for missed heartbeats, but let the kernel evict a dead owner's VIPs.
+func vipLeaseSeconds(c HAConfig) uint32 {
+	deadSec := (c.DeadIntervalMS + 999) / 1000
+	advSec := max(1, (c.AdvertiseIntervalMS+999)/1000)
+	return uint32(max(8, deadSec*2+2, advSec*4))
+}
+
 var haIface = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$`)
 
 func validHAIP(ip netip.Addr) bool { return ip.Is4() && ip.IsGlobalUnicast() && ip.As4()[0] != 0 }
@@ -163,7 +170,7 @@ func saveHA(path string, c HAConfig) error {
 }
 
 type VIPBinder interface {
-	AddIP(iface, cidr string) error
+	AddIP(iface, cidr string, validSec uint32) error
 	DelIP(iface, cidr string) error
 	HasIP(iface, cidr string) (bool, error)
 	ListInterfaceIPs(iface string) ([]netip.Prefix, error)

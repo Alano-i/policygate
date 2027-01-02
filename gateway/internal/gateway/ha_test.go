@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -83,9 +84,13 @@ type mockHA struct {
 	ips        map[string]bool
 	fail       string
 	adds, dels int
+	leases     []uint32
+	conflict   bool
+	probes     int
+	announced  chan netip.Addr
 }
 
-func (m *mockHA) AddIP(name, cidr string) error {
+func (m *mockHA) AddIP(name, cidr string, validSec uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if name == m.fail {
@@ -93,6 +98,7 @@ func (m *mockHA) AddIP(name, cidr string) error {
 	}
 	m.ips[cidr] = true
 	m.adds++
+	m.leases = append(m.leases, validSec)
 	return nil
 }
 func (m *mockHA) DelIP(_, cidr string) error {
@@ -116,9 +122,17 @@ func (m *mockHA) ListInterfaceIPs(string) ([]netip.Prefix, error) {
 	}
 	return out, nil
 }
-func (*mockHA) AnnounceVIP(string, netip.Addr) error { return nil }
-func (*mockHA) ProbeConflict(context.Context, string, netip.Addr, []net.HardwareAddr) (bool, string, error) {
-	return false, "", nil
+func (m *mockHA) AnnounceVIP(_ string, ip netip.Addr) error {
+	if m.announced != nil {
+		m.announced <- ip
+	}
+	return nil
+}
+func (m *mockHA) ProbeConflict(context.Context, string, netip.Addr, []net.HardwareAddr) (bool, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.probes++
+	return m.conflict, "", nil
 }
 func (*mockHA) ProbeWitness(context.Context, string, netip.Addr) (bool, error) { return true, nil }
 func testElection(t *testing.T) (*HAController, *mockHA) {
@@ -195,7 +209,7 @@ func TestHARestartAndDeactivateSurvivingVIP(t *testing.T) {
 			}
 			// Also exercise deactivation with an untracked address on the NIC.
 			if tc.remove {
-				if err := m.AddIP(v.Iface, v.VIPCIDR); err != nil {
+				if err := m.AddIP(v.Iface, v.VIPCIDR, 0); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -240,6 +254,114 @@ func TestHAShadowTopologyAndPreflight(t *testing.T) {
 	}
 }
 
+func TestHAVIPLeaseSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		adv, dead int
+		want      uint32
+	}{
+		{0, 0, 8},
+		{250, 1000, 8},
+		{1000, 3000, 8},
+		{1000, 3001, 10},
+		{2001, 3000, 12},
+		{5000, 5001, 20},
+		{5000, 30000, 62},
+	} {
+		c := HAConfig{AdvertiseIntervalMS: tc.adv, DeadIntervalMS: tc.dead}
+		if got := vipLeaseSeconds(c); got != tc.want {
+			t.Errorf("advertise=%d dead=%d: lease=%d, want %d", tc.adv, tc.dead, got, tc.want)
+		}
+	}
+}
+
+func TestHAVIPLeaseHeartbeat(t *testing.T) {
+	for _, hold := range []bool{false, true} {
+		h, m := testElection(t)
+		h.cfg.AdvertiseIntervalMS = 250
+		h.cfg.DeadIntervalMS = 3001
+		if err := h.promote(time.Now(), true); err != nil {
+			t.Fatal(err)
+		}
+		if hold {
+			h.BeginPlannedReload(10 * time.Second)
+			h.setHealth(false, time.Now())
+		}
+		ctx, cancel := context.WithTimeout(h.ctx, 3*time.Second)
+		var writes []int
+		h.sendHook = func(p haPacket) {
+			if p.State != haActive || (p.Flags&FlagReloadHold != 0) != hold {
+				t.Errorf("hold=%t unexpected heartbeat %+v", hold, p)
+			}
+			writes = append(writes, m.adds)
+			if len(writes) == 2 {
+				cancel()
+			}
+		}
+		h.run(ctx, h.cfg)
+		cancel()
+		if !slices.Equal(writes, []int{4, 6}) || m.dels != 0 || !slices.Equal(m.leases, []uint32{10, 10, 10, 10, 10, 10}) {
+			t.Fatalf("hold=%t writes=%v deletes=%d leases=%v", hold, writes, m.dels, m.leases)
+		}
+	}
+}
+
+func TestHAVIPLeaseRenewalFailure(t *testing.T) {
+	h, m := testElection(t)
+	now := time.Now()
+	if err := h.promote(now, true); err != nil {
+		t.Fatal(err)
+	}
+	m.fail = "eth0"
+	if err := h.bind(now, true); err == nil || h.state != haActive || m.dels != 0 || m.adds != 3 || !strings.Contains(h.lastErr, "HA_VIP_RENEW_FAILED") {
+		t.Fatal("transient failure must not prevent renewal of the other VIP", err, h.Status())
+	}
+	m.fail = ""
+	if err := h.bind(now, true); err != nil || h.lastErr != "" || m.adds != 5 || m.dels != 0 {
+		t.Fatal("renewal did not recover", err, h.Status())
+	}
+	delete(m.ips, h.cfg.VIPBindings[0].VIPCIDR)
+	m.fail = "eth0"
+	if err := h.bind(now, true); err == nil || h.state != haStandby || len(m.ips) != 0 || !strings.Contains(h.lastErr, "HA_VIP_PARTIAL_BIND_FAILED") {
+		t.Fatal("missing VIP must still enforce group binding", err, h.Status())
+	}
+}
+
+func TestHAVIPLeaseConflictRetryWhileDamped(t *testing.T) {
+	h, m := testElection(t)
+	h.cfg.VIPBindings = h.cfg.VIPBindings[:1]
+	h.cfg.Role, h.cfg.Preempt = "standby", true
+	h.dampedUntil = time.Now().Add(time.Minute)
+	h.peer = haPacket{State: haActive, EffectivePriority: 90}
+	h.peerAt = time.Now().Add(-8 * time.Second)
+	m.conflict = true
+	m.announced = make(chan netip.Addr, 1)
+	h.tick(h.peerAt.Add(2 * time.Second))
+	if h.state != haStandby || m.probes != 0 {
+		t.Fatal("premature takeover", h.Status())
+	}
+	for sec := 3; sec < 8; sec++ {
+		h.tick(h.peerAt.Add(time.Duration(sec) * time.Second))
+		awaitHA(t, h, "standby")
+		if s := h.Status(); !s.FlapDamped || !strings.Contains(s.LastError, "HA_VIP_ARP_CONFLICT") || m.probes != sec-2 || m.adds != 0 {
+			t.Fatalf("second %d: probes=%d status=%+v", sec, m.probes, s)
+		}
+	}
+	m.conflict = false
+	h.tick(h.peerAt.Add(8 * time.Second))
+	awaitHA(t, h, "active")
+	if s := h.Status(); !s.FlapDamped || s.LastError != "" || !s.VIPBindings[0].Bound || m.probes != 6 || !slices.Equal(m.leases, []uint32{8}) {
+		t.Fatal(s, m.probes, m.leases)
+	}
+	select {
+	case ip := <-m.announced:
+		if ip != h.cfg.VIPBindings[0].ip() {
+			t.Fatal(ip)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing takeover announcement")
+	}
+}
+
 func TestHAHealthProbeTolerance(t *testing.T) {
 	for _, failure := range []haHealthResult{haProbeMiss, haProcessDown} {
 		h, m := testElection(t)
@@ -276,7 +398,7 @@ func TestHAAtomicGroupAndHandoff(t *testing.T) {
 		t.Fatal(e)
 	}
 	delete(m.ips, h.cfg.VIPBindings[0].VIPCIDR)
-	if e := h.bind(time.Now()); e != nil || len(m.ips) != 2 || m.adds != 4 {
+	if e := h.bind(time.Now(), false); e != nil || len(m.ips) != 2 || m.adds != 4 {
 		t.Fatal(e, m)
 	}
 	sent = nil

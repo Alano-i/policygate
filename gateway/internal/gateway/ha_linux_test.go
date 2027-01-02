@@ -8,7 +8,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
+	"regexp"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -25,7 +28,7 @@ func TestHANetlinkIsolated(t *testing.T) {
 	b := vipBinder{}
 	const ip = "192.0.2.250/32"
 	for range 2 {
-		if e := b.AddIP("lo", ip); e != nil {
+		if e := b.AddIP("lo", ip, 8); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -43,23 +46,25 @@ func TestHANetlinkIsolated(t *testing.T) {
 	}
 	// Recreate a surviving /32 VIP alongside the host's actual /24 address.
 	const host = "192.0.2.1/24"
-	if err := b.AddIP("lo", host); err != nil {
+	if err := b.AddIP("lo", host, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer b.DelIP("lo", host)
-	if err := b.AddIP("lo", ip); err != nil {
-		t.Fatal(err)
-	}
 	h := &HAController{binder: b}
 	cfg := HAConfig{Mode: HAModeActive, VIPBindings: []VIPBinding{{"lo", ip, "lan"}}}
-	if err := h.releaseSurvivors(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if present, err := b.HasIP("lo", ip); err != nil || present {
-		t.Fatal("surviving VIP was not released", err)
-	}
-	if present, err := b.HasIP("lo", host); err != nil || !present {
-		t.Fatal("host IP was removed", err)
+	for _, lease := range []uint32{0, 8} {
+		if err := b.AddIP("lo", ip, lease); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.releaseSurvivors(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if present, err := b.HasIP("lo", ip); err != nil || present {
+			t.Fatal("surviving VIP was not released", err)
+		}
+		if present, err := b.HasIP("lo", host); err != nil || !present {
+			t.Fatal("host IP was removed", err)
+		}
 	}
 	c, e := listenHA(context.Background(), "127.0.0.1:0")
 	if e != nil {
@@ -72,6 +77,96 @@ func TestHANetlinkIsolated(t *testing.T) {
 	if e != nil || mark != 0x200 {
 		t.Fatal(mark, e)
 	}
+}
+
+// Fixture: an isolated network namespace with only lo and an up dummy0.
+func TestHANetlinkLeaseIsolated(t *testing.T) {
+	if os.Getenv("POLICYGATE_HA_TEST_NETNS") != "lease" {
+		t.Skip("requires isolated dummy0")
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil || len(ifaces) != 2 || ifaces[0].Name != "lo" || ifaces[1].Name != "dummy0" {
+		t.Fatal("requires isolated dummy0")
+	}
+	const cidr = "192.0.2.250/32"
+	b := vipBinder{}
+	show := func(want bool) {
+		t.Helper()
+		out, err := exec.Command("ip", "-4", "addr", "show", "dev", "dummy0").CombinedOutput()
+		t.Logf("ip -4 addr show dev dummy0: %q", out)
+		if err != nil || bytes.Contains(out, []byte(cidr)) != want {
+			t.Fatal("unexpected address state", err)
+		}
+		if want && !regexp.MustCompile(`(?s)dynamic.*valid_lft [1-3]sec preferred_lft [1-3]sec`).Match(out) {
+			t.Fatal("expected a finite 3s lease")
+		}
+	}
+	if err := b.AddIP("dummy0", cidr, 3); err != nil {
+		t.Fatal(err)
+	}
+	show(true)
+	ip := net.IP(netip.MustParsePrefix(cidr).Addr().AsSlice())
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	start := time.Now()
+	for i := 0; i <= 45; i++ {
+		time.Sleep(time.Until(start.Add(time.Duration(i) * 100 * time.Millisecond)))
+		if i > 0 && i%10 == 0 {
+			if err := b.AddIP("dummy0", cidr, 3); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("renewed at %v", time.Since(start).Round(time.Millisecond))
+		}
+		deadline := time.Now().Add(500 * time.Millisecond)
+		udp.SetDeadline(deadline)
+		client.SetDeadline(deadline)
+		server.SetDeadline(deadline)
+		p := []byte{byte(i)}
+		if _, err := udp.WriteTo(p, udp.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write(p); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []net.Conn{udp, server} {
+			var got [1]byte
+			if n, err := c.Read(got[:]); err != nil || n != 1 || got[0] != p[0] {
+				t.Fatalf("%T interrupted at sample %d: %v", c, i, err)
+			}
+		}
+	}
+	t.Log("46/46 UDP datagrams and 46/46 TCP reads over 4.5s on the original sockets")
+	show(true)
+	time.Sleep(4500 * time.Millisecond)
+	t.Log("4.5s without renewals or deletion")
+	show(false)
+	if err := b.AddIP("dummy0", cidr, 3); err != nil {
+		t.Fatal(err)
+	}
+	show(true)
+	if err := b.DelIP("dummy0", cidr); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("immediately after DelIP")
+	show(false)
 }
 
 // Fixture: test0 and veth0 are the only two ends of a private veth pair.

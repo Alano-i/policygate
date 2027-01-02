@@ -205,12 +205,11 @@ func (h *HAController) run(ctx context.Context, c HAConfig) {
 		}
 		now := time.Now()
 		h.tick(now)
-		if check {
-			if h.state == haActive {
-				h.bind(now)
-			} else if len(h.bound) > 0 {
-				h.release()
-			}
+		if h.state == haActive && (send || check) {
+			// The controller retains ownership during a planned reload.
+			h.bind(now, send)
+		} else if check && len(h.bound) > 0 {
+			h.release()
 		}
 		if send {
 			h.emit(MsgHeartbeat, 0)

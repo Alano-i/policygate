@@ -40,21 +40,17 @@ func haCaps() (bool, bool) {
 	}
 	return caps&(1<<12) != 0 && open(unix.AF_NETLINK, unix.NETLINK_ROUTE), caps&(1<<13) != 0 && open(unix.AF_PACKET, arpProtocol())
 }
-func (vipBinder) AddIP(name, cidr string) error {
-	err := changeVIP(name, cidr, true)
-	if errors.Is(err, unix.EEXIST) {
-		return nil
-	}
-	return err
+func (vipBinder) AddIP(name, cidr string, validSec uint32) error {
+	return changeVIP(name, cidr, true, validSec)
 }
 func (vipBinder) DelIP(name, cidr string) error {
-	err := changeVIP(name, cidr, false)
+	err := changeVIP(name, cidr, false, 0)
 	if errors.Is(err, unix.EADDRNOTAVAIL) || errors.Is(err, unix.ENODEV) {
 		return nil
 	}
 	return err
 }
-func changeVIP(name, cidr string, add bool) error {
+func changeVIP(name, cidr string, add bool, validSec uint32) error {
 	p, e := netip.ParsePrefix(cidr)
 	if e != nil || !p.Addr().Is4() {
 		return unix.EINVAL
@@ -74,10 +70,10 @@ func changeVIP(name, cidr string, add bool) error {
 	op, flags := uint16(unix.RTM_DELADDR), uint16(unix.NLM_F_REQUEST|unix.NLM_F_ACK)
 	if add {
 		op = unix.RTM_NEWADDR
-		flags |= unix.NLM_F_CREATE | unix.NLM_F_EXCL
+		flags |= unix.NLM_F_CREATE | unix.NLM_F_REPLACE
 	}
-	// nlmsghdr + ifaddrmsg followed by three aligned rtattrs.
-	b := make([]byte, 24, 48)
+	// nlmsghdr + ifaddrmsg followed by 4-byte aligned rtattrs.
+	b := make([]byte, 24, 68)
 	ne := binary.NativeEndian
 	ne.PutUint16(b[4:], op)
 	ne.PutUint16(b[6:], flags)
@@ -85,7 +81,7 @@ func changeVIP(name, cidr string, add bool) error {
 	b[16], b[17] = unix.AF_INET, byte(p.Bits())
 	ne.PutUint32(b[20:], uint32(nic.Index))
 	attr := func(kind uint16, data []byte) {
-		b = ne.AppendUint16(b, 8)
+		b = ne.AppendUint16(b, uint16(unix.SizeofRtAttr+len(data)))
 		b = ne.AppendUint16(b, kind)
 		b = append(b, data...)
 	}
@@ -93,6 +89,12 @@ func changeVIP(name, cidr string, add bool) error {
 	attr(unix.IFA_ADDRESS, p.Addr().AsSlice())
 	if add {
 		attr(unix.IFA_FLAGS, ne.AppendUint32(nil, unix.IFA_F_NOPREFIXROUTE))
+		if validSec != 0 {
+			var info [unix.SizeofIfaCacheinfo]byte
+			ne.PutUint32(info[0:4], validSec) // ifa_prefered
+			ne.PutUint32(info[4:8], validSec) // ifa_valid
+			attr(unix.IFA_CACHEINFO, info[:])
+		}
 	}
 	ne.PutUint32(b, uint32(len(b)))
 	for {

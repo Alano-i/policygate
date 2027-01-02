@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -182,7 +183,7 @@ func (h *HAController) emit(kind byte, flags uint16) {
 	}
 }
 
-// A killed process leaves its addresses in the kernel but loses h.bound.
+// A restart can precede lease expiry or inherit permanent VIPs from an upgrade.
 // Never infer ownership from a shadow configuration or a lone host address.
 func (h *HAController) releaseSurvivors(c HAConfig) error {
 	if c.Mode != HAModeActive {
@@ -236,19 +237,30 @@ func (h *HAController) resign(to, kind byte, now time.Time) error {
 	}
 	return err
 }
-func (h *HAController) bind(now time.Time) error {
+func (h *HAController) bind(now time.Time, renew bool) error {
+	const renewFailure = "HA_VIP_RENEW_FAILED: "
 	rebinding := h.state == haActive
+	lease := vipLeaseSeconds(h.cfg)
+	var renewErr error
 	var added []VIPBinding
 	for _, v := range h.cfg.VIPBindings {
 		present, e := h.binder.HasIP(v.Iface, v.VIPCIDR)
-		if e == nil && present && h.bound[v] {
+		// A failed refresh is retryable. A confirmed missing VIP still
+		// needs the normal group bind and announcement below.
+		if h.bound[v] && (present || renew && e != nil) {
+			if renew && e == nil {
+				e = h.binder.AddIP(v.Iface, v.VIPCIDR, lease)
+			}
+			if e != nil {
+				renewErr = errors.Join(renewErr, fmt.Errorf("%s %s: %w", v.Iface, v.VIPCIDR, e))
+			}
 			continue
 		}
 		if e == nil && present {
 			e = errors.New("浮动 VIP 已配置在本机网卡上")
 		}
 		if e == nil {
-			e = h.binder.AddIP(v.Iface, v.VIPCIDR)
+			e = h.binder.AddIP(v.Iface, v.VIPCIDR, lease)
 		}
 		if e != nil {
 			h.lastErr = fmt.Sprintf("HA_VIP_PARTIAL_BIND_FAILED: %s %s: %v", v.Iface, v.VIPCIDR, e)
@@ -258,11 +270,15 @@ func (h *HAController) bind(now time.Time) error {
 		h.bound[v] = true
 		added = append(added, v)
 	}
+	if renewErr != nil {
+		h.lastErr = renewFailure + renewErr.Error()
+	} else if len(added) > 0 || renew && strings.HasPrefix(h.lastErr, renewFailure) {
+		h.lastErr = ""
+	}
 	if len(added) == 0 {
-		return nil
+		return renewErr
 	}
 	h.transition(haActive, now)
-	h.lastErr = ""
 	if !rebinding {
 		h.emit(MsgHeartbeat, 0)
 	}
@@ -286,8 +302,10 @@ func (h *HAController) bind(now time.Time) error {
 			}
 		}()
 	}
-	return nil
+	return renewErr
 }
+
+var errHAVIPConflict = errors.New("HA_VIP_ARP_CONFLICT")
 
 // A signed release is sent after address removal, so it can skip the
 // normal 450 ms conflict check. Timeouts never bypass duplicate detection.
@@ -300,7 +318,7 @@ func (h *HAController) promote(now time.Time, released bool) error {
 	}
 	h.transition(haPreActive, now)
 	if released {
-		return h.bind(now)
+		return h.bind(now, false)
 	}
 	ctx, l2, bindings, since := h.ctx, h.l2, h.cfg.VIPBindings, h.since
 	go func() {
@@ -309,7 +327,7 @@ func (h *HAController) promote(now time.Time, released bool) error {
 			go func() {
 				conflict, mac, err := l2.ProbeConflict(ctx, v.Iface, v.ip(), nil)
 				if conflict {
-					err = fmt.Errorf("HA_VIP_ARP_CONFLICT: %s %s", v.VIPCIDR, mac)
+					err = fmt.Errorf("%w: %s %s", errHAVIPConflict, v.VIPCIDR, mac)
 				}
 				ch <- err
 			}()
@@ -329,10 +347,16 @@ func (h *HAController) promote(now time.Time, released bool) error {
 			if err != nil {
 				h.lastErr = err.Error()
 				h.waitUntil = now.Add(h.cfg.dead())
+				if errors.Is(err, errHAVIPConflict) {
+					// Allow 100 ms for the election tick and 450 ms for DAD
+					// after a stale lease expires. Never skip probing.
+					adv := time.Duration(h.cfg.AdvertiseIntervalMS) * time.Millisecond
+					h.waitUntil = since.Add(min(adv, 400*time.Millisecond))
+				}
 			}
 			return
 		}
-		h.bind(now)
+		h.bind(now, false)
 	}()
 	return nil
 }
