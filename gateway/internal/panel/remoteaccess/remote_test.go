@@ -803,6 +803,31 @@ func TestAllowedGatewayPortsValidationAndView(t *testing.T) {
 		}
 	}
 
+	// Scheme-default HTTP/HTTPS ports on GatewayCtlURL / GatewayAPIURL without explicit :port are also blacklisted.
+	for _, tc := range []struct {
+		url  string
+		port int
+	}{
+		{"http://gw-ctl.internal", 80},
+		{"https://gw-api.internal", 443},
+	} {
+		cfg2 := cfg
+		cfg2.Runtime.GatewayCtlURL = tc.url
+		cfg2.Runtime.GatewayAPIURL = ""
+		s2 := &api.State{PolicyStore: st, Config: cfg2, Settings: config.NewRuntimeSettingsStore(cfg2, st)}
+		a2, err := New(s2, &gwdriver.Manager{State: s2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := defaults()
+		if !normalize(doc, makeDoc([]any{float64(tc.port)}), defaults()) {
+			t.Fatalf("normalize failed for port %d", tc.port)
+		}
+		if code := a2.validate(doc, M{}, M{}); code != "RA_GATEWAY_PORT_FORBIDDEN" {
+			t.Fatalf("url %q port %d: expected RA_GATEWAY_PORT_FORBIDDEN, got %q", tc.url, tc.port, code)
+		}
+	}
+
 	// gatewayHostCIDRs enforces unicast and rejects forbidden addresses.
 	t.Setenv("GATEWAY_LAN_IP", "192.0.2.10")
 	if got := a.gatewayHostCIDRs(); len(got) != 1 || got[0] != "192.0.2.10/32" {

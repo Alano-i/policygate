@@ -827,6 +827,19 @@ nft() {
 				t.Fatalf("missing %q in nft output:\n%s", want, out)
 			}
 		}
+		localDropIdx := strings.Index(out, "fib daddr type { local, broadcast, anycast, multicast } counter drop")
+		if localDropIdx < 0 {
+			t.Fatalf("missing local drop rule in nft output:\n%s", out)
+		}
+		afterLocalDrop := out[localDropIdx:]
+		for _, host := range []string{"198.51.100.4/32", "2001:db8::10/128"} {
+			if got := strings.Count(out, host); got != 2 {
+				t.Fatalf("expected %s twice (accept + protected drop), got %d:\n%s", host, got, out)
+			}
+			if !strings.Contains(afterLocalDrop, host) {
+				t.Fatalf("expected %s in protected drop after local drop rule:\n%s", host, out)
+			}
+		}
 	})
 
 	t.Run("fail-closed on forbidden ports, invalid hosts, or empty host set", func(t *testing.T) {
@@ -841,6 +854,8 @@ nft() {
 			{"port 9095", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=9095"}},
 			{"custom DNS_PORT", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_DNS_PORT=5353", "GATEWAY_RA_GATEWAY_MGMT_PORTS=5353"}},
 			{"custom TPROXY_PORT", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_TPROXY_PORT=7899", "GATEWAY_RA_GATEWAY_MGMT_PORTS=7899"}},
+			{"custom GATEWAY_CTL_LISTEN", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_CTL_LISTEN=127.0.0.1:9099", "GATEWAY_RA_GATEWAY_MGMT_PORTS=9099"}},
+			{"builtin DNS alongside custom DNS_PORT", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_DNS_PORT=1054", "GATEWAY_BUILTIN_DNS_ENABLED=1", "GATEWAY_BUILTIN_DNS_LISTEN=:5353", "GATEWAY_RA_GATEWAY_MGMT_PORTS=5353"}},
 			{"leading zero port", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=08080"}},
 			{"loopback v4", []string{"GATEWAY_RA_GATEWAY_HOSTS_V4=127.0.0.1/32", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
 			{"link-local v4", []string{"GATEWAY_RA_GATEWAY_HOSTS_V4=169.254.169.254/32", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},

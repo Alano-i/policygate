@@ -366,8 +366,14 @@ func (a *Service) forbiddenGatewayPorts(c, overlay M) map[int]bool {
 		if raw == "" {
 			return
 		}
-		if u, e := url.Parse(raw); e == nil && u.Port() != "" {
-			add(num(u.Port()))
+		if u, e := url.Parse(raw); e == nil && u.Hostname() != "" {
+			if u.Port() != "" {
+				add(num(u.Port()))
+			} else if strings.EqualFold(u.Scheme, "http") {
+				add(80)
+			} else if strings.EqualFold(u.Scheme, "https") {
+				add(443)
+			}
 			return
 		}
 		if _, p, e := net.SplitHostPort(raw); e == nil && p != "" {

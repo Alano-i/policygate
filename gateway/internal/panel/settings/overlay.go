@@ -127,13 +127,8 @@ func (s *Service) conflict(o api.M, port int) bool {
 				if gp <= 0 {
 					continue
 				}
-				if gp == port {
+				if gp == port || len(ports[gp]) > 1 || len(ports[gp]) == 1 && !remoteaccess.SuppressesLegacy(api.Obj(rec["legacy_takeover"]), ports[gp][0]) {
 					return true
-				}
-				for _, in := range ports[gp] {
-					if !remoteaccess.SuppressesLegacy(api.Obj(rec["legacy_takeover"]), in) {
-						return true
-					}
 				}
 			}
 		}

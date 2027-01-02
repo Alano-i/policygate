@@ -125,4 +125,31 @@ func TestOverlayGatewayMgmtPortConflict(t *testing.T) {
 	if !s.conflict(collidingOverlay, 9095) {
 		t.Fatal("overlay inbound colliding with allowed_gateway_ports escaped conflict check")
 	}
+
+	// Multiple overlay inbounds sharing an allowed_gateway_ports port MUST still conflict even if one is suppressed by legacy takeover.
+	suppressed := api.M{"tag": "anytls-in", "type": "anytls", "listen_port": 8080}
+	rawSup, err := json.Marshal(suppressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := fmt.Sprintf("%x", sha256.Sum256(rawSup))
+	draftMulti := api.M{
+		"endpoints": []api.M{
+			{"listen_port": 4443, "allowed_gateway_ports": []int{8080}},
+		},
+		"legacy_takeover": api.M{
+			"taken_over":              true,
+			"source_tag":              "anytls-in",
+			"source_protocol":         "anytls",
+			"source_fingerprint":      fp,
+			"suppress_legacy_inbound": true,
+		},
+	}
+	if err := store.WriteJSON(filepath.Join(dir, "draft.json"), draftMulti); err != nil {
+		t.Fatal(err)
+	}
+	dualInOverlay := api.M{"inbounds": []any{suppressed, api.M{"tag": "dup-in", "type": "mixed", "listen_port": 8080}}}
+	if !s.conflict(dualInOverlay, 9095) {
+		t.Fatal("multi-listener overlay inbound on allowed_gateway_ports escaped conflict check")
+	}
 }

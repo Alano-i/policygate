@@ -89,6 +89,7 @@ import {
   normalizeDdnsIpSource,
   normalizeFamiliesList,
   normalizeUnifiWanKey,
+  parseAllowedGatewayPortsInput,
   parseRemoteAccessError,
   reconcileDdnsTakeoverConfirmMap,
   reconcileDnsCredentialInputsOnModeChange,
@@ -3850,19 +3851,28 @@ export function RemoteAccessCard({
 
                             <div className="space-y-1">
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <label className="block text-xs font-medium">
+                                <label
+                                  htmlFor={`ra-ep-allowed-gateway-ports-${idx}`}
+                                  className="block text-xs font-medium"
+                                >
                                   宿主机管理端口显式白名单（allowed_gateway_ports，默认关闭，仅 TCP）
                                 </label>
-                                {(ep.allowed_gateway_ports_text || "").trim() && (
-                                  <span
-                                    className="pp-chip text-[10px]"
-                                    style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-                                  >
-                                    已显式放行宿主机 TCP 管理端口
-                                  </span>
-                                )}
+                                {(() => {
+                                  const parsed = parseAllowedGatewayPortsInput(ep.allowed_gateway_ports_text || "", [
+                                    ep.listen_port,
+                                  ]);
+                                  return parsed.ports.length > 0 && parsed.errors.length === 0 ? (
+                                    <span
+                                      className="pp-chip text-[10px]"
+                                      style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                                    >
+                                      已显式放行宿主机 TCP 管理端口
+                                    </span>
+                                  ) : null;
+                                })()}
                               </div>
                               <input
+                                id={`ra-ep-allowed-gateway-ports-${idx}`}
                                 type="text"
                                 className="pp-input w-full mono"
                                 placeholder="默认留空（拒绝访问宿主机）；按需显式填写如 8080, 22"

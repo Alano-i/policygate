@@ -752,6 +752,31 @@ validate_nft_iface() {
 validate_ra_gateway_mgmt_ports() {
   raw="$1"
   out=""
+  ctl_port=""
+  if [ -n "${GATEWAY_CTL_LISTEN:-}" ]; then
+    case "${GATEWAY_CTL_LISTEN}" in
+      *:*)
+        cand="${GATEWAY_CTL_LISTEN##*:}"
+        case "$cand" in
+          ''|0*|*[!0-9]*|??????*) ;;
+          *) [ "$cand" -ge 1 ] && [ "$cand" -le 65535 ] && ctl_port="$cand" ;;
+        esac
+        ;;
+    esac
+  fi
+  builtin_dns_port=""
+  if is_truthy "${GATEWAY_BUILTIN_DNS_ENABLED:-0}"; then
+    builtin_listen="${GATEWAY_BUILTIN_DNS_LISTEN:-:53}"
+    case "$builtin_listen" in
+      *:*)
+        cand="${builtin_listen##*:}"
+        case "$cand" in
+          ''|0*|*[!0-9]*|??????*) ;;
+          *) [ "$cand" -ge 1 ] && [ "$cand" -le 65535 ] && builtin_dns_port="$cand" ;;
+        esac
+        ;;
+    esac
+  fi
   old_ifs="$IFS"
   IFS=", "
   for p in $raw; do
@@ -769,7 +794,9 @@ validate_ra_gateway_mgmt_ports() {
       exit 1
     fi
     if [ "$p" = "53" ] || [ "$p" = "1053" ] || [ "$p" = "7890" ] || [ "$p" = "7895" ] || [ "$p" = "9095" ] ||
-       [ "$p" = "$DNS_PORT" ] || [ "$p" = "$TPROXY_PORT" ]; then
+       [ "$p" = "$DNS_PORT" ] || [ "$p" = "$TPROXY_PORT" ] ||
+       { [ -n "$ctl_port" ] && [ "$p" = "$ctl_port" ]; } ||
+       { [ -n "$builtin_dns_port" ] && [ "$p" = "$builtin_dns_port" ]; }; then
       IFS="$old_ifs"
       log_err "forbidden control/proxy port in GATEWAY_RA_GATEWAY_MGMT_PORTS: ${p}"
       exit 1
