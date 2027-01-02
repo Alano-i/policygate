@@ -117,9 +117,15 @@ func TestCT05Runtime(t *testing.T) {
 	check(t, overview, "connections_count", 1)
 	check(t, overview, "upload_total", 123)
 	check(t, overview["groups"].([]any)[0].(object), "resolved_node", "unit")
-	for _, method := range []string{"GET", "PUT", "DELETE", "POST", "PATCH"} {
+	for _, method := range []string{"GET", "PUT"} {
 		request(204, method, "clash/proxies/"+encodedGroup+"?x=1", "{}")
 	}
+	for _, method := range []string{"DELETE", "POST", "PATCH"} {
+		request(405, method, "clash/proxies/"+encodedGroup+"?x=1", "{}")
+	}
+	request(403, "PUT", "clash/configs", "{}")
+	request(403, "POST", "clash/restart", "{}")
+	request(404, "PUT", "clash/proxies/..%2fconfigs", "{}")
 	request(422, "POST", "runtime/delay-test", `{"names":["x"],"url":"file:///invalid"}`)
 	tests := request(200, "POST", "runtime/delay-test", `{"names":["a","b","c","d","e","f","g","h"]}`).json(t)
 	check(t, tests["results"].(object)["a"].(object), "delay_ms", 25)

@@ -3,8 +3,11 @@ package runtime
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
@@ -145,9 +148,9 @@ func TestSmartGroupOverviewMetadataAndSampleable(t *testing.T) {
 	}
 
 	proxies := api.M{
-		"香港":     api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
+		"香港":      api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
 		"♻️ 自动选择": api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
-		"hk-1":   api.M{"type": "AnyTLS"},
+		"hk-1":    api.M{"type": "AnyTLS"},
 	}
 	policy := api.M{
 		"regions": api.M{
@@ -196,5 +199,167 @@ func TestSmartGroupOverviewMetadataAndSampleable(t *testing.T) {
 	}
 	if g := byStripped["自动选择"]; api.S(g, "policy_type") != "smart" || api.S(g, "policy_name") != "♻️ 自动选择" {
 		t.Fatalf("unexpected stripped smart auto group: %+v", g)
+	}
+}
+
+func TestClashProxyAllowlistTraversalDelaySSRFAndBodyLimit(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastURI atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastURI.Store(r.Method + " " + r.RequestURI)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/proxies" {
+			fmt.Fprint(w, `{"proxies":{"🚀 测试/team":{"type":"Selector","now":"AI/GPT","all":["AI/GPT"]},"AI/GPT":{"type":"AnyTLS"}}}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	cfg := config.Settings{
+		SecretsDir: t.TempDir(),
+		Runtime: config.Runtime{
+			GatewayAPIURL:      upstream.URL,
+			DelayTestURL:       "https://proxy.example.test/check",
+			DirectDelayTestURL: config.DefaultDirectDelayTestURL,
+		},
+	}
+	state := &api.State{Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, nil)}
+	service := Service{Manager: &gwdriver.Manager{State: state}}
+
+	call := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		service.proxy(w, req)
+		return w
+	}
+
+	const group = "%F0%9F%9A%80%20%E6%B5%8B%E8%AF%95%2Fteam"
+	const slashNode = "AI%2FGPT"
+
+	// 1. All allowlisted routes succeed and preserve UTF-8/space/safe percent-encoded slash (%2F) names.
+	allowedCases := []struct {
+		method, path, body, wantURI string
+	}{
+		{"GET", "/api/clash/version", "", "GET /version"},
+		{"GET", "/api/clash/proxies", "", "GET /proxies"},
+		{"GET", "/api/clash/proxies/" + group, "", "GET /proxies/" + group},
+		{"PUT", "/api/clash/proxies/" + group, `{"name":"AI/GPT"}`, "PUT /proxies/" + group},
+		{"GET", "/api/clash/proxies/" + slashNode, "", "GET /proxies/" + slashNode},
+		{"PUT", "/api/clash/proxies/" + slashNode, `{"name":"AI/GPT"}`, "PUT /proxies/" + slashNode},
+		{"GET", "/api/clash/proxies/" + slashNode + "/delay?url=https%3A%2F%2Fexample.test%2Fgen_204&timeout=100", "", "GET /proxies/" + slashNode + "/delay?timeout=500&url=https%3A%2F%2Fexample.test%2Fgen_204"},
+		{"GET", "/api/clash/proxies/" + group + "/delay?url=https%3A%2F%2Fexample.test%2Fgen_204&timeout=100", "", "GET /proxies/" + group + "/delay?timeout=500&url=https%3A%2F%2Fexample.test%2Fgen_204"},
+		{"GET", "/api/clash/group/" + group + "/delay?url=https%3A%2F%2Fexample.test%2Fgen_204&timeout=99999", "", "GET /group/" + group + "/delay?timeout=30000&url=https%3A%2F%2Fexample.test%2Fgen_204"},
+		{"GET", "/api/clash/connections", "", "GET /connections"},
+		{"DELETE", "/api/clash/connections", "", "DELETE /connections"},
+		{"DELETE", "/api/clash/connections/conn-42", "", "DELETE /connections/conn-42"},
+	}
+	for _, tc := range allowedCases {
+		w := call(tc.method, tc.path, tc.body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s: got %d (%s), want 200", tc.method, tc.path, w.Code, w.Body.String())
+		}
+		if got, _ := lastURI.Load().(string); got != tc.wantURI {
+			t.Fatalf("%s %s: forwarded %q, want %q", tc.method, tc.path, got, tc.wantURI)
+		}
+	}
+
+	upstreamHits.Store(0)
+
+	// 2. Non-allowlisted admin/management paths (and unencoded multi-segment proxy paths) are blocked with 403 and never touch upstream.
+	for _, tc := range []struct{ method, path string }{
+		{"PUT", "/api/clash/configs"},
+		{"PATCH", "/api/clash/configs"},
+		{"GET", "/api/clash/configs"},
+		{"POST", "/api/clash/restart"},
+		{"POST", "/api/clash/upgrade"},
+		{"POST", "/api/clash/upgrade/ui"},
+		{"DELETE", "/api/clash/cache/fakeip/flush"},
+		{"PUT", "/api/clash/providers/proxies/sub1"},
+		{"GET", "/api/clash/proxies/AI/GPT"},
+	} {
+		w := call(tc.method, tc.path, `{}`)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s %s: got %d, want 403", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 3. Disallowed methods on allowlisted paths return 405 with Allow header.
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/api/clash/proxies/" + group},
+		{"DELETE", "/api/clash/proxies/" + group},
+		{"PATCH", "/api/clash/proxies/" + group},
+		{"POST", "/api/clash/connections"},
+		{"PUT", "/api/clash/version"},
+		{"POST", "/api/clash/proxies/" + group + "/delay"},
+	} {
+		w := call(tc.method, tc.path, `{}`)
+		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") == "" {
+			t.Errorf("%s %s: got %d Allow=%q, want 405", tc.method, tc.path, w.Code, w.Header().Get("Allow"))
+		}
+	}
+
+	// 4. Encoded path traversal, malformed slash segments, slash in connections/{id}, and illegal chars are blocked with 400.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/clash/proxies/..%2fconfigs"},
+		{"GET", "/api/clash/proxies/%2e%2e%2fconfigs"},
+		{"GET", "/api/clash/proxies/a%2f..%2fb"},
+		{"GET", "/api/clash/proxies/a%2f.%2fb"},
+		{"GET", "/api/clash/proxies/%2fleading"},
+		{"GET", "/api/clash/proxies/trailing%2f"},
+		{"GET", "/api/clash/proxies/a%2f%2fb"},
+		{"GET", "/api/clash/proxies/%2f"},
+		{"GET", "/api/clash/proxies/..%2fconfigs/delay"},
+		{"GET", "/api/clash/group/a%2f..%2fb/delay"},
+		{"GET", "/api/clash/group/%2fleading/delay"},
+		{"GET", "/api/clash/group/a%2f%2fb/delay"},
+		{"DELETE", "/api/clash/connections/a%2fb"},
+		{"GET", "/api/clash/proxies/%2e%2e"},
+		{"GET", "/api/clash/proxies/%2e"},
+		{"GET", "/api/clash/proxies/a%5cb"},
+		{"GET", "/api/clash/proxies/a%00b"},
+		{"GET", "/api/clash/proxies/a%0ab"},
+		{"GET", "/api/clash/proxies//demo"},
+		{"GET", "/api/clash/proxies/demo/"},
+	} {
+		w := call(tc.method, tc.path, "")
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s %s: got %d, want 400", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 5. Invalid delay?url= (private/loopback/link-local/CGNAT/non-http(s)) and invalid timeout are blocked with 400.
+	for _, badQuery := range []string{
+		"url=http%3A%2F%2F127.0.0.1%3A9090%2Fconfigs",
+		"url=http%3A%2F%2F%5B%3A%3A1%5D%2F",
+		"url=http%3A%2F%2Flocalhost%3A8080%2F",
+		"url=http%3A%2F%2F10.0.0.1%2F",
+		"url=http%3A%2F%2F192.168.1.1%2F",
+		"url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+		"url=http%3A%2F%2F100.64.0.1%2F",
+		"url=file%3A%2F%2F%2Fetc%2Fpasswd",
+		"url=ftp%3A%2F%2Fexample.test%2F",
+		"timeout=abc",
+		"timeout=0",
+		"timeout=-10",
+	} {
+		for _, base := range []string{"/api/clash/proxies/" + group + "/delay?", "/api/clash/group/" + group + "/delay?"} {
+			w := call("GET", base+badQuery, "")
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("GET %s%s: got %d (%s), want 400", base, badQuery, w.Code, w.Body.String())
+			}
+		}
+	}
+
+	// 6. Oversize request body (> 1 MiB) is rejected with 413 and never reaches upstream.
+	oversize := strings.Repeat("a", maxClashProxyBodyBytes+1)
+	w := call("PUT", "/api/clash/proxies/"+group, oversize)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize PUT got %d (%s), want 413", w.Code, w.Body.String())
+	}
+
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("blocked requests must never reach upstream, got %d hits", hits)
 	}
 }

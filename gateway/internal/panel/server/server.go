@@ -214,7 +214,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		alerts.Emit(fq, notify.Event{Event: "cert_expiring", Severity: "warning", Title: "远程接入证书提醒", Message: message}, false)
 	}
 	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
-	handler := a.Middleware(cors(m))
+	handler := rejectCrossOriginPreflight(a.Middleware(m))
 	p := &Panel{cancel: cancel, collector: collector, dashboard: dash, catalog: registry.IconCatalog()}
 	p.launch(func() {
 		select {
@@ -275,15 +275,12 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	p.launch(func() { loop(ctx, 30*time.Second, 10*time.Minute, func() { updater.RunTick(ctx) }) })
 	p.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reject dot segments before ServeMux can redirect them onto another route.
-		checked := r.URL.Path
-		// Escaped slashes are data inside Clash group names.
-		if strings.HasPrefix(r.URL.EscapedPath(), "/api/clash/") {
-			checked = r.URL.EscapedPath()
-		}
-		if strings.Contains(checked, "//") || (checked != "/" && path.Clean(checked) != strings.TrimSuffix(checked, "/")) {
-			setSecurityHeaders(w)
-			notFound(w)
-			return
+		for _, checked := range []string{r.URL.Path, r.URL.EscapedPath()} {
+			if strings.Contains(checked, "//") || (checked != "/" && path.Clean(checked) != strings.TrimSuffix(checked, "/")) {
+				setSecurityHeaders(w)
+				notFound(w)
+				return
+			}
 		}
 		if live.Upgrade(w, r, &a) {
 			return
@@ -301,31 +298,13 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	h.Set("Referrer-Policy", "same-origin")
 }
 
-func cors(next http.Handler) http.Handler {
-	const methods = "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT"
+func rejectCrossOriginPreflight(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" {
-			h := w.Header()
-			h.Set("Access-Control-Allow-Origin", "*")
-			if method := r.Header.Get("Access-Control-Request-Method"); r.Method == "OPTIONS" && method != "" {
-				h.Set("Access-Control-Allow-Methods", methods)
-				h.Set("Access-Control-Max-Age", "600")
-				if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
-					h.Set("Access-Control-Allow-Headers", headers)
-				}
-				h.Set("Content-Type", "text/plain; charset=utf-8")
-				switch method {
-				case "GET", "POST", "HEAD", "OPTIONS", "DELETE", "PATCH", "PUT":
-					fmt.Fprint(w, "OK")
-				default:
-					w.WriteHeader(400)
-					fmt.Fprint(w, "Disallowed CORS method")
-				}
+		if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" && r.Header.Get("Access-Control-Request-Method") != "" {
+			w.Header().Add("Vary", "Origin")
+			if !auth.SameOrigin(r) {
+				http.Error(w, "Cross-origin preflight rejected", http.StatusForbidden)
 				return
-			}
-			if r.Header.Get("Cookie") != "" {
-				h.Set("Access-Control-Allow-Origin", origin)
-				h.Add("Vary", "Origin")
 			}
 		}
 		next.ServeHTTP(w, r)

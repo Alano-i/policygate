@@ -5,9 +5,11 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,10 +18,146 @@ import (
 )
 
 const (
-	cookieName    = "pg_session"
-	loggedOutName = "pg_logged_out"
-	emergency     = "/api/remote-access/emergency-disable"
+	cookieName         = "pg_session"
+	loggedOutName      = "pg_logged_out"
+	emergency          = "/api/remote-access/emergency-disable"
+	authFailLimit      = 10
+	authFailWindow     = time.Minute
+	authFailMaxEntries = 4096
 )
+
+type failEntry struct {
+	count   int
+	resetAt time.Time
+}
+
+type authLimiter struct {
+	mu      sync.Mutex
+	entries map[string]failEntry
+	now     func() time.Time
+	limit   int
+	window  time.Duration
+	maxCap  int
+}
+
+func (l *authLimiter) clock() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+func (l *authLimiter) maxFailures() int {
+	if l.limit > 0 {
+		return l.limit
+	}
+	return authFailLimit
+}
+
+func (l *authLimiter) failWindow() time.Duration {
+	if l.window > 0 {
+		return l.window
+	}
+	return authFailWindow
+}
+
+func (l *authLimiter) capacity() int {
+	if l.maxCap > 0 {
+		return l.maxCap
+	}
+	return authFailMaxEntries
+}
+
+func (l *authLimiter) check(ip string) (bool, int) {
+	now := l.clock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		return false, 0
+	}
+	entry, ok := l.entries[ip]
+	if !ok {
+		return false, 0
+	}
+	if !now.Before(entry.resetAt) {
+		delete(l.entries, ip)
+		return false, 0
+	}
+	if entry.count >= l.maxFailures() {
+		sec := int(math.Ceil(entry.resetAt.Sub(now).Seconds()))
+		if sec < 1 {
+			sec = 1
+		}
+		return true, sec
+	}
+	return false, 0
+}
+
+func (l *authLimiter) recordFailure(ip string) {
+	now := l.clock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		l.entries = make(map[string]failEntry)
+	}
+	entry, ok := l.entries[ip]
+	if !ok || !now.Before(entry.resetAt) {
+		if !ok && len(l.entries) >= l.capacity() {
+			for k, v := range l.entries {
+				if !now.Before(v.resetAt) {
+					delete(l.entries, k)
+				}
+			}
+			if len(l.entries) >= l.capacity() {
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, v := range l.entries {
+					if first || v.resetAt.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = v.resetAt
+						first = false
+					}
+				}
+				if !first {
+					delete(l.entries, oldestKey)
+				}
+			}
+		}
+		entry = failEntry{count: 1, resetAt: now.Add(l.failWindow())}
+	} else {
+		entry.count++
+	}
+	l.entries[ip] = entry
+}
+
+// peerIP extracts only the direct TCP peer IP from RemoteAddr and never trusts
+// client-spoofable forwarding headers such as X-Forwarded-For.
+func peerIP(r *http.Request) string {
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if raw == "" {
+		return "unknown"
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil && host != "" {
+		return host
+	}
+	if trimmed := strings.Trim(raw, "[]"); trimmed != "" {
+		return trimmed
+	}
+	return "unknown"
+}
+
+func tooManyRequests(w http.ResponseWriter, retryAfter int) {
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	w.Header().Set("Cache-Control", "no-store")
+	WriteJSON(w, http.StatusTooManyRequests, map[string]string{
+		"code":   "AUTH_RATE_LIMITED",
+		"detail": "认证失败次数过多，请稍后再试",
+	})
+}
 
 type Auth struct {
 	Config config.Settings
@@ -29,6 +167,7 @@ type Auth struct {
 	mu      sync.RWMutex
 	state   sessionState
 	invalid bool
+	limiter authLimiter
 }
 
 func secure(r *http.Request) bool {
@@ -89,10 +228,27 @@ func systemAdminPath(path string) bool {
 		path == "/api/system/kernel" || strings.HasPrefix(path, "/api/system/kernel/")
 }
 
-func allowWrite(r *http.Request) bool {
-	switch r.Method {
-	case "POST", "PUT", "PATCH", "DELETE":
+func isWriteMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
 	default:
+		return false
+	}
+}
+
+func crossOriginBrowser(r *http.Request) bool {
+	if r.Header.Get("Origin") != "" {
+		return !sameOrigin(r)
+	}
+	if isWriteMethod(r.Method) && r.Referer() != "" {
+		return !sameOrigin(r)
+	}
+	return false
+}
+
+func allowWrite(r *http.Request) bool {
+	if !isWriteMethod(r.Method) {
 		return true
 	}
 	if r.Header.Get("Origin") != "" || r.Referer() != "" {
@@ -112,6 +268,8 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			}
 			if a.Config.AdminToken == "" && Locked(a.Config.SecretsDir) {
 				if path == emergency && r.Method == "POST" {
+					// emergency-disable enforces loopback/forwarding-header checks
+					// before same-origin checks in remoteaccess.Service.emergency.
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -121,8 +279,22 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {
+				if a.Config.AdminToken == "" && !(path == emergency && r.Method == http.MethodPost) && crossOriginBrowser(r) {
+					a.WriteAPIError(w, 403, "RA_CSRF_REJECTED", "跨源请求被拒绝，请从同源面板发起请求")
+					return
+				}
+				hdr := header(r)
+				if a.Config.AdminToken != "" && hdr != "" {
+					if blocked, retryAfter := a.limiter.check(peerIP(r)); blocked {
+						tooManyRequests(w, retryAfter)
+						return
+					}
+				}
 				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || systemAdminPath(path) || path == "/api/remote-access/tailscale"
 				if !a.authenticated(w, r) || adminOnly && a.Config.AdminToken == "" {
+					if a.Config.AdminToken != "" && hdr != "" {
+						a.limiter.recordFailure(peerIP(r))
+					}
 					unauthorized(w)
 					return
 				}
@@ -180,7 +352,18 @@ func (a *Auth) WriteAPIError(w http.ResponseWriter, status int, code string, det
 func (a *Auth) Register(m *http.ServeMux) {
 	m.HandleFunc("GET /api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		WriteJSON(w, 200, map[string]bool{"auth_required": a.Config.AdminToken != "", "authenticated": a.authenticated(w, r)})
+		hdr := header(r)
+		if a.Config.AdminToken != "" && hdr != "" {
+			if blocked, retryAfter := a.limiter.check(peerIP(r)); blocked {
+				tooManyRequests(w, retryAfter)
+				return
+			}
+		}
+		authed := a.authenticated(w, r)
+		if a.Config.AdminToken != "" && hdr != "" && !authed {
+			a.limiter.recordFailure(peerIP(r))
+		}
+		WriteJSON(w, 200, map[string]bool{"auth_required": a.Config.AdminToken != "", "authenticated": authed})
 	})
 	m.HandleFunc("POST /api/auth/login", a.login)
 	m.HandleFunc("POST /api/auth/logout", a.logout)
@@ -201,7 +384,17 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	result := map[string]bool{"ok": true}
 	if body.All || r.URL.Query().Get("all") == "1" {
+		hdr := header(r)
+		if a.Config.AdminToken != "" && hdr != "" {
+			if blocked, retryAfter := a.limiter.check(peerIP(r)); blocked {
+				tooManyRequests(w, retryAfter)
+				return
+			}
+		}
 		if a.Config.AdminToken == "" || !a.authenticated(nil, r) {
+			if a.Config.AdminToken != "" && hdr != "" {
+				a.limiter.recordFailure(peerIP(r))
+			}
 			unauthorized(w)
 			return
 		}
@@ -260,7 +453,13 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if token := a.Config.AdminToken; token != "" {
+		ip := peerIP(r)
+		if blocked, retryAfter := a.limiter.check(ip); blocked {
+			tooManyRequests(w, retryAfter)
+			return
+		}
 		if !hmac.Equal([]byte(supplied), []byte(token)) {
+			a.limiter.recordFailure(ip)
 			a.WriteAPIError(w, 401, "", "管理令牌不正确")
 			return
 		}

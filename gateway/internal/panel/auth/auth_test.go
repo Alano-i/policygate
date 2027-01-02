@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
@@ -448,5 +449,291 @@ func TestLogoutSurvivesLateSessionResponse(t *testing.T) {
 			}
 			check(client, protectedPath, "", 200)
 		})
+	}
+}
+
+func TestNoAdminTokenCrossOriginProtection(t *testing.T) {
+	newMux := func(token string) http.Handler {
+		a := &Auth{Config: config.Settings{SecretsDir: t.TempDir(), AdminToken: token}}
+		m := http.NewServeMux()
+		a.Register(m)
+		m.HandleFunc("GET /api/protected", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		m.HandleFunc("POST /api/protected", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+		return a.Middleware(m)
+	}
+
+	t.Run("no admin token rejects cross-origin browser reads and writes", func(t *testing.T) {
+		h := newMux("")
+		// Cross-origin GET with Origin -> 403 RA_CSRF_REJECTED
+		req := httptest.NewRequest("GET", protectedPath, nil)
+		req.Host = "panel.example.test"
+		req.Header.Set("Origin", "https://evil.example")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "RA_CSRF_REJECTED") {
+			t.Fatalf("cross-origin GET got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Cross-origin POST with Origin -> 403 RA_CSRF_REJECTED
+		req = httptest.NewRequest("POST", protectedPath, strings.NewReader("{}"))
+		req.Host = "panel.example.test"
+		req.Header.Set("Origin", "https://evil.example")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "RA_CSRF_REJECTED") {
+			t.Fatalf("cross-origin POST Origin got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Cross-origin POST with Referer only -> 403 RA_CSRF_REJECTED
+		req = httptest.NewRequest("POST", protectedPath, strings.NewReader("{}"))
+		req.Host = "panel.example.test"
+		req.Header.Set("Referer", "https://evil.example/form.html")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "RA_CSRF_REJECTED") {
+			t.Fatalf("cross-origin POST Referer got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Cross-origin /api/auth/status reports authenticated=false
+		req = httptest.NewRequest("GET", "/api/auth/status", nil)
+		req.Host = "panel.example.test"
+		req.Header.Set("Origin", "https://evil.example")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var status map[string]bool
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil || status["authenticated"] {
+			t.Fatalf("cross-origin auth/status got %d: %s", w.Code, w.Body.String())
+		}
+
+		// Same-origin SPA GET & POST allowed
+		for _, method := range []string{"GET", "POST"} {
+			req = httptest.NewRequest(method, protectedPath, nil)
+			req.Host = "panel.example.test"
+			req.Header.Set("Origin", "http://panel.example.test")
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("same-origin %s got %d: %s", method, w.Code, w.Body.String())
+			}
+		}
+
+		// Local CLI/curl (no Origin / no Referer) GET & POST allowed
+		for _, method := range []string{"GET", "POST"} {
+			req = httptest.NewRequest(method, protectedPath, nil)
+			req.Host = "panel.example.test"
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("no-origin %s got %d: %s", method, w.Code, w.Body.String())
+			}
+		}
+	})
+
+	t.Run("configured admin token enforces cross-origin rules", func(t *testing.T) {
+		h := newMux("unit-admin")
+		cookie := expectCookie(t, request(t, h, "POST", loginPath, loginBody, "", 200), 2592000)
+
+		// Cross-origin cookie read rejected -> 401
+		req := httptest.NewRequest("GET", protectedPath, nil)
+		req.Host = "panel.example.test"
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: cookie})
+		req.Header.Set("Origin", "https://evil.example")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("cross-origin cookie GET got %d", w.Code)
+		}
+
+		// Cross-origin read with explicit token header allowed -> 204
+		req = httptest.NewRequest("GET", protectedPath, nil)
+		req.Host = "panel.example.test"
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("X-Admin-Token", "unit-admin")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("explicit token cross-origin GET got %d", w.Code)
+		}
+
+		// Cross-origin write even with explicit token header rejected -> 403
+		req = httptest.NewRequest("POST", protectedPath, nil)
+		req.Host = "panel.example.test"
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("X-Admin-Token", "unit-admin")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin POST got %d", w.Code)
+		}
+
+		// Same-origin cookie GET & POST allowed -> 204
+		for _, method := range []string{"GET", "POST"} {
+			req = httptest.NewRequest(method, protectedPath, nil)
+			req.Host = "panel.example.test"
+			req.AddCookie(&http.Cookie{Name: cookieName, Value: cookie})
+			req.Header.Set("Origin", "http://panel.example.test")
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("same-origin cookie %s got %d", method, w.Code)
+			}
+		}
+
+		// Non-browser CLI with token header & no Origin allowed -> 204
+		for _, method := range []string{"GET", "POST"} {
+			req = httptest.NewRequest(method, protectedPath, nil)
+			req.Host = "panel.example.test"
+			req.Header.Set("Authorization", "Bearer unit-admin")
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("CLI token %s got %d", method, w.Code)
+			}
+		}
+	})
+}
+
+func TestAuthFailureRateLimit(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	a := &Auth{
+		Config: config.Settings{SecretsDir: t.TempDir(), AdminToken: "unit-admin"},
+	}
+	a.limiter.now = func() time.Time { return now }
+	m := http.NewServeMux()
+	a.Register(m)
+	m.HandleFunc("GET /api/protected", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	h := a.Middleware(m)
+
+	sendFrom := func(remoteAddr, method, path, body, cookie string, headers ...string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.RemoteAddr = remoteAddr
+		if cookie != "" {
+			r.AddCookie(&http.Cookie{Name: cookieName, Value: cookie})
+		}
+		for i := 0; i < len(headers); i += 2 {
+			r.Header.Set(headers[i], headers[i+1])
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// Obtain a valid session cookie first from an unaffected peer IP.
+	okLogin := sendFrom("198.51.100.5:40000", "POST", loginPath, loginBody, "")
+	if okLogin.Code != http.StatusOK {
+		t.Fatalf("initial login failed: %d", okLogin.Code)
+	}
+	validCookie := expectCookie(t, okLogin.Result(), 2592000)
+
+	// 10 wrong login attempts from 198.51.100.10 return 401.
+	for i := range authFailLimit {
+		w := sendFrom(fmt.Sprintf("198.51.100.10:%d", 41000+i), "POST", loginPath, `{"token":"wrong"}`, "")
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d got %d, want 401", i+1, w.Code)
+		}
+	}
+
+	// 11th attempt from the same peer IP returns 429 + Retry-After, even if X-Forwarded-For is spoofed.
+	blocked := sendFrom("198.51.100.10:42000", "POST", loginPath, `{"token":"wrong"}`, "", "X-Forwarded-For", "203.0.113.99")
+	if blocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after %d failures, got %d", authFailLimit, blocked.Code)
+	}
+	retryAfter, err := strconv.Atoi(blocked.Header().Get("Retry-After"))
+	if err != nil || retryAfter < 1 {
+		t.Fatalf("missing/invalid Retry-After header: %q", blocked.Header().Get("Retry-After"))
+	}
+
+	// Different peer IP is isolated and succeeds immediately.
+	other := sendFrom("198.51.100.11:42001", "POST", loginPath, loginBody, "")
+	if other.Code != http.StatusOK {
+		t.Fatalf("different peer IP should succeed, got %d", other.Code)
+	}
+
+	// Valid existing session cookie on the rate-limited IP still works.
+	sess := sendFrom("198.51.100.10:42002", "GET", protectedPath, "", validCookie)
+	if sess.Code != http.StatusNoContent {
+		t.Fatalf("valid session should remain unaffected, got %d", sess.Code)
+	}
+
+	// After the window expires, the rate-limited IP can log in again.
+	now = now.Add(authFailWindow + time.Second)
+	recovered := sendFrom("198.51.100.10:42003", "POST", loginPath, loginBody, "")
+	if recovered.Code != http.StatusOK {
+		t.Fatalf("expected recovery after window, got %d", recovered.Code)
+	}
+
+	// Invalid Authorization: Bearer and X-Admin-Token headers are also rate-limited per direct peer IP.
+	for i := range authFailLimit {
+		hdrName, hdrVal := "Authorization", "Bearer bad-token"
+		if i%2 == 1 {
+			hdrName, hdrVal = "X-Admin-Token", "bad-token"
+		}
+		w := sendFrom(fmt.Sprintf("198.51.100.20:%d", 50000+i), "GET", protectedPath, "", "", hdrName, hdrVal, "X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("header attempt %d got %d, want 401", i+1, w.Code)
+		}
+	}
+	hdrBlocked := sendFrom("198.51.100.20:50099", "GET", protectedPath, "", "", "Authorization", "Bearer unit-admin", "X-Forwarded-For", "203.0.113.200")
+	if hdrBlocked.Code != http.StatusTooManyRequests || hdrBlocked.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 + Retry-After for header brute force, got %d retry=%q", hdrBlocked.Code, hdrBlocked.Header().Get("Retry-After"))
+	}
+
+	// /api/auth/status with explicit invalid Authorization/X-Admin-Token headers shares the same per-peer-IP limiter,
+	// while ordinary cookie-only or headerless /api/auth/status checks remain unaffected.
+	for i := range authFailLimit {
+		hdrName, hdrVal := "Authorization", "Bearer wrong-status-token"
+		if i%2 == 1 {
+			hdrName, hdrVal = "X-Admin-Token", "wrong-status-token"
+		}
+		w := sendFrom(fmt.Sprintf("198.51.100.30:%d", 51000+i), "GET", "/api/auth/status", "", "", hdrName, hdrVal, "X-Forwarded-For", fmt.Sprintf("203.0.113.%d", 10+i))
+		var statusBody map[string]bool
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &statusBody) != nil || !statusBody["auth_required"] || statusBody["authenticated"] {
+			t.Fatalf("status header attempt %d got %d %s, want 200 authenticated=false", i+1, w.Code, w.Body.String())
+		}
+	}
+	statusBlocked := sendFrom("198.51.100.30:51099", "GET", "/api/auth/status", "", "", "Authorization", "Bearer unit-admin", "X-Forwarded-For", "203.0.113.201")
+	if statusBlocked.Code != http.StatusTooManyRequests || statusBlocked.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 + Retry-After on /api/auth/status after %d bad header tokens, got %d retry=%q", authFailLimit, statusBlocked.Code, statusBlocked.Header().Get("Retry-After"))
+	}
+	// Same peer IP is also blocked on /api/auth/login because the limiter is shared.
+	sharedBlocked := sendFrom("198.51.100.30:51100", "POST", loginPath, loginBody, "")
+	if sharedBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected /api/auth/login to share rate limit with /api/auth/status, got %d", sharedBlocked.Code)
+	}
+	// Ordinary anonymous or cookie-only /api/auth/status on the same peer IP stays unaffected.
+	anonStatus := sendFrom("198.51.100.30:51101", "GET", "/api/auth/status", "", "")
+	var anonBody map[string]bool
+	if anonStatus.Code != http.StatusOK || json.Unmarshal(anonStatus.Body.Bytes(), &anonBody) != nil || anonBody["authenticated"] {
+		t.Fatalf("anonymous /api/auth/status must remain unaffected, got %d %s", anonStatus.Code, anonStatus.Body.String())
+	}
+	cookieStatus := sendFrom("198.51.100.30:51102", "GET", "/api/auth/status", "", validCookie)
+	var cookieBody map[string]bool
+	if cookieStatus.Code != http.StatusOK || json.Unmarshal(cookieStatus.Body.Bytes(), &cookieBody) != nil || !cookieBody["authenticated"] {
+		t.Fatalf("cookie-only /api/auth/status must remain unaffected, got %d %s", cookieStatus.Code, cookieStatus.Body.String())
+	}
+	// Unaffected peer IP with valid header token succeeds on /api/auth/status.
+	validHdrStatus := sendFrom("198.51.100.31:51103", "GET", "/api/auth/status", "", "", "X-Admin-Token", "unit-admin")
+	var validHdrBody map[string]bool
+	if validHdrStatus.Code != http.StatusOK || json.Unmarshal(validHdrStatus.Body.Bytes(), &validHdrBody) != nil || !validHdrBody["authenticated"] {
+		t.Fatalf("valid header /api/auth/status on clean IP got %d %s", validHdrStatus.Code, validHdrStatus.Body.String())
+	}
+
+	// Bounded memory eviction: limiter never exceeds configured capacity.
+	l := authLimiter{
+		now:    func() time.Time { return now },
+		limit:  5,
+		window: time.Minute,
+		maxCap: 3,
+	}
+	for i := range 10 {
+		l.recordFailure(fmt.Sprintf("198.51.100.%d", 100+i))
+		if len(l.entries) > 3 {
+			t.Fatalf("limiter exceeded maxCap 3: got %d", len(l.entries))
+		}
+	}
+	now = now.Add(2 * time.Minute)
+	l.recordFailure("198.51.100.250")
+	if len(l.entries) != 1 {
+		t.Fatalf("expired entries were not swept cleanly: got %d", len(l.entries))
 	}
 }

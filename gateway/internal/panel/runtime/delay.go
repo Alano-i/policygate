@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -12,6 +13,29 @@ import (
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 )
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func validDelayProbeURL(raw string) bool {
+	if !config.ValidDelayURL(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || cgnatPrefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
 
 func proxyMetadata(r *http.Request, rt config.Runtime) api.M {
 	data, _ := Clash(r.Context(), rt, "proxies", 2*time.Second)
@@ -73,17 +97,38 @@ func probeDelays(r *http.Request, rt config.Runtime, names []string, ms int, tar
 }
 
 // Keep the upstream group measurement, then replace only direct members.
-func prepareDelay(r *http.Request, rt config.Runtime, path string) []string {
+func prepareDelay(r *http.Request, rt config.Runtime, path string) ([]string, *api.Failure) {
 	kind, raw, ok := strings.Cut(strings.TrimSuffix(path, "/delay"), "/")
 	if !ok || (kind != "group" && kind != "proxies") || strings.Contains(raw, "/") {
-		return nil
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "无效的延迟探测路径"}
 	}
 	name, err := url.PathUnescape(raw)
 	if err != nil || name == "" {
-		return nil
+		return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "无效的延迟探测目标"}
+	}
+	q := r.URL.Query()
+	queryChanged := false
+	if customURL := strings.TrimSpace(q.Get("url")); customURL != "" {
+		if !validDelayProbeURL(customURL) {
+			return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "测速 URL 无效"}
+		}
+		if customURL != q.Get("url") {
+			q.Set("url", customURL)
+			queryChanged = true
+		}
+	}
+	if rawTimeout := strings.TrimSpace(q.Get("timeout")); rawTimeout != "" {
+		ms, err := strconv.Atoi(rawTimeout)
+		if err != nil || ms <= 0 {
+			return nil, &api.Failure{Status: http.StatusBadRequest, Detail: "测速超时参数无效"}
+		}
+		clamped := min(30000, max(500, ms))
+		if strconv.Itoa(clamped) != q.Get("timeout") {
+			q.Set("timeout", strconv.Itoa(clamped))
+			queryChanged = true
+		}
 	}
 	proxies := proxyMetadata(r, rt)
-	q := r.URL.Query()
 	var members []string
 	if kind == "group" {
 		all := api.Strings(api.Obj(proxies[name])["all"])
@@ -93,7 +138,10 @@ func prepareDelay(r *http.Request, rt config.Runtime, path string) []string {
 			}
 		}
 		if len(members) == 0 {
-			return nil
+			if queryChanged {
+				r.URL.RawQuery = q.Encode()
+			}
+			return nil, nil
 		}
 		if len(members) == len(all) {
 			q.Set("url", rt.DirectDelayTestURL)
@@ -109,7 +157,7 @@ func prepareDelay(r *http.Request, rt config.Runtime, path string) []string {
 		q.Set("timeout", "5000")
 	}
 	r.URL.RawQuery = q.Encode()
-	return members
+	return members, nil
 }
 
 func correctGroupDelay(r *http.Request, rt config.Runtime, members []string, status int, data []byte) (int, []byte) {

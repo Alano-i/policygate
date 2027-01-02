@@ -155,7 +155,13 @@ func (a *Auth) authenticated(w http.ResponseWriter, r *http.Request) bool {
 
 func (a *Auth) authenticate(w http.ResponseWriter, r *http.Request) (<-chan struct{}, bool) {
 	token := a.Config.AdminToken
-	if token == "" || hmac.Equal([]byte(header(r)), []byte(token)) {
+	if token == "" {
+		if crossOriginBrowser(r) {
+			return nil, false
+		}
+		return nil, true
+	}
+	if hmac.Equal([]byte(header(r)), []byte(token)) {
 		return nil, true
 	}
 	// A delayed renewal or migration can restore pg_session after logout.

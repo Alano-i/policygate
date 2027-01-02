@@ -58,6 +58,14 @@ import { detourBadge, detourChoices, detourPreview, detourReferences } from "../
 import { formatServerEndpoint, maskNodeLabel, maskServerEndpoint, maskSni } from "../utils/serverMask";
 import { copyToClipboard } from "../utils/settingsMeta";
 import {
+  CDT_FREE_GB,
+  EMPTY_VPS_FORM,
+  applyVpsProviderChange,
+  buildVpsSavePayload,
+  buildVpsTestPayload,
+  type VpsFormState,
+} from "../utils/vpsForm";
+import {
   DEFAULT_SNELL_FIELDS,
   applySnellVersionChange,
   buildSnellPayloadFields,
@@ -120,57 +128,6 @@ const EMPTY_SUB_FORM: SubFormState = {
   auto_publish: false,
   sync_now: true,
 };
-
-interface VpsFormState {
-  name: string;
-  node_name: string;
-  provider: VPSProvider;
-  veid: string;
-  api_key: string;
-  api_hash: string;
-  api_host: string;
-  cdt_scope: CDTScope;
-  quota_gb: number;
-  fuse_enabled: boolean;
-  fuse_region: string;
-  fuse_instance_id: string;
-  fuse_threshold_pct: number;
-  warn_threshold_pct: number;
-  enabled: boolean;
-}
-
-// Free monthly outbound allowance; the two region pools are independent.
-const CDT_FREE_GB: Record<CDTScope, number> = { overseas: 200, mainland: 20 };
-
-const EMPTY_VPS_FORM: VpsFormState = {
-  name: "",
-  node_name: "",
-  provider: "kiwivm",
-  veid: "",
-  api_key: "",
-  api_hash: "",
-  api_host: "",
-  cdt_scope: "overseas",
-  quota_gb: CDT_FREE_GB.overseas,
-  fuse_enabled: false,
-  fuse_region: "",
-  fuse_instance_id: "",
-  fuse_threshold_pct: 95,
-  warn_threshold_pct: 80,
-  enabled: true,
-};
-
-const cdtPayload = (f: VpsFormState) =>
-  f.provider === "aliyun_cdt"
-    ? {
-        cdt_scope: f.cdt_scope,
-        quota_gb: f.quota_gb,
-        fuse_enabled: f.fuse_enabled,
-        fuse_region: f.fuse_region.trim(),
-        fuse_instance_id: f.fuse_instance_id.trim(),
-        fuse_threshold_pct: f.fuse_threshold_pct || 95,
-      }
-    : {};
 
 interface NodeFormState extends SnellFormFields {
   tag: string;
@@ -750,19 +707,17 @@ export function NodesManager({
     setShowVpsModal(true);
   };
 
+  const editingVps = useMemo(
+    () => (editingVpsId ? vpsMonitors.find((m) => m.id === editingVpsId) ?? null : null),
+    [vpsMonitors, editingVpsId]
+  );
+  const canKeepVpsSecrets = Boolean(editingVps && editingVps.provider === vpsForm.provider);
+
   const handleTestVps = async () => {
     setTestingVps(true);
     setVpsTestRes(null);
     try {
-      const res = await api.testVpsMonitor({
-        id: editingVpsId || undefined,
-        provider: vpsForm.provider,
-        veid: vpsForm.veid.trim(),
-        api_key: vpsForm.api_key.trim(),
-        api_hash: vpsForm.api_hash.trim(),
-        api_host: vpsForm.api_host.trim(),
-        ...cdtPayload(vpsForm),
-      });
+      const res = await api.testVpsMonitor(buildVpsTestPayload(vpsForm, editingVpsId));
       setVpsTestRes(res);
     } catch (ex) {
       setVpsTestRes({ ok: false, error: ex instanceof Error ? ex.message : String(ex) });
@@ -775,19 +730,7 @@ export function NodesManager({
     e.preventDefault();
     setSavingVps(true);
     try {
-      const payload: Record<string, unknown> = {
-        name: vpsForm.name.trim(),
-        node_name: vpsForm.node_name,
-        provider: vpsForm.provider,
-        veid: vpsForm.veid.trim(),
-        api_host: vpsForm.api_host.trim(),
-        warn_threshold_pct: Number(vpsForm.warn_threshold_pct) || 80,
-        enabled: vpsForm.enabled,
-        ...cdtPayload(vpsForm),
-      };
-      if (vpsForm.api_key.trim()) payload.api_key = vpsForm.api_key.trim();
-      if (vpsForm.api_hash.trim()) payload.api_hash = vpsForm.api_hash.trim();
-
+      const payload = buildVpsSavePayload(vpsForm);
       const res = editingVpsId
         ? await api.updateVpsMonitor(editingVpsId, payload)
         : await api.createVpsMonitor(payload);
@@ -3105,7 +3048,13 @@ export function NodesManager({
       {/* ==================== MODAL: VPS Traffic Quota Monitor ==================== */}
       <Modal
         open={showVpsModal}
-        title={editingVpsId ? "编辑 VPS 流量监控（密钥留空则保留原值）" : "添加 VPS 流量监控"}
+        title={
+          editingVpsId
+            ? canKeepVpsSecrets
+              ? "编辑 VPS 流量监控（密钥留空则保留原值）"
+              : "编辑 VPS 流量监控（切换类型后需重新填写密钥）"
+            : "添加 VPS 流量监控"
+        }
         onClose={() => setShowVpsModal(false)}
         maxWidth="max-w-xl"
       >
@@ -3126,12 +3075,11 @@ export function NodesManager({
               <select
                 className="pp-input w-full"
                 value={vpsForm.provider}
-                onChange={(e) =>
-                  setVpsForm({
-                    ...vpsForm,
-                    provider: e.target.value as VPSProvider,
-                  })
-                }
+                onChange={(e) => {
+                  const nextProvider = e.target.value as VPSProvider;
+                  setVpsForm((prev) => applyVpsProviderChange(prev, nextProvider));
+                  setVpsTestRes(null);
+                }}
               >
                 <option value="kiwivm">KiwiVM API</option>
                 <option value="solusvm">SolusVM API</option>
@@ -3181,15 +3129,15 @@ export function NodesManager({
                 </div>
                 <div>
                   <label className="block mb-1 font-medium">
-                    KiwiVM API Key {editingVpsId ? "（留空保持不变）" : ""}
+                    KiwiVM API Key {canKeepVpsSecrets ? "（留空保持不变）" : ""}
                   </label>
                   <input
                     type="password"
                     className="pp-input w-full mono"
-                    placeholder={editingVpsId ? "留空保留现有 API Key" : "private_xxxxxxxx"}
+                    placeholder={canKeepVpsSecrets ? "留空保留现有 API Key" : "private_xxxxxxxx"}
                     value={vpsForm.api_key}
                     onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
-                    required={!editingVpsId}
+                    required={!canKeepVpsSecrets}
                   />
                 </div>
               </>
@@ -3220,7 +3168,7 @@ export function NodesManager({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block mb-1 font-medium">
-                    API Token（{editingVpsId ? "留空保持不变，更换面板地址后需重填" : "可选，面板公开时不用填"}）
+                    API Token（{canKeepVpsSecrets ? "留空保持不变，更换面板地址后需重填" : "可选，面板公开时不用填"}）
                   </label>
                   <input
                     type="password"
@@ -3300,7 +3248,7 @@ export function NodesManager({
                 </div>
                 <div>
                   <label className="block mb-1 font-medium">
-                    AccessKey ID {editingVpsId ? "（留空保持不变）" : ""}
+                    AccessKey ID {canKeepVpsSecrets ? "（留空保持不变）" : ""}
                   </label>
                   <input
                     type="password"
@@ -3308,12 +3256,12 @@ export function NodesManager({
                     className="pp-input w-full mono"
                     value={vpsForm.api_key}
                     onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
-                    required={!editingVpsId}
+                    required={!canKeepVpsSecrets}
                   />
                 </div>
                 <div>
                   <label className="block mb-1 font-medium">
-                    AccessKey Secret {editingVpsId ? "（留空保持不变）" : ""}
+                    AccessKey Secret {canKeepVpsSecrets ? "（留空保持不变）" : ""}
                   </label>
                   <input
                     type="password"
@@ -3321,7 +3269,7 @@ export function NodesManager({
                     className="pp-input w-full mono"
                     value={vpsForm.api_hash}
                     onChange={(e) => setVpsForm({ ...vpsForm, api_hash: e.target.value })}
-                    required={!editingVpsId}
+                    required={!canKeepVpsSecrets}
                   />
                 </div>
                 <p className="sm:col-span-2 m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -3394,26 +3342,26 @@ export function NodesManager({
                 </div>
                 <div>
                   <label className="block mb-1 font-medium">
-                    API Key {editingVpsId ? "（留空保持不变）" : ""}
+                    API Key {canKeepVpsSecrets ? "（留空保持不变）" : ""}
                   </label>
                   <input
                     type="password"
                     className="pp-input w-full mono"
                     value={vpsForm.api_key}
                     onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
-                    required={!editingVpsId}
+                    required={!canKeepVpsSecrets}
                   />
                 </div>
                 <div>
                   <label className="block mb-1 font-medium">
-                    API Hash {editingVpsId ? "（留空保持不变）" : ""}
+                    API Hash {canKeepVpsSecrets ? "（留空保持不变）" : ""}
                   </label>
                   <input
                     type="password"
                     className="pp-input w-full mono"
                     value={vpsForm.api_hash}
                     onChange={(e) => setVpsForm({ ...vpsForm, api_hash: e.target.value })}
-                    required={!editingVpsId}
+                    required={!canKeepVpsSecrets}
                   />
                 </div>
               </>

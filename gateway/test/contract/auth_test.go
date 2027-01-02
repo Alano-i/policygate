@@ -79,9 +79,9 @@ func TestCT01Sessions(t *testing.T) {
 	if len(del.cookies) != 2 || del.cookies[1].Name != "pg_logged_out" || del.cookies[1].MaxAge != 2592000 || del.cookies[0].MaxAge >= 0 || del.cookies[0].Name != "pg_session" {
 		t.Fatal("logout did not clear cookie")
 	}
-	cors := s.expect(t, 200, "OPTIONS", login, "", "Origin", "https://example.org", "Access-Control-Request-Method", "POST", "Access-Control-Request-Headers", "X-Requested-With")
-	if cors.header.Get("Access-Control-Allow-Origin") != "*" || cors.header.Get("Access-Control-Allow-Headers") != "X-Requested-With" || cors.header.Get("Access-Control-Allow-Credentials") != "" {
-		t.Fatal("preflight")
+	cors := s.expect(t, 403, "OPTIONS", login, "", "Origin", "https://example.org", "Access-Control-Request-Method", "POST", "Access-Control-Request-Headers", "X-Requested-With")
+	if cors.header.Get("Access-Control-Allow-Origin") != "" || cors.header.Get("Access-Control-Allow-Methods") != "" || cors.header.Get("Access-Control-Allow-Headers") != "" || cors.header.Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatal("preflight leaked CORS headers")
 	}
 	parts := strings.Split(c.Value, ".")
 	if len(parts) != 4 || parts[0] != "v2" || parts[1] != "1" {

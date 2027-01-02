@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"policygate/gateway/internal/panel/api"
@@ -16,6 +19,8 @@ import (
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/kernelcaps"
 )
+
+const maxClashProxyBodyBytes = 1 << 20 // 1 MiB
 
 type Service struct {
 	*gwdriver.Manager
@@ -52,16 +57,136 @@ func sanitize(data []byte, secrets ...string) []byte {
 	return []byte(api.Redact(string(data), secrets...).(string))
 }
 
+func validateClashProxyPath(rawPath string) ([]string, bool) {
+	if rawPath == "" || strings.HasPrefix(rawPath, "/") || strings.HasSuffix(rawPath, "/") {
+		return nil, false
+	}
+	rawSegments := strings.Split(rawPath, "/")
+	allowEncodedSlash := func(idx int) bool {
+		if idx != 1 {
+			return false
+		}
+		if len(rawSegments) == 2 && rawSegments[0] == "proxies" {
+			return true
+		}
+		return len(rawSegments) == 3 && (rawSegments[0] == "proxies" || rawSegments[0] == "group") && rawSegments[2] == "delay"
+	}
+	decodedSegments := make([]string, len(rawSegments))
+	for i, seg := range rawSegments {
+		if seg == "" {
+			return nil, false
+		}
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." {
+			return nil, false
+		}
+		if strings.ContainsAny(decoded, "\\\x00") {
+			return nil, false
+		}
+		for _, c := range decoded {
+			if unicode.IsControl(c) {
+				return nil, false
+			}
+		}
+		if strings.Contains(decoded, "/") {
+			if !allowEncodedSlash(i) {
+				return nil, false
+			}
+			for _, part := range strings.Split(decoded, "/") {
+				if part == "" || part == "." || part == ".." {
+					return nil, false
+				}
+			}
+		}
+		decodedSegments[i] = decoded
+	}
+	return decodedSegments, true
+}
+
+func allowedClashProxyMethods(segments []string) []string {
+	switch len(segments) {
+	case 1:
+		switch segments[0] {
+		case "version":
+			return []string{http.MethodGet}
+		case "proxies":
+			return []string{http.MethodGet}
+		case "connections":
+			return []string{http.MethodGet, http.MethodDelete}
+		}
+	case 2:
+		switch segments[0] {
+		case "proxies":
+			return []string{http.MethodGet, http.MethodPut}
+		case "connections":
+			return []string{http.MethodDelete}
+		}
+	case 3:
+		if (segments[0] == "proxies" || segments[0] == "group") && segments[2] == "delay" {
+			return []string{http.MethodGet}
+		}
+	}
+	return nil
+}
+
 func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
+	path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/api/clash/")
+	if !ok {
+		auth.WriteJSON(w, http.StatusBadRequest, api.M{"detail": "无效的 Clash API 路径"})
+		return
+	}
+	segments, valid := validateClashProxyPath(path)
+	if !valid {
+		auth.WriteJSON(w, http.StatusBadRequest, api.M{"detail": "无效的 Clash API 路径"})
+		return
+	}
+	allowedMethods := allowedClashProxyMethods(segments)
+	if len(allowedMethods) == 0 {
+		auth.WriteJSON(w, http.StatusForbidden, api.M{"detail": "该 Clash API 路径未在代理白名单中"})
+		return
+	}
+	methodAllowed := false
+	for _, m := range allowedMethods {
+		if r.Method == m {
+			methodAllowed = true
+			break
+		}
+	}
+	if !methodAllowed {
+		w.Header().Set("Allow", strings.Join(allowedMethods, ", "))
+		auth.WriteJSON(w, http.StatusMethodNotAllowed, api.M{"detail": "该 Clash API 路径不支持当前请求方法"})
+		return
+	}
 	rt := s.Runtime()
 	if rt.DeploymentMode == "client_only" || !gwdriver.ValidURL(rt.GatewayAPIURL) {
 		auth.WriteJSON(w, 503, api.M{"detail": "尚未配置代理网关 Clash API 地址（或当前为纯客户端模式）"})
 		return
 	}
-	path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/clash/")
 	var directMembers []string
 	if r.Method == http.MethodGet && strings.HasSuffix(path, "/delay") {
-		directMembers = prepareDelay(r, rt, path)
+		var failure *api.Failure
+		directMembers, failure = prepareDelay(r, rt, path)
+		if failure != nil {
+			auth.WriteJSON(w, failure.Status, api.M{"detail": failure.Detail})
+			return
+		}
+	}
+	var bodyReader io.Reader
+	if r.Body != nil {
+		limited := http.MaxBytesReader(w, r.Body, maxClashProxyBodyBytes)
+		bodyBytes, err := io.ReadAll(limited)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				auth.WriteJSON(w, http.StatusRequestEntityTooLarge, api.M{"detail": "请求体超过大小限制"})
+				return
+			}
+			auth.WriteJSON(w, http.StatusBadRequest, api.M{"detail": "无法读取请求体"})
+			return
+		}
+		if len(bodyBytes) > 0 {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
 	}
 	target := rt.GatewayAPIURL + "/" + path
 	if r.URL.RawQuery != "" {
@@ -74,7 +199,7 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 			target += "?" + r.URL.RawQuery
 		}
 	}
-	req, e := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+	req, e := http.NewRequestWithContext(r.Context(), r.Method, target, bodyReader)
 	fail := func() {
 		auth.WriteJSON(w, 502, api.M{"detail": "无法连接到网关 Clash API", "error": "Upstream gateway unavailable"})
 	}
