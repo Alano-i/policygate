@@ -17,18 +17,20 @@ import (
 
 // Server wires all /v1/* HTTP/UDS endpoints for gateway-ctl.
 type Server struct {
-	ha           *HAController
-	localUDS     *http.Server
-	dns          *builtinDNS
-	cfg          Config
-	supervisor   *Supervisor
-	logs         *LogBuffer
-	dataplane    *DataplaneHook
-	auth         *AuthMiddleware
-	wanProber    *WANProber
-	routeTrace   *routetrace.Runner
-	agentVersion string
-	mux          *http.ServeMux
+	ha             *HAController
+	localUDS       *http.Server
+	localUDSSocket string
+	stopLifecycle  func() bool
+	dns            *builtinDNS
+	cfg            Config
+	supervisor     *Supervisor
+	logs           *LogBuffer
+	dataplane      *DataplaneHook
+	auth           *AuthMiddleware
+	wanProber      *WANProber
+	routeTrace     *routetrace.Runner
+	agentVersion   string
+	mux            *http.ServeMux
 }
 
 func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *DataplaneHook, agentVersion string) *Server {

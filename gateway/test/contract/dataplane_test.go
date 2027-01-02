@@ -487,7 +487,12 @@ exec 3>&1
 apply_sysctls() { echo "SYSCTL" >&3; }
 ip() {
   case "$*" in
-    "-4 route get 192.0.2.1") echo "192.0.2.1 dev ${TRANSIT_DEV:-transit0}" ;;
+    "-4 route get 192.0.2.1")
+      if [ "${FAIL_TRANSIT_RESOLVE:-0}" = "1" ]; then
+        echo "RTNETLINK answers: Network is unreachable" >&2
+        return 2
+      fi
+      echo "192.0.2.1 dev ${TRANSIT_DEV:-transit0}" ;;
     "-4 -o addr show") echo "2: ${LAN_DEV:-lan0} inet 192.168.1.2/24" ;;
     "-4 -N rule show"|"-4 rule show")
       [ -n "${RULES_V4:-}" ] && printf '%s\n' "$RULES_V4"
@@ -669,6 +674,27 @@ nft() {
 		}
 		if !strings.Contains(out, "SYSCTL") || !strings.Contains(out, "table inet policygate_pbr") || !strings.Contains(out, "table inet policygate_tproxy") {
 			t.Fatalf("expected full fallback apply when pbr table missing:\n%s", out)
+		}
+	})
+
+	t.Run("pbr_return clear flushes table 90 even when auto transit interface is down", func(t *testing.T) {
+		out, err := runDataplaneWithStubs(t, "clear", stubs,
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+			"GATEWAY_TRANSIT_IFACE=auto",
+			"FAIL_TRANSIT_RESOLVE=1",
+		)
+		if err != nil {
+			t.Fatalf("clear must succeed and flush table 90 even when transit iface is down: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"NFT:delete table inet policygate_pbr",
+			"IP:-4 route del default via 192.0.2.1 table 90",
+			"IP:-4 route flush table 90",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q during down-iface clear:\n%s", want, out)
+			}
 		}
 	})
 

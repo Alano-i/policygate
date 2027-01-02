@@ -941,14 +941,29 @@ func parseLinuxProcIfInet6(raw string) map[string]ipv6AddrFlags {
 	return res
 }
 
+func isDockerBridgeIfaceName(lower string) bool {
+	if !strings.HasPrefix(lower, "br-") || len(lower) != 15 {
+		return false
+	}
+	for i := 3; i < len(lower); i++ {
+		c := lower[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isVirtualOrTunnelIfaceName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" || lower == "lo" {
 		return true
 	}
+	if isDockerBridgeIfaceName(lower) {
+		return true
+	}
 	for _, pfx := range []string{
 		"docker",
-		"br-",
 		"veth",
 		"tun",
 		"tap",

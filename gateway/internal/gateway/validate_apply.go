@@ -789,7 +789,11 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
 
-	if err := s.restartAndProbe(ctx, target, verifyTimeout); err != nil {
+	// Decouple restart/probe from caller HTTP/UDS ctx so client disconnect never kills a healthy new sing-box child.
+	opCtx, opCancel := context.WithTimeout(s.lifecycle, verifyTimeout+s.cfg.StopGraceTimeout+5*time.Second)
+	defer opCancel()
+
+	if err := s.restartAndProbe(opCtx, target, verifyTimeout); err != nil {
 		msg := s.logs.Redact(fmt.Sprintf("reload failed: %v", err))
 		return ApplyResponse{
 			OK:           false,

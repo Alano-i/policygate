@@ -427,11 +427,13 @@ clear_rules() {
   if [ "$MODE" = "pbr_return" ]; then
     delete_optional nft delete table inet policygate_pbr
     clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
-    if ! resolve_transit_iface; then
-      cleanup_failed=1
-    elif [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
+    if resolve_transit_iface 2>/dev/null && [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
       delete_optional ip -4 route del default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
     fi
+    if [ -n "$PBR_GW" ]; then
+      delete_optional ip -4 route del default via "$PBR_GW" table "$PBR_TABLE"
+    fi
+    delete_optional ip -4 route flush table "$PBR_TABLE"
   fi
 }
 
