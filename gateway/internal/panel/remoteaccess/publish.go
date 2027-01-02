@@ -52,7 +52,7 @@ func (a *Service) preflight(ctx context.Context, d gwdriver.GatewayController, c
 	binding := maps.Clone(b)
 	eps := []M{}
 	for _, v := range arr(c["endpoints"]) {
-		eps = append(eps, api.Copy(obj(v), "id", "protocol", "bind_address", "listen_port", "family"))
+		eps = append(eps, api.Copy(obj(v), "id", "protocol", "bind_address", "listen_port", "family", "scope", "allow_domain_targets"))
 	}
 	b["endpoints"] = eps
 	lt := obj(c["legacy_takeover"])

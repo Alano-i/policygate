@@ -2453,6 +2453,7 @@ export interface RemoteAccessEndpoint {
   public_port: number | null;
   family: RemoteAccessFamily;
   scope: RemoteAccessScope;
+  allow_domain_targets?: boolean;
   lan_cidrs: string[];
   allowed_ports: number[];
   allowed_gateway_ports?: number[];

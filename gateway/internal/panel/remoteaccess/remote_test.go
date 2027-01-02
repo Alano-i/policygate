@@ -840,3 +840,106 @@ func TestAllowedGatewayPortsValidationAndView(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowDomainTargetsNormalizationValidationAndGuide(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir:    st.DataDir,
+		SecretsDir: st.SecretsDir,
+		AdminToken: "fixture-admin",
+		Runtime: config.Runtime{
+			GatewayDriver:    "native_agent",
+			GatewayCtlSocket: "/unavailable",
+		},
+	}
+	s := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	a, err := New(s, &gwdriver.Manager{State: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeDoc := func(scope string, allowDomain any) M {
+		ep := M{
+			"id":           "home-anytls",
+			"protocol":     "anytls",
+			"bind_address": "192.0.2.10",
+			"listen_port":  float64(8443),
+			"public_port":  float64(8443),
+			"family":       "ipv4",
+			"scope":        scope,
+			"lan_cidrs":    []any{"192.0.2.0/24"},
+		}
+		if allowDomain != nil {
+			ep["allow_domain_targets"] = allowDomain
+		}
+		return M{
+			"schema_version": float64(1),
+			"enabled":        true,
+			"mode":           "external",
+			"fqdn":           "home.example.test",
+			"families":       []any{"ipv4"},
+			"cert_source":    M{"external_chain_relpath": "chain.pem", "external_key_relpath": "key.pem"},
+			"endpoints":      []any{ep},
+			"grants":         []any{},
+		}
+	}
+
+	// Default omitted normalizes to false.
+	def := defaults()
+	if !normalize(def, makeDoc("lan_direct_exit", nil), defaults()) {
+		t.Fatal("expected omitted allow_domain_targets to normalize")
+	}
+	if obj(arr(def["endpoints"])[0])["allow_domain_targets"] != false {
+		t.Fatalf("expected default allow_domain_targets=false, got %+v", def["endpoints"])
+	}
+
+	// Non-bool rejected by normalize.
+	if normalize(defaults(), makeDoc("lan_direct_exit", "true"), defaults()) {
+		t.Fatal("expected string allow_domain_targets to fail normalize")
+	}
+
+	// lan_only + allow_domain_targets=true rejected with RA_EXIT_DOMAIN_SCOPE_INVALID.
+	lanOnly := defaults()
+	if !normalize(lanOnly, makeDoc("lan_only", true), defaults()) {
+		t.Fatal("normalize should accept bool before scope validation")
+	}
+	if code := a.validate(lanOnly, M{}, M{}); code != "RA_EXIT_DOMAIN_SCOPE_INVALID" {
+		t.Fatalf("expected RA_EXIT_DOMAIN_SCOPE_INVALID, got %q", code)
+	}
+
+	// lan_direct_exit + allow_domain_targets=true passes validation, preserves flag in viewConfig, and adds advisory warning in guide.
+	exitDoc := defaults()
+	if !normalize(exitDoc, makeDoc("lan_direct_exit", true), defaults()) {
+		t.Fatal("expected lan_direct_exit allow_domain_targets=true to normalize")
+	}
+	if code := a.validate(exitDoc, M{}, M{}); code != "" {
+		t.Fatalf("expected valid lan_direct_exit allow_domain_targets, got %q", code)
+	}
+	view := viewConfig(exitDoc)
+	if obj(arr(view["endpoints"])[0])["allow_domain_targets"] != true {
+		t.Fatalf("viewConfig dropped allow_domain_targets=true: %+v", view["endpoints"])
+	}
+	g := guide(exitDoc)
+	warns, _ := g["security_warnings"].([]string)
+	foundWarn := false
+	for _, w := range warns {
+		if strings.Contains(w, "UDP 域名仍拒绝") && strings.Contains(w, "policygate_ra_acl") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected advisory warning in guide security_warnings, got %+v", warns)
+	}
+
+	// Default off guide should NOT emit the exit-domain warning.
+	gOff := guide(def)
+	for _, w := range gOff["security_warnings"].([]string) {
+		if strings.Contains(w, "公网出口域名目标解析") {
+			t.Fatalf("unexpected exit-domain warning when default off: %q", w)
+		}
+	}
+}

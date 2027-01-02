@@ -357,17 +357,18 @@ func Summary(m api.M) api.M {
 func Compat(m api.M) api.M {
 	sem, v := version(api.S(m, "effective_version"))
 	return api.M{
-		"semver":     sem,
-		"major":      v[0],
-		"minor":      v[1],
-		"patch":      v[2],
-		"driver":     m["driver"],
-		"source":     m["source"],
-		"stale":      m["stale"],
-		"profile":    m["effective_profile"],
-		"tags_known": m["tags_known"],
-		"tags":       m["tags"],
-		"features":   m["effective_map"],
-		"options":    api.Copy(api.Obj(m["runtime_hints"]), "ruleset_seeds"),
+		"semver":           sem,
+		"major":            v[0],
+		"minor":            v[1],
+		"patch":            v[2],
+		"driver":           m["driver"],
+		"source":           m["source"],
+		"detected_version": m["detected_version"],
+		"stale":            m["stale"],
+		"profile":          m["effective_profile"],
+		"tags_known":       m["tags_known"],
+		"tags":             m["tags"],
+		"features":         m["effective_map"],
+		"options":          api.Copy(api.Obj(m["runtime_hints"]), "ruleset_seeds"),
 	}
 }

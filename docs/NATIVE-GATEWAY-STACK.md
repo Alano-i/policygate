@@ -198,6 +198,17 @@ Mixed 与 Clash API 默认仅监听网关回环地址。桥接网络中的面板
 
 > **部署提示**：在 3+1 栈（`docker-compose.stack.yml`）中，若 `panel` 运行在桥接网络并通过宿主机端口映射暴露（如 `PANEL_BIND_IP` 绑定局域网 IP 映射 `8080`），且同时启用了可选内核层 `policygate_ra_acl`（`GATEWAY_RA_ACL_ENABLED=1`），Docker 的 `nat OUTPUT`（优先级 `-100`）会在 `policygate_ra_acl`（优先级 `5`）之前将流量 DNAT 到容器桥接 IP，因此 `fib daddr type local` 仅适用于 `aio` 宿主机网络模式或宿主机本机服务（如 SSH `:22`），不匹配桥接端口映射的容器服务（默认 `sing-box` 应用层 ACL 不受此影响）。
 
+#### 可选：公网出口域名目标解析（`allow_domain_targets`，默认关闭）
+
+当受管远程接入端点作用域为 `lan_direct_exit` 时，可按端点显式勾选 `allow_domain_targets`（默认关闭），允许授权客户端经网关公网宽带直接访问 **TCP 域名目标**：
+
+- **版本与 DNS 强校验（Fail-Closed）**：要求目标网关实测内核为 `sing-box >= 1.12.0`（版本未知或仅回退基线时一律拒绝），且策略中必须存在直连、非 FakeIP、非受保护网段的强类型远程 DNS 服务器（`udp` / `tcp` / `tls` / `https` / `quic` / `h3`，不含代理 `detour`）。
+- **严格 ACL 顺序与防 SSRF / 防 Rebinding**：
+  1. 未开启该开关的端点继续在规则首部拒绝全部域名目标；已开启的端点先拒绝所有 **UDP 域名目标**。
+  2. 宿主机管理端口白名单（`allowed_gateway_ports`）、受保护地址拒绝规则与全部 `ra-lan` 内网直连规则均位于 `action: "resolve"` 之前，因此解析到宿主机或内网地址的域名绝不会命中 `ra-lan` 或宿主机管理端口。
+  3. 仅对开启该开关的端点注入单条 `action: "resolve"`（`network: "tcp"`、`strategy: "ipv4_only"`、`disable_cache: true`），随后在 `ra-exit` 放行前强制叠加 `ip_cidr`（`protected ∪ nonPublic ∪ lan_cidrs ∪ ::/0`）与 `ip_is_private: true` 拒绝规则，且 `ra-exit` 允许列表为上述禁止集合的精确公网 IPv4 补集。
+- **客户端分流与 `policygate_ra_acl` 提示**：客户端受管订阅默认仍仅生成 `lan_cidrs` 分流规则（不会自动接管公网域名），如需让特定公网域名走家庭宽带出口，请在客户端额外配置域名规则；若宿主机启用了可选 `policygate_ra_acl`，请确认公网出口与本机直连 DNS 放行规则兼容。
+
 #### 模式一：`pbr_return`（主路由策略路由 + Exclude NAT，推荐）
 
 适用拓扑：主路由通过 Transit VLAN 以 Exclude NAT（不改写源 IP）把目标流量转发至本网关，保留局域网终端真实源 IP，主路由控制面可随时 10 秒停用 PBR 切回直连。

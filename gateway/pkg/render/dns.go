@@ -1,9 +1,13 @@
 package render
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 func resolverTag(v any) string {
@@ -17,6 +21,146 @@ var dotted = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
 
 func domainHost(host string) bool {
 	return host != "" && !dotted.MatchString(host) && !strings.Contains(host, ":")
+}
+
+var strictDirectRemoteDNSTypes = map[string]bool{
+	"udp":   true,
+	"tcp":   true,
+	"tls":   true,
+	"https": true,
+	"quic":  true,
+	"h3":    true,
+}
+
+func prefixOverlapsAny(p netip.Prefix, cidrs []string) bool {
+	for _, raw := range cidrs {
+		if other, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Overlaps(other) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStrictDirectRemoteDNS(servers map[string]obj, tag string, protected []string) bool {
+	seen := names()
+	for tag != "" && !seen[tag] {
+		seen.add(tag)
+		s := servers[tag]
+		if s == nil {
+			return false
+		}
+		typ := s.low("type")
+		if !strictDirectRemoteDNSTypes[typ] {
+			return false
+		}
+		detour := s.trim("detour")
+		if detour != "" && detour != direct {
+			return false
+		}
+		host := s.trim("server")
+		if host == "" {
+			return false
+		}
+		stripped := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+		if addr, err := netip.ParseAddr(stripped); err == nil {
+			if addr.Zone() != "" || addr.Is4In6() || !addr.IsGlobalUnicast() {
+				return false
+			}
+			return !prefixOverlapsAny(netip.PrefixFrom(addr, addr.BitLen()), protected)
+		}
+		if strings.ContainsAny(host, ":/\\") || strings.IndexFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return false
+		}
+		if !s.truth("domain_resolver") {
+			return false
+		}
+		tag = strings.TrimSpace(resolverTag(s.get("domain_resolver")))
+	}
+	return false
+}
+
+func selectRemoteAccessExitDNS(doc obj, protected []string) string {
+	if doc == nil {
+		return ""
+	}
+	servers := map[string]obj{}
+	var order []string
+	for _, s := range doc.sub("dns").objects("servers") {
+		tag := s.trim("tag")
+		if tag == "" {
+			continue
+		}
+		servers[tag] = s
+		order = append(order, tag)
+	}
+	if len(servers) == 0 {
+		return ""
+	}
+	var candidates []string
+	if def := strings.TrimSpace(resolverTag(doc.sub("route").get("default_domain_resolver"))); def != "" {
+		candidates = append(candidates, def)
+	}
+	candidates = append(candidates, "public", "local")
+	candidates = append(candidates, order...)
+	for _, tag := range unique(candidates...) {
+		if isStrictDirectRemoteDNS(servers, tag, protected) {
+			return tag
+		}
+	}
+	return ""
+}
+
+// HasStrictDirectExitDNS reports whether a policy JSON object contains at least one
+// direct, non-FakeIP, non-protected remote DNS server usable by allow_domain_targets.
+func HasStrictDirectExitDNS(policy map[string]any, protected []string) bool {
+	if len(policy) == 0 {
+		return false
+	}
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		return false
+	}
+	v, err := decode(json.NewDecoder(bytes.NewReader(raw)), 0)
+	if err != nil {
+		return false
+	}
+	p := asObj(v)
+	if p == nil {
+		return false
+	}
+	dns := p.sub("dns")
+	rawServers := dns.sub("servers")
+	if rawServers == nil {
+		return false
+	}
+	servers := map[string]obj{}
+	var order []string
+	for _, tag := range rawServers.keys {
+		s := rawServers.sub(tag)
+		if s == nil {
+			continue
+		}
+		servers[tag] = s
+		order = append(order, tag)
+	}
+	if len(servers) == 0 {
+		return false
+	}
+	fullProtected := protectedCIDRs(protected)
+	var candidates []string
+	for _, raw := range []any{p.sub("route").get("default_domain_resolver"), dns.get("default_domain_resolver")} {
+		if def := strings.TrimSpace(resolverTag(raw)); def != "" {
+			candidates = append(candidates, def)
+		}
+	}
+	candidates = append(candidates, "public", "local")
+	candidates = append(candidates, order...)
+	for _, tag := range unique(candidates...) {
+		if isStrictDirectRemoteDNS(servers, tag, fullProtected) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveDNS(servers, route, dns obj, outbounds []obj) any {

@@ -8,8 +8,9 @@ import (
 
 type compat struct {
 	version                                       string
+	versionKnown                                  bool
 	seeds                                         obj
-	tailscale, anytls                             bool
+	tailscale, anytls, exitDomainResolve          bool
 	modern, typed, resolver, tunArray             bool
 	removeInbound, removeOutbound                 bool
 	removeStrategy, removeDNSOutbound, removeRDRC bool
@@ -77,6 +78,16 @@ func compatibility(v any) compat {
 		major, _ = strconv.Atoi(m[1])
 		minor, _ = strconv.Atoi(m[2])
 	}
+	source := strings.ToLower(input.trim("source"))
+	versionKnown := m != nil || input.has("major") || input.has("minor")
+	switch source {
+	case "safe_baseline_112", "fallback", "unknown":
+		versionKnown = false
+	case "manual_override":
+		if input.has("detected_version") && input.trim("detected_version") == "" {
+			versionKnown = false
+		}
+	}
 	if version == "" {
 		version = "1.12.0"
 	}
@@ -94,6 +105,8 @@ func compatibility(v any) compat {
 		}
 		return def
 	}
+	typed := flag("typed_dns_servers", flag("typed_dns", ge(12)))
+	resolver := flag("default_domain_resolver", ge(12))
 	tags := names()
 	for _, t := range input.list("tags") {
 		tags.add(strings.ToLower(strings.TrimSpace(t)))
@@ -106,9 +119,10 @@ func compatibility(v any) compat {
 	}
 	return compat{
 		version:           version,
+		versionKnown:      versionKnown,
 		modern:            ge(14),
-		typed:             flag("typed_dns_servers", flag("typed_dns", ge(12))),
-		resolver:          flag("default_domain_resolver", ge(12)),
+		typed:             typed,
+		resolver:          resolver,
 		tunArray:          flag("tun_address_array", ge(11)),
 		removeInbound:     flag("legacy_inbound_fields_removed", ge(13)),
 		removeOutbound:    flag("legacy_outbound_fields_removed", ge(13)),
@@ -122,6 +136,7 @@ func compatibility(v any) compat {
 		seeds:             input.sub("options").sub("ruleset_seeds"),
 		tailscale:         ge(12) && m != nil && tags["with_tailscale"] && flag("tailscale_endpoint", true),
 		anytls:            anytlsSupported(major, minor, rawVersion),
+		exitDomainResolve: versionKnown && ge(12) && typed && resolver,
 		tags:              tags,
 		tagsKnown:         len(tags) > 0 || input.yes("tags_known"),
 	}

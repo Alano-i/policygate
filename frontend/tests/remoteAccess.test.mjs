@@ -41,6 +41,7 @@ import {
   parseAllowedPortsInput,
   parseLanCidrsInput,
   parseRemoteAccessError,
+  parseSingBoxExitDomainSupport,
   reconcileDdnsTakeoverConfirmMap,
   reconcileDnsCredentialInputsOnModeChange,
   reconcileDnsCredentialInputsOnProviderSync,
@@ -48,6 +49,7 @@ import {
   reconcilePostCheckState,
   resolveAnyTLSCapability,
   resolveAuthoritativeDdnsTarget,
+  resolveExitDomainCapability,
   resolveQuicCapability,
   scrubSubmittedSecrets,
   stateToRemoteAccessDraft,
@@ -2886,4 +2888,75 @@ test("allowed_gateway_ports parser, payload builder, draft round-trip, and finge
   const badBuilt = buildRemoteAccessUpdatePayload(draftCollide, 1, SAMPLE_DEVICES);
   assert.equal(badBuilt.ok, false);
   assert.ok(badBuilt.errors.some((e) => e.includes("8443")));
+});
+
+test("allow_domain_targets capability detection (Fail-Closed), payload scoping, round-trip, fingerprint, and warnings", () => {
+  // Semver parser
+  assert.equal(parseSingBoxExitDomainSupport("1.12.0"), true);
+  assert.equal(parseSingBoxExitDomainSupport("1.12.25"), true);
+  assert.equal(parseSingBoxExitDomainSupport("1.14.9"), true);
+  assert.equal(parseSingBoxExitDomainSupport("1.11.15"), false);
+  assert.equal(parseSingBoxExitDomainSupport(""), null);
+  assert.equal(parseSingBoxExitDomainSupport("unknown"), null);
+
+  // Fail-Closed capability resolver: safe_baseline_112 / unknown / unprobed manual_override MUST NOT be treated as supported.
+  assert.equal(resolveExitDomainCapability({ preflight: null, kernelCaps: null }).known, false);
+  assert.equal(resolveExitDomainCapability({ preflight: null, kernelCaps: null }).supported, false);
+  assert.equal(resolveExitDomainCapability({ kernelCaps: { version_source: "safe_baseline_112", effective_version: "1.12.0" } }).supported, false);
+  assert.equal(resolveExitDomainCapability({ kernelCaps: { version_source: "fallback", effective_version: "1.12.0" } }).supported, false);
+  assert.equal(resolveExitDomainCapability({ kernelCaps: { version_source: "manual_override", effective_version: "1.14.9", detected_version: "" } }).supported, false);
+  assert.equal(resolveExitDomainCapability({ kernelCaps: { version_source: "detected", detected_version: "1.11.15" } }).known, true);
+  assert.equal(resolveExitDomainCapability({ kernelCaps: { version_source: "detected", detected_version: "1.11.15" } }).supported, false);
+  assert.equal(resolveExitDomainCapability({ kernelCaps: { version_source: "detected", detected_version: "1.12.25" } }).supported, true);
+  assert.equal(resolveExitDomainCapability({ preflight: { singbox_version: "1.14.9" }, kernelCaps: { version_source: "safe_baseline_112", effective_version: "1.12.0" } }).supported, true);
+  assert.equal(resolveExitDomainCapability({ preflight: { singbox_version: "1.11.15" } }).supported, false);
+
+  // Error labels
+  assert.ok(REMOTE_ACCESS_ERROR_LABELS.RA_EXIT_DOMAIN_VERSION_UNSUPPORTED.includes("1.12.0"));
+  assert.ok(REMOTE_ACCESS_ERROR_LABELS.RA_EXIT_DOMAIN_SCOPE_INVALID.includes("lan_direct_exit"));
+  assert.ok(REMOTE_ACCESS_ERROR_LABELS.RA_EXIT_DOMAIN_DNS_UNAVAILABLE.includes("DNS"));
+
+  // Round-trip & fingerprint sensitivity
+  const state = makeBaseState();
+  state.draft.endpoints = [
+    {
+      id: "home-anytls",
+      protocol: "anytls",
+      bind_address: "192.0.2.10",
+      listen_port: 8443,
+      public_port: 8443,
+      family: "ipv4",
+      scope: "lan_direct_exit",
+      lan_cidrs: ["192.0.2.0/24"],
+      allowed_ports: [],
+      allow_domain_targets: true,
+    },
+  ];
+  const draft = stateToRemoteAccessDraft(state);
+  assert.equal(draft.endpoints[0].allow_domain_targets, true);
+  const fpOn = computeRemoteAccessDraftFingerprint(draft);
+  const builtOn = buildRemoteAccessUpdatePayload(draft, 1, SAMPLE_DEVICES);
+  assert.equal(builtOn.ok, true);
+  assert.equal(builtOn.payload.endpoints[0].allow_domain_targets, true);
+
+  // Switching scope to lan_only forces allow_domain_targets to false in submitted payload.
+  const draftLanOnly = {
+    ...draft,
+    endpoints: [{ ...draft.endpoints[0], scope: "lan_only", allow_domain_targets: true }],
+  };
+  const builtLanOnly = buildRemoteAccessUpdatePayload(draftLanOnly, 1, SAMPLE_DEVICES);
+  assert.equal(builtLanOnly.ok, true);
+  assert.equal(builtLanOnly.payload.endpoints[0].allow_domain_targets, false);
+
+  const draftOff = {
+    ...draft,
+    endpoints: [{ ...draft.endpoints[0], allow_domain_targets: false }],
+  };
+  assert.notEqual(computeRemoteAccessDraftFingerprint(draftOff), fpOn);
+
+  // Port forwarding guide appends advisory warning only when enabled on lan_direct_exit.
+  const guideOn = buildLocalPortForwardingGuide("home.example.test", state.draft.endpoints);
+  assert.ok(guideOn.security_warnings.some((w) => w.includes("UDP 域名仍拒绝") && w.includes("policygate_ra_acl")));
+  const guideOff = buildLocalPortForwardingGuide("home.example.test", [{ ...state.draft.endpoints[0], allow_domain_targets: false }]);
+  assert.ok(!guideOff.security_warnings.some((w) => w.includes("UDP 域名仍拒绝")));
 });

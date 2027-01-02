@@ -4223,3 +4223,131 @@ func TestLegacyMultiProtocolSamePortTakeoverPreflight(t *testing.T) {
 		}
 	}
 }
+
+func TestExitDomainVersionAndScopeGates(t *testing.T) {
+	_, sup, udsClient, token, dir := startTestEnv(t, true)
+	ca := newTestCA(t)
+	now := time.Now().UTC()
+	fqdn := "exit-domain.example.test"
+	gen := ca.issueLeaf(t, 720, fqdn, []string{fqdn}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+	certSource := filepath.Join(dir, "cert-source")
+	if err := os.MkdirAll(filepath.Join(certSource, "home"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certSource, "home", "chain.pem"), gen.chainPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certSource, "home", "key.pem"), gen.keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sup.cfg.CertSourceDir = certSource
+	sup.cfg.SecretsDir = filepath.Join(dir, "gw-secrets")
+	sup.certManager.rootCAs = ca.pool
+
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freePort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+
+	// 1. Scope != lan_direct_exit MUST fail RA_EXIT_DOMAIN_SCOPE_INVALID in Preflight even on 1.14.9.
+	sup.mu.Lock()
+	sup.versionInfo = ParseSingBoxVersionOutput("sing-box version 1.14.9\nTags: with_quic, with_utls")
+	sup.mu.Unlock()
+	resp, pfBadScope := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+		"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+		"endpoints": []map[string]any{
+			{"id": "main", "protocol": "trojan", "bind_address": "127.0.0.1", "listen_port": freePort, "family": "ipv4", "scope": "lan_only", "allow_domain_targets": true},
+		},
+	})
+	if resp.StatusCode != 200 || pfBadScope["ok"] != false || pfBadScope["error_code"] != "RA_EXIT_DOMAIN_SCOPE_INVALID" {
+		t.Fatalf("expected RA_EXIT_DOMAIN_SCOPE_INVALID, got (%d): %v", resp.StatusCode, pfBadScope)
+	}
+
+	// 2. Unknown / empty / 1.11.15 sing-box version MUST fail-closed in Preflight, StageManagedCert, /v1/validate, and /v1/apply.
+	chainPath := filepath.Join(certSource, "home", "chain.pem")
+	keyPath := filepath.Join(certSource, "home", "key.pem")
+	cfgWithResolve := fmt.Sprintf(`{
+		"dns": {"servers": [{"type": "udp", "tag": "public", "server": "1.1.1.1"}]},
+		"inbounds": [{"type": "trojan", "tag": "ra-main", "listen": "127.0.0.1", "listen_port": %d, "users": [{"name": "ra-u-a", "password": "secret-0123456789"}], "tls": {"enabled": true, "certificate_path": %q, "key_path": %q}}],
+		"outbounds": [{"type": "direct", "tag": "ra-lan", "routing_mark": 16896}, {"type": "direct", "tag": "ra-exit", "routing_mark": 33280}],
+		"route": {
+			"rules": [
+				{"inbound": ["ra-main"], "network": "udp", "domain_regex": [".+"], "action": "reject"},
+				{"inbound": ["ra-main"], "network": "tcp", "domain_regex": [".+"], "action": "resolve", "server": "public", "strategy": "ipv4_only", "disable_cache": true},
+				{"inbound": ["ra-main"], "action": "reject"}
+			],
+			"final": "ra-lan"
+		}
+	}`, freePort, chainPath, keyPath)
+
+	for _, ver := range []SingBoxVersionInfo{
+		{Version: "", Tags: []string{"with_quic"}},
+		{Version: "unknown", Tags: []string{"with_quic"}},
+		ParseSingBoxVersionOutput("sing-box version 1.11.15\nTags: with_quic, with_utls"),
+	} {
+		sup.mu.Lock()
+		sup.versionInfo = ver
+		sup.mu.Unlock()
+
+		resp, pfOld := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+			"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+			"endpoints": []map[string]any{
+				{"id": "main", "protocol": "trojan", "bind_address": "127.0.0.1", "listen_port": freePort, "family": "ipv4", "scope": "lan_direct_exit", "allow_domain_targets": true},
+			},
+		})
+		if resp.StatusCode != 200 || pfOld["ok"] != false || pfOld["error_code"] != "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED" {
+			t.Fatalf("version %q preflight: expected RA_EXIT_DOMAIN_VERSION_UNSUPPORTED, got (%d): %v", ver.Version, resp.StatusCode, pfOld)
+		}
+
+		resp, stOld := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/certs/stage-managed", token, map[string]any{
+			"fqdn": fqdn, "source_generation": "acme-prod-1", "chain_pem": string(gen.chainPEM), "key_pem": string(gen.keyPEM),
+			"endpoints": []map[string]any{
+				{"id": "main", "protocol": "trojan", "bind_address": "127.0.0.1", "listen_port": freePort, "family": "ipv4", "scope": "lan_direct_exit", "allow_domain_targets": true},
+			},
+		})
+		if resp.StatusCode != 200 || stOld["ok"] != false || stOld["error_code"] != "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED" {
+			t.Fatalf("version %q stage-managed: expected 200 ok=false RA_EXIT_DOMAIN_VERSION_UNSUPPORTED, got (%d): %v", ver.Version, resp.StatusCode, stOld)
+		}
+
+		resp, valOld := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/validate", token, map[string]any{
+			"config_json": cfgWithResolve,
+		})
+		if resp.StatusCode != 200 || valOld["ok"] != false || (valOld["error_code"] != "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED" && !strings.Contains(fmt.Sprint(valOld["error"]), "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED")) {
+			t.Fatalf("version %q /v1/validate: expected RA_EXIT_DOMAIN_VERSION_UNSUPPORTED, got (%d): %v", ver.Version, resp.StatusCode, valOld)
+		}
+
+		resp, appOld := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+			"config_json": cfgWithResolve, "commit_sha": "ra:exit-dom-old", "verify_timeout_sec": 3,
+		})
+		if resp.StatusCode != 422 || appOld["ok"] != false || (appOld["error_code"] != "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED" && !strings.Contains(fmt.Sprint(appOld["error"]), "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED")) {
+			t.Fatalf("version %q /v1/apply: expected 422 RA_EXIT_DOMAIN_VERSION_UNSUPPORTED, got (%d): %v", ver.Version, resp.StatusCode, appOld)
+		}
+	}
+
+	// 3. Probed 1.12.25 and 1.14.9 pass Preflight and /v1/validate.
+	for _, rawVer := range []string{"sing-box version 1.12.25\nTags: with_quic", "sing-box version 1.14.9\nTags: with_quic"} {
+		sup.mu.Lock()
+		sup.versionInfo = ParseSingBoxVersionOutput(rawVer)
+		sup.mu.Unlock()
+
+		resp, pfOK := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/remote-access/preflight", token, map[string]any{
+			"mode": "external", "fqdn": fqdn, "external_chain_relpath": "home/chain.pem", "external_key_relpath": "home/key.pem",
+			"endpoints": []map[string]any{
+				{"id": "main", "protocol": "trojan", "bind_address": "127.0.0.1", "listen_port": freePort, "family": "ipv4", "scope": "lan_direct_exit", "allow_domain_targets": true},
+			},
+		})
+		if resp.StatusCode != 200 || pfOK["ok"] != true {
+			t.Fatalf("%q preflight expected ok, got (%d): %v", rawVer, resp.StatusCode, pfOK)
+		}
+
+		resp, valOK := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/validate", token, map[string]any{
+			"config_json": cfgWithResolve,
+		})
+		if resp.StatusCode != 200 || valOK["ok"] != true {
+			t.Fatalf("%q /v1/validate expected ok, got (%d): %v", rawVer, resp.StatusCode, valOK)
+		}
+	}
+}

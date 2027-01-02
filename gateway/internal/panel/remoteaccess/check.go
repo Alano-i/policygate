@@ -13,6 +13,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 func (a *Service) inventory(o, c M) M {
@@ -81,8 +82,12 @@ func (a *Service) inventory(o, c M) M {
 func guide(c M) M {
 	rules := []M{}
 	lines := []string{}
+	hasExitDomain := false
 	for _, v := range arr(c["endpoints"]) {
 		ep := obj(v)
+		if ep["allow_domain_targets"] == true {
+			hasExitDomain = true
+		}
 		r := api.Copy(ep, "protocol", "family", "public_port", "bind_address", "listen_port", "scope")
 		r["endpoint_id"] = ep["id"]
 		r["transport"] = "TCP"
@@ -98,13 +103,17 @@ func guide(c M) M {
 		lines = append(lines, line)
 		rules = append(rules, r)
 	}
+	warnings := []string{"禁止向公网开放管理端口"}
+	if hasExitDomain {
+		warnings = append(warnings, "已开启公网出口域名目标解析（仅限 TCP 公网目标，UDP 域名仍拒绝；需网关 sing-box >= 1.12.0 与直连非 FakeIP DNS；若需外网域名流量走本出口，请在客户端额外配置域名分流规则；若宿主机启用了 policygate_ra_acl，请确保出口路由与本机 DNS 放行一致）")
+	}
 	return M{
 		"rules":                      rules,
 		"fqdn":                       c["fqdn"],
 		"copyable_text":              strings.Join(lines, "\n"),
 		"ipv6_guidance":              "IPv6 请仅放行指定地址及端口",
 		"forbidden_management_ports": []int{53, 1053, 7890, 7895, 8080, 9095},
-		"security_warnings":          []string{"禁止向公网开放管理端口"},
+		"security_warnings":          warnings,
 	}
 }
 
@@ -187,6 +196,16 @@ func (a *Service) check(ctx context.Context, b M) M {
 		add("RA_VALIDATION_FAILED")
 	} else {
 		add(a.validate(c, policy, o))
+		hasExitDomain := false
+		for _, v := range arr(c["endpoints"]) {
+			if obj(v)["allow_domain_targets"] == true {
+				hasExitDomain = true
+				break
+			}
+		}
+		if hasExitDomain && !render.HasStrictDirectExitDNS(policy, a.protected(c, o)) {
+			add("RA_EXIT_DOMAIN_DNS_UNAVAILABLE")
+		}
 	}
 	caps := a.caps(nil)
 	var pre, binding, zone, wans M

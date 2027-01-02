@@ -293,6 +293,18 @@ func (s *Supervisor) ValidateConfigWithBinding(
 				return resp
 			}
 		}
+		if hasManagedExitDomainResolveRule(parsed) {
+			s.mu.Lock()
+			verInfo := s.versionInfo
+			s.mu.Unlock()
+			if known, supported := singBoxSupportsExitDomain(verInfo); !known || !supported {
+				errMsg := "gateway sing-box version is unknown or below 1.12.0, which is required for allow_domain_targets"
+				resp.ErrorCode = "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED"
+				resp.Error = &errMsg
+				resp.DurationMS = time.Since(start).Milliseconds()
+				return resp
+			}
+		}
 	}
 
 	// Reject any config when revocations cannot be read (Fail-Closed) or if it contains revoked users.

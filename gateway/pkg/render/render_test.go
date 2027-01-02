@@ -1698,7 +1698,7 @@ func TestRemoteAccessAllowedGatewayPorts(t *testing.T) {
 					panicked = true
 				}
 			}()
-			checkManagedACL(doc, []string{"ra-home"}, false, 5, []string{"192.0.2.2/32"}, map[int]bool{9199: true})
+			checkManagedACL(doc, []string{"ra-home"}, false, 5, []string{"192.0.2.2/32"}, map[int]bool{9199: true}, []endpoint{{tag: "ra-home"}}, "")
 			return false
 		}
 		if runCheck(parseDoc()) {
@@ -1739,6 +1739,408 @@ func TestRemoteAccessAllowedGatewayPorts(t *testing.T) {
 		for _, tc := range cases {
 			doc := parseDoc()
 			tc.tamper(doc)
+			if !runCheck(doc) {
+				t.Fatalf("tamper case %q escaped checkManagedACL", tc.name)
+			}
+		}
+	})
+}
+
+func TestRemoteAccessAllowDomainTargets(t *testing.T) {
+	makeReq := func(compat map[string]any, dnsServers map[string]any, ra map[string]any) []byte {
+		if compat == nil {
+			compat = map[string]any{
+				"semver":           "1.14.9",
+				"source":           "detected",
+				"detected_version": "1.14.9",
+				"tags_known":       true,
+				"tags":             []string{"with_quic"},
+			}
+		}
+		if dnsServers == nil {
+			dnsServers = map[string]any{
+				"public": map[string]any{"type": "udp", "server": "1.1.1.1"},
+			}
+		}
+		b, err := json.Marshal(map[string]any{
+			"compat": compat,
+			"config": map[string]any{
+				"dns": map[string]any{
+					"servers": dnsServers,
+					"final":   "public",
+				},
+			},
+			"overlay": map[string]any{
+				"inbounds": []map[string]any{
+					{"type": "tproxy", "tag": "tp", "listen": "::", "listen_port": 7893},
+				},
+			},
+			"remote_access": ra,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("default off produces identical ACL with zero resolve rules", func(t *testing.T) {
+		raOmitted := map[string]any{
+			"enabled":         true,
+			"cert_chain_path": "/certs/chain.pem",
+			"cert_key_path":   "/certs/key.pem",
+			"endpoints": []map[string]any{{
+				"tag":          "ra-home",
+				"protocol":     "trojan",
+				"listen_port":  4446,
+				"bind_address": "198.51.100.4",
+				"users":        []map[string]any{{"name": "ra-u-admin", "secret": "trojan-secret-0123456789"}},
+				"scope":        "lan_direct_exit",
+				"lan_cidrs":    []string{"192.0.2.0/24"},
+			}},
+		}
+		raFalse := map[string]any{
+			"enabled":         true,
+			"cert_chain_path": "/certs/chain.pem",
+			"cert_key_path":   "/certs/key.pem",
+			"endpoints": []map[string]any{{
+				"tag":                  "ra-home",
+				"protocol":             "trojan",
+				"listen_port":          4446,
+				"bind_address":         "198.51.100.4",
+				"users":                []map[string]any{{"name": "ra-u-admin", "secret": "trojan-secret-0123456789"}},
+				"scope":                "lan_direct_exit",
+				"lan_cidrs":            []string{"192.0.2.0/24"},
+				"allow_domain_targets": false,
+			}},
+		}
+		r1, err := Render(makeReq(nil, nil, raOmitted))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := Render(makeReq(nil, nil, raFalse))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(r1) != string(r2) {
+			t.Fatalf("omitted vs false allow_domain_targets output diverged:\n%s\nvs\n%s", r1, r2)
+		}
+		if strings.Contains(string(r1), `"action": "resolve"`) || strings.Contains(string(r1), `"action":"resolve"`) {
+			t.Fatalf("unexpected resolve action when default off: %s", r1)
+		}
+	})
+
+	t.Run("rejects lan_only and non-bool allow_domain_targets", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			scope string
+			val   any
+		}{
+			{"lan_only true", "lan_only", true},
+			{"string true", "lan_direct_exit", "true"},
+			{"number 1", "lan_direct_exit", 1},
+		} {
+			_, err := Render(makeReq(nil, nil, map[string]any{
+				"enabled":         true,
+				"cert_chain_path": "/certs/chain.pem",
+				"cert_key_path":   "/certs/key.pem",
+				"endpoints": []map[string]any{{
+					"tag":                  "ra-home",
+					"protocol":             "trojan",
+					"listen_port":          4446,
+					"bind_address":         "198.51.100.4",
+					"users":                []map[string]any{{"name": "ra-u-admin", "secret": "trojan-secret-0123456789"}},
+					"scope":                tc.scope,
+					"lan_cidrs":            []string{"192.0.2.0/24"},
+					"allow_domain_targets": tc.val,
+				}},
+			}))
+			if err == nil {
+				t.Fatalf("case %q expected render error, got nil", tc.name)
+			}
+		}
+	})
+
+	t.Run("version Fail-Closed matrix blocks unknown, fallback, safe_baseline_112, unprobed manual_override, and <1.12.0", func(t *testing.T) {
+		badCompats := []struct {
+			name string
+			c    map[string]any
+		}{
+			{"empty", map[string]any{}},
+			{"unknown", map[string]any{"semver": "unknown", "source": "unknown"}},
+			{"1.11.15", map[string]any{"semver": "1.11.15", "source": "detected", "detected_version": "1.11.15"}},
+			{"safe_baseline_112", map[string]any{"semver": "1.12.0", "source": "safe_baseline_112"}},
+			{"fallback", map[string]any{"semver": "1.12.0", "source": "fallback"}},
+			{"unprobed manual_override", map[string]any{"semver": "1.14.9", "source": "manual_override", "detected_version": ""}},
+		}
+		ra := map[string]any{
+			"enabled":         true,
+			"cert_chain_path": "/certs/chain.pem",
+			"cert_key_path":   "/certs/key.pem",
+			"endpoints": []map[string]any{{
+				"tag":                  "ra-exit-dom",
+				"protocol":             "trojan",
+				"listen_port":          4446,
+				"bind_address":         "198.51.100.4",
+				"users":                []map[string]any{{"name": "ra-u-admin", "secret": "trojan-secret-0123456789"}},
+				"scope":                "lan_direct_exit",
+				"lan_cidrs":            []string{"192.0.2.0/24"},
+				"allow_domain_targets": true,
+			}},
+		}
+		for _, tc := range badCompats {
+			raw, err := Render(makeReq(tc.c, nil, ra))
+			if err != nil {
+				t.Fatalf("%s: unexpected hard error: %v", tc.name, err)
+			}
+			var out struct {
+				Content string `json:"content"`
+				Meta    struct {
+					Degradations []struct {
+						CapabilityID string `json:"capability_id"`
+						Action       string `json:"action"`
+					} `json:"degradations"`
+				} `json:"meta"`
+			}
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, d := range out.Meta.Degradations {
+				if d.CapabilityID == "remote_access_exit_domain_version" && d.Action == "block_with_warning" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s: expected block_with_warning remote_access_exit_domain_version, got %+v", tc.name, out.Meta.Degradations)
+			}
+			if strings.Contains(out.Content, `"resolve"`) {
+				t.Fatalf("%s: Fail-Closed violation: emitted resolve rule despite version block", tc.name)
+			}
+		}
+	})
+
+	t.Run("DNS Fail-Closed matrix rejects fakeip, local, proxy detour, loopback, fakeip IP, gateway IP, and broken resolver chain", func(t *testing.T) {
+		ra := map[string]any{
+			"enabled":            true,
+			"cert_chain_path":    "/certs/chain.pem",
+			"cert_key_path":      "/certs/key.pem",
+			"gateway_host_cidrs": []string{"192.0.2.10/32"},
+			"endpoints": []map[string]any{{
+				"tag":                  "ra-exit-dom",
+				"protocol":             "trojan",
+				"listen_port":          4446,
+				"bind_address":         "198.51.100.4",
+				"users":                []map[string]any{{"name": "ra-u-admin", "secret": "trojan-secret-0123456789"}},
+				"scope":                "lan_direct_exit",
+				"lan_cidrs":            []string{"192.0.2.0/24"},
+				"allow_domain_targets": true,
+			}},
+		}
+		badDNS := []struct {
+			name string
+			srvs map[string]any
+		}{
+			{"only fakeip", map[string]any{"fake": map[string]any{"type": "fakeip", "inet4_range": "198.18.0.0/15"}}},
+			{"only local", map[string]any{"sys": map[string]any{"type": "local"}}},
+			{"proxy detoured", map[string]any{"remote": map[string]any{"type": "udp", "server": "1.1.1.1", "detour": "GLOBAL"}}},
+			{"loopback IP", map[string]any{"loop": map[string]any{"type": "udp", "server": "127.0.0.1"}}},
+			{"fakeip IP", map[string]any{"fip": map[string]any{"type": "udp", "server": "198.18.0.1"}}},
+			{"gateway host IP", map[string]any{"gw": map[string]any{"type": "udp", "server": "192.0.2.10"}}},
+			{"domain without domain_resolver", map[string]any{"doh": map[string]any{"type": "https", "server": "dns.alidns.com"}}},
+		}
+		for _, tc := range badDNS {
+			raw, err := Render(makeReq(nil, tc.srvs, ra))
+			if err != nil {
+				t.Fatalf("%s: unexpected hard error: %v", tc.name, err)
+			}
+			var out struct {
+				Content string `json:"content"`
+				Meta    struct {
+					Degradations []struct {
+						CapabilityID string `json:"capability_id"`
+						Action       string `json:"action"`
+					} `json:"degradations"`
+				} `json:"meta"`
+			}
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, d := range out.Meta.Degradations {
+				if d.CapabilityID == "remote_access_exit_domain_dns_unavailable" && d.Action == "block_with_warning" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s: expected block_with_warning remote_access_exit_domain_dns_unavailable, got %+v", tc.name, out.Meta.Degradations)
+			}
+			if strings.Contains(out.Content, `"resolve"`) {
+				t.Fatalf("%s: Fail-Closed violation: emitted resolve rule without valid DNS", tc.name)
+			}
+		}
+
+		// Valid domain-based DoH backed by IP domain_resolver succeeds!
+		goodDNS := map[string]any{
+			"boot":   map[string]any{"type": "udp", "server": "223.5.5.5"},
+			"public": map[string]any{"type": "https", "server": "dns.alidns.com", "domain_resolver": "boot"},
+		}
+		raw, err := Render(makeReq(nil, goodDNS, ra))
+		if err != nil {
+			t.Fatalf("good DoH chain failed: %v", err)
+		}
+		var out struct {
+			Meta struct {
+				Degradations []any `json:"degradations"`
+			} `json:"meta"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Meta.Degradations) != 0 {
+			t.Fatalf("good DoH chain produced unexpected degradations: %+v", out.Meta.Degradations)
+		}
+		if !HasStrictDirectExitDNS(map[string]any{"dns": map[string]any{"servers": goodDNS}}, []string{"192.0.2.10/32"}) {
+			t.Fatal("HasStrictDirectExitDNS expected true for valid DoH chain")
+		}
+		if HasStrictDirectExitDNS(map[string]any{"dns": map[string]any{"servers": badDNS[0].srvs}}, []string{"192.0.2.10/32"}) {
+			t.Fatal("HasStrictDirectExitDNS expected false for fakeip-only DNS")
+		}
+	})
+
+	t.Run("multi-endpoint coexistence ordering and checkManagedACL tamper matrix", func(t *testing.T) {
+		raw, err := Render(makeReq(nil, nil, map[string]any{
+			"enabled":            true,
+			"cert_chain_path":    "/certs/chain.pem",
+			"cert_key_path":      "/certs/key.pem",
+			"gateway_host_cidrs": []string{"192.0.2.10/32"},
+			"endpoints": []map[string]any{
+				{
+					"tag":          "ra-lan-only",
+					"protocol":     "trojan",
+					"listen_port":  4446,
+					"bind_address": "198.51.100.4",
+					"users":        []map[string]any{{"name": "ra-u-a", "secret": "trojan-secret-0123456789"}},
+					"scope":        "lan_only",
+					"lan_cidrs":    []string{"192.168.1.0/24"},
+				},
+				{
+					"tag":                   "ra-exit-dom",
+					"protocol":              "anytls",
+					"listen_port":           4447,
+					"bind_address":          "198.51.100.5",
+					"users":                 []map[string]any{{"name": "ra-u-b", "secret": "anytls-secret-0123456789"}},
+					"scope":                 "lan_direct_exit",
+					"lan_cidrs":             []string{"172.28.10.0/24"},
+					"allowed_gateway_ports": []int{8080},
+					"allow_domain_targets":  true,
+				},
+				{
+					"tag":                  "ra-exit-nodom",
+					"protocol":             "trojan",
+					"listen_port":          4448,
+					"bind_address":         "198.51.100.6",
+					"users":                []map[string]any{{"name": "ra-u-c", "secret": "trojan-secret-9876543210"}},
+					"scope":                "lan_direct_exit",
+					"lan_cidrs":            []string{"172.28.90.0/24"},
+					"allow_domain_targets": false,
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("multi-endpoint render failed: %v", err)
+		}
+		var out struct {
+			Content string `json:"content"`
+			Meta    struct {
+				Degradations []any `json:"degradations"`
+			} `json:"meta"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Meta.Degradations) != 0 {
+			t.Fatalf("unexpected degradations: %+v", out.Meta.Degradations)
+		}
+		parseDoc := func() obj {
+			v, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return asObj(v)
+		}
+		doc0 := parseDoc()
+		rules := doc0.sub("route").objects("rules")
+		// Expected managed prefix order (14 rules):
+		// [0] strictNoDomainTags ([ra-lan-only, ra-exit-nodom]) domain_regex reject
+		// [1] exitDomainTags ([ra-exit-dom]) udp domain_regex reject
+		// [2] ra-exit-dom mgmt TCP allowlist (192.0.2.10/32, 198.51.100.5/32 :8080 -> ra-lan)
+		// [3] managed protected reject
+		// [4] ra-lan-only ra-lan
+		// [5] ra-exit-dom ra-lan
+		// [6] ra-exit-nodom ra-lan
+		// [7] ra-exit-dom TCP resolve (server=public, strategy=ipv4_only, disable_cache=true)
+		// [8] ra-exit-dom exitDeny reject
+		// [9] ra-exit-dom ip_is_private reject
+		// [10] ra-exit-dom ip_version=4 ra-exit
+		// [11] ra-exit-dom network=tcp ra-exit
+		// [12] ra-exit-nodom ip_is_private reject
+		// [13] ra-exit-nodom ip_version=4 ra-exit
+		// [14] managed catch-all reject
+		managedCount := 15
+		if rules[0].s("action") != "reject" || rules[1].s("network") != "udp" || rules[2].s("network") != "tcp" || rules[7].s("action") != "resolve" || rules[14].s("action") != "reject" {
+			t.Fatalf("unexpected multi-endpoint ACL layout: rules[0]=%v rules[1]=%v rules[2]=%v rules[7]=%v rules[14]=%v", rules[0], rules[1], rules[2], rules[7], rules[14])
+		}
+		active := []endpoint{
+			{tag: "ra-lan-only", lanCIDRs: []string{"192.168.1.0/24"}},
+			{tag: "ra-exit-dom", exit: true, exitDomain: true, lanCIDRs: []string{"172.28.10.0/24"}},
+			{tag: "ra-exit-nodom", exit: true, exitDomain: false, lanCIDRs: []string{"172.28.90.0/24"}},
+		}
+		runCheck := func(doc obj) (panicked bool) {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			checkManagedACL(doc, []string{"ra-lan-only", "ra-exit-dom", "ra-exit-nodom"}, true, managedCount, []string{"192.0.2.10/32"}, nil, active, "public")
+			return false
+		}
+		if runCheck(parseDoc()) {
+			t.Fatal("clean multi-endpoint doc failed checkManagedACL")
+		}
+
+		tampers := []struct {
+			name   string
+			mutate func(doc obj)
+		}{
+			{"missing disable_cache", func(doc obj) { doc.sub("route").objects("rules")[7].del("disable_cache") }},
+			{"wrong resolve strategy", func(doc obj) { doc.sub("route").objects("rules")[7].set("strategy", "prefer_ipv4") }},
+			{"fakeip resolve server", func(doc obj) {
+				doc.sub("dns").objects("servers")[0].set("type", "fakeip")
+			}},
+			{"ra-lan moved after resolve", func(doc obj) {
+				rs := doc.sub("route").objects("rules")
+				rs[5], rs[7] = rs[7], rs[5]
+				doc.sub("route").set("rules", rs)
+			}},
+			{"missing exitDeny ::/0", func(doc obj) {
+				r := doc.sub("route").objects("rules")[8]
+				var kept []any
+				for _, c := range r.arr("ip_cidr") {
+					if str(c) != "::/0" {
+						kept = append(kept, c)
+					}
+				}
+				r.set("ip_cidr", kept)
+			}},
+			{"missing exit ip_is_private", func(doc obj) { doc.sub("route").objects("rules")[9].del("ip_is_private") }},
+			{"ra-exit overlaps lan_cidrs", func(doc obj) { doc.sub("route").objects("rules")[10].set("ip_cidr", []any{"172.28.10.0/24"}) }},
+			{"ra-exit contains 0.0.0.0/0", func(doc obj) { doc.sub("route").objects("rules")[11].set("ip_cidr", []any{"0.0.0.0/0"}) }},
+			{"ra-exit contains domain_regex", func(doc obj) { doc.sub("route").objects("rules")[11].set("domain_regex", []any{".+"}) }},
+			{"missing udp domain reject", func(doc obj) { doc.sub("route").objects("rules")[1].set("network", "tcp") }},
+		}
+		for _, tc := range tampers {
+			doc := parseDoc()
+			tc.mutate(doc)
 			if !runCheck(doc) {
 				t.Fatalf("tamper case %q escaped checkManagedACL", tc.name)
 			}

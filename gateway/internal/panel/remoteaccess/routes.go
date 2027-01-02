@@ -235,7 +235,7 @@ func viewConfig(src M) M {
 	}
 	for k, fields := range map[string]string{
 		"grants":    "id device_id targets endpoint_id opaque_user_id credential_ref enabled expires_at",
-		"endpoints": "id protocol bind_address listen_port public_port family scope lan_cidrs allowed_ports allowed_gateway_ports",
+		"endpoints": "id protocol bind_address listen_port public_port family scope allow_domain_targets lan_cidrs allowed_ports allowed_gateway_ports",
 	} {
 		rows := []any{}
 		for _, v := range arr(src[k]) {

@@ -142,11 +142,13 @@ type LocalTLSProbeResult struct {
 
 // RemoteAccessPreflightEndpoint describes a candidate endpoint for /v1/remote-access/preflight.
 type RemoteAccessPreflightEndpoint struct {
-	ID          string `json:"id"`
-	Protocol    string `json:"protocol"`
-	BindAddress string `json:"bind_address"`
-	ListenPort  int    `json:"listen_port"`
-	Family      string `json:"family"`
+	ID                 string `json:"id"`
+	Protocol           string `json:"protocol"`
+	BindAddress        string `json:"bind_address"`
+	ListenPort         int    `json:"listen_port"`
+	Family             string `json:"family"`
+	Scope              string `json:"scope,omitempty"`
+	AllowDomainTargets bool   `json:"allow_domain_targets,omitempty"`
 }
 
 // RemoteAccessPreflightRequest is the strict JSON payload for POST /v1/remote-access/preflight.
@@ -2557,12 +2559,20 @@ func (m *CertManager) Preflight(ctx context.Context, req RemoteAccessPreflightRe
 	quicSupported := hasBuildTagInList(tags, "with_quic")
 	quicRequired := false
 	anytlsRequired := false
+	exitDomainRequired := false
+	exitDomainScopeInvalid := false
 	for _, ep := range req.Endpoints {
 		switch strings.ToLower(strings.TrimSpace(ep.Protocol)) {
 		case "hysteria2":
 			quicRequired = true
 		case "anytls":
 			anytlsRequired = true
+		}
+		if ep.AllowDomainTargets {
+			exitDomainRequired = true
+			if scope := strings.TrimSpace(ep.Scope); scope != "" && scope != "lan_direct_exit" {
+				exitDomainScopeInvalid = true
+			}
 		}
 	}
 
@@ -2615,6 +2625,18 @@ func (m *CertManager) Preflight(ctx context.Context, req RemoteAccessPreflightRe
 		if known, supported := singBoxSupportsAnyTLS(verInfo); known && !supported {
 			resp.ErrorCode = "RA_ANYTLS_VERSION_UNSUPPORTED"
 			resp.Error = "gateway sing-box version is below 1.12.0, which is required for AnyTLS"
+			return resp
+		}
+	}
+	if exitDomainScopeInvalid {
+		resp.ErrorCode = "RA_EXIT_DOMAIN_SCOPE_INVALID"
+		resp.Error = "allow_domain_targets is only permitted for lan_direct_exit endpoints"
+		return resp
+	}
+	if exitDomainRequired {
+		if known, supported := singBoxSupportsExitDomain(verInfo); !known || !supported {
+			resp.ErrorCode = "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED"
+			resp.Error = "gateway sing-box version is unknown or below 1.12.0, which is required for allow_domain_targets"
 			return resp
 		}
 	}
@@ -3452,12 +3474,20 @@ func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCert
 	quicSupported := hasBuildTagInList(tags, "with_quic")
 	quicRequired := false
 	anytlsRequired := false
+	exitDomainRequired := false
+	exitDomainScopeInvalid := false
 	for _, ep := range req.Endpoints {
 		switch strings.ToLower(strings.TrimSpace(ep.Protocol)) {
 		case "hysteria2":
 			quicRequired = true
 		case "anytls":
 			anytlsRequired = true
+		}
+		if ep.AllowDomainTargets {
+			exitDomainRequired = true
+			if scope := strings.TrimSpace(ep.Scope); scope != "" && scope != "lan_direct_exit" {
+				exitDomainScopeInvalid = true
+			}
 		}
 	}
 
@@ -3533,6 +3563,18 @@ func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCert
 		if known, supported := singBoxSupportsAnyTLS(verInfo); known && !supported {
 			resp.ErrorCode = "RA_ANYTLS_VERSION_UNSUPPORTED"
 			resp.Error = "gateway sing-box version is below 1.12.0, which is required for AnyTLS"
+			return resp, 200
+		}
+	}
+	if exitDomainScopeInvalid {
+		resp.ErrorCode = "RA_EXIT_DOMAIN_SCOPE_INVALID"
+		resp.Error = "allow_domain_targets is only permitted for lan_direct_exit endpoints"
+		return resp, 200
+	}
+	if exitDomainRequired {
+		if known, supported := singBoxSupportsExitDomain(verInfo); !known || !supported {
+			resp.ErrorCode = "RA_EXIT_DOMAIN_VERSION_UNSUPPORTED"
+			resp.Error = "gateway sing-box version is unknown or below 1.12.0, which is required for allow_domain_targets"
 			return resp, 200
 		}
 	}
@@ -3999,4 +4041,56 @@ func singBoxSupportsAnyTLS(verInfo SingBoxVersionInfo) (known bool, supported bo
 		return true, supported
 	}
 	return false, true
+}
+
+func semverSupportsExitDomain(raw string) (known bool, supported bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "unknown") {
+		return false, false
+	}
+	m := anytlsSemverRe.FindStringSubmatch(v)
+	if len(m) < 5 {
+		return false, false
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	return true, major > 1 || (major == 1 && minor >= 12)
+}
+
+func singBoxSupportsExitDomain(verInfo SingBoxVersionInfo) (known bool, supported bool) {
+	if known, supported := semverSupportsExitDomain(verInfo.Capabilities.Semver); known {
+		return true, supported
+	}
+	if known, supported := semverSupportsExitDomain(verInfo.Version); known {
+		return true, supported
+	}
+	return false, false
+}
+
+func hasManagedExitDomainResolveRule(doc map[string]any) bool {
+	route, ok := doc["route"].(map[string]any)
+	if !ok {
+		return false
+	}
+	rules, ok := route["rules"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range rules {
+		r, ok := item.(map[string]any)
+		if !ok || !strings.EqualFold(strings.TrimSpace(asString(r["action"])), "resolve") {
+			continue
+		}
+		if ib := strings.TrimSpace(asString(r["inbound"])); isReservedRAInboundTag(ib) {
+			return true
+		}
+		if ibs, ok := r["inbound"].([]any); ok {
+			for _, raw := range ibs {
+				if isReservedRAInboundTag(asString(raw)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

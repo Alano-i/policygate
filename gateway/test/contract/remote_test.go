@@ -623,3 +623,90 @@ func TestCT09GatewayMgmtPortsOptIn(t *testing.T) {
 	}
 	r.scan()
 }
+
+func TestCT10AllowDomainTargetsOptIn(t *testing.T) {
+	v := seed(t)
+	f := mockRemote(t)
+	r := launchRemote(t, v, f, "GATEWAY_LAN_IP=192.0.2.10")
+	r.activate()
+
+	// 1. Enabling allow_domain_targets on lan_only MUST fail with 422 RA_EXIT_DOMAIN_SCOPE_INVALID.
+	d := r.read("draft")
+	d["expected_revision"] = d["revision"]
+	delete(d, "revision")
+	ep := d["endpoints"].([]any)[0].(object)
+	ep["scope"] = "lan_only"
+	ep["allow_domain_targets"] = true
+	badResp := r.expect(t, 422, "PUT", raPath, body(d), "X-Admin-Token", admin)
+	if !strings.Contains(badResp.body, "RA_EXIT_DOMAIN_SCOPE_INVALID") {
+		t.Fatalf("expected RA_EXIT_DOMAIN_SCOPE_INVALID, got %s", badResp.body)
+	}
+
+	// 2. Switch endpoint to lan_direct_exit + allow_domain_targets=true, verify check forwards scope/flag and publish renders resolve + exitDeny.
+	d = r.read("draft")
+	d["expected_revision"] = d["revision"]
+	delete(d, "revision")
+	ep = d["endpoints"].([]any)[0].(object)
+	ep["scope"] = "lan_direct_exit"
+	ep["allow_domain_targets"] = true
+	saved := r.api("PUT", "remote-access", d)
+	gotEp := saved["draft"].(object)["endpoints"].([]any)[0].(object)
+	if gotEp["allow_domain_targets"] != true {
+		t.Fatalf("expected saved draft allow_domain_targets=true, got %+v", gotEp)
+	}
+
+	chk := r.api("POST", "remote-access/check", object{})
+	check(t, chk, "ok", true)
+	f.mu.Lock()
+	pfEps, _ := f.lastPreflight["endpoints"].([]any)
+	f.mu.Unlock()
+	if len(pfEps) != 1 {
+		t.Fatalf("expected 1 preflight endpoint, got %+v", pfEps)
+	}
+	pfEp0 := pfEps[0].(object)
+	check(t, pfEp0, "scope", "lan_direct_exit")
+	check(t, pfEp0, "allow_domain_targets", true)
+
+	r.publish()
+	f.mu.Lock()
+	delivered := f.lastConfig
+	f.mu.Unlock()
+	var doc struct {
+		Route struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	must(t, json.Unmarshal([]byte(delivered), &doc))
+
+	foundUDPReject, foundResolve, foundExitDeny, foundExitPrivate := false, false, false, false
+	for _, rule := range doc.Route.Rules {
+		if rule["action"] == "reject" && rule["network"] == "udp" && rule["domain_regex"] != nil {
+			foundUDPReject = true
+		}
+		if rule["action"] == "resolve" {
+			foundResolve = true
+			if rule["network"] != "tcp" || rule["strategy"] != "ipv4_only" || rule["disable_cache"] != true {
+				t.Fatalf("unexpected resolve rule fields: %+v", rule)
+			}
+		}
+		if foundResolve && rule["action"] == "reject" && rule["ip_cidr"] != nil {
+			rawCIDRs, _ := json.Marshal(rule["ip_cidr"])
+			if strings.Contains(string(rawCIDRs), "::/0") && strings.Contains(string(rawCIDRs), "100.64.0.0/10") {
+				foundExitDeny = true
+			}
+		}
+		if foundResolve && rule["action"] == "reject" && rule["ip_is_private"] == true {
+			foundExitPrivate = true
+		}
+	}
+	if !foundUDPReject || !foundResolve || !foundExitDeny || !foundExitPrivate {
+		t.Fatalf("missing expected allow_domain_targets rules (udp=%v resolve=%v deny=%v priv=%v): %+v", foundUDPReject, foundResolve, foundExitDeny, foundExitPrivate, doc.Route.Rules)
+	}
+
+	// Client subscription delivery stays clean and never leaks allow_domain_targets into device YAML.
+	subYAML := r.delivery()
+	if strings.Contains(subYAML, "allow_domain_targets") {
+		t.Fatal("device subscription unexpectedly contained allow_domain_targets")
+	}
+	r.scan()
+}

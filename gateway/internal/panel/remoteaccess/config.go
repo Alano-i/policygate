@@ -239,6 +239,7 @@ func normalize(c, b, old M) bool {
 			"public_port":           nil,
 			"family":                "ipv4",
 			"scope":                 "lan_only",
+			"allow_domain_targets":  false,
 			"lan_cidrs":             []any{},
 			"allowed_ports":         []any{},
 			"allowed_gateway_ports": []any{},
@@ -458,7 +459,11 @@ func (a *Service) validate(c, policy, overlay M) string {
 	}
 	gwForbidden := a.forbiddenGatewayPorts(c, overlay)
 	for _, v := range arr(c["endpoints"]) {
-		for _, p := range portInts(obj(v)["allowed_gateway_ports"]) {
+		ep := obj(v)
+		if ep["allow_domain_targets"] == true && ep["scope"] != "lan_direct_exit" {
+			return "RA_EXIT_DOMAIN_SCOPE_INVALID"
+		}
+		for _, p := range portInts(ep["allowed_gateway_ports"]) {
 			if gwForbidden[p] {
 				return "RA_GATEWAY_PORT_FORBIDDEN"
 			}

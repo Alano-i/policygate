@@ -97,6 +97,7 @@ import {
   reconcileDnsCredentialsOnRemoteRefresh,
   reconcilePostCheckState,
   resolveAnyTLSCapability,
+  resolveExitDomainCapability,
   resolvePolicyDeviceTargets,
   resolveQuicCapability,
   stateToRemoteAccessDraft,
@@ -448,6 +449,15 @@ export function RemoteAccessCard({
   const anytlsCap = useMemo(
     () =>
       resolveAnyTLSCapability({
+        preflight: freshCheckResult?.gateway_preflight,
+        kernelCaps,
+      }),
+    [freshCheckResult, kernelCaps]
+  );
+
+  const exitDomainCap = useMemo(
+    () =>
+      resolveExitDomainCapability({
         preflight: freshCheckResult?.gateway_preflight,
         kernelCaps,
       }),
@@ -3931,7 +3941,7 @@ export function RemoteAccessCard({
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => updateEndpoint(idx, { scope: "lan_only" })}
+                                  onClick={() => updateEndpoint(idx, { scope: "lan_only", allow_domain_targets: false })}
                                   className="rounded-lg p-2.5 text-left cursor-pointer transition space-y-0.5"
                                   style={{
                                     background: ep.scope === "lan_only" ? "var(--good-soft)" : "var(--surface-2)",
@@ -3964,6 +3974,55 @@ export function RemoteAccessCard({
                                   </div>
                                 </button>
                               </div>
+                              {ep.scope === "lan_direct_exit" && (
+                                <div
+                                  className="rounded-lg p-2.5 space-y-1.5"
+                                  style={{
+                                    background: ep.allow_domain_targets ? "var(--warning-soft)" : "var(--surface-2)",
+                                    border: `1px solid ${ep.allow_domain_targets ? "var(--warning)" : "var(--border)"}`,
+                                  }}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(ep.allow_domain_targets)}
+                                        disabled={!exitDomainCap.supported && !ep.allow_domain_targets}
+                                        onChange={(e) =>
+                                          updateEndpoint(idx, { allow_domain_targets: e.target.checked })
+                                        }
+                                        data-testid={`ra-ep-allow-domain-targets-${idx}`}
+                                      />
+                                      <span>允许公网出口域名目标（allow_domain_targets，默认关闭，仅限 TCP）</span>
+                                    </label>
+                                    {ep.allow_domain_targets && (
+                                      <span
+                                        className="pp-chip text-[10px]"
+                                        style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                                      >
+                                        已开启 TCP 域名出口解析
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] space-y-1" style={{ color: "var(--text-secondary)" }}>
+                                    <div>
+                                      仅在 <code className="mono">ra-lan</code> 与宿主机管理规则之后对{" "}
+                                      <strong>TCP 域名目标</strong>执行直连非 FakeIP DNS 解析（
+                                      <code className="mono">ipv4_only</code> + <code className="mono">disable_cache</code>
+                                      ），并在放行 <code className="mono">ra-exit</code> 前严格拦截私网、LAN、受保护地址与 IPv6；UDP 域名仍一律拒绝。
+                                    </div>
+                                    <div>
+                                      客户端受管订阅默认仅下发 LAN CIDR 规则，如需将公网域名流量路由至本出口，请在客户端额外配置域名分流规则。若宿主机启用了可选{" "}
+                                      <code className="mono">policygate_ra_acl</code>，请确认公网出口与本机 DNS 策略一致。
+                                    </div>
+                                    {!exitDomainCap.supported && (
+                                      <div style={{ color: "var(--warning-ink)" }}>
+                                        版本门禁：{exitDomainCap.reason}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           </div>
                         </SmoothCollapse>

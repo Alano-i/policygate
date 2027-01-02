@@ -83,7 +83,10 @@ var nonPublic = strings.Fields("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 1
 func publicIPv4(protected []string) []string {
 	type interval struct{ lo, hi uint64 }
 	var excluded []interval
-	for _, s := range append(protected, nonPublic...) {
+	all := make([]string, 0, len(protected)+len(nonPublic))
+	all = append(all, protected...)
+	all = append(all, nonPublic...)
+	for _, s := range all {
 		p, e := netip.ParsePrefix(s)
 		if e != nil || !p.Addr().Is4() {
 			continue
@@ -279,13 +282,15 @@ func managedInbound(ep, ra obj) obj {
 }
 
 type endpoint struct {
-	tag       string
-	bind      string
-	users     []string
-	exit      bool
-	spec      obj
-	mgmtPorts []int
-	mgmtHosts []string
+	tag        string
+	bind       string
+	users      []string
+	exit       bool
+	exitDomain bool
+	lanCIDRs   []string
+	spec       obj
+	mgmtPorts  []int
+	mgmtHosts  []string
 }
 
 func (j job) remoteServer(doc, ra obj, c compat) {
@@ -308,6 +313,7 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 	}
 	var active []endpoint
 	exit := false
+	hasExitDomain := false
 	for _, ep := range ra.objects("endpoints") {
 		ib := managedInbound(ep, ra)
 		if ib == nil {
@@ -316,6 +322,11 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		tag := ib.s("tag")
 		if seen[tag] {
 			fail("受管远程接入入站 tag 重复冲突")
+		}
+		if ep.has("allow_domain_targets") && ep.get("allow_domain_targets") != nil {
+			if _, ok := ep.get("allow_domain_targets").(bool); !ok {
+				fail("受管远程接入 allow_domain_targets 必须为布尔值")
+			}
 		}
 		if ib.s("type") == "hysteria2" && c.tagsKnown && !c.tags["with_quic"] {
 			j.degrade("remote_access_hysteria2_quic", "block_with_warning", tag, "目标网关 sing-box 缺少编译标签 with_quic，禁止启用 Hysteria2 受管远程接入入站 ("+tag+")")
@@ -328,6 +339,25 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		protected = append(protected, ib.s("listen"))
 		in = append(in, ib)
 		e := endpoint{tag: tag, bind: ib.s("listen"), exit: ep.s("scope") == "lan_direct_exit", spec: ep}
+		for _, v := range ep.arr("lan_cidrs") {
+			if s, ok := v.(string); ok {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					e.lanCIDRs = append(e.lanCIDRs, s)
+				}
+			}
+		}
+		if ep.yes("allow_domain_targets") {
+			if !e.exit {
+				fail("受管远程接入 allow_domain_targets 仅允许用于 lan_direct_exit 作用域")
+			}
+			if !c.exitDomainResolve {
+				j.degrade("remote_access_exit_domain_version", "block_with_warning", tag, "目标网关 sing-box 版本未知或低于 1.12.0，不支持公网出口域名目标解析（allow_domain_targets），请确认目标内核 >= 1.12.0 或关闭该开关 ("+tag+")")
+			} else {
+				e.exitDomain = true
+				hasExitDomain = true
+			}
+		}
 		for _, u := range ib.objects("users") {
 			e.users = append(e.users, u.s("name"))
 		}
@@ -400,14 +430,42 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		hasMgmt = true
 	}
 	protected = protectedCIDRs(append(append(protected, gatewayHosts...), ra.list("protected_cidrs")...))
+	exitDNSTag := ""
+	if hasExitDomain {
+		exitDNSTag = selectRemoteAccessExitDNS(doc, protected)
+		if exitDNSTag == "" {
+			for i := range active {
+				if active[i].exitDomain {
+					j.degrade("remote_access_exit_domain_dns_unavailable", "block_with_warning", active[i].tag, "缺少可用的直连非 FakeIP 上游 DNS 服务器，无法启用公网出口域名目标解析（allow_domain_targets） ("+active[i].tag+")")
+					active[i].exitDomain = false
+				}
+			}
+			hasExitDomain = false
+		}
+	}
+	var strictNoDomainTags, exitDomainTags []string
+	for _, e := range active {
+		if e.exitDomain {
+			exitDomainTags = append(exitDomainTags, e.tag)
+		} else {
+			strictNoDomainTags = append(strictNoDomainTags, e.tag)
+		}
+	}
 	var acl []obj
-	if !hasMgmt {
+	if !hasMgmt && !hasExitDomain {
 		acl = []obj{
 			newObj("inbound", managed, "ip_cidr", protected, "action", "reject"),
 			newObj("inbound", managed, "domain_regex", []string{".+"}, "action", "reject"),
 		}
 	} else {
-		acl = []obj{newObj("inbound", managed, "domain_regex", []string{".+"}, "action", "reject")}
+		if !hasExitDomain {
+			acl = []obj{newObj("inbound", managed, "domain_regex", []string{".+"}, "action", "reject")}
+		} else {
+			if len(strictNoDomainTags) > 0 {
+				acl = append(acl, newObj("inbound", strictNoDomainTags, "domain_regex", []string{".+"}, "action", "reject"))
+			}
+			acl = append(acl, newObj("inbound", exitDomainTags, "network", "udp", "domain_regex", []string{".+"}, "action", "reject"))
+		}
 		for _, e := range active {
 			if len(e.mgmtPorts) == 0 {
 				continue
@@ -444,10 +502,8 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		}
 		for _, family := range []int{4, 6} {
 			var cidrs []string
-			for _, v := range e.spec.arr("lan_cidrs") {
-				s, _ := v.(string)
-				s = strings.TrimSpace(s)
-				if s != "" && strings.Contains(s, ":") == (family == 6) {
+			for _, s := range e.lanCIDRs {
+				if strings.Contains(s, ":") == (family == 6) {
 					cidrs = append(cidrs, s)
 				}
 			}
@@ -460,16 +516,41 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 			}
 		}
 	}
+	if hasExitDomain {
+		acl = append(acl, newObj(
+			"inbound", exitDomainTags,
+			"network", "tcp",
+			"domain_regex", []string{".+"},
+			"action", "resolve",
+			"server", exitDNSTag,
+			"strategy", "ipv4_only",
+			"disable_cache", true,
+		))
+	}
 	if exit {
 		public := publicIPv4(protected)
 		for _, e := range active {
-			if e.exit {
+			if !e.exit {
+				continue
+			}
+			if !e.exitDomain {
 				acl = append(acl,
 					newObj("inbound", []string{e.tag}, "ip_is_private", true, "action", "reject"),
 					newObj("inbound", []string{e.tag}, "auth_user", e.users, "ip_version", 4,
 						"ip_cidr", public, "action", "route", "outbound", "ra-exit"),
 				)
+				continue
 			}
+			exitDeny := unique(append(append(append(append([]string(nil), protected...), nonPublic...), e.lanCIDRs...), "::/0")...)
+			exitPublic := publicIPv4(append(append([]string(nil), protected...), e.lanCIDRs...))
+			acl = append(acl,
+				newObj("inbound", []string{e.tag}, "ip_cidr", exitDeny, "action", "reject"),
+				newObj("inbound", []string{e.tag}, "ip_is_private", true, "action", "reject"),
+				newObj("inbound", []string{e.tag}, "auth_user", e.users, "ip_version", 4,
+					"ip_cidr", exitPublic, "action", "route", "outbound", "ra-exit"),
+				newObj("inbound", []string{e.tag}, "auth_user", e.users, "network", "tcp",
+					"ip_cidr", exitPublic, "action", "route", "outbound", "ra-exit"),
+			)
 		}
 	}
 	acl = append(acl, newObj("inbound", managed, "action", "reject"))
@@ -497,7 +578,7 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		acl = append(acl, r)
 	}
 	route.set("rules", acl)
-	checkManagedACL(doc, managed, exit, aclCount, gatewayHosts, forbiddenPorts)
+	checkManagedACL(doc, managed, exit, aclCount, gatewayHosts, forbiddenPorts, active, exitDNSTag)
 }
 
 func ruleIPVersion(v any) int {
@@ -514,7 +595,7 @@ func ruleIPVersion(v any) int {
 
 // Verify the finished document, including the boundary between the managed
 // ACL and the ordinary policy. No later adapter should rewrite these rules.
-func checkManagedACL(doc obj, managed []string, exit bool, count int, gatewayHosts []string, extraForbidden map[int]bool) {
+func checkManagedACL(doc obj, managed []string, exit bool, count int, gatewayHosts []string, extraForbidden map[int]bool, active []endpoint, exitDNSTag string) {
 	require := func(ok bool) {
 		if !ok {
 			fail("受管远程接入后置校验失败：入站、路由或 ACL 结构异常")
@@ -559,16 +640,39 @@ func checkManagedACL(doc obj, managed []string, exit bool, count int, gatewayHos
 			forbiddenPorts[p] = true
 		}
 	}
+	var strictNoDomainTags, exitDomainTags []string
+	exitDomainSet := map[string]bool{}
+	epLanCIDRs := map[string][]string{}
+	for _, e := range active {
+		epLanCIDRs[e.tag] = e.lanCIDRs
+		if e.exitDomain {
+			require(e.exit)
+			exitDomainTags = append(exitDomainTags, e.tag)
+			exitDomainSet[e.tag] = true
+		} else {
+			strictNoDomainTags = append(strictNoDomainTags, e.tag)
+		}
+	}
+	require(len(strictNoDomainTags)+len(exitDomainTags) == len(managed))
+	hasExitDomain := len(exitDomainTags) > 0
+
 	rules := doc.sub("route").objects("rules")
 	require(count >= 3 && len(rules) >= count)
 	last := rules[count-1]
 	require(last.s("action") == "reject" && slices.Equal(last.oneOrMany("inbound"), managed) && len(last.keys) == 2)
 
-	isDomainReject := func(r obj) bool {
+	isDomainRejectFor := func(r obj, tags []string) bool {
 		return r.s("action") == "reject" &&
-			slices.Equal(r.oneOrMany("inbound"), managed) &&
-			slices.Contains(r.oneOrMany("domain_regex"), ".+") &&
+			slices.Equal(r.oneOrMany("inbound"), tags) &&
+			slices.Equal(r.oneOrMany("domain_regex"), []string{".+"}) &&
 			len(r.keys) == 3
+	}
+	isUDPDomainRejectFor := func(r obj, tags []string) bool {
+		return r.s("action") == "reject" &&
+			r.s("network") == "udp" &&
+			slices.Equal(r.oneOrMany("inbound"), tags) &&
+			slices.Equal(r.oneOrMany("domain_regex"), []string{".+"}) &&
+			len(r.keys) == 4
 	}
 	isProtectedReject := func(r obj) bool {
 		return r.s("action") == "reject" &&
@@ -579,27 +683,48 @@ func checkManagedACL(doc obj, managed []string, exit bool, count int, gatewayHos
 
 	var protIdx, bodyStart int
 	var mgmtRules []obj
-	switch {
-	case isProtectedReject(rules[0]) && isDomainReject(rules[1]):
-		protIdx = 0
-		bodyStart = 2
-	case isDomainReject(rules[0]):
+	if !hasExitDomain {
+		switch {
+		case isProtectedReject(rules[0]) && isDomainRejectFor(rules[1], managed):
+			protIdx = 0
+			bodyStart = 2
+		case isDomainRejectFor(rules[0], managed):
+			protIdx = -1
+			for i := 1; i < count-1; i++ {
+				if isProtectedReject(rules[i]) {
+					protIdx = i
+					break
+				}
+			}
+			require(protIdx >= 2 && protIdx < count-1)
+			mgmtRules = rules[1:protIdx]
+			bodyStart = protIdx + 1
+		default:
+			require(false)
+		}
+	} else {
+		idx := 0
+		if len(strictNoDomainTags) > 0 {
+			require(idx < count-1 && isDomainRejectFor(rules[idx], strictNoDomainTags))
+			idx++
+		}
+		require(idx < count-1 && isUDPDomainRejectFor(rules[idx], exitDomainTags))
+		idx++
 		protIdx = -1
-		for i := 1; i < count-1; i++ {
+		for i := idx; i < count-1; i++ {
 			if isProtectedReject(rules[i]) {
 				protIdx = i
 				break
 			}
 		}
-		require(protIdx >= 2 && protIdx < count-1)
-		mgmtRules = rules[1:protIdx]
+		require(protIdx >= idx && protIdx < count-1)
+		mgmtRules = rules[idx:protIdx]
 		bodyStart = protIdx + 1
-	default:
-		require(false)
 	}
 
+	protList := rules[protIdx].oneOrMany("ip_cidr")
 	protSet := map[string]bool{}
-	for _, c := range rules[protIdx].oneOrMany("ip_cidr") {
+	for _, c := range protList {
 		protSet[c] = true
 	}
 	for _, base := range protectedBase {
@@ -648,14 +773,111 @@ func checkManagedACL(doc obj, managed []string, exit bool, count int, gatewayHos
 		}
 	}
 
-	for _, rule := range rules[bodyStart : count-1] {
-		if !rule.has("outbound") {
-			continue
+	if !hasExitDomain {
+		for _, rule := range rules[bodyStart : count-1] {
+			require(rule.s("action") != "resolve")
+			if !rule.has("outbound") {
+				continue
+			}
+			require(rule.s("outbound") == "ra-lan" || exit && rule.s("outbound") == "ra-exit")
+			if rule.s("outbound") == "ra-exit" {
+				cidrs := rule.oneOrMany("ip_cidr")
+				require(len(cidrs) > 0 && !slices.Contains(cidrs, "0.0.0.0/0") && !slices.Contains(cidrs, "::/0"))
+			}
 		}
-		require(rule.s("outbound") == "ra-lan" || exit && rule.s("outbound") == "ra-exit")
-		if rule.s("outbound") == "ra-exit" {
+	} else {
+		serversMap := map[string]obj{}
+		for _, s := range doc.sub("dns").objects("servers") {
+			if t := s.trim("tag"); t != "" {
+				serversMap[t] = s
+			}
+		}
+		resolveIdx := -1
+		for i := bodyStart; i < count-1; i++ {
+			if rules[i].s("action") == "resolve" {
+				require(resolveIdx == -1)
+				resolveIdx = i
+			}
+		}
+		require(resolveIdx >= bodyStart && resolveIdx < count-1)
+
+		// All rules before resolve must strictly be literal-IP ra-lan rules (no ra-exit).
+		for _, rule := range rules[bodyStart:resolveIdx] {
+			require(rule.s("action") != "resolve")
+			require(rule.s("outbound") == "ra-lan")
+			ver := ruleIPVersion(rule.get("ip_version"))
+			require((ver == 4 || ver == 6) && len(rule.oneOrMany("ip_cidr")) > 0)
+		}
+
+		// Verify resolve rule exact structure and DNS server safety.
+		resRule := rules[resolveIdx]
+		require(len(resRule.keys) == 7)
+		require(slices.Equal(resRule.oneOrMany("inbound"), exitDomainTags))
+		require(resRule.s("network") == "tcp")
+		require(slices.Equal(resRule.oneOrMany("domain_regex"), []string{".+"}))
+		require(resRule.s("action") == "resolve")
+		require(resRule.s("strategy") == "ipv4_only")
+		require(resRule.yes("disable_cache"))
+		serverTag := resRule.trim("server")
+		require(serverTag != "" && (exitDNSTag == "" || serverTag == exitDNSTag))
+		require(isStrictDirectRemoteDNS(serversMap, serverTag, protList))
+
+		// Verify post-resolve rules: zero ra-lan, zero resolve, mandatory exitDeny + ip_is_private before ra-exit.
+		sawExitDeny := map[string]bool{}
+		sawPrivateReject := map[string]bool{}
+		expectedDeny := map[string][]string{}
+		for _, tag := range exitDomainTags {
+			expectedDeny[tag] = unique(append(append(append(append([]string(nil), protList...), nonPublic...), epLanCIDRs[tag]...), "::/0")...)
+		}
+		for _, rule := range rules[resolveIdx+1 : count-1] {
+			require(rule.s("action") != "resolve")
+			require(rule.s("outbound") != "ra-lan")
+			inTags := rule.oneOrMany("inbound")
+			require(len(inTags) == 1 && slices.Contains(managed, inTags[0]))
+			tag := inTags[0]
+			if rule.s("action") == "reject" {
+				if rule.yes("ip_is_private") && len(rule.keys) == 3 {
+					sawPrivateReject[tag] = true
+				} else if len(rule.oneOrMany("ip_cidr")) > 0 && len(rule.keys) == 3 && exitDomainSet[tag] {
+					gotSet := map[string]bool{}
+					for _, c := range rule.oneOrMany("ip_cidr") {
+						gotSet[c] = true
+					}
+					allCovered := true
+					for _, reqCIDR := range expectedDeny[tag] {
+						if !gotSet[reqCIDR] {
+							allCovered = false
+							break
+						}
+					}
+					if allCovered {
+						sawExitDeny[tag] = true
+					}
+				}
+				continue
+			}
+			require(exit && rule.s("action") == "route" && rule.s("outbound") == "ra-exit")
+			for _, domKey := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex"} {
+				require(!rule.has(domKey))
+			}
+			authUsers := rule.oneOrMany("auth_user")
+			require(len(authUsers) > 0)
+			for _, u := range authUsers {
+				require(managedUsers[tag][u])
+			}
 			cidrs := rule.oneOrMany("ip_cidr")
 			require(len(cidrs) > 0 && !slices.Contains(cidrs, "0.0.0.0/0") && !slices.Contains(cidrs, "::/0"))
+			if exitDomainSet[tag] {
+				require(sawExitDeny[tag] && sawPrivateReject[tag])
+				require(ruleIPVersion(rule.get("ip_version")) == 4 || rule.s("network") == "tcp")
+				for _, raw := range cidrs {
+					p, err := netip.ParsePrefix(raw)
+					require(err == nil && p.Addr().Is4() && !prefixOverlapsAny(p, expectedDeny[tag]))
+				}
+			}
+		}
+		for _, tag := range exitDomainTags {
+			require(sawExitDeny[tag] && sawPrivateReject[tag])
 		}
 	}
 	for _, rule := range rules[count:] {

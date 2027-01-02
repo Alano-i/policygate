@@ -77,6 +77,9 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   RA_REVOCATIONS_UNREADABLE: "撤销记录无法读取或已损坏，已拒绝操作",
   RA_QUIC_TAG_MISSING: "目标网关 sing-box 缺少 with_quic 编译标签，禁止启用 Hysteria2",
   RA_ANYTLS_VERSION_UNSUPPORTED: "目标网关 sing-box 版本低于 1.12.0，暂不支持 AnyTLS",
+  RA_EXIT_DOMAIN_VERSION_UNSUPPORTED: "目标网关 sing-box 版本未知或低于 1.12.0，不支持公网出口域名目标解析",
+  RA_EXIT_DOMAIN_SCOPE_INVALID: "仅「内网 + 公网出口 (lan_direct_exit)」作用域允许开启公网出口域名目标解析",
+  RA_EXIT_DOMAIN_DNS_UNAVAILABLE: "当前策略缺少可用的直连非 FakeIP 上游 DNS 服务器，无法开启公网出口域名目标解析",
   RA_CERT_MISSING: "受管远程接入 TLS 证书链或私钥文件缺失",
   RA_CERT_INVALID: "外部证书校验未通过（域名 SAN、扩展用途、证书链或有效期不符合要求）",
   RA_CERT_EXPIRED: "外部证书已过期",
@@ -608,6 +611,7 @@ export interface RemoteAccessEndpointDraft {
   separate_ports: boolean;
   family: RemoteAccessFamily;
   scope: RemoteAccessScope;
+  allow_domain_targets?: boolean;
   lan_cidrs_text: string;
   allowed_ports_text: string;
   allowed_gateway_ports_text?: string;
@@ -753,6 +757,7 @@ export function createDefaultEndpointDraft(
     separate_ports: false,
     family: defaultFamily,
     scope: "lan_only",
+    allow_domain_targets: false,
     lan_cidrs_text: "",
     allowed_ports_text: "",
     allowed_gateway_ports_text: "",
@@ -783,6 +788,7 @@ export function stateToRemoteAccessDraft(state: RemoteAccessStateResponse): Remo
       separate_ports: pub !== ep.listen_port,
       family: ep.family || "ipv4",
       scope: ep.scope || "lan_only",
+      allow_domain_targets: ep.scope === "lan_direct_exit" ? Boolean(ep.allow_domain_targets) : false,
       lan_cidrs_text: (ep.lan_cidrs || []).join(", "),
       allowed_ports_text: (ep.allowed_ports || []).join(", "),
       allowed_gateway_ports_text: (ep.allowed_gateway_ports || []).join(", "),
@@ -946,6 +952,8 @@ export function buildRemoteAccessUpdatePayload(
     );
     if (gwPortErrs.length > 0) epErrs.push(...gwPortErrs);
 
+    const allowDomainTargets = ep.scope === "lan_direct_exit" ? Boolean(ep.allow_domain_targets) : false;
+
     if (epErrs.length > 0) {
       endpointErrors[idx] = epErrs;
       errors.push(...epErrs.map((m) => `端点 ${epId || `#${idx + 1}`}: ${m}`));
@@ -960,6 +968,7 @@ export function buildRemoteAccessUpdatePayload(
       public_port: pubPort,
       family: ep.family,
       scope: ep.scope,
+      allow_domain_targets: allowDomainTargets,
       lan_cidrs: cidrs,
       allowed_ports: allowedPorts,
       allowed_gateway_ports: allowedGatewayPorts,
@@ -1229,6 +1238,54 @@ export function resolveAnyTLSCapability(opts: {
   };
 }
 
+export interface ExitDomainCapabilityState {
+  known: boolean;
+  supported: boolean;
+  reason: string;
+}
+
+export function parseSingBoxExitDomainSupport(rawVersion?: string | null): boolean | null {
+  const v = String(rawVersion || "").trim();
+  if (!v || v.toLowerCase() === "unknown") return null;
+  const match = v.match(/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/i);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 1 || (major === 1 && minor >= 12);
+}
+
+// Fail-Closed: ONLY trust genuinely probed versions (preflight.singbox_version or kernelCaps.detected_version).
+// Never trust synthesized safe_baseline_112 / fallback effective_version.
+export function resolveExitDomainCapability(opts: {
+  preflight?: RemoteAccessGatewayPreflight | null;
+  kernelCaps?: GatewayCapabilitiesResponse | null;
+}): ExitDomainCapabilityState {
+  const candidates: Array<{ raw?: string | null; source: string }> = [
+    { raw: opts.preflight?.singbox_version, source: "网关预检" },
+    { raw: opts.kernelCaps?.detected_version, source: "内核能力探测" },
+  ];
+  for (const item of candidates) {
+    const supported = parseSingBoxExitDomainSupport(item.raw);
+    if (supported === null) continue;
+    return supported
+      ? {
+          known: true,
+          supported: true,
+          reason: `${item.source}已确认 sing-box ${item.raw?.trim()} 支持公网出口域名目标解析`,
+        }
+      : {
+          known: true,
+          supported: false,
+          reason: `${item.source}显示 sing-box ${item.raw?.trim()} 低于 1.12.0，不支持公网出口域名目标解析`,
+        };
+  }
+  return {
+    known: false,
+    supported: false,
+    reason: "尚未探测到目标网关 sing-box 实际版本（按 Fail-Closed 策略暂不可开启，需确认 >= 1.12.0）",
+  };
+}
+
 export interface ProtocolOption {
   value: RemoteAccessProtocol;
   label: string;
@@ -1451,12 +1508,24 @@ export function buildLocalPortForwardingGuide(
   fqdn: string,
   endpoints: Pick<
     RemoteAccessEndpointDraft,
-    "id" | "protocol" | "bind_address" | "listen_port" | "public_port" | "separate_ports" | "family" | "scope"
+    | "id"
+    | "protocol"
+    | "bind_address"
+    | "listen_port"
+    | "public_port"
+    | "separate_ports"
+    | "family"
+    | "scope"
+    | "allow_domain_targets"
   >[]
 ): RemoteAccessPortForwardingGuide {
   const rules: RemoteAccessPortForwardingRule[] = [];
   let hasIpv6 = false;
+  let hasExitDomain = false;
   for (const ep of endpoints) {
+    if (ep.scope === "lan_direct_exit" && ep.allow_domain_targets) {
+      hasExitDomain = true;
+    }
     const transport = ep.protocol === "hysteria2" ? "UDP" : "TCP";
     const pubPort = Number(ep.public_port) || 0;
     const listenPort = ep.separate_ports ? Number(ep.listen_port) || pubPort : pubPort;
@@ -1507,6 +1576,11 @@ export function buildLocalPortForwardingGuide(
       "严禁向公网映射或放行管理面板 (:8080)、Clash API (:9095)、DNS (:53/:1053)、透明代理 (:7895)、mixed (:7890) 或 SSH / 控制通道端口。",
       "请为网关 LAN 接口配置固定 DHCP 静态租约，避免局域网地址变更导致端口转发失效。",
       "停用远程接入后，请同步删除主路由上对应的端口转发与防火墙放行规则。",
+      ...(hasExitDomain
+        ? [
+            "已开启公网出口域名目标解析（仅限 TCP 公网目标，UDP 域名仍拒绝；需网关 sing-box >= 1.12.0 与直连非 FakeIP 上游 DNS；若需外网域名流量走本出口，请在客户端额外配置域名分流规则；若宿主机启用了 policygate_ra_acl，请核对出口与本机 DNS 放行规则）。",
+          ]
+        : []),
     ],
   };
 }
@@ -1555,6 +1629,7 @@ export function computeRemoteAccessDraftFingerprint(
         separate_ports: Boolean(ep.separate_ports),
         family: ep.family,
         scope: ep.scope,
+        allow_domain_targets: ep.scope === "lan_direct_exit" ? Boolean(ep.allow_domain_targets) : false,
         lan_cidrs: ep.lan_cidrs_text
           .split(/[\n,，\s]+/)
           .map((s) => s.trim())
