@@ -111,6 +111,44 @@
   color: var(--text-primary);
   transition: color 140ms ease;
 }
+.device-policy-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: var(--surface-2);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+.device-policy-pill[data-scope="non_direct"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.device-policy-pill[data-scope="all"] {
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  border-color: color-mix(in srgb, var(--warning) 32%, transparent);
+}
+.device-policy-pill[data-scope="conditional"] {
+  background: var(--proto-udp-bg);
+  color: var(--proto-udp-fg);
+  border-color: var(--proto-udp-border);
+}
+.device-policy-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+}
 .device-connections {
   display: inline-flex;
   align-items: center;

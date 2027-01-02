@@ -59,6 +59,8 @@ import {
   getDisplayChain,
   getGuardedSourceGuidance,
   hasNonDomainMatchers,
+  isClientRouteMatch,
+  isClientRoutePrecedingCondition,
   isEditablePanelRuleMatch,
   normalizeDomainHost,
   normalizeMatchDetailText,
@@ -103,6 +105,11 @@ import {
   exportPolicyYamlText,
   loadLatestPolicyYamlImport,
 } from "../utils/policyYamlFile";
+import {
+  extractClientRouteSourceOptions,
+  isValidSingleIp,
+  resolveSourceSelectionTransition,
+} from "../utils/clientRoutes";
 import type {
   ConflictFinding,
   DomainTestResponse,
@@ -119,6 +126,7 @@ import type {
 
 const MAX_REFRESH_RECHECKS = 12;
 const REFRESH_RECHECK_DELAY_MS = 2500;
+const CUSTOM_SOURCE_IP_VALUE = "__custom__";
 
 interface RulesWorkbenchProps {
   data: PolicyResponse;
@@ -361,6 +369,10 @@ export function RulesWorkbench({
 
   // Route Diagnostics state
   const [domainInput, setDomainInput] = useState("");
+  const [sourceDeviceSelection, setSourceDeviceSelection] = useState("");
+  const [customSourceIp, setCustomSourceIp] = useState("");
+  const [sourceIpError, setSourceIpError] = useState("");
+  const [lastTestedSourceIp, setLastTestedSourceIp] = useState("");
   const [testing, setTesting] = useState(false);
   const domainTestSeqRef = useRef(0);
   const overrideHintSeqRef = useRef(0);
@@ -476,8 +488,11 @@ export function RulesWorkbench({
   const policy = data.policy;
   const safeRoutes = useMemo(() => normalizePanelRoutes(policy), [policy]);
   const draftSnapshot = useMemo(
-    () => `${data.raw_yaml}\u0000${JSON.stringify(safeRoutes)}`,
-    [data.raw_yaml, safeRoutes]
+    () =>
+      `${data.raw_yaml}\u0000${JSON.stringify(safeRoutes)}\u0000${JSON.stringify(
+        policy.client_routes ?? null
+      )}`,
+    [data.raw_yaml, safeRoutes, policy.client_routes]
   );
   const lastDraftSnapshotRef = useRef(draftSnapshot);
 
@@ -486,10 +501,40 @@ export function RulesWorkbench({
     overrideHintSeqRef.current += 1;
     setTesting(false);
     setTestResult(null);
+    setLastTestedSourceIp("");
     setOverrideOpen(false);
     setOverrideDomainHint(null);
     setOverrideHintLoading(false);
   }, []);
+
+  const sourceSimInfo = useMemo(
+    () => extractClientRouteSourceOptions(policy.client_routes),
+    [policy.client_routes]
+  );
+
+  const activeSourceIp = useMemo(() => {
+    if (!sourceSimInfo.hasEnabledIpRules) return "";
+    if (sourceDeviceSelection === CUSTOM_SOURCE_IP_VALUE) {
+      return customSourceIp.trim();
+    }
+    return sourceDeviceSelection.trim();
+  }, [sourceSimInfo.hasEnabledIpRules, sourceDeviceSelection, customSourceIp]);
+
+  useEffect(() => {
+    if (!sourceSimInfo.hasEnabledIpRules) {
+      setSourceDeviceSelection("");
+      setCustomSourceIp("");
+      setSourceIpError("");
+      return;
+    }
+    if (
+      sourceDeviceSelection &&
+      sourceDeviceSelection !== CUSTOM_SOURCE_IP_VALUE &&
+      !sourceSimInfo.options.some((o) => o.ip === sourceDeviceSelection)
+    ) {
+      setSourceDeviceSelection("");
+    }
+  }, [sourceSimInfo, sourceDeviceSelection]);
 
   const openYamlEditor = useCallback(() => {
     if (viewMode === "yaml") {
@@ -815,19 +860,40 @@ export function RulesWorkbench({
     setOverrideOpen(fromPrefill || isFinal);
   };
 
-  const runDomainTest = async (raw: string, fromPrefill = false, routesOverride?: RouteRule[]) => {
+  const runDomainTest = async (
+    raw: string,
+    fromPrefill = false,
+    routesOverride?: RouteRule[],
+    sourceIpOverride?: string
+  ) => {
+    invalidateDomainTest();
     const first = firstDomainToken(raw);
     if (!first) return;
+    const targetSourceIp =
+      sourceIpOverride !== undefined ? sourceIpOverride.trim() : activeSourceIp;
+    if (targetSourceIp && !isValidSingleIp(targetSourceIp)) {
+      const msg = "源设备 IP 必须是单个有效的 IPv4 或 IPv6 地址（不支持网段或端口）";
+      setSourceIpError(msg);
+      flash("error", msg);
+      return;
+    }
+    setSourceIpError("");
     const seq = ++domainTestSeqRef.current;
     setTesting(true);
     setShowBroadMatches(false);
     try {
-      const res = await api.testDomain(first);
+      const res = await api.testDomain(first, targetSourceIp || undefined);
       if (seq !== domainTestSeqRef.current) return;
       setTestResult(res);
+      setLastTestedSourceIp(targetSourceIp);
       initOverrideStateFromResult(res, routesOverride ?? safeRoutes, fromPrefill);
     } catch (ex) {
-      if (seq === domainTestSeqRef.current) flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (seq === domainTestSeqRef.current) {
+        setTestResult(null);
+        setLastTestedSourceIp("");
+        setOverrideOpen(false);
+        flash("error", ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
       if (seq === domainTestSeqRef.current) setTesting(false);
     }
@@ -1971,7 +2037,7 @@ export function RulesWorkbench({
   );
 
   const nativeRuleCount = countNativeRouteRules(policy);
-  const deviceRouteCount = policy.client_routes?.length || 0;
+  const deviceRouteCount = Array.isArray(policy.client_routes) ? policy.client_routes.length : 0;
   const editingRoute = editIdx !== null ? safeRoutes[editIdx] : undefined;
 
   return (
@@ -2026,7 +2092,7 @@ export function RulesWorkbench({
             >
               <Laptop size={13} />
               <span>设备分流<span className="hidden sm:inline">（仅网关）</span></span>
-              {(policy.client_routes?.length || 0) > 0 && (
+              {deviceRouteCount > 0 && (
                 <span
                   className="px-1.5 py-0 rounded-full text-[10px] font-semibold"
                   style={{
@@ -2034,7 +2100,7 @@ export function RulesWorkbench({
                     color: viewMode === "devices" ? "#ffffff" : "var(--text-secondary)",
                   }}
                 >
-                  {policy.client_routes!.length}
+                  {deviceRouteCount}
                 </span>
               )}
             </button>
@@ -2844,37 +2910,113 @@ export function RulesWorkbench({
         />
       )}
 
-      {/* Primary Card: Focused Route Diagnostics (domain rules & YAML views) */}
-      {viewMode !== "devices" && (
+      {/* Primary Card: Focused Route Diagnostics (always in visual/yaml; in devices when enabled IP client_routes exist) */}
+      {(viewMode !== "devices" || sourceSimInfo.hasEnabledIpRules) && (
       <div className="pp-card p-3 sm:p-4 space-y-3">
         <form
           onSubmit={(e) => {
             e.preventDefault();
             void runDomainTest(domainInput, false);
           }}
-          className="flex gap-2 items-stretch"
+          className="space-y-2.5"
         >
-          <div className="relative flex-1 min-w-0 flex items-center">
-            <Search
-              size={15}
-              className="absolute left-3 pointer-events-none"
-              style={{ color: "var(--text-muted)" }}
-            />
-            <input
-              type="text"
-              className="pp-input w-full !pl-9 !py-2 mono text-xs sm:text-[13px]"
-              placeholder="输入域名或粘贴 URL，进行草稿静态模拟（规则模式）..."
-              value={domainInput}
-              onChange={(e) => setDomainInput(e.target.value)}
-            />
+          <div className="flex gap-2 items-stretch">
+            <div className="relative flex-1 min-w-0 flex items-center">
+              <Search
+                size={15}
+                className="absolute left-3 pointer-events-none"
+                style={{ color: "var(--text-muted)" }}
+              />
+              <input
+                type="text"
+                className="pp-input w-full !pl-9 !py-2 mono text-xs sm:text-[13px]"
+                placeholder="输入域名或粘贴 URL，进行草稿静态模拟（规则模式）..."
+                value={domainInput}
+                onChange={(e) => {
+                  invalidateDomainTest();
+                  setSourceIpError("");
+                  setDomainInput(e.target.value);
+                }}
+              />
+            </div>
+            <button
+              type="submit"
+              className="pp-btn pp-btn-primary shrink-0"
+              disabled={testing || !domainInput.trim()}
+            >
+              {testing ? "模拟中..." : "测试路由"}
+            </button>
           </div>
-          <button
-            type="submit"
-            className="pp-btn pp-btn-primary shrink-0"
-            disabled={testing || !domainInput.trim()}
-          >
-            {testing ? "模拟中..." : "测试路由"}
-          </button>
+
+          {sourceSimInfo.hasEnabledIpRules && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <label
+                htmlFor="pg-domain-test-source-ip"
+                className="inline-flex items-center gap-1.5 font-medium shrink-0"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <Laptop size={13} style={{ color: "var(--accent)" }} />
+                <span>按设备模拟</span>
+              </label>
+              <select
+                id="pg-domain-test-source-ip"
+                aria-label="按设备模拟源 IP"
+                className="pp-input !py-1 !text-xs min-w-[190px] max-w-full"
+                value={sourceDeviceSelection}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const transition = resolveSourceSelectionTransition({
+                    nextSelection: val,
+                    customSentinel: CUSTOM_SOURCE_IP_VALUE,
+                    domainInput,
+                    wasTesting: testing,
+                    hadResult: Boolean(testResult),
+                  });
+                  if (transition.invalidate) {
+                    invalidateDomainTest();
+                  }
+                  setSourceDeviceSelection(val);
+                  setSourceIpError("");
+                  if (transition.shouldRetest) {
+                    void runDomainTest(domainInput, false, undefined, transition.nextSourceIp);
+                  }
+                }}
+              >
+                <option value="">全局默认（不指定源 IP）</option>
+                {sourceSimInfo.options.map((opt) => (
+                  <option key={opt.ip} value={opt.ip}>
+                    {opt.label}
+                  </option>
+                ))}
+                <option value={CUSTOM_SOURCE_IP_VALUE}>手动输入单个 IP…</option>
+              </select>
+
+              {sourceDeviceSelection === CUSTOM_SOURCE_IP_VALUE && (
+                <input
+                  type="text"
+                  aria-label="手动输入模拟源 IP"
+                  className="pp-input !py-1 !text-xs mono w-48 sm:w-56"
+                  placeholder={
+                    sourceSimInfo.subnetHints.length > 0
+                      ? `输入单 IP（如 ${sourceSimInfo.subnetHints[0].split("/")[0]}）`
+                      : "输入单个 IPv4 / IPv6"
+                  }
+                  value={customSourceIp}
+                  onChange={(e) => {
+                    invalidateDomainTest();
+                    setCustomSourceIp(e.target.value);
+                    setSourceIpError("");
+                  }}
+                />
+              )}
+
+              {sourceIpError && (
+                <span role="alert" className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
+                  {sourceIpError}
+                </span>
+              )}
+            </div>
+          )}
         </form>
 
         {/* Diagnosis Result Card (Flat Tinted Surface) */}
@@ -2906,6 +3048,15 @@ export function RulesWorkbench({
                   >
                     草稿静态模拟 · 规则模式
                   </span>
+
+                  {lastTestedSourceIp && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium mono"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      <Laptop size={11} /> 源设备 {lastTestedSourceIp}
+                    </span>
+                  )}
 
                   {diagMeta.isFinal ? (
                     <span
@@ -2964,6 +3115,26 @@ export function RulesWorkbench({
                       </span>
                       <span style={{ color: "var(--accent)" }}>↓ 定位</span>
                     </button>
+                  ) : isClientRouteMatch(diagMeta.matched) && diagMeta.matched ? (
+                    <span
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium"
+                      style={{
+                        background: "var(--surface-1)",
+                        border: "1px solid var(--border)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <span
+                        className="px-1.5 py-0 rounded text-[10px] font-semibold"
+                        style={{
+                          background: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        命中设备分流规则
+                      </span>
+                      <span className="mono">{diagMeta.matched.ident}</span>
+                    </span>
                   ) : diagMeta.matched ? (
                     <span
                       className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md mono text-[11px] font-medium"
@@ -3071,6 +3242,14 @@ export function RulesWorkbench({
                     </>
                   )}
                 </button>
+              ) : isClientRouteMatch(diagMeta.matched) && viewMode !== "devices" ? (
+                <button
+                  type="button"
+                  className="pp-btn text-xs shrink-0"
+                  onClick={() => setViewMode("devices")}
+                >
+                  <Laptop size={13} /> 前往设备分流
+                </button>
               ) : diagMeta.guardedGuidance.showYamlAction ? (
                 <button
                   type="button"
@@ -3117,7 +3296,9 @@ export function RulesWorkbench({
                   <span className="text-[11px] font-medium shrink-0">
                     {testResult.preceding_conditions.first_source === "overlay"
                       ? "来自网关 Overlay / 高级附加规则"
-                      : "来自 sing-box 内置守卫规则"}
+                      : isClientRoutePrecedingCondition(testResult)
+                        ? "来自设备分流规则"
+                        : "来自 sing-box 内置守卫规则"}
                   </span>
                 ) : null}
               </div>
@@ -3223,7 +3404,19 @@ export function RulesWorkbench({
                 </div>
               )}
 
-              {diagMeta.allClientsConsistent && diagMeta.clients ? (
+              {isClientRouteMatch(diagMeta.matched) ? (
+                <span
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium"
+                  style={{
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <Laptop size={11} style={{ color: "var(--accent)" }} />
+                  仅 sing-box 应用设备规则，Clash、Surge 按全局规则
+                </span>
+              ) : diagMeta.allClientsConsistent && diagMeta.clients ? (
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[11px] font-semibold inline-flex items-center gap-1" style={{ color: "var(--good-ink)" }}>
                     三端一致 <Check size={12} strokeWidth={2.8} />
@@ -3427,7 +3620,13 @@ export function RulesWorkbench({
           </div>
         )}
 
-        {testResult && <DomainDiagnosticsCard key={testResult.domain} result={testResult} />}
+        {testResult && viewMode !== "devices" && (
+          <DomainDiagnosticsCard
+            key={`${testResult.domain}:${lastTestedSourceIp}`}
+            result={testResult}
+            sourceIp={lastTestedSourceIp || undefined}
+          />
+        )}
 
         {/* Progressive Smart "调整分流" Panel (Flat Divider SubSection) */}
         {testResult && diagMeta && diagMeta.canAdjust && overrideOpen && (
@@ -4115,6 +4314,8 @@ export function RulesWorkbench({
           onUpdated={onUpdated}
           allTargets={allTargets}
           policyBusy={saving}
+          yamlDirty={yamlDirty}
+          onOpenYaml={openYamlEditor}
           runPolicyMutation={runPolicyMutation}
         />
       ) : viewMode === "yaml" ? (

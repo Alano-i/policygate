@@ -43,6 +43,22 @@ export interface DecisionMeta {
 const VALID_DECISIONS = new Set<DomainTestDecision>(["matched", "conditional", "uncertain", "final"]);
 const VALID_SOURCES = new Set<RuleSource>(["panel", "native", "overlay", "builtin"]);
 
+export function isClientRouteMatch(rule: DomainMatch | null | undefined): boolean {
+  return Boolean(rule && rule.kind === "client_route");
+}
+
+export function isClientRoutePrecedingCondition(
+  res: Partial<DomainTestResponse> | null | undefined
+): boolean {
+  const pc = res?.preceding_conditions;
+  if (!pc || pc.count <= 0) return false;
+  if (pc.first_source !== "builtin") return false;
+  return Boolean(
+    pc.first_reason?.includes("设备分流") ||
+      pc.reasons?.some((r) => r.includes("设备分流"))
+  );
+}
+
 export function getEffectiveRuleSource(rule: DomainMatch | null | undefined): RuleSource | null {
   if (!rule) return null;
   if (rule.source && VALID_SOURCES.has(rule.source)) {
@@ -92,8 +108,10 @@ export function resolveDomainDecision(
 }
 
 export function formatRuleSourceBadge(rule: DomainMatch | null | undefined): string {
+  if (!rule) return "";
+  if (isClientRouteMatch(rule)) return "设备分流";
   const source = getEffectiveRuleSource(rule);
-  if (!source || !rule) return "";
+  if (!source) return "";
   const sourceIndex =
     typeof rule.source_index === "number" && Number.isInteger(rule.source_index) && rule.source_index >= 0
       ? rule.source_index
@@ -172,6 +190,9 @@ export function areClientsConsistent(
 ): boolean {
   const decision = resolveDomainDecision(res);
   if (decision === "uncertain" || decision === "conditional") {
+    return false;
+  }
+  if (isClientRouteMatch(res?.matched_rule)) {
     return false;
   }
   const clients = getClientsMap(res);
@@ -880,6 +901,19 @@ export function getGuardedSourceGuidance(
     };
   }
 
+  if (isClientRouteMatch(res?.matched_rule)) {
+    return {
+      showYamlAction: false,
+      showPrecedingYamlAction,
+      sourceLabel: "设备分流规则",
+      bannerText:
+        "该域名命中设备分流规则（仅网关 sing-box 生效，优先级高于全局面板规则），可在「设备分流」列表中直接编辑或调整顺序。",
+      shortHint: "命中设备分流规则，请在「设备分流」列表查看或修改",
+      topbarActionLabel: "查看设备分流",
+      dnsActionLabel: "前往设备分流",
+    };
+  }
+
   if (meta.source === "builtin") {
     return {
       showYamlAction: false,
@@ -917,6 +951,17 @@ export function getGuardedSourceGuidance(
       };
     }
     if (firstPrecedingSource === "builtin") {
+      if (isClientRoutePrecedingCondition(res)) {
+        return {
+          showYamlAction: false,
+          showPrecedingYamlAction: false,
+          sourceLabel: "设备分流条件",
+          bannerText: "",
+          shortHint: "前面存在设备分流条件规则，可在「按设备模拟」中选择源 IP 或前往「设备分流」查看",
+          topbarActionLabel: "查看设备分流",
+          dnsActionLabel: "前往设备分流",
+        };
+      }
       return {
         showYamlAction: false,
         showPrecedingYamlAction: false,

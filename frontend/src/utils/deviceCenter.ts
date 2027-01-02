@@ -8,6 +8,8 @@ export interface DeviceBoost {
   note: string;
 }
 
+export type DevicePermanentScope = "" | "non_direct" | "all" | "conditional";
+
 export interface Device {
   name: string;
   kind: "device" | "container";
@@ -29,6 +31,8 @@ export interface Device {
   upload: number;
   top_outbound?: string;
   permanent_outbound?: string;
+  permanent_scope?: DevicePermanentScope;
+  permanent_rule_count?: number;
   boost?: DeviceBoost;
 }
 
@@ -97,10 +101,79 @@ export function countdown(seconds: number): string {
   return minutes < 60 ? `剩余 ${minutes}m` : `剩余 ${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-export function routeBadge(device: Device) {
-  if (device.boost) return { kind: "boost", label: "临时 → " + device.boost.target_outbound };
-  if (device.permanent_outbound) return { kind: "fixed", label: "固定 → " + device.permanent_outbound };
-  return { kind: "default", label: "默认分流" };
+export interface DeviceRouteBadge {
+  kind: "boost" | "fixed" | "conditional" | "default";
+  scope: DevicePermanentScope;
+  label: string;
+  extra: string;
+  count: number;
+}
+
+export function hasPermanentRule(
+  device: Pick<Device, "permanent_outbound" | "permanent_scope" | "permanent_rule_count">
+): boolean {
+  return (
+    (typeof device.permanent_rule_count === "number" && device.permanent_rule_count > 0) ||
+    Boolean(device.permanent_outbound) ||
+    device.permanent_scope === "non_direct" ||
+    device.permanent_scope === "all" ||
+    device.permanent_scope === "conditional"
+  );
+}
+
+export function routeBadge(device: Device): DeviceRouteBadge {
+  if (device.boost) {
+    return {
+      kind: "boost",
+      scope: "",
+      label: "临时 → " + device.boost.target_outbound,
+      extra: "",
+      count: 0,
+    };
+  }
+
+  const outbound = device.permanent_outbound?.trim() || "";
+  const rawCount =
+    typeof device.permanent_rule_count === "number" && device.permanent_rule_count > 0
+      ? device.permanent_rule_count
+      : 0;
+  const scope: DevicePermanentScope =
+    device.permanent_scope || (outbound ? "all" : rawCount > 0 ? "conditional" : "");
+
+  if (scope === "non_direct") {
+    const count = rawCount || 1;
+    return {
+      kind: "fixed",
+      scope: "non_direct",
+      label: outbound ? `海外代理 → ${outbound}` : "海外代理",
+      extra: count > 1 ? `共 ${count} 条` : "",
+      count,
+    };
+  }
+
+  if (scope === "all") {
+    const count = rawCount || (outbound ? 1 : 0);
+    return {
+      kind: "fixed",
+      scope: "all",
+      label: outbound ? `全流量 → ${outbound}` : "全流量",
+      extra: count > 1 ? `共 ${count} 条` : "",
+      count,
+    };
+  }
+
+  if (scope === "conditional") {
+    const count = Math.max(1, rawCount);
+    return {
+      kind: "conditional",
+      scope: "conditional",
+      label: `条件分流（${count} 条）`,
+      extra: "",
+      count,
+    };
+  }
+
+  return { kind: "default", scope: "", label: "默认分流", extra: "", count: 0 };
 }
 
 export function visibleDevices(devices: Device[], filter: DeviceFilter, sort: DeviceSort, query: string): Device[] {
@@ -108,10 +181,13 @@ export function visibleDevices(devices: Device[], filter: DeviceFilter, sort: De
   return devices.filter((d) => {
     if (filter === "active" && !d.online) return false;
     if (filter === "boost" && !d.boost) return false;
-    if (filter === "fixed" && !d.permanent_outbound) return false;
+    if (filter === "fixed" && !hasPermanentRule(d)) return false;
     if (filter === "container" && d.kind !== "container") return false;
-    return !q || [d.name, d.ip, d.mac, d.alias, d.hostname, d.vendor, d.container_host, d.network,
-      d.permanent_outbound, d.top_outbound, d.boost?.target_outbound, d.boost?.display_ip, d.boost?.note]
+    if (!q) return true;
+    const badge = routeBadge(d);
+    const badgeText = badge.kind !== "default" ? `${badge.label} ${badge.extra}`.trim() : undefined;
+    return [d.name, d.ip, d.mac, d.alias, d.hostname, d.vendor, d.container_host, d.network,
+      d.permanent_outbound, badgeText, d.top_outbound, d.boost?.target_outbound, d.boost?.display_ip, d.boost?.note]
       .some((text) => text?.toLowerCase().includes(q));
   }).sort((a, b) => {
     let diff = 0;

@@ -652,11 +652,16 @@ export const api = {
       }),
       signal,
     }),
-  testDomain: (query: string) =>
-    req<DomainTestResponse>("/api/policy/test-domain", {
+  testDomain: (query: string, sourceIp?: string) => {
+    const trimmedSource = sourceIp?.trim();
+    const payload: { query: string; source_ip?: string } = trimmedSource
+      ? { query, source_ip: trimmedSource }
+      : { query };
+    return req<DomainTestResponse>("/api/policy/test-domain", {
       method: "POST",
-      body: JSON.stringify({ query }),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
   quickAdd: (payload: Record<string, unknown>) =>
     req<PolicyResponse>("/api/policy/quick-add", {
       method: "POST",

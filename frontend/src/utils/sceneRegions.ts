@@ -80,7 +80,9 @@ export function summarizePolicyGroupRefs(policy: PolicyDocument, targetName: str
   if (optionCount > 0) parts.push(`${optionCount} 个场景候选`);
   const routeCount = (policy.routes || []).filter((r) => r.to === targetName).length;
   if (routeCount > 0) parts.push(`${routeCount} 条分流规则`);
-  const clientCount = (policy.client_routes || []).filter((r) => r.to === targetName).length;
+  const clientCount = (Array.isArray(policy.client_routes) ? policy.client_routes : []).filter(
+    (r) => Boolean(r) && typeof r === "object" && r.to === targetName
+  ).length;
   if (clientCount > 0) parts.push(`${clientCount} 条设备分流`);
   if (policy.final === targetName) parts.push("兜底出口 (final)");
   if (policy.settings?.ruleset_download_detour === targetName) parts.push("规则集下载出口");

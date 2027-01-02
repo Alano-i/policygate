@@ -4,7 +4,13 @@ import { api } from "../api/client";
 import type { DomainDiagnostics, DomainTestResponse } from "../types";
 import { resolveDiagnosticsPolicyView } from "../utils/domainTest";
 
-export function DomainDiagnosticsCard({ result }: { result: DomainTestResponse }) {
+export function DomainDiagnosticsCard({
+  result,
+  sourceIp,
+}: {
+  result: DomainTestResponse;
+  sourceIp?: string;
+}) {
   const [attempt, setAttempt] = useState(0);
   const [data, setData] = useState<DomainDiagnostics>();
   const [error, setError] = useState("");
@@ -39,7 +45,11 @@ export function DomainDiagnosticsCard({ result }: { result: DomainTestResponse }
           ? "critical"
           : "accent";
 
-  const policyView = resolveDiagnosticsPolicyView(result, policy);
+  const effectiveSourceIp = sourceIp?.trim() || "";
+  const policyView = resolveDiagnosticsPolicyView(
+    result,
+    effectiveSourceIp ? null : policy
+  );
 
   const addresses = [...(dns?.ips_v4 ?? []), ...(dns?.ips_v6 ?? [])];
   const live = [policy?.live_group_now, policy?.live_exit_node]
@@ -79,14 +89,16 @@ export function DomainDiagnosticsCard({ result }: { result: DomainTestResponse }
 
   const steps: { title: string; badge: string; main: string; lines: string[] }[] = [
     {
-      title: "策略静态推演（草稿）",
+      title: effectiveSourceIp
+        ? `策略静态推演（源 IP ${effectiveSourceIp}）`
+        : "策略静态推演（草稿）",
       badge: policyView.badge,
       main: policyView.main,
       lines: policyView.lines,
     },
     {
       title: "实时 DNS 解析",
-      badge: "实时",
+      badge: effectiveSourceIp ? "网关探测（未指定源 IP）" : "实时",
       main: dns?.resolver
         ? [dns.resolver, dns.rcode, `${dns.latency_ms} ms`].filter(Boolean).join(" · ")
         : dns?.skipped_reason || "",
@@ -98,7 +110,7 @@ export function DomainDiagnosticsCard({ result }: { result: DomainTestResponse }
     },
     {
       title: "实时组与近期连接观测",
-      badge: "观测",
+      badge: effectiveSourceIp ? "网关探测（未指定源 IP）" : "观测",
       main: probeMain,
       lines: [liveGroupLine, observedLine].filter(Boolean),
     },
@@ -107,16 +119,30 @@ export function DomainDiagnosticsCard({ result }: { result: DomainTestResponse }
   return (
     <section aria-label="域名诊断" className="text-xs space-y-2.5 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span
-          aria-live="polite"
-          className="rounded-xl text-[11px] font-medium px-2.5 py-1"
-          style={{
-            background: `var(--${tone}-soft)`,
-            color: tone === "accent" ? "var(--accent)" : `var(--${tone}-ink)`,
-          }}
-        >
-          {error || verdict?.summary || "正在探测网关链路…"}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span
+            aria-live="polite"
+            className="rounded-xl text-[11px] font-medium px-2.5 py-1"
+            style={{
+              background: `var(--${tone}-soft)`,
+              color: tone === "accent" ? "var(--accent)" : `var(--${tone}-ink)`,
+            }}
+          >
+            {error || verdict?.summary || "正在探测网关链路…"}
+          </span>
+          {effectiveSourceIp && (
+            <span
+              className="rounded-xl text-[11px] font-medium px-2.5 py-1"
+              style={{
+                background: "var(--surface-2)",
+                border: "1px solid var(--border)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              网关探测（未指定源 IP）
+            </span>
+          )}
+        </div>
         <button
           type="button"
           className="pp-btn text-xs !py-1 !px-2"

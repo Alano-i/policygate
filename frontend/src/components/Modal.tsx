@@ -6,16 +6,27 @@ interface ModalProps {
   open: boolean;
   title: React.ReactNode;
   onClose: () => void;
+  closeDisabled?: boolean;
   children: React.ReactNode;
   maxWidth?: string;
 }
 
-export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }: ModalProps) {
+export function Modal({
+  open,
+  title,
+  onClose,
+  closeDisabled = false,
+  children,
+  maxWidth = "max-w-xl",
+}: ModalProps) {
   if (!open) return null;
+  const handleClose = () => {
+    if (!closeDisabled) onClose();
+  };
   const dialog = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 pg-modal-backdrop"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         role="dialog"
@@ -28,7 +39,13 @@ export function Modal({ open, title, onClose, children, maxWidth = "max-w-xl" }:
           style={{ borderBottom: "1px solid var(--border)" }}
         >
           <h3 className="font-semibold text-[15px] m-0">{title}</h3>
-          <button className="pp-btn !p-1.5" onClick={onClose} aria-label="关闭">
+          <button
+            type="button"
+            className="pp-btn !p-1.5"
+            disabled={closeDisabled}
+            onClick={handleClose}
+            aria-label="关闭"
+          >
             <X size={16} />
           </button>
         </div>

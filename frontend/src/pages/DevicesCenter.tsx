@@ -156,7 +156,16 @@ export function DevicesCenter({ onConnections }: { onConnections: (ip: string) =
             <Countdown seconds={b.remaining_seconds} loaded={overview!.loaded} />
             {scope && <p className="mono text-[var(--warning-ink)]">整个网段 {scope}</p>}
             {b.note && <p className="text-[var(--text-secondary)] break-all">{b.note}</p>}
-          </> : <span className={badge.kind === "fixed" ? "font-medium" : "text-[var(--text-secondary)]"}>{badge.label}</span>}
+          </> : badge.kind === "default" ? (
+            <span className="text-[var(--text-secondary)]">{badge.label}</span>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="device-policy-pill" data-scope={badge.scope}>
+                {badge.label}
+              </span>
+              {badge.extra && <span className="device-policy-count">{badge.extra}</span>}
+            </div>
+          )}
         </div>
         <div className="device-traffic min-w-0 text-xs flex flex-wrap items-center gap-x-3 gap-y-1.5 lg:block lg:space-y-1">
           <button className="device-connections" disabled={!d.connections} onClick={() => onConnections(d.ip)}>

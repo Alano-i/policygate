@@ -85,18 +85,29 @@ export interface DeviceConfig {
   note?: string;
 }
 
+export type ClientRouteScope = "" | "all" | "non_direct";
+
 export interface ClientRouteMatch {
   source_ip_cidr?: string[];
   source_mac_address?: string[];
   source_hostname?: string[];
+  domain?: string[];
+  domain_suffix?: string[];
+  geosite?: string[];
+  rule_set?: string[];
+  ip_cidr?: string[];
+  port?: number[];
+  port_range?: string[];
+  network?: "tcp" | "udp";
 }
 
 export interface ClientRouteRule {
   tag: string;
   enabled?: boolean;
+  strict?: boolean;
+  scope?: ClientRouteScope;
   match: ClientRouteMatch;
   to: string;
-  strict?: boolean;
   why?: string;
 }
 
