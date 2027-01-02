@@ -330,11 +330,15 @@ func adaptOutbounds(doc obj, c compat) {
 var dnsActions = names("server", "action", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet", "strategy", "rcode", "no_drop", "invert", "mode", "timeout", "tag", "speculative", "race")
 
 func (j job) adaptDNSRules(dns obj, c compat) {
-	timeouts, opts, eval := 0, 0, 0
+	timeouts, opts, eval, speculatives := 0, 0, 0, 0
 	var adapt func(obj) bool
 	adapt = func(r obj) bool {
 		if (!c.modern || !c.evaluate) && (r.s("action") == "evaluate" || r.s("action") == "respond" || r.has("match_response")) {
 			return false
+		}
+		if r.has("speculative") {
+			speculatives++
+			r.del("speculative")
 		}
 		if !c.modern {
 			if r.has("timeout") {
@@ -343,7 +347,7 @@ func (j job) adaptDNSRules(dns obj, c compat) {
 			if r.has("disable_optimistic_cache") {
 				opts++
 			}
-			r.del("speculative", "race", "timeout", "disable_optimistic_cache")
+			r.del("race", "timeout", "disable_optimistic_cache")
 		}
 		for _, child := range r.objects("rules") {
 			if !adapt(child) {
@@ -380,6 +384,9 @@ func (j job) adaptDNSRules(dns obj, c compat) {
 	}
 	if opts > 0 {
 		j.degrade("dns_optimistic", "omit_safely", "dns.rules[].disable_optimistic_cache", msg+strconv.Itoa(opts)+" 条 DNS 规则级 disable_optimistic_cache 字段")
+	}
+	if speculatives > 0 {
+		j.degrade("dns_evaluate", "omit_safely", "dns.rules[].speculative", "DNS 规则中的 speculative 字段已弃用（deprecated），已安全省略 "+strconv.Itoa(speculatives)+" 条，原配置保留")
 	}
 	if eval > 0 {
 		j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，已安全回退并跳过 "+strconv.Itoa(eval)+" 条 DNS 响应评估规则（evaluate / match_response）")

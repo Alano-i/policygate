@@ -11,6 +11,8 @@ import {
   compileError,
   draftWarning,
   evaluateDnsEnhancementsCardState,
+  evaluateEvalFallbackWarning,
+  formatEvalFallbackDefaultOption,
   needsEvaluationRepair,
   readDnsForm,
   saveDnsForm,
@@ -144,6 +146,11 @@ export function DnsSingboxEnhancementsCard({
     || dnsTimeout.trim() !== saved.timeout || evalEnabled !== saved.evalEnabled
     || needsEvaluationRepair(dns, evalEnabled, evalServer)
     || (evalEnabled && (evalServer !== saved.server || evalFallbackServer !== saved.fallback));
+
+  const evalFallbackWarning = useMemo(
+    () => evaluateEvalFallbackWarning(evalEnabled, evalServer, evalFallbackServer, dns, policy?.route),
+    [dns, evalEnabled, evalFallbackServer, evalServer, policy?.route]
+  );
 
   const errors = policyData ? compileError(policyData) : "";
   const optInheritedEnabled = mode === "inherit" && tierBOptToggleOn && optSupported;
@@ -402,6 +409,21 @@ export function DnsSingboxEnhancementsCard({
 
           {evalEnabled && (
             <div className="pt-1 space-y-2">
+              {evalFallbackWarning.kind && (
+                <div
+                  role="alert"
+                  className="rounded-lg px-2.5 py-1.5 text-[11px] flex items-center gap-1.5"
+                  style={{
+                    background: "var(--warning-soft)",
+                    color: "var(--warning-ink)",
+                    border: "1px solid var(--warning)",
+                  }}
+                >
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span>{evalFallbackWarning.message}</span>
+                </div>
+              )}
+
               <button
                 type="button"
                 className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
@@ -449,7 +471,7 @@ export function DnsSingboxEnhancementsCard({
                       value={evalFallbackServer}
                       onChange={(e) => setEvalFallbackServer(e.target.value)}
                     >
-                      <option value="">默认沿用 dns.final ({String(dns.final || "public")})</option>
+                      <option value="">{formatEvalFallbackDefaultOption(dns.final)}</option>
                       {evalFallbackServer && !dnsServerTags.includes(evalFallbackServer) && (
                         <option value={evalFallbackServer}>{evalFallbackServer}（服务器已不存在，请重新选择）</option>
                       )}

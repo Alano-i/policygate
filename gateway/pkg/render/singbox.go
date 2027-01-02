@@ -232,14 +232,31 @@ func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 	}
 	sets := j.definitions()
 	dnsRules := dns.objects("rules")
-	if eval := dns.sub("evaluate_cn_fallback"); eval.yes("enabled") {
-		if c.modern && c.evaluate {
-			if find(sets, "tag", "geoip-cn") == nil {
-				sets = append(sets, j.ruleSet(newObj("type", "geoip", "category", "cn")))
+	var resolver any
+	if origins == nil {
+		validateDNSMatchResponse(dnsRules)
+		resolver = resolveDNS(servers, route, dns, outbound)
+	}
+	dnsFinal := dns.trim("final")
+	if dnsFinal == "" {
+		dnsFinal = strings.TrimSpace(resolverTag(resolver))
+	}
+	if dnsFinal == "" && len(servers.keys) > 0 {
+		dnsFinal = servers.keys[0]
+	}
+	if eval := dns.sub("evaluate_cn_fallback"); eval != nil {
+		if eval.has("speculative") {
+			j.degrade("dns_evaluate", "omit_safely", "dns.evaluate_cn_fallback.speculative", "dns.evaluate_cn_fallback.speculative 已弃用（deprecated）且不会生效，已安全忽略，原配置保留")
+		}
+		if eval.yes("enabled") {
+			if c.modern && c.evaluate {
+				if find(sets, "tag", "geoip-cn") == nil {
+					sets = append(sets, j.ruleSet(newObj("type", "geoip", "category", "cn")))
+				}
+				dnsRules = appendEvaluation(dnsRules, eval, servers, dnsFinal)
+			} else {
+				j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，不支持 DNS 响应评估防污染（evaluate / match_response），已自动回退为标准 rule_set 静态 DNS 规则，原配置保留")
 			}
-			dnsRules = appendEvaluation(dnsRules, eval, servers, dns.or("final", "public"))
-		} else {
-			j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，不支持 DNS 响应评估防污染（evaluate / match_response），已自动回退为标准 rule_set 静态 DNS 规则，原配置保留")
 		}
 	}
 	// Mode overrides must see traffic before policy decisions, but never
@@ -348,22 +365,16 @@ func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 			rules = append(rules, match.set("outbound", out))
 		}
 	}
-	var resolver any
 	if origins == nil {
 		// Draft previews can retain unresolved references as unknown predicates.
 		// DNS bootstrap validation is only needed for a complete configuration.
 		defined := names(tags(sets)...)
 		checkReferences(rules, defined)
 		checkReferences(dnsRules, defined)
-		resolver = resolveDNS(servers, route, dns, outbound)
 	}
 	d := newObj("servers", entries, "rules", dnsRules, "strategy", dns.or("strategy", "ipv4_only"))
-	final := dns.or("final", resolverTag(resolver))
-	if final == "" && len(servers.keys) > 0 {
-		final = servers.keys[0]
-	}
-	if final != "" {
-		d.set("final", final)
+	if dnsFinal != "" {
+		d.set("final", dnsFinal)
 	}
 	d.set("independent_cache", dns.yes("independent_cache"), "cache_capacity", dns.num("cache_capacity", 10240))
 	d.optional("client_subnet", dns, "client_subnet")

@@ -8,8 +8,11 @@ import {
   clientTarget,
   clientTargets,
   compileError,
+  deriveEffectiveDnsFinal,
   draftWarning,
   evaluateDnsEnhancementsCardState,
+  evaluateEvalFallbackWarning,
+  formatEvalFallbackDefaultOption,
   needsEvaluationRepair,
   normalizeAutoRegionType,
   normalizeRegionType,
@@ -230,4 +233,195 @@ test("auto region type normalizes smart/urltest and omits default urltest on sav
   const backToDefault = applyAutoRegionType(withSmart, "urltest");
   assert.equal("auto_type" in backToDefault, false);
   assert.deepEqual(backToDefault, regions);
+});
+
+test("deriveEffectiveDnsFinal aligns with backend resolver derivation across explicit and custom tags", () => {
+  // Explicit dns.final always takes precedence.
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      final: "foreign",
+      servers: {
+        local: { type: "udp", server: "192.0.2.53" },
+        foreign: { type: "tls", server: "8.8.8.8", detour: "🐸 手动选择" },
+      },
+    }),
+    "foreign"
+  );
+
+  // route.default_domain_resolver takes precedence over dns.default_domain_resolver and supports string/object form.
+  assert.equal(
+    deriveEffectiveDnsFinal(
+      {
+        default_domain_resolver: "cn_isp",
+        servers: {
+          cn_isp: { type: "udp", server: "192.0.2.53" },
+          route_dns: { type: "udp", server: "198.51.100.53" },
+        },
+      },
+      { default_domain_resolver: { server: "route_dns" } }
+    ),
+    "route_dns"
+  );
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      default_domain_resolver: "cn_isp",
+      servers: {
+        cn_isp: { type: "udp", server: "192.0.2.53" },
+        public: { type: "https", server: "1.1.1.1" },
+      },
+    }),
+    "cn_isp"
+  );
+
+  // Priority order: public -> local -> custom bootstrapable direct tags.
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      servers: {
+        local: { type: "udp", server: "192.0.2.53" },
+        public: { type: "https", server: "1.1.1.1" },
+      },
+    }),
+    "public"
+  );
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      servers: {
+        local: { type: "udp", server: "192.0.2.53" },
+        foreign: { type: "tls", server: "8.8.8.8", detour: "🐸 手动选择" },
+      },
+    }),
+    "local"
+  );
+
+  // Custom direct tag + proxy server (no public/local) derives to custom direct tag.
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      servers: {
+        foreign: { type: "tls", server: "8.8.8.8", detour: "🐸 手动选择" },
+        cn_isp: { type: "udp", server: "192.0.2.53" },
+      },
+    }),
+    "cn_isp"
+  );
+
+  // Explicit direct detour constant and chained domain_resolver qualify; fakeip/rcode/unresolvable domain do not.
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      servers: {
+        fake: { type: "fakeip" },
+        bad_domain: { type: "https", server: "dns.example.test" },
+        direct_bootstrap: { type: "udp", server: "192.0.2.53", detour: "🎯 全球直连" },
+      },
+    }),
+    "direct_bootstrap"
+  );
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      servers: {
+        doh_cn: { type: "https", server: "dns.example.test", domain_resolver: "seed_ip" },
+        seed_ip: { type: "udp", server: "192.0.2.53" },
+      },
+    }),
+    "doh_cn"
+  );
+
+  // Single-server fallback when no bootstrapable server exists.
+  assert.equal(
+    deriveEffectiveDnsFinal({
+      servers: {
+        only_proxy: { type: "tls", server: "8.8.8.8", detour: "🐸 手动选择" },
+      },
+    }),
+    "only_proxy"
+  );
+});
+
+test("evaluate_cn_fallback default option and self-fallback warning match derived dns.final", () => {
+  assert.equal(formatEvalFallbackDefaultOption("foreign"), "默认沿用 dns.final (foreign)");
+  assert.equal(formatEvalFallbackDefaultOption("  "), "自动推导（建议显式指定）");
+  assert.equal(formatEvalFallbackDefaultOption(undefined), "自动推导（建议显式指定）");
+  assert.equal(formatEvalFallbackDefaultOption(undefined).includes("public"), false);
+
+  const localAndPublic = {
+    servers: {
+      local: { type: "udp", server: "192.0.2.53" },
+      public: { type: "https", server: "1.1.1.1" },
+    },
+  };
+  const localAndProxy = {
+    servers: {
+      local: { type: "udp", server: "192.0.2.53" },
+      foreign: { type: "tls", server: "8.8.8.8", detour: "🐸 手动选择" },
+    },
+  };
+  const customDirectAndProxy = {
+    servers: {
+      cn_isp: { type: "udp", server: "192.0.2.53" },
+      foreign: { type: "tls", server: "8.8.8.8", detour: "🐸 手动选择" },
+    },
+  };
+
+  // Disabled evaluation produces no warning.
+  assert.equal(
+    evaluateEvalFallbackWarning(false, "local", "local", { ...localAndPublic, final: "local" }).kind,
+    null
+  );
+
+  // Explicit fallback_server == server warns immediately.
+  const sameExplicit = evaluateEvalFallbackWarning(true, "local", "local", {
+    ...localAndProxy,
+    final: "foreign",
+  });
+  assert.equal(sameExplicit.kind, "same_server");
+  assert.match(sameExplicit.message, /不能与国内评估服务器相同/);
+
+  // Omitted fallback_server with explicit dns.final == server warns immediately.
+  const sameExplicitFinal = evaluateEvalFallbackWarning(true, "local", "", {
+    ...localAndPublic,
+    final: "local",
+  });
+  assert.equal(sameExplicitFinal.kind, "same_server");
+  assert.match(sameExplicitFinal.message, /dns\.final 与国内评估服务器相同/);
+
+  // Omitted fallback_server and omitted dns.final where derived final == evalServer ("local" or custom direct tag)
+  // triggers same_server instead of a weak implicit warning.
+  const sameDerivedLocal = evaluateEvalFallbackWarning(true, "local", "", localAndProxy);
+  assert.equal(sameDerivedLocal.kind, "same_server");
+  assert.match(sameDerivedLocal.message, /自动推导默认 DNS 为当前评估服务器（local）/);
+
+  const sameDerivedCustom = evaluateEvalFallbackWarning(true, "cn_isp", "", customDirectAndProxy);
+  assert.equal(sameDerivedCustom.kind, "same_server");
+  assert.match(sameDerivedCustom.message, /自动推导默认 DNS 为当前评估服务器（cn_isp）/);
+
+  // Route default_domain_resolver pointing to evalServer also triggers same_server when dns.final is omitted.
+  const sameViaRouteResolver = evaluateEvalFallbackWarning(
+    true,
+    "cn_isp",
+    "",
+    {
+      servers: {
+        cn_isp: { type: "udp", server: "192.0.2.53" },
+        public: { type: "https", server: "1.1.1.1" },
+      },
+    },
+    { default_domain_resolver: "cn_isp" }
+  );
+  assert.equal(sameViaRouteResolver.kind, "same_server");
+
+  // Double omission where derived final differs ("public" != "local") produces implicit_final naming the derived tag.
+  const implicitFinal = evaluateEvalFallbackWarning(true, "local", "", localAndPublic);
+  assert.equal(implicitFinal.kind, "implicit_final");
+  assert.match(implicitFinal.message, /自动推导为 public/);
+
+  // Double omission when no server can be derived still produces implicit_final.
+  const implicitUnknown = evaluateEvalFallbackWarning(true, "local", "", {});
+  assert.equal(implicitUnknown.kind, "implicit_final");
+  assert.match(implicitUnknown.message, /自动推导/);
+
+  // Distinct explicit fallback_server or distinct explicit dns.final produces no warning.
+  assert.equal(evaluateEvalFallbackWarning(true, "local", "foreign", localAndProxy).kind, null);
+  assert.equal(
+    evaluateEvalFallbackWarning(true, "local", "", { ...localAndProxy, final: "foreign" }).kind,
+    null
+  );
 });

@@ -66,6 +66,25 @@ func resolveDNS(servers, route, dns obj, outbounds []obj) any {
 	return resolver
 }
 
+func hasValidMatchResponse(r obj) bool {
+	if !r.has("match_response") {
+		return false
+	}
+	mr := r.trim("match_response")
+	if mr == "" {
+		fail("dns.rules 中的 match_response 必须是非空字符串")
+	}
+	r.set("match_response", mr)
+	return true
+}
+
+func validateDNSMatchResponse(items []obj) {
+	for _, r := range items {
+		hasValidMatchResponse(r)
+		validateDNSMatchResponse(r.objects("rules"))
+	}
+}
+
 func appendEvaluation(rules []obj, eval, servers obj, final string) []obj {
 	server := eval.trim("server")
 	if !servers.truth(server) {
@@ -78,19 +97,21 @@ func appendEvaluation(rules []obj, eval, servers obj, final string) []obj {
 		}
 	}
 	used := names()
-	var inspect func([]obj)
-	inspect = func(items []obj) {
+	var inspect func([]obj, bool)
+	inspect = func(items []obj, inheritedMatchResp bool) {
 		for _, r := range items {
 			used.add(r.s("tag"))
+			hasMR := hasValidMatchResponse(r)
+			ruleMatchResp := inheritedMatchResp || hasMR
 			for _, k := range []string{"strategy", "ip_is_private", "ip_cidr", "geoip", "ip_accept_any"} {
-				if r.has(k) && (k == "strategy" || !r.truth("match_response")) {
+				if r.has(k) && (k == "strategy" || !ruleMatchResp) {
 					fail("dns.rules 与 evaluate_cn_fallback 冲突")
 				}
 			}
-			inspect(r.objects("rules"))
+			inspect(r.objects("rules"), ruleMatchResp)
 		}
 	}
-	inspect(rules)
+	inspect(rules, false)
 	tag := "pg_cn_resp"
 	for i := 2; used[tag]; i++ {
 		tag = "pg_cn_resp_" + strconv.Itoa(i)
@@ -100,7 +121,7 @@ func appendEvaluation(rules []obj, eval, servers obj, final string) []obj {
 		respond.set("race", true)
 	}
 	rules = append(rules, newObj("action", "evaluate", "server", server, "tag", tag), respond)
-	if fb := eval.trim("fallback_server"); fb != "" && servers.truth(fb) && fb != final {
+	if fb := eval.trim("fallback_server"); fb != "" && servers.truth(fb) && fb != strings.TrimSpace(final) {
 		rules = append(rules, newObj("match_response", tag, "server", fb))
 	}
 	return rules

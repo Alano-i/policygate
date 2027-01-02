@@ -3,6 +3,7 @@ import type {
   PolicyDnsConfig,
   PolicyDocument,
   PolicyResponse,
+  PolicyRouteConfig,
   RegionConfig,
   RegionGroupType,
   SceneConfig,
@@ -35,6 +36,137 @@ export function readDnsForm(dns: PolicyDnsConfig) {
 
 export function needsEvaluationRepair(dns: PolicyDnsConfig, enabled: boolean, server: string) {
   return Boolean(enabled && dns.evaluate_cn_fallback?.server && server !== dns.evaluate_cn_fallback.server);
+}
+
+export function formatEvalFallbackDefaultOption(dnsFinal?: string): string {
+  const configured = text(dnsFinal);
+  if (configured) {
+    return `默认沿用 dns.final (${configured})`;
+  }
+  return "自动推导（建议显式指定）";
+}
+
+export interface EvalFallbackWarning {
+  kind: "same_server" | "implicit_final" | null;
+  message: string;
+}
+
+const DIRECT_DETOUR = "🎯 全球直连";
+
+function resolverTag(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object") {
+    return text((value as Record<string, unknown>).server);
+  }
+  return "";
+}
+
+function isIpOrEmptyHost(host: string): boolean {
+  if (!host || host.includes(":")) return true;
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+// Mirrors backend compiler deriveCompilerDNSFinal / renderer resolveDNS so the UI
+// detects self-fallback even when dns.final is omitted.
+export function deriveEffectiveDnsFinal(
+  dns?: PolicyDnsConfig,
+  route?: PolicyRouteConfig
+): string {
+  const explicitFinal = text(dns?.final);
+  if (explicitFinal) return explicitFinal;
+
+  const rawServers = dns?.servers;
+  const servers =
+    rawServers && typeof rawServers === "object"
+      ? (rawServers as Record<string, Record<string, unknown> | undefined>)
+      : {};
+  const hasServer = (tag: string) =>
+    Boolean(tag) && Object.prototype.hasOwnProperty.call(servers, tag) && servers[tag] != null;
+
+  const explicitResolver =
+    resolverTag(route?.default_domain_resolver) || resolverTag(dns?.default_domain_resolver);
+  if (hasServer(explicitResolver)) {
+    return explicitResolver;
+  }
+
+  const isBootstrapable = (startTag: string): boolean => {
+    const seen = new Set<string>();
+    let tag = startTag;
+    while (tag && !seen.has(tag)) {
+      seen.add(tag);
+      const server = servers[tag];
+      if (!server || typeof server !== "object") return false;
+      const detour = text(server.detour);
+      if (detour && detour !== DIRECT_DETOUR) return false;
+      const typ = text(server.type);
+      if (typ === "fakeip" || typ === "rcode") return false;
+      const drTag = resolverTag(server.domain_resolver);
+      if (!drTag) {
+        return isIpOrEmptyHost(text(server.server));
+      }
+      tag = drTag;
+    }
+    return false;
+  };
+
+  const serverTags = Object.keys(servers);
+  const candidates = [
+    "public",
+    "local",
+    ...serverTags.filter((tag) => tag !== "public" && tag !== "local"),
+  ];
+  for (const candidate of candidates) {
+    if (isBootstrapable(candidate)) {
+      return candidate;
+    }
+  }
+  if (serverTags.length === 1) {
+    return serverTags[0];
+  }
+  return "";
+}
+
+export function evaluateEvalFallbackWarning(
+  evalEnabled: boolean,
+  evalServer: string,
+  evalFallbackServer: string,
+  dns?: PolicyDnsConfig,
+  route?: PolicyRouteConfig
+): EvalFallbackWarning {
+  const server = text(evalServer);
+  if (!evalEnabled || !server) {
+    return { kind: null, message: "" };
+  }
+  const fallback = text(evalFallbackServer);
+  if (fallback && fallback === server) {
+    return {
+      kind: "same_server",
+      message: `回退服务器不能与国内评估服务器相同（${server}），否则非国内域名评估失败后仍将回退至同一服务器导致 DNS 泄露，请选择其他海外上游。`,
+    };
+  }
+  if (!fallback) {
+    const configuredFinal = text(dns?.final);
+    const effectiveFinal = deriveEffectiveDnsFinal(dns, route);
+    if (effectiveFinal && effectiveFinal === server) {
+      return {
+        kind: "same_server",
+        message: configuredFinal
+          ? `未指定回退服务器且 dns.final 与国内评估服务器相同（${server}），非国内域名将无法回退至海外上游，请显式指定不同的回退服务器。`
+          : `未指定回退服务器且未配置 dns.final，系统将自动推导默认 DNS 为当前评估服务器（${server}），非国内域名将无法回退至海外上游，请显式指定不同的回退服务器。`,
+      };
+    }
+    if (!configuredFinal) {
+      return {
+        kind: "implicit_final",
+        message: effectiveFinal
+          ? `当前未配置 dns.final 且未指定回退服务器，回退目标将由系统自动推导为 ${effectiveFinal}，建议显式指定海外回退服务器以防 DNS 泄露。`
+          : "当前未配置 dns.final 且未指定回退服务器，回退目标将由系统自动推导，建议显式指定海外回退服务器以防 DNS 泄露。",
+      };
+    }
+  }
+  return { kind: null, message: "" };
 }
 
 export interface DnsEnhancementsCardStateInput {

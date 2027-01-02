@@ -873,6 +873,66 @@ func (c *Result) clients(p api.M, known, used map[string]bool) []api.M {
 	return out
 }
 
+func deriveCompilerDNSFinal(servers, d, r api.M) string {
+	if final := api.S(d, "final"); final != "" {
+		return final
+	}
+	if x := api.Default(r["default_domain_resolver"], d["default_domain_resolver"]); x != nil {
+		if tag := api.Or(api.Str(x), api.S(api.Obj(x), "server")); tag != "" && servers[tag] != nil {
+			return tag
+		}
+	}
+	bootstrap := func(tag string) bool {
+		seen := map[string]bool{}
+		for tag != "" && !seen[tag] {
+			seen[tag] = true
+			s := api.Obj(servers[tag])
+			if s == nil {
+				return false
+			}
+			if detour := api.S(s, "detour"); detour != "" && detour != direct {
+				return false
+			}
+			if typ := api.S(s, "type"); typ == "fakeip" || typ == "rcode" {
+				return false
+			}
+			dr := s["domain_resolver"]
+			drTag := api.Or(api.Str(dr), api.S(api.Obj(dr), "server"))
+			if drTag == "" {
+				host := api.S(s, "server")
+				if host == "" || strings.Contains(host, ":") {
+					return true
+				}
+				_, err := netip.ParseAddr(host)
+				return err == nil
+			}
+			tag = drTag
+		}
+		return false
+	}
+	candidates := make([]string, 0, len(servers)+2)
+	candidates = append(candidates, "public", "local")
+	extra := make([]string, 0, len(servers))
+	for k := range servers {
+		if k != "public" && k != "local" {
+			extra = append(extra, k)
+		}
+	}
+	slices.Sort(extra)
+	candidates = append(candidates, extra...)
+	for _, candidate := range candidates {
+		if bootstrap(candidate) {
+			return candidate
+		}
+	}
+	if len(servers) == 1 {
+		for k := range servers {
+			return k
+		}
+	}
+	return ""
+}
+
 func (c *Result) dns(d, r, defs api.M, register func(string, api.M)) {
 	timeout := func(m api.M) {
 		if x, ok := m["timeout"]; ok && (!duration.MatchString(api.Str(x)) || !positive.MatchString(api.Str(x))) {
@@ -897,14 +957,43 @@ func (c *Result) dns(d, r, defs api.M, register func(string, api.M)) {
 	}
 	ev := c.object(d, "evaluate_cn_fallback")
 	c.bools(ev, "enabled", "speculative", "race")
+	if _, hasSpec := ev["speculative"]; hasSpec {
+		c.Warnings = append(c.Warnings, "dns.evaluate_cn_fallback.speculative 已弃用（deprecated）且不会生效，保留兼容读取，建议移除")
+	}
 	servers := c.object(d, "servers")
 	if ev["enabled"] == true {
 		if len(servers) == 0 {
 			c.bad("evaluate_cn_fallback 缺少 DNS 服务器")
 		}
+		missingRef := false
 		for _, f := range []string{"server", "fallback_server"} {
 			if s := api.S(ev, f); s != "" && servers[s] == nil {
 				c.bad("DNS 服务器不存在：%s", s)
+				missingRef = true
+			}
+		}
+		if len(servers) > 0 && !missingRef {
+			evalServer := api.S(ev, "server")
+			if evalServer == "" {
+				if servers["local"] != nil {
+					evalServer = "local"
+				} else if len(servers) == 1 {
+					for k := range servers {
+						evalServer = k
+					}
+				}
+			}
+			fb := api.S(ev, "fallback_server")
+			dnsFinal := api.S(d, "final")
+			if fb != "" && evalServer != "" && fb == evalServer {
+				c.bad("evaluate_cn_fallback.fallback_server 不能与 server 相同（%s），否则非国内域名回退至同一服务器将导致 DNS 泄露", evalServer)
+			} else if fb == "" {
+				derivedFinal := deriveCompilerDNSFinal(servers, d, r)
+				if evalServer != "" && derivedFinal != "" && derivedFinal == evalServer {
+					c.bad("evaluate_cn_fallback 省略 fallback_server 时，最终回退服务器（dns.final = %s）不能与评估服务器 server 相同，请显式指定不同的 fallback_server 或 dns.final", evalServer)
+				} else if dnsFinal == "" {
+					c.Warnings = append(c.Warnings, "evaluate_cn_fallback.fallback_server 与 dns.final 同时省略，非国内域名将依赖自动推导的默认 DNS 服务器回退，建议显式指定 fallback_server 或 dns.final 以防 DNS 泄露")
+				}
 			}
 		}
 	}
@@ -916,22 +1005,45 @@ func (c *Result) dns(d, r, defs api.M, register func(string, api.M)) {
 			register(api.S(api.Obj(x), "tag"), api.Obj(x))
 		}
 	}
-	var check func(api.M, bool)
-	check = func(m api.M, dns bool) {
+	evalTags := map[string]bool{}
+	warnedRuleSpeculative := false
+	var check func(api.M, bool, bool)
+	check = func(m api.M, isDNS bool, inheritedMatchResp bool) {
 		for _, x := range c.list(m, "rules", false) {
 			a := api.Obj(x)
 			if a == nil {
 				c.bad("rules 条目必须是映射对象")
 				continue
 			}
-			if dns {
+			ruleMatchResp := inheritedMatchResp
+			if isDNS {
 				timeout(a)
 				c.bools(a, "disable_optimistic_cache")
+				if _, hasSpec := a["speculative"]; hasSpec && !warnedRuleSpeculative {
+					warnedRuleSpeculative = true
+					c.Warnings = append(c.Warnings, "dns.rules[].speculative 已弃用（deprecated），保留兼容读取，建议移除")
+				}
+				if rawMR, hasMR := a["match_response"]; hasMR {
+					if s, ok := rawMR.(string); ok && strings.TrimSpace(s) != "" {
+						mrTag := strings.TrimSpace(s)
+						ruleMatchResp = true
+						if !evalTags[mrTag] {
+							c.bad("dns.rules 中的 match_response 引用了未在前置 evaluate 规则中声明的 tag：%s", mrTag)
+						}
+					} else {
+						c.bad("dns.rules 中的 match_response 必须是非空字符串")
+					}
+				}
 				if ev["enabled"] == true {
 					for _, f := range []string{"strategy", "ip_is_private", "ip_cidr", "geoip", "ip_accept_any"} {
-						if a[f] != nil && (f == "strategy" || a["match_response"] != true) {
+						if a[f] != nil && (f == "strategy" || !ruleMatchResp) {
 							c.bad("%s 与 evaluate_cn_fallback 冲突", f)
 						}
+					}
+				}
+				if api.S(a, "action") == "evaluate" {
+					if tag := api.S(a, "tag"); tag != "" {
+						evalTags[tag] = true
 					}
 				}
 			}
@@ -943,11 +1055,11 @@ func (c *Result) dns(d, r, defs api.M, register func(string, api.M)) {
 					c.bad("未定义的 rule_set：%s", ref)
 				}
 			}
-			check(a, dns)
+			check(a, isDNS, ruleMatchResp)
 		}
 	}
-	check(d, true)
-	check(r, false)
+	check(d, true, false)
+	check(r, false, false)
 	for _, x := range c.list(r, "dhcp_lease_files", false) {
 		s := api.Str(x)
 		if !lease.MatchString(s) || path.Clean(s) != s {
