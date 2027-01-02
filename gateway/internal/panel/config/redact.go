@@ -18,7 +18,7 @@ var (
 	sensitive = regexp.MustCompile(`(?i)token|secret|password|key|uuid|auth|legacy_prefix|api_hash|credential|psk`)
 	pem       = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
 	bearer    = regexp.MustCompile(`(?i)(\bbearer\s+)[^\s&"',}\];]+`)
-	inline    = regexp.MustCompile(`(?i)(\b(?:pg_session|auth_key|token|device_token|sentinel_token|token_hash|secret|password|pass|key|uuid|auth|authorization|private[_-]key|key_pem|api_key|api_hash|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|cluster_psk|psk)["']?\s*[:=]\s*["']?)[^\s&"',}\];]+`)
+	inline    = regexp.MustCompile(`(?i)(\b(?:pg_session|auth_key|token|device_token|sentinel_token|token_hash|secret|password|pass|key|uuid|auth|authorization|private[_-]key|key_pem|api_key|api_hash|api_token|access_key_id|access_key_secret|secret_id|secret_key|signature|cluster_psk|psk|userkey)["']?\s*[:=]\s*["']?)[^\s&"',}\];]+`)
 	userInfo  = regexp.MustCompile(`(://)[^/@\s]+@`)
 )
 

@@ -58,3 +58,18 @@ func TestCollectSecretsRedactsPluginOptsPassword(t *testing.T) {
 		t.Fatalf("non-secret host unexpectedly redacted: %s", out)
 	}
 }
+
+func TestRedactTextMasksSnellCredentials(t *testing.T) {
+	raw := `snell outbound failed: server=198.51.100.20, psk=snell-psk-secret, userkey=snell-v6-userkey, payload={"psk":"json-psk-secret","userkey":"json-userkey-secret","host":"edge.example.com"}`
+	out := RedactText(raw)
+	for _, secret := range []string{"snell-psk-secret", "snell-v6-userkey", "json-psk-secret", "json-userkey-secret"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("Snell credential %q leaked after RedactText: %s", secret, out)
+		}
+	}
+	for _, safe := range []string{"198.51.100.20", "edge.example.com"} {
+		if !strings.Contains(out, safe) {
+			t.Fatalf("non-secret value %q unexpectedly redacted: %s", safe, out)
+		}
+	}
+}
