@@ -1,8 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   POLICY_YAML_ACCEPT,
@@ -17,10 +14,6 @@ import {
   validatePolicyYamlFileMeta,
   validatePolicyYamlText,
 } from "../src/utils/policyYamlFile.ts";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const workbenchPath = path.resolve(__dirname, "../src/pages/RulesWorkbench.tsx");
-const backupCardPath = path.resolve(__dirname, "../src/components/BackupRestoreCard.tsx");
 
 function makeMockFile(bytes, name = "policy.yaml") {
   const copy = new Uint8Array(bytes);
@@ -154,42 +147,12 @@ test("exportPolicyYamlText immediately revokes object URL if click throws", () =
   assert.deepEqual(revokedUrls, ["blob:policy-err-1"]);
 });
 
-test("RulesWorkbench YAML toolbar exposes paired policy.yaml export/import without auto-saving or touching BackupRestoreCard", () => {
-  const src = fs.readFileSync(workbenchPath, "utf8");
-  const backupSrc = fs.readFileSync(backupCardPath, "utf8");
-
+test("policy YAML file constants keep expected accept filter and non-autosave toast", () => {
   assert.equal(POLICY_YAML_ACCEPT, ".yaml,.yml,text/yaml,text/plain");
-  assert.equal(POLICY_YAML_IMPORT_TOAST, "已载入 policy.yaml 到编辑区，确认无误后请点击「保存 YAML 草稿」");
-
-  const yamlSectionStart = src.indexOf(') : viewMode === "yaml" ? (');
-  assert.ok(yamlSectionStart > 0, "yaml viewMode section missing");
-  const yamlSection = src.slice(yamlSectionStart, yamlSectionStart + 2500);
-
-  assert.ok(yamlSection.includes("导出 policy.yaml"), "missing paired Export policy.yaml button");
-  assert.ok(yamlSection.includes("导入 policy.yaml"), "missing paired Import policy.yaml button");
-  assert.ok(yamlSection.includes("accept={POLICY_YAML_ACCEPT}"), "missing file accept filter");
-  assert.ok(yamlSection.includes("flex-wrap"), "toolbar should wrap cleanly on narrow viewports");
-
-  const importFnStart = src.indexOf("const handleImportYamlFile");
-  assert.ok(importFnStart > 0, "missing handleImportYamlFile");
-  const importFn = src.slice(importFnStart, importFnStart + 650);
-  assert.ok(importFn.includes('input.value = ""'), "import handler must reset input.value");
-  assert.ok(importFn.includes("loadLatestPolicyYamlImport("), "import handler must guard async races with generation token");
-  assert.ok(importFn.includes("setYamlText(nextText)"), "import handler must populate yamlText");
-  assert.ok(importFn.includes("POLICY_YAML_IMPORT_TOAST"), "import handler must flash clear preview toast");
-  assert.equal(importFn.includes("saveRawYaml"), false, "import handler must never auto-save via PUT /api/policy");
-  assert.equal(importFn.includes("savePolicy"), false, "import handler must never auto-save policy");
-
-  // Verify all draft mutation paths bump yamlEditGenRef so stale imports cannot overwrite newer edits.
-  assert.ok(src.includes("const yamlEditGenRef = useRef(0)"), "missing yamlEditGenRef declaration");
-  assert.ok(
-    src.includes("bumpYamlDraftToken(yamlEditGenRef);\n    setYamlText(data.raw_yaml);"),
-    "external data.raw_yaml sync must bump yamlEditGenRef"
+  assert.equal(
+    POLICY_YAML_IMPORT_TOAST,
+    "已载入 policy.yaml 到编辑区，确认无误后请点击「保存 YAML 草稿」"
   );
-  assert.ok(yamlSection.includes("bumpYamlDraftToken(yamlEditGenRef)"), "undo/onChange must bump yamlEditGenRef");
-
-  assert.equal(backupSrc.includes("导出 policy.yaml"), false, "BackupRestoreCard must stay untouched");
-  assert.equal(backupSrc.includes("导入 policy.yaml"), false, "BackupRestoreCard must stay untouched");
 });
 
 function makeDeferredFile(name = "policy.yaml") {

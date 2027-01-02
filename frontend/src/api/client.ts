@@ -1207,7 +1207,11 @@ export const api = {
     }),
 
   // System online update & rollback (admin only)
-  getSystemUpdate: () => req<SystemUpdateStatusResponse>("/api/system/update"),
+  getSystemUpdate: (init?: { signal?: AbortSignal }) =>
+    req<SystemUpdateStatusResponse>(
+      "/api/system/update",
+      init?.signal ? { signal: init.signal } : undefined
+    ),
 
   checkSystemUpdate: () =>
     req<SystemUpdateStatusResponse>("/api/system/update/check", {

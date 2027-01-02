@@ -7,6 +7,7 @@ export interface EmptyStateProps {
   action?: React.ReactNode;
   compact?: boolean;
   className?: string;
+  style?: React.CSSProperties;
 }
 
 export function EmptyState({
@@ -16,13 +17,19 @@ export function EmptyState({
   action,
   compact = false,
   className = "",
+  style,
 }: EmptyStateProps) {
+  const isCardSurface = /\bpp-card\b/.test(className);
   return (
     <div
       className={`rounded-xl text-center flex flex-col items-center justify-center [overflow-wrap:anywhere] ${
         compact ? "px-4 py-5 gap-1.5" : "px-5 py-8 gap-2"
       } ${className}`.trim()}
-      style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
+      style={{
+        ...(isCardSurface ? undefined : { background: "var(--surface-2)" }),
+        color: "var(--text-secondary)",
+        ...style,
+      }}
     >
       {icon !== undefined && (
         <div className="inline-flex items-center justify-center" style={{ color: "var(--text-muted)" }}>

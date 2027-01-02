@@ -1,4 +1,4 @@
-export const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 767px)";
+export const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 1023px)";
 
 /**
  * Returns true when a React node value will render visible content

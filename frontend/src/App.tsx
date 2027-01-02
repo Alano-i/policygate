@@ -50,13 +50,6 @@ import {
   syncPanelDocumentTheme,
   THEME_BG_COLORS,
 } from "./utils/startup";
-import {
-  awaitPrewarmWithinBudget,
-  canApplyRuntimePrewarm,
-  resolveInitialRuntimePrewarmKind,
-  RUNTIME_PREWARM_WAIT_MS,
-  type InitialOverviewHandoff,
-} from "./utils/runtimePrewarm";
 import { displayVer } from "./utils/systemUpdate";
 
 function useDelayedLoading(
@@ -272,16 +265,10 @@ function Panel({
     initialLoadingVisible
   );
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
-  const [initialOverviewHandoff, setInitialOverviewHandoff] = useState<InitialOverviewHandoff | null>(null);
   const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const hasPolicyDataRef = useRef(false);
   const panelMountedRef = useRef(true);
-  const tabRef = useRef(tab);
-  tabRef.current = tab;
-  const showWizardManualRef = useRef(showWizardManual);
-  showWizardManualRef.current = showWizardManual;
   const mainEntranceRef = useRef(createMainEntranceState());
-  const overviewHandoffIdRef = useRef(0);
   const [policyRevision, setPolicyRevision] = useState(0);
   const [policyBusy, setPolicyBusy] = useState(false);
   const [draftStale, setDraftStale] = useState(false);
@@ -296,12 +283,6 @@ function Panel({
     };
   }, []);
 
-  useEffect(() => {
-    if (tab !== "overview" && initialOverviewHandoff !== null) {
-      setInitialOverviewHandoff(null);
-    }
-  }, [tab, initialOverviewHandoff]);
-
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
   const modeControl = useRuntimeMode(
     !showWizard && !loading && !loadErr &&
@@ -309,7 +290,6 @@ function Panel({
       status?.features?.gateway_configured !== false,
     tab === "overview" || onDashboard
   );
-  const { prewarmOverview, prewarmMode, cancelPrewarm } = modeControl;
 
   const navigate = useCallback(
     (next: RouteState, options?: { replace?: boolean }) => {
@@ -488,14 +468,6 @@ function Panel({
     }
     setSyncingPolicy(coordinator.isSyncingRead());
 
-    const isInitialLoad = !hasPolicyDataRef.current;
-    const prewarmKind = isInitialLoad ? resolveInitialRuntimePrewarmKind(tabRef.current) : "none";
-    const overviewPrewarmPromise = prewarmKind === "overview" ? prewarmOverview() : null;
-    const modePrewarmPromise = prewarmKind === "mode" ? prewarmMode() : null;
-    if (overviewPrewarmPromise) {
-      void overviewPrewarmPromise.catch(() => {});
-    }
-
     try {
       const [p, n, s, setup] = await Promise.all([
         api.getPolicy(),
@@ -503,47 +475,6 @@ function Panel({
         api.getStatus(),
         api.getSetupStatus(),
       ]);
-
-      const prewarmAllowed =
-        prewarmKind !== "none" &&
-        canApplyRuntimePrewarm({
-          needsSetup: setup?.needs_setup,
-          deploymentMode: s?.features?.deployment_mode,
-          gatewayConfigured: s?.features?.gateway_configured,
-          showWizardManual: showWizardManualRef.current,
-        });
-
-      let nextOverviewHandoff: InitialOverviewHandoff | null = null;
-      if (prewarmKind !== "none" && !prewarmAllowed) {
-        cancelPrewarm();
-      } else if (overviewPrewarmPromise) {
-        const waited = await awaitPrewarmWithinBudget(
-          overviewPrewarmPromise,
-          RUNTIME_PREWARM_WAIT_MS
-        );
-        if (tabRef.current === "overview") {
-          const handoffId = ++overviewHandoffIdRef.current;
-          if (waited.status === "ok") {
-            nextOverviewHandoff = { id: handoffId, status: "ready", data: waited.value };
-          } else if (waited.status === "error") {
-            nextOverviewHandoff = { id: handoffId, status: "error", error: waited.error };
-          } else {
-            nextOverviewHandoff = {
-              id: handoffId,
-              status: "pending",
-              promise: overviewPrewarmPromise,
-            };
-          }
-        } else if (tabRef.current === "dashboard") {
-          cancelPrewarm();
-        }
-      } else if (modePrewarmPromise) {
-        if (tabRef.current === "dashboard") {
-          cancelPrewarm();
-        } else {
-          await awaitPrewarmWithinBudget(modePrewarmPromise, RUNTIME_PREWARM_WAIT_MS);
-        }
-      }
 
       if (!panelMountedRef.current) return;
 
@@ -553,12 +484,8 @@ function Panel({
       });
       setNodesData(n);
       setSetupStatus(setup);
-      setInitialOverviewHandoff(nextOverviewHandoff);
       setLoadErr("");
     } catch (ex) {
-      if (prewarmKind !== "none") {
-        cancelPrewarm();
-      }
       if (!panelMountedRef.current) return;
       const msg = ex instanceof Error ? ex.message : String(ex);
       if (coordinator.isLatestRead(readToken)) {
@@ -572,7 +499,7 @@ function Panel({
         syncCoordinatorFlags();
       }
     }
-  }, [applyPolicyResponse, cancelPrewarm, prewarmMode, prewarmOverview, syncCoordinatorFlags]);
+  }, [applyPolicyResponse, syncCoordinatorFlags]);
 
   useEffect(() => {
     void refreshAll();
@@ -815,7 +742,6 @@ function Panel({
                   <Overview
                     modeControl={modeControl}
                     animateEntrance={animateMainEntrance}
-                    initialOverviewHandoff={initialOverviewHandoff}
                     features={status?.features}
                     onFeaturesRefreshed={handleFeaturesRefreshed}
                     onGoConnections={() => navigateTab("connections")}

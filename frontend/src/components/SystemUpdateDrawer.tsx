@@ -6,17 +6,22 @@ import { useToast } from "./ToastProvider";
 import type { SystemUpdateStatusResponse } from "../types";
 import { copyToClipboard } from "../utils/settingsMeta";
 import {
+  createSerialUpdatePoller,
+  createSilentRefreshController,
   displayVer,
   formatBackupTime,
   formatKernelRestartHint,
   formatKernelTaskStartToast,
   formatKernelUpgradeConfirm,
   formatShortTime,
+  formatUpdatePollError,
   isKernelTask,
   parseMarkdownBlocks,
   resolveKernelSpanBadge,
   resolveKernelUpdateBadge,
   resolveUpdateBadge,
+  runWithRequestTimeout,
+  UPDATE_POLL_BASE_MS,
 } from "../utils/systemUpdate";
 
 interface SystemUpdateDrawerProps {
@@ -84,14 +89,26 @@ export function SystemUpdateDrawer({
   const [notesExpanded, setNotesExpanded] = useState(false);
   const [notesOverflow, setNotesOverflow] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [pollError, setPollError] = useState("");
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const [pollRetrySeq, setPollRetrySeq] = useState(0);
   const notesBodyRef = useRef<HTMLDivElement | null>(null);
   const lastTerminalKeyRef = useRef<string>("");
+  const silentRefreshRef = useRef(createSilentRefreshController<SystemUpdateStatusResponse>());
+  const immediatePollOnNextStartRef = useRef(false);
+  const manualRefreshControllerRef = useRef<AbortController | null>(null);
+  const hasDataRef = useRef(Boolean(data));
+  hasDataRef.current = Boolean(data);
+  const loadingRef = useRef(Boolean(loading));
+  loadingRef.current = Boolean(loading);
   const onUpdatedRef = useRef(onUpdated);
   onUpdatedRef.current = onUpdated;
   const onKernelChangedRef = useRef(onKernelChanged);
   onKernelChangedRef.current = onKernelChanged;
 
   const isRunning = data?.task?.state === "running";
+  const isRunningRef = useRef(isRunning);
+  isRunningRef.current = isRunning;
   const taskIsKernel = isKernelTask(data?.task);
   const hasUpdate = Boolean(data?.has_update);
   const isDocker = data?.deployment_kind === "docker";
@@ -107,31 +124,54 @@ export function SystemUpdateDrawer({
     ? kernel.release_notes.published_at.slice(0, 10)
     : "";
 
-  // 仅在抽屉打开瞬间刷新一次最新状态（通过 ref 调用 onUpdated，避免父组件重渲染触发死循环）
+  // 仅在抽屉打开且缓存为非运行态数据时静默刷新一次；缓存已为 running 时统一交由串行轮询器立即首查，
+  // 首次加载失败（无缓存）时由父级 onClick/onRetry 负责，避免双并发与旧响应回写。
   useEffect(() => {
+    const silentRefresh = silentRefreshRef.current;
     if (!open) {
       setConfirmRollback(false);
       setConfirmKernelUpgrade(false);
       setConfirmKernelRollbackVer("");
       setKernelActionError("");
       setKernelNotesExpanded(false);
+      setReconnecting(false);
+      setPollError("");
+      setManualRefreshing(false);
+      immediatePollOnNextStartRef.current = false;
+      silentRefresh.cancel();
+      manualRefreshControllerRef.current?.abort();
+      manualRefreshControllerRef.current = null;
       return;
     }
     setNotesExpanded(false);
     setKernelNotesExpanded(false);
-    let alive = true;
-    void api
-      .getSystemUpdate()
-      .then((fresh) => {
-        if (alive) onUpdatedRef.current(fresh);
-      })
-      .catch(() => {
-        // 打开时的静默刷新失败不覆盖已有内容
-      });
+    if (isRunningRef.current) {
+      immediatePollOnNextStartRef.current = true;
+      silentRefresh.cancel();
+      return;
+    }
+    immediatePollOnNextStartRef.current = false;
+    if (!hasDataRef.current || loadingRef.current) {
+      silentRefresh.cancel();
+      return;
+    }
+    void silentRefresh.run(
+      (signal) => api.getSystemUpdate({ signal }),
+      (fresh) => onUpdatedRef.current(fresh)
+    );
     return () => {
-      alive = false;
+      silentRefresh.cancel();
     };
   }, [open]);
+
+  useEffect(() => {
+    const silentRefresh = silentRefreshRef.current;
+    return () => {
+      silentRefresh.cancel();
+      manualRefreshControllerRef.current?.abort();
+      manualRefreshControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     setNotesExpanded(false);
@@ -158,61 +198,111 @@ export function SystemUpdateDrawer({
     return () => ro?.disconnect();
   }, [open, notesExpanded, releaseNotes?.tag, effectiveNotesBody]);
 
-  // 后台升级或回退进行中时持续静默轮询，兼容 panel 重启期间短暂断连并自动恢复
-  useEffect(() => {
-    if (!isRunning && !reconnecting) return;
-    let alive = true;
-    const timer = window.setInterval(async () => {
-      try {
-        const latest = await api.getSystemUpdate();
-        if (!alive) return;
-        setReconnecting(false);
-        onUpdatedRef.current(latest);
-        const st = latest.task;
-        if (st && st.state !== "running") {
-          const terminalKey = `${st.id}:${st.state}:${st.updated_at || ""}`;
-          if (lastTerminalKeyRef.current !== terminalKey) {
-            lastTerminalKeyRef.current = terminalKey;
-            const completedKernel = isKernelTask(st);
-            if (st.state === "succeeded") {
-              if (st.action === "kernel_upgrade") {
-                flash(
-                  "ok",
-                  `sing-box 内核已更新至 ${displayVer(latest.kernel?.current_version || st.target)}`
-                );
-              } else if (st.action === "kernel_rollback") {
-                flash(
-                  "ok",
-                  `sing-box 内核已回滚至 ${displayVer(latest.kernel?.current_version || st.target)}`
-                );
-              } else {
-                flash(
-                  "ok",
-                  st.action === "rollback"
-                    ? `已无损回退至 ${displayVer(latest.current_version)}`
-                    : `已成功更新至 ${displayVer(latest.current_version)}`
-                );
-              }
-            } else if (st.state === "failed") {
-              flash("error", st.message || st.error || "更新执行失败");
-            }
-            if (completedKernel) {
-              onKernelChangedRef.current?.();
-            }
-          }
+  const handleTerminalTask = useCallback(
+    (latest: SystemUpdateStatusResponse) => {
+      const st = latest.task;
+      if (!st || st.state === "running") return;
+      const terminalKey = `${st.id}:${st.state}:${st.updated_at || ""}`;
+      if (lastTerminalKeyRef.current === terminalKey) return;
+      lastTerminalKeyRef.current = terminalKey;
+      const completedKernel = isKernelTask(st);
+      if (st.state === "succeeded") {
+        if (st.action === "kernel_upgrade") {
+          flash(
+            "ok",
+            `sing-box 内核已更新至 ${displayVer(latest.kernel?.current_version || st.target)}`
+          );
+        } else if (st.action === "kernel_rollback") {
+          flash(
+            "ok",
+            `sing-box 内核已回滚至 ${displayVer(latest.kernel?.current_version || st.target)}`
+          );
+        } else {
+          flash(
+            "ok",
+            st.action === "rollback"
+              ? `已无损回退至 ${displayVer(latest.current_version)}`
+              : `已成功更新至 ${displayVer(latest.current_version)}`
+          );
         }
-      } catch {
-        // systemd 重启 policygate-panel 的 1~3 秒内会短暂网络中断，静默等待恢复
-        if (alive) setReconnecting(true);
+      } else if (st.state === "failed") {
+        flash("error", st.message || st.error || "更新执行失败");
       }
-    }, 2000);
+      if (completedKernel) {
+        onKernelChangedRef.current?.();
+      }
+    },
+    [flash]
+  );
+
+  // 后台升级或回退进行中时串行轮询（最多 1 个在途请求 + 单次超时 + 退避 + 异常退出），关闭或卸载立即中止
+  useEffect(() => {
+    if (!open || !isRunning) return;
+    silentRefreshRef.current.cancel();
+    const initialDelayMs = immediatePollOnNextStartRef.current ? 0 : UPDATE_POLL_BASE_MS;
+    const poller = createSerialUpdatePoller<SystemUpdateStatusResponse>({
+      initialDelayMs,
+      fetchStatus: (signal) => api.getSystemUpdate({ signal }),
+      onData: (latest) => {
+        immediatePollOnNextStartRef.current = false;
+        setReconnecting(false);
+        setPollError("");
+        onUpdatedRef.current(latest);
+        handleTerminalTask(latest);
+        return latest.task?.state === "running";
+      },
+      onReconnecting: () => {
+        setReconnecting(true);
+      },
+      onErrorExit: (message) => {
+        setReconnecting(false);
+        setPollError(message);
+      },
+    });
+    poller.start();
     return () => {
-      alive = false;
-      window.clearInterval(timer);
+      poller.stop();
     };
-  }, [isRunning, reconnecting, flash]);
+  }, [open, isRunning, pollRetrySeq, handleTerminalTask]);
+
+  const handleManualRefreshStatus = useCallback(async () => {
+    if (manualRefreshing) return;
+    silentRefreshRef.current.cancel();
+    immediatePollOnNextStartRef.current = false;
+    manualRefreshControllerRef.current?.abort();
+    const controller = new AbortController();
+    manualRefreshControllerRef.current = controller;
+    setManualRefreshing(true);
+    try {
+      const latest = await runWithRequestTimeout(
+        (signal) => api.getSystemUpdate({ signal }),
+        { parentSignal: controller.signal }
+      );
+      if (controller.signal.aborted) return;
+      setPollError("");
+      setReconnecting(false);
+      onUpdatedRef.current(latest);
+      handleTerminalTask(latest);
+      if (latest.task?.state === "running") {
+        setPollRetrySeq((seq) => seq + 1);
+      }
+    } catch (ex) {
+      if (controller.signal.aborted) return;
+      const msg = formatUpdatePollError(ex);
+      setPollError(msg);
+      flash("error", msg);
+    } finally {
+      if (manualRefreshControllerRef.current === controller) {
+        manualRefreshControllerRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setManualRefreshing(false);
+      }
+    }
+  }, [manualRefreshing, handleTerminalTask, flash]);
 
   const handleCheck = useCallback(async () => {
+    silentRefreshRef.current.cancel();
     setChecking(true);
     try {
       const res = await api.checkSystemUpdate();
@@ -233,6 +323,7 @@ export function SystemUpdateDrawer({
 
   const handleToggleAutoUpdate = async () => {
     if (!data || isDocker || savingAuto) return;
+    silentRefreshRef.current.cancel();
     const next = !data.auto_update;
     setSavingAuto(true);
     try {
@@ -249,7 +340,11 @@ export function SystemUpdateDrawer({
 
   const handleApplyUpgrade = async () => {
     if (!data || !data.latest_tag || submitting || isRunning) return;
+    silentRefreshRef.current.cancel();
+    immediatePollOnNextStartRef.current = false;
     setSubmitting(true);
+    setPollError("");
+    setReconnecting(false);
     try {
       const res = await api.applySystemUpdate(data.latest_tag);
       onUpdatedRef.current(res);
@@ -263,7 +358,11 @@ export function SystemUpdateDrawer({
 
   const handleConfirmRollback = async () => {
     if (!data?.previous_backup || submitting || isRunning) return;
+    silentRefreshRef.current.cancel();
+    immediatePollOnNextStartRef.current = false;
     setSubmitting(true);
+    setPollError("");
+    setReconnecting(false);
     try {
       const res = await api.rollbackSystemUpdate(data.previous_backup.id);
       setConfirmRollback(false);
@@ -290,6 +389,7 @@ export function SystemUpdateDrawer({
   };
 
   const handleCheckKernel = useCallback(async () => {
+    silentRefreshRef.current.cancel();
     setCheckingKernel(true);
     setKernelActionError("");
     try {
@@ -314,8 +414,12 @@ export function SystemUpdateDrawer({
 
   const handleConfirmKernelUpgrade = async () => {
     if (!kernel?.latest_version || submittingKernel || isRunning) return;
+    silentRefreshRef.current.cancel();
+    immediatePollOnNextStartRef.current = false;
     setSubmittingKernel(true);
     setKernelActionError("");
+    setPollError("");
+    setReconnecting(false);
     try {
       const res = await api.applyKernelUpdate(kernel.latest_version);
       setConfirmKernelUpgrade(false);
@@ -339,8 +443,12 @@ export function SystemUpdateDrawer({
 
   const handleConfirmKernelRollback = async (version: string) => {
     if (!version || submittingKernel || isRunning) return;
+    silentRefreshRef.current.cancel();
+    immediatePollOnNextStartRef.current = false;
     setSubmittingKernel(true);
     setKernelActionError("");
+    setPollError("");
+    setReconnecting(false);
     try {
       const res = await api.rollbackKernelUpdate(version);
       setConfirmKernelRollbackVer("");
@@ -390,8 +498,10 @@ export function SystemUpdateDrawer({
     kernelRestartsPanel
   );
 
-  const showAppTaskProgress = (isRunning || reconnecting) && !taskIsKernel;
-  const showKernelTaskProgress = (isRunning || reconnecting) && taskIsKernel;
+  const showAppTaskProgress = isRunning && !pollError && !taskIsKernel;
+  const showAppPollError = isRunning && Boolean(pollError) && !taskIsKernel;
+  const showKernelTaskProgress = isRunning && !pollError && taskIsKernel;
+  const showKernelPollError = isRunning && Boolean(pollError) && taskIsKernel;
   const showTaskError =
     data?.task?.state === "failed" && !taskIsKernel && (data.task.message || data.task.error);
   const showKernelTaskError =
@@ -619,6 +729,30 @@ export function SystemUpdateDrawer({
                           background: "var(--accent)",
                         }}
                       />
+                    </div>
+                  </div>
+                )}
+
+                {showAppPollError && (
+                  <div
+                    className="rounded-lg px-2.5 py-2 text-[11.5px] leading-relaxed space-y-2"
+                    style={{
+                      background: "var(--critical-soft)",
+                      color: "var(--critical-ink)",
+                    }}
+                  >
+                    <div className="font-medium">更新进度自动重连已暂停</div>
+                    <div className="mono text-[10.5px] opacity-90 break-all">{pollError}</div>
+                    <div>
+                      <button
+                        type="button"
+                        className="pp-btn !py-1 !px-2.5 text-[11px]"
+                        disabled={manualRefreshing}
+                        onClick={() => void handleManualRefreshStatus()}
+                      >
+                        {manualRefreshing ? <Loader2 size={12} className="animate-spin" /> : null}
+                        手动刷新状态
+                      </button>
                     </div>
                   </div>
                 )}
@@ -858,6 +992,30 @@ export function SystemUpdateDrawer({
                             background: "var(--accent)",
                           }}
                         />
+                      </div>
+                    </div>
+                  )}
+
+                  {showKernelPollError && (
+                    <div
+                      className="rounded-lg px-2.5 py-2 text-[11.5px] leading-relaxed space-y-2"
+                      style={{
+                        background: "var(--critical-soft)",
+                        color: "var(--critical-ink)",
+                      }}
+                    >
+                      <div className="font-medium">内核更新进度自动重连已暂停</div>
+                      <div className="mono text-[10.5px] opacity-90 break-all">{pollError}</div>
+                      <div>
+                        <button
+                          type="button"
+                          className="pp-btn !py-1 !px-2.5 text-[11px]"
+                          disabled={manualRefreshing}
+                          onClick={() => void handleManualRefreshStatus()}
+                        >
+                          {manualRefreshing ? <Loader2 size={12} className="animate-spin" /> : null}
+                          手动刷新状态
+                        </button>
                       </div>
                     </div>
                   )}

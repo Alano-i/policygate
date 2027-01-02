@@ -65,12 +65,10 @@ import {
   summarizeLatencyBuckets,
 } from "../utils/uiHelpers";
 import { resolveOverviewKpiCardClassName } from "../utils/startup";
-import type { InitialOverviewHandoff } from "../utils/runtimePrewarm";
 
 interface OverviewProps {
   modeControl: ModeControl;
   animateEntrance?: boolean;
-  initialOverviewHandoff?: InitialOverviewHandoff | null;
   features?: FeatureFlags;
   onFeaturesRefreshed?: (features: FeatureFlags) => void;
   onGoConnections: () => void;
@@ -261,7 +259,6 @@ function TrafficSparkline({ samples }: { samples: ClashTrafficFrame[] }) {
 export function Overview({
   modeControl,
   animateEntrance = true,
-  initialOverviewHandoff = null,
   features,
   onFeaturesRefreshed,
   onGoConnections,
@@ -272,9 +269,8 @@ export function Overview({
   onGoVpsConfig,
 }: OverviewProps) {
   const [subView, setSubView] = useState<"overview" | "logs">("overview");
-  const [overview, setOverview] = useState<RuntimeOverview | null>(() =>
-    initialOverviewHandoff?.status === "ready" ? initialOverviewHandoff.data : null
-  );
+  const [overview, setOverview] = useState<RuntimeOverview | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [dnsStatus, setDnsStatus] = useState<DnsStatusResponse | null>(null);
   const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
@@ -282,9 +278,7 @@ export function Overview({
   const [diagRunning, setDiagRunning] = useState(false);
   const [diagResult, setDiagResult] = useState<DiagnosticsRunResponse | null>(null);
   const [diagError, setDiagError] = useState("");
-  const [loading, setLoading] = useState(() =>
-    initialOverviewHandoff ? initialOverviewHandoff.status === "pending" : true
-  );
+  const [loading, setLoading] = useState(true);
   const [refreshingOverview, setRefreshingOverview] = useState(false);
   const [refreshingVpsId, setRefreshingVpsId] = useState<string | null>(null);
   const [refreshingAllVps, setRefreshingAllVps] = useState(false);
@@ -307,15 +301,10 @@ export function Overview({
   const [trafficHistory, setTrafficHistory] = useState<ClashTrafficFrame[]>(() =>
     Array.from({ length: HISTORY_POINTS }, () => ({ up: 0, down: 0 }))
   );
-  const [memoryBytes, setMemoryBytes] = useState<number>(() =>
-    initialOverviewHandoff?.status === "ready" && initialOverviewHandoff.data.memory_bytes > 0
-      ? initialOverviewHandoff.data.memory_bytes
-      : 0
-  );
+  const [memoryBytes, setMemoryBytes] = useState<number>(0);
   const [wsLive, setWsLive] = useState<boolean>(false);
 
   const mountedRef = useRef(true);
-  const initialOverviewHandoffRef = useRef(initialOverviewHandoff);
   const vpsBoardRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     mountedRef.current = true;
@@ -352,12 +341,16 @@ export function Overview({
       const ov = await loadOverview();
       if (!mountedRef.current || generation !== overviewGeneration.current) return;
       setOverview(ov);
+      setLoadError("");
       if (ov.memory_bytes > 0) {
         setMemoryBytes((prev) => (prev > 0 ? prev : ov.memory_bytes));
       }
     } catch (ex) {
-      if (!silent && mountedRef.current) {
-        flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (!mountedRef.current || generation !== overviewGeneration.current) return;
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setLoadError(msg);
+      if (!silent) {
+        flash("error", msg);
       }
     } finally {
       if (mountedRef.current && generation === overviewGeneration.current) {
@@ -407,48 +400,12 @@ export function Overview({
   }, []);
 
   useEffect(() => {
-    const handoff = initialOverviewHandoffRef.current;
-    if (handoff) {
-      const generation = ++overviewGeneration.current;
-      if (handoff.status === "ready") {
-        setOverview(handoff.data);
-        if (handoff.data.memory_bytes > 0) {
-          setMemoryBytes((prev) => (prev > 0 ? prev : handoff.data.memory_bytes));
-        }
-        setLoading(false);
-        refreshGatewayKernel(generation);
-      } else if (handoff.status === "error") {
-        setLoading(false);
-        refreshGatewayKernel(generation);
-      } else {
-        void handoff.promise
-          .then((ov) => {
-            if (!mountedRef.current || generation !== overviewGeneration.current) return;
-            setOverview(ov);
-            if (ov.memory_bytes > 0) {
-              setMemoryBytes((prev) => (prev > 0 ? prev : ov.memory_bytes));
-            }
-          })
-          .catch(() => {
-            // Degrade smoothly to offline state if the initial prewarm request fails.
-          })
-          .finally(() => {
-            if (mountedRef.current && generation === overviewGeneration.current) {
-              refreshGatewayKernel(generation);
-              setRefreshingOverview(false);
-              setLoading(false);
-            }
-          });
-      }
-      void Promise.all([fetchVps(), fetchDns()]);
-    } else {
-      void Promise.all([fetchOverview(false), fetchVps(), fetchDns()]);
-    }
+    void Promise.all([fetchOverview(false), fetchVps(), fetchDns()]);
     const poll = window.setInterval(() => {
       void fetchOverview(true);
     }, 15000);
     return () => window.clearInterval(poll);
-  }, [fetchOverview, fetchVps, fetchDns, refreshGatewayKernel]);
+  }, [fetchOverview, fetchVps, fetchDns]);
 
   const isClientOnly =
     features?.deployment_mode === "client_only" || overview?.deployment_mode === "client_only";
@@ -1701,7 +1658,9 @@ export function Overview({
         >
           透明代理网关监控与策略组实时切换处于待机状态。你可以在「节点与订阅」和「预演与发布」中管理并下发 sing-box、Mihomo 与 Surge 订阅，或随时在「系统设置」中切换为网关模式。
         </StatusBanner>
-      ) : !loading && !gatewayConfigured ? (
+      ) : !loading &&
+        (features?.gateway_configured === false ||
+          (!gatewayConfigured && !(overview === null && Boolean(loadError)))) ? (
         <StatusBanner
           tone="warning"
           title="尚未配置代理网关 Clash API 地址"
@@ -1716,11 +1675,16 @@ export function Overview({
           前往「系统设置」填写网关地址即可启用实时监控、延迟测速与流量归因，或切换为纯客户端订阅模式。
         </StatusBanner>
       ) : (
-        !loading && overview && !overview.online && (
+        !loading &&
+        ((overview && !overview.online) || (overview === null && Boolean(loadError))) && (
           <StatusBanner
             tone="critical"
             icon={<WifiOff size={16} />}
-            title={`无法连接到网关 Clash API (${overview.momo_api_url})`}
+            title={
+              overview
+                ? `无法连接到网关 Clash API (${overview.momo_api_url})`
+                : "无法获取网关实时状态（网关离线或服务异常）"
+            }
             actions={
               <>
                 {onGoSettings && (
@@ -1734,7 +1698,9 @@ export function Overview({
               </>
             }
           >
-            {overview.error && <span className="mono">{overview.error}</span>}
+            {(overview?.error || loadError) && (
+              <span className="mono">{overview?.error || loadError}</span>
+            )}
           </StatusBanner>
         )
       )}

@@ -1106,11 +1106,10 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
     value: TrafficTypeFilter;
     label: string;
     count: number;
-    activeColor: string;
   }[] = [
-    { value: "all", label: "全部", count: trafficTypeCounts.all, activeColor: "var(--accent)" },
-    { value: "proxy", label: "代理", count: trafficTypeCounts.proxy, activeColor: "var(--accent)" },
-    { value: "direct", label: "直连", count: trafficTypeCounts.direct, activeColor: "var(--good-ink)" },
+    { value: "all", label: "全部", count: trafficTypeCounts.all },
+    { value: "proxy", label: "代理", count: trafficTypeCounts.proxy },
+    { value: "direct", label: "直连", count: trafficTypeCounts.direct },
   ];
 
   return (
@@ -1343,7 +1342,9 @@ export function Connections({ onAddRule, initialSearch = "" }: ConnectionsProps)
               options={trafficSegments.map((seg) => ({
                 value: seg.value,
                 label: seg.label,
-                badge: seg.count,
+                badge: (
+                  <span className="mono tabular-nums text-[10px] opacity-75">{seg.count}</span>
+                ),
               }))}
             />
 

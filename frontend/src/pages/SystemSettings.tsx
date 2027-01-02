@@ -1454,7 +1454,7 @@ export function SystemSettings({
               }
               onClick={() => {
                 setSysUpdateOpen(true);
-                if (!sysUpdate) void loadSystemUpdate();
+                if (!sysUpdate && !sysUpdateLoading) void loadSystemUpdate();
               }}
             >
               {sysUpdate?.task?.state === "running" ? (

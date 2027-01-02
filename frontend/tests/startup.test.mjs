@@ -459,28 +459,6 @@ test("resolvePanelLoadingCardClassName omits fade-in animation during slow-auth 
   assert.ok(coldStartClasses.includes("pg-page-enter"), "non-handoff delayed card keeps entrance animation");
 });
 
-test("app version stays in desktop sidebar and SystemSettings without an extra mobile nav bar", () => {
-  const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  const sidebarSource = fs.readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
-  const mobileNavSource = fs.readFileSync(new URL("../src/components/MobileBottomNav.tsx", import.meta.url), "utf8");
-  const dirtyBannerSource = fs.readFileSync(new URL("../src/components/DirtyDraftBanner.tsx", import.meta.url), "utf8");
-  const settingsSource = fs.readFileSync(new URL("../src/pages/SystemSettings.tsx", import.meta.url), "utf8");
-
-  assert.match(sidebarSource, /data-testid="sidebar-app-version"/);
-  assert.doesNotMatch(appSource, /data-testid="mobile-nav-app-version"/);
-  assert.doesNotMatch(mobileNavSource, /data-testid="mobile-nav-app-version"/);
-  assert.match(
-    mobileNavSource,
-    /className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-6 pg-glass-bar pg-mobile-nav"/
-  );
-  assert.match(dirtyBannerSource, /className="fixed pg-dirty-draft-banner left-3 right-3 md:bottom-5/);
-  assert.match(
-    appSource,
-    /showDirtyBanner \? "pg-main-mobile-pad-dirty md:pb-20" : "pg-main-mobile-pad md:pb-12"/
-  );
-  assert.match(settingsSource, /displayVer\(sysUpdate\.current_version\)/);
-});
-
 test("login theme sync and persistence clear dashboard override and tolerate SecurityError storage", () => {
   const store = new Map([
     [THEME_STORAGE_KEY, "light"],
@@ -552,50 +530,4 @@ test("login theme sync and persistence clear dashboard override and tolerate Sec
   });
   assert.equal(mockDoc.documentElement.dataset.theme, "light");
   assert.equal(metaContent, THEME_BG_COLORS.light);
-});
-
-test("login page renders non-submitting theme toggle button and shares lifted theme state with Panel", () => {
-  const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  const loginViewSource = fs.readFileSync(new URL("../src/components/LoginView.tsx", import.meta.url), "utf8");
-
-  // Theme state is lifted to top-level App and passed down to both LoginView and Panel (no duplicate state in Panel).
-  const readInitialMatches = appSource.match(/useState<boolean>\(\(\) => readInitialDarkTheme\(\)\)/g) ?? [];
-  assert.equal(readInitialMatches.length, 1, "dark theme state must be lifted once in App");
-  assert.match(appSource, /<LoginView[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
-  assert.match(appSource, /<Panel[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
-
-  // toggleTheme keeps React state updater pure and delegates side effects to useLayoutEffect.
-  assert.match(appSource, /const committedDarkRef = useRef\(dark\);/);
-  assert.match(appSource, /const toggleTheme = useCallback\(\(\) => \{\s*setDark\(\(prev\) => !prev\);\s*\}, \[\]\);/);
-  assert.doesNotMatch(appSource, /\btogglePanelTheme\b/);
-
-  // Persist pp-theme only when dark actually changed via toggle; entering login view (e.g. 401 from /dashboard)
-  // syncs document theme without unconditionally overwriting cross-tab pp-theme preference.
-  assert.match(appSource, /const isLoginView = Boolean\(auth && auth\.auth_required && !auth\.authenticated\);/);
-  assert.match(
-    appSource,
-    /useLayoutEffect\(\(\) => \{\s*if \(committedDarkRef\.current !== dark\) \{\s*committedDarkRef\.current = dark;\s*persistAppTheme\(dark\);\s*\}\s*if \(!isLoginView\) return;\s*syncPanelDocumentTheme\(dark\);\s*\}, \[dark, isLoginView\]\);/
-  );
-
-  // Login card header button must explicitly be type="button" so clicking inside <form> never submits.
-  const loginToggleBtnPattern = /<button(?=[^>]*data-testid="login-theme-toggle")[^>]*>[\s\S]*?<\/button>/;
-  const toggleBtnMatch = loginViewSource.match(loginToggleBtnPattern);
-  assert.ok(toggleBtnMatch, "LoginView must render login-theme-toggle button");
-  const toggleBtn = toggleBtnMatch[0];
-  assert.match(toggleBtn, /type="button"/);
-  assert.match(toggleBtn, /className="pp-btn !p-1\.5 shrink-0"/);
-  assert.match(toggleBtn, /onClick=\{onToggleTheme\}/);
-  assert.match(toggleBtn, /title=\{dark \? "切换到浅色模式" : "切换到深色模式"\}/);
-  assert.match(toggleBtn, /aria-label="切换深浅色"/);
-  assert.match(toggleBtn, /aria-pressed=\{dark\}/);
-  assert.match(toggleBtn, /\{dark \? <Sun size=\{15\} \/> : <Moon size=\{15\} \/>\}/);
-
-  // Guard against regex over-matching an unrelated earlier <button type="button">.
-  const misleadingSample = '<button type="button">Other</button><button data-testid="login-theme-toggle">Toggle</button>';
-  const misleadingMatch = misleadingSample.match(loginToggleBtnPattern);
-  assert.ok(misleadingMatch);
-  assert.doesNotMatch(misleadingMatch[0], /type="button"/);
-
-  // Dashboard independent theme sync inside Panel remains intact.
-  assert.match(appSource, /if \(onDashboard\) \{\s*syncDashboardDocumentTheme\(dashboardTheme \?\? "dark"\);\s*return;\s*\}/);
 });

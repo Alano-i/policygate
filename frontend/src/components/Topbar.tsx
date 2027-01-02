@@ -211,10 +211,10 @@ export function Topbar({
   return (
     <>
       <header
-        className="sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-2.5 2xl:gap-3 px-3 sm:px-4 2xl:px-5 w-full max-w-full md:grid md:grid-cols-[minmax(max-content,1fr)_minmax(0,var(--pg-topbar-search-max,18rem))_minmax(max-content,1fr)] pg-topbar pg-glass-bar"
+        className="sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-5 w-full max-w-full pg-topbar pg-glass-bar"
         style={{ borderBottom: "1px solid var(--border)" }}
       >
-        <div className="flex items-center gap-2 min-w-0 shrink-0 md:col-start-1 md:justify-self-start">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
           <BrandLogo size={22} />
           <span className="font-semibold text-[15px] tracking-tight whitespace-nowrap">PolicyGate</span>
           <span className="hidden xl:inline text-xs whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
@@ -222,11 +222,11 @@ export function Topbar({
           </span>
         </div>
 
-        {/* Desktop quick tester: centered in symmetric 3-column grid so right-toolbar width changes never shift it */}
+        {/* Desktop quick tester: clean single pp-input at rest; spotlight mode popover on focus */}
         {!hideQuickSearch && (
           <div
             ref={searchBoxRef}
-            className="hidden md:flex md:col-start-2 md:justify-self-center min-w-0 relative w-full max-w-md xl:max-w-lg 2xl:max-w-2xl"
+            className="hidden md:flex min-w-0 relative flex-1 max-w-md xl:max-w-lg 2xl:max-w-2xl mx-auto"
           >
             <form
               onSubmit={handleSubmit}
@@ -282,7 +282,7 @@ export function Topbar({
             {popoverOpen && (
               <div
                 data-testid={result || err ? "topbar-domain-popover" : "topbar-focus-popover"}
-                className="pp-card pg-modal-panel absolute left-0 right-0 top-[calc(100%+8px)] z-40 text-xs overflow-hidden"
+                className="pp-card pg-modal-panel absolute left-0 lg:left-1/2 lg:-translate-x-1/2 w-full md:min-w-[min(34rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] top-[calc(100%+8px)] z-40 text-xs overflow-hidden"
                 style={{
                   background: "var(--surface-1)",
                   borderColor:
@@ -698,7 +698,7 @@ export function Topbar({
         )}
 
         {/* Status pill & utility buttons */}
-        <div className="flex items-center gap-1.5 2xl:gap-2 min-w-0 shrink-0 ml-auto md:ml-0 md:col-start-3 md:justify-self-end">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 ml-auto md:ml-0">
           <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
           <button
             type="button"
@@ -721,7 +721,7 @@ export function Topbar({
             <span className="sm:hidden max-[360px]:sr-only">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
           </button>
 
-          {routeTraceEnabled && (
+          {routeTraceEnabled && !mobileActionsInBottomNav && (
             <button
               type="button"
               className="md:!hidden pp-btn !p-1.5"

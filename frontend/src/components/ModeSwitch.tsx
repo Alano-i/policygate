@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { ClashMode } from "../types";
-import {
-  createRuntimeModeCoordinator,
-  type RuntimeModeCoordinator,
-} from "../utils/runtimePrewarm";
+import type { ClashMode, RuntimeMode } from "../types";
 import { useToast } from "./ToastProvider";
 
 const options = [
@@ -17,108 +13,92 @@ export function useRuntimeMode(enabled: boolean, onOverview: boolean) {
   const [mode, setMode] = useState<ClashMode | "">("");
   const [pending, setPending] = useState(false);
   const { flash } = useToast();
-  const coordinatorRef = useRef<RuntimeModeCoordinator | null>(null);
-  if (!coordinatorRef.current) {
-    coordinatorRef.current = createRuntimeModeCoordinator({
-      onModeChange: setMode,
-      onPendingChange: setPending,
-    });
-  }
+  const revision = useRef(0);
+  const switching = useRef(false);
+  const mounted = useRef(true);
 
   useEffect(() => {
-    const coordinator = coordinatorRef.current!;
-    coordinator.setMounted(true);
+    mounted.current = true;
     return () => {
-      coordinator.setMounted(false);
+      mounted.current = false;
     };
+  }, []);
+
+  // Ignore reads started before or during a mode change, or after unmount.
+  const apply = useCallback((version: number, data: RuntimeMode) => {
+    if (mounted.current && version === revision.current && !switching.current) {
+      setMode(data.supported ? data.mode : "");
+    }
   }, []);
 
   const loadOverview = useCallback(async () => {
-    return coordinatorRef.current!.runOverviewLoad(() => api.getRuntimeOverview());
-  }, []);
-
-  const prewarmOverview = useCallback(async () => {
-    return coordinatorRef.current!.runOverviewLoad(() => api.getRuntimeOverview());
-  }, []);
-
-  const prewarmMode = useCallback(async () => {
-    return coordinatorRef.current!.runModeLoad(() => api.getRuntimeMode(), {
-      markPrewarm: true,
+    const version = ++revision.current;
+    const data = await api.getRuntimeOverview().catch((error) => {
+      apply(version, { mode: "", supported: false });
+      throw error;
     });
-  }, []);
-
-  const cancelPrewarm = useCallback(() => {
-    coordinatorRef.current!.cancelPrewarm();
-  }, []);
+    apply(version, {
+      mode: data.clash_mode,
+      supported: Boolean(
+        data.online && data.deployment_mode !== "client_only" && data.clash_mode_supported
+      ),
+    });
+    return data;
+  }, [apply]);
 
   useEffect(() => {
-    const coordinator = coordinatorRef.current!;
-    coordinator.setEnabled(enabled);
-    if (onOverview) {
-      coordinator.clearPrewarm();
+    if (!enabled) {
+      revision.current++;
+      if (!switching.current) setMode("");
       return;
     }
-    if (!enabled) return;
-
-    let cancelled = false;
-    let recoveredFromPrewarmFailure = false;
-    let unsubscribePrewarmFailure: (() => void) | null = null;
+    if (onOverview) return;
     const refresh = async () => {
-      if (cancelled) return;
-      await coordinator.runModeLoad(() => api.getRuntimeMode(), {
-        isActive: () => !cancelled,
-      });
+      const version = ++revision.current;
+      try {
+        apply(version, await api.getRuntimeMode());
+      } catch {
+        apply(version, { mode: "", supported: false });
+      }
     };
-
-    if (!coordinator.isPrewarmCurrent()) {
-      void refresh();
-    } else if (coordinator.isPrewarmPending()) {
-      unsubscribePrewarmFailure = coordinator.onPrewarmFailure(() => {
-        if (cancelled || recoveredFromPrewarmFailure) return;
-        recoveredFromPrewarmFailure = true;
-        unsubscribePrewarmFailure?.();
-        unsubscribePrewarmFailure = null;
-        void refresh();
-      });
-    }
+    void refresh();
     const timer = window.setInterval(() => {
       void refresh();
     }, 30_000);
     return () => {
-      cancelled = true;
-      unsubscribePrewarmFailure?.();
-      unsubscribePrewarmFailure = null;
       window.clearInterval(timer);
+      revision.current++;
     };
-  }, [enabled, onOverview]);
+  }, [enabled, onOverview, apply]);
 
   const change = useCallback(
     async (next: ClashMode) => {
-      const outcome = await coordinatorRef.current!.runModeSwitch(next, (target) =>
-        api.setRuntimeMode(target)
-      );
-      if (!outcome.started) return;
-      if (outcome.error) {
-        flash("error", outcome.error instanceof Error ? outcome.error.message : "运行模式切换失败");
-      } else {
+      if (switching.current || next === mode) return;
+      switching.current = true;
+      setPending(true);
+      try {
+        const result = await api.setRuntimeMode(next);
+        if (mounted.current) {
+          setMode(result.supported ? result.mode : "");
+        }
         flash(
           "ok",
           `已切换为${options.find((item) => item.mode === next)?.label}模式（仅运行时生效，不修改策略配置）`
         );
+      } catch (error) {
+        flash("error", error instanceof Error ? error.message : "运行模式切换失败");
+      } finally {
+        revision.current++;
+        switching.current = false;
+        if (mounted.current) {
+          setPending(false);
+        }
       }
     },
-    [flash]
+    [mode, flash]
   );
 
-  return {
-    mode: enabled ? mode : "",
-    pending,
-    change,
-    loadOverview,
-    prewarmOverview,
-    prewarmMode,
-    cancelPrewarm,
-  };
+  return { mode: enabled ? mode : "", pending, change, loadOverview };
 }
 
 export type ModeControl = ReturnType<typeof useRuntimeMode>;
