@@ -553,4 +553,29 @@ test("user-facing labels and new multi-gateway UI contain zero forbidden jargon,
     const src = fs.readFileSync(new URL(rel, import.meta.url), "utf8");
     assert.equal(src.includes("hover:underline"), false, `${rel} must not contain hover:underline`);
   }
+
+  // Verify single-gateway subtle HA guidance & guide button wiring without underline
+  const poolCardSrc = fs.readFileSync(
+    new URL("../src/components/GatewayPoolCard.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.equal(
+    poolCardSrc.includes("如需双机热备，在第二台机器部署纯备网关后点「添加备用网关」接入；运行时主备切换不依赖控制面。"),
+    true,
+    "GatewayPoolCard single-gateway state must include concise HA guidance"
+  );
+  assert.equal(
+    poolCardSrc.includes('data-testid="gateway-pool-guide-btn"'),
+    true,
+    "GatewayPoolCard should expose subtle no-underline guide trigger"
+  );
+  const settingsSrc = fs.readFileSync(
+    new URL("../src/pages/SystemSettings.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    settingsSrc,
+    /<GatewayPoolCard[\s\S]*onOpenGuide=\{onOpenGuide\}/,
+    "SystemSettings must wire onOpenGuide to GatewayPoolCard"
+  );
 });

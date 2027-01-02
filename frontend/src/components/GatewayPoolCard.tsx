@@ -19,6 +19,7 @@ import {
 import { api } from "../api/client";
 import { Modal } from "./Modal";
 import { HaClusterPanel } from "./HaClusterPanel";
+import type { GuideTabId } from "./NetworkingGuideModal";
 import { useToast } from "./ToastProvider";
 import { SecretInput, SegmentedControl } from "./ui";
 import type {
@@ -51,6 +52,7 @@ export interface GatewayPoolCardProps {
   gatewayNetwork?: GatewayNetworkInfo | null;
   versionDriftWarning?: string | null;
   refreshSignal?: number;
+  onOpenGuide?: (tab?: GuideTabId) => void;
   onPoolChanged?: () => void | Promise<void>;
 }
 
@@ -68,6 +70,7 @@ export function GatewayPoolCard({
   gatewayNetwork,
   versionDriftWarning,
   refreshSignal = 0,
+  onOpenGuide,
   onPoolChanged,
 }: GatewayPoolCardProps) {
   const { flash } = useToast();
@@ -627,7 +630,7 @@ export function GatewayPoolCard({
           className="rounded-xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap"
           style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <span className="pg-role-icon">
               <Server size={15} />
             </span>
@@ -636,7 +639,7 @@ export function GatewayPoolCard({
                 多网关池
               </div>
               <div className="text-[11.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
-                接入备用网关后，发布时会先同步备机，再更新主网关。
+                如需双机热备，在第二台机器部署纯备网关后点「添加备用网关」接入；运行时主备切换不依赖控制面。
               </div>
             </div>
           </div>
@@ -650,6 +653,16 @@ export function GatewayPoolCard({
               >
                 <RefreshCw size={12} className={refreshingPool ? "animate-spin" : ""} />
                 重试
+              </button>
+            )}
+            {onOpenGuide && (
+              <button
+                type="button"
+                className="pg-text-btn"
+                data-testid="gateway-pool-guide-btn"
+                onClick={() => onOpenGuide("routers")}
+              >
+                组网指南
               </button>
             )}
             <button

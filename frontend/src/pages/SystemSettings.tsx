@@ -2250,6 +2250,7 @@ export function SystemSettings({
                   gatewayNetwork={gatewayNetwork}
                   versionDriftWarning={kernelCaps?.version_drift_warning}
                   refreshSignal={poolRefreshSignal}
+                  onOpenGuide={onOpenGuide}
                   onPoolChanged={async () => {
                     await Promise.all([fetchKernelCapabilities(true), onSettingsChanged()]);
                   }}

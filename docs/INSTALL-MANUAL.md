@@ -284,6 +284,106 @@ chmod 600 secrets/*.json
 
 ---
 
+## 可选：扩展为双机高可用（添加纯备网关与浮动 VIP）
+
+当你想避免单台网关重启维护、内核升级或突发断电导致全家断网、断 `:53` DNS 时，可以在同一二层局域网内加装一台纯备网关，把现有单机无损升级为双机浮动 VIP 热备集群（无需 `keepalived`，主路由也无需配置 VRRP）。
+
+### 运行时切换不依赖控制面（2 机 vs 3 机怎么选）
+
+- **主备切换完全不靠面板（控制面）**：启用高可用后，主备两台网关各自把集群配置保存在本地 `ha-config.json`，直接通过单播 UDP（默认 `5394`）互发认证心跳、各自用二层 ARP 探主路由作仲裁并自行挂/摘浮动 VIP。哪怕主网关和跑在上面的 Web 面板一起整机断电，备用网关约 **3 秒**自动接管上网和 `:53` DNS。
+- **常规 2 机（推荐绝大多数用户）**：主节点跑 `panel + gateway`（双容器分离栈、Linux `systemd` 分离模式或一体化 `aio`），备节点只跑纯 `gateway`。主节点整机断电期间上网和 DNS 照常不断，只是暂时打不开 Web 面板、收不到主节点发出的告警通知，主节点开机后面板自动恢复。
+- **进阶 3 机（可选）**：如果希望主网关整机断电时 Web 面板照常能打开、切换通知照常发送，可以把 `panel` 单独部署在第 3 台常开机器（如 NAS），两台网关都只跑纯数据面 `gateway`。
+
+### 已有单机无损升级 5 步速查
+
+1. **升级原单机**：将现有单机升级到支持高可用的版本（`v3.0+`），原单机配置和流量零改动；
+2. **装第二台纯备网关**：准备第二台同网段 Linux 机器，只部署纯备网关（下方 Docker 或 `systemd` 二选一，不用装面板）；
+3. **令牌接入网关池**：打开主面板 **「系统设置 → 2. 代理网关与模板 → 多网关池」** 点 **「添加备用网关」** 生成一次性接入令牌，在备机执行 `policygate gateway join --token-stdin` 入群，自动同步配置与内置 DNS；
+4. **配置高可用并演练**：在 **「双机高可用（浮动 VIP）」** 表单填好空闲浮动 VIP 与主路由仲裁 IP → 点 **「保存配置」** → **「运行预检」** → **「启用高可用」** → 用 1 台测试设备测通并点 **「切换演练」**；
+5. **切换主路由完成上线**：把主路由的策略路由下一跳（`pbr_return`）和 DHCP 网关/DNS 改成浮动 VIP（PBR 源地址同时排除主备两台网关 IP），完成上线。
+
+### 第二台机器安装纯备网关（二选一）
+
+备机的网络模式、代理引擎和网卡规划必须与主网关保持一致（例如双网卡中转口 `pbr_return` 或单网卡旁路由 `side_router`），且宿主机需放行主备间单播 UDP `5394`，并将 TCP `9096`（控制口）与 TCP `9095`（监控口）限制为仅允许主面板访问。
+
+#### 路径 A：Docker 纯备网关（`docker-compose.gateway.yml`）
+
+1. 在备用宿主机（示例 `192.168.1.3`）生成 `0600` 控制令牌并准备未追踪的 `.env.gateway`（显式指定 `v3.0+` 镜像 `GATEWAY_IMAGE` 或本地 `--build`，核对网卡和 `GATEWAY_LAN_IP`）：
+   ```bash
+   umask 077
+   mkdir -p ./secrets && chmod 700 ./secrets
+   openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
+   ```
+   ```ini
+   # .env.gateway 示例（双网卡中转口 pbr_return；单网卡 side_router 留空中转口两项）
+   GATEWAY_IMAGE=ghcr.io/jsl9208/policygate-gateway:3.0.0
+   GATEWAY_CTL_LISTEN=192.168.1.3:9096
+   GATEWAY_NETWORK_MODE=pbr_return
+   GATEWAY_PROXY_ENGINE=tproxy
+   GATEWAY_LAN_IFACE=eth0
+   GATEWAY_LAN_SUBNET=192.168.1.0/24
+   GATEWAY_LAN_IP=192.168.1.3
+   GATEWAY_TRANSIT_IFACE=eth0.90
+   GATEWAY_PBR_GW=10.0.0.1
+   PBR_PEER_IP=10.0.0.1
+   GATEWAY_BUILTIN_DNS_ENABLED=1
+   GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
+   ```
+2. 启动纯备网关并用面板生成的一次性接入令牌加入网关池（令牌经标准输入传入，避免留在命令历史或进程列表中）：
+   ```bash
+   docker compose -f docker-compose.gateway.yml --env-file .env.gateway up -d
+   # 本地源码构建改用：docker compose -f docker-compose.gateway.yml --env-file .env.gateway up -d --build
+
+   printf '%s\n' "$POLICYGATE_JOIN_TOKEN" | docker exec -i policygate-gateway \
+     policygate gateway join \
+     --panel http://192.168.1.2:8080 \
+     --ctl-url http://192.168.1.3:9096 \
+     --api-url http://192.168.1.3:9095 \
+     --name "备用网关 B" \
+     --token-stdin --json
+   ```
+
+#### 路径 B：Linux 原生 `systemd` 纯备网关（`--mode gateway`）
+
+按 [systemd 安装与运维手册](SYSTEMD-INSTALL.md) 校验 `v3.0+` 安装脚本与 `SHA256SUMS` 后，显式指定与主网关一致的网络模式（`install` 默认 `--gateway-network-mode none`，双网卡中转口 `pbr_return` 与单网卡旁路由 `side_router` 参数需与主网关一致）：
+
+```bash
+# 双网卡中转口（主路由 PBR）模式：
+sudo bash policygate-systemd.sh install --mode gateway \
+  --gateway-network-mode pbr-return --pbr-gw 10.0.0.1
+
+# 单网卡旁路由模式：
+sudo bash policygate-systemd.sh install --mode gateway \
+  --gateway-network-mode side-router
+
+sudo policygate-manage status
+```
+
+核对 `/etc/policygate/policygate.env` 中的 `GATEWAY_LAN_IFACE`、`GATEWAY_LAN_IP`（及 `pbr_return` 的 `GATEWAY_TRANSIT_IFACE`）后，用面板生成的一次性接入令牌加入：
+
+```bash
+printf '%s\n' "$POLICYGATE_JOIN_TOKEN" | sudo env \
+  GATEWAY_CTL_TOKEN_FILE=/etc/policygate/gateway-ctl.token \
+  /opt/policygate/current/bin/policygate gateway join \
+  --panel http://192.168.1.2:8080 \
+  --ctl-url http://192.168.1.3:9096 \
+  --api-url http://192.168.1.3:9095 \
+  --name "备用网关 B" \
+  --token-stdin --json
+```
+
+> 若主面板仅监听 `127.0.0.1:8080`、备机无法反向直连，可在面板「添加备用网关」弹窗切到 **「手动填写」**，录入备机控制地址与令牌后点行内 **「补发」**。
+
+### 可复制给 AI 助手的升级提示词
+
+```text
+请先阅读当前仓库的 docs/HA-BY-AGENT.md，严格按照其中的 [AUTO] / [NEED_HUMAN] 边界和安全红线，分阶段带我把现有单机 PolicyGate 扩展为双机高可用（浮动 VIP）集群：先核对两台宿主机网络与 IP 规划、部署纯备网关并接入网关池，再依次完成高可用配置保存、面板预检、启用高可用、单台测试设备验证和切换演练；在确认全部通过并给出明确回滚方案前，绝不要擅自修改我的主路由配置，也不要在聊天或日志中输出任何令牌、密钥或订阅链接。
+```
+
+完整的 13 项预检排障、单机灰度验证、切换演练与回滚步骤见 [**双网关高可用（浮动 VIP）运维手册**](HA-BY-AGENT.md)；双机拓扑图与各主流主路由改浮动 VIP 指引见 [**图文组网、双容器分离与断网自救手册**](NETWORKING-GUIDE.md#35-双网关高可用浮动-vip-拓扑)。
+
+---
+
 ## 验收与回滚速查表
 
 ### 1. 一键链路体检标准
@@ -318,5 +418,6 @@ chmod 600 secrets/*.json
 - [运维 Agent 标准化技能](../skills/policygate-ops/SKILL.md) — 可复用自动化部署与排障 Skill
 - [原生 `sing-box` 网关栈指南](NATIVE-GATEWAY-STACK.md) — 原生栈架构、双模式、升级回滚、迁移与 LXC 旁挂验收
 - [AI 助手辅助安装操作手册](INSTALL-BY-AGENT.md) — 通用运维 Agent 分阶段引导安装 Runbook
+- [双网关高可用（浮动 VIP）运维手册](HA-BY-AGENT.md) — 纯备网关部署、令牌接入、13 项预检、切换演练与回滚
 - [UniFi PBR 同拓扑部署指南](UNIFI-PBR-TOPOLOGY.md) — 主路由 Exclude NAT 与对称回程底层解析
 - [外部订阅使用指南](EXTERNAL-SUBSCRIPTIONS.md) — 订阅格式、三端协议兼容性与过滤规则

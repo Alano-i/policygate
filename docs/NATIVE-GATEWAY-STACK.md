@@ -425,3 +425,31 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
 
 - [ ] 阶段 C 全项通过后，逐步扩大主路由 PBR 生效范围（或切换 DHCP 网关与 DNS）。
 - [ ] **完整紧急回退**：保留原网关待机 7 天；若出现异常，在主路由禁用 PBR 规则或恢复 DHCP 网关；若全屋 DHCP Option 6 已唯一指向已停机的 PolicyGate，同步恢复主路由可用 DNS、刷新终端租约并以 `dig +short www.baidu.com` 验收恢复。
+
+---
+
+## 7. 独立纯备网关部署模式（`docker-compose.gateway.yml`）
+
+如需把单机双容器分离栈扩展为双机高可用（浮动 VIP）集群，第二台同网段 Linux 宿主机无需部署 `panel` 或外接 `dns`，直接使用专用编排文件 **`docker-compose.gateway.yml`** 运行纯数据面 `gateway` 容器即可：
+
+- **最小容器与权限边界**：`docker-compose.gateway.yml` 仅包含单个 `gateway` 服务，沿用 `network_mode: host` 与 `cap_drop: [ALL]` + `[NET_ADMIN, NET_RAW, NET_BIND_SERVICE]` 非特权边界，默认开启内置 `:53` DNS，并将 `GATEWAY_CTL_LISTEN` 默认设为 `0.0.0.0:9096`（建议在未追踪的 `.env.gateway` 中显式收紧为备机固定 LAN IP，如 `192.168.1.3:9096`，且仅对主面板放行 TCP `9096` / `9095`，主备之间放行单播 UDP `5394`）。
+- **配置与版本对齐**：不要直接修改受追踪的 `docker-compose.gateway.yml`；在未追踪的 `.env.gateway` 中显式指定 `v3.0+` 的 `GATEWAY_IMAGE`（或本地加 `--build` 构建），确保 `GATEWAY_NETWORK_MODE`、`GATEWAY_PROXY_ENGINE`、`GATEWAY_LAN_IFACE` 以及双网卡中转口（主路由 PBR）的 `GATEWAY_TRANSIT_IFACE` / `GATEWAY_PBR_GW` 与主网关一致，并把 `GATEWAY_LAN_IP` 设为备机固定 IP（如 `192.168.1.3`）。
+- **启动与令牌入群**：
+  ```bash
+  umask 077
+  mkdir -p ./secrets && chmod 700 ./secrets
+  openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
+
+  docker compose -f docker-compose.gateway.yml --env-file .env.gateway config -q
+  docker compose -f docker-compose.gateway.yml --env-file .env.gateway up -d
+  # 本地源码构建改用：docker compose -f docker-compose.gateway.yml --env-file .env.gateway up -d --build
+
+  printf '%s\n' "$POLICYGATE_JOIN_TOKEN" | docker exec -i policygate-gateway \
+    policygate gateway join \
+    --panel http://192.168.1.2:8080 \
+    --ctl-url http://192.168.1.3:9096 \
+    --api-url http://192.168.1.3:9095 \
+    --name "备用网关 B" \
+    --token-stdin --json
+  ```
+- **运行时高可用与完整手册**：高可用启用后，主备两台 `gateway` 各自在本地持久化集群配置并直接经 UDP `5394` 心跳与主路由 ARP 仲裁维护浮动 VIP，运行时切换不依赖 `panel`。完整的 2 机/3 机选型、13 项预检、单机灰度、切换演练与回滚步骤见 [**双网关高可用（浮动 VIP）运维手册**](HA-BY-AGENT.md)。

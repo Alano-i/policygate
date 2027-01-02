@@ -1,6 +1,6 @@
 # Linux 原生二进制与 systemd
 
-适用于以 systemd 为 PID 1 的 Debian / Ubuntu VM 或 LXC，支持 amd64、arm64。安装机无需 Docker、Go 或 Node.js。默认 `stack` 由两个服务共享本地 Unix 套接字（UDS），网关托管 sing-box 和 DNS。仅升级面板时这两个进程继续运行。选择 `--mode aio` 后由一个服务承载两个角色，每次升级都会中断转发和 DNS。
+适用于以 systemd 为 PID 1 的 Debian / Ubuntu VM 或 LXC，支持 amd64、arm64。安装机无需 Docker、Go 或 Node.js。默认 `stack` 由两个服务共享本地 Unix 套接字（UDS），网关托管 sing-box 和 DNS。仅升级面板时这两个进程继续运行。选择 `--mode aio` 后由一个服务承载两个角色，每次升级都会中断转发和 DNS。双机高可用场景的备用宿主机可使用 `--mode gateway` 仅安装纯备网关服务。
 
 ## 下载、校验和安装
 
@@ -64,6 +64,42 @@ sudo bash scripts/policygate-systemd.sh install --mode stack --package "$pkg" \
 - **透明转发**。先按[组网指南](NETWORKING-GUIDE.md)核实网卡与回程。首次安装可选 `--gateway-network-mode side-router` 或 `--gateway-network-mode pbr-return --pbr-gw <中转网关IPv4>`，自动推断网卡。多网卡建议先用 `none`，再在环境文件指定 `GATEWAY_NETWORK_MODE=side_router` 或 `pbr_return`、`GATEWAY_LAN_IFACE`、`GATEWAY_LAN_IP`、`GATEWAY_LAN_SUBNET`，PBR 另设 `GATEWAY_TRANSIT_IFACE` 与 `GATEWAY_PBR_GW`。托管的 `policygate-gateway.service` 与 `policygate-aio.service` 默认按 `After=network-online.target networking.service systemd-networkd-wait-online.service` 排序启动；`pbr_return` 模式启动时自动重试瞬态中转网卡/路由就绪，并在运行期通过无损 `reconcile` 自动自愈 `table 90` 路由漂移（默认每 5 秒检测一次，可在 `/etc/policygate/policygate.env` 中通过 `GATEWAY_DATAPLANE_WATCH_INTERVAL_SEC` 调整或设为 `0` 关闭）。变更前先撤回上游引流，停止网关以旧参数清理规则，再编辑文件并启动。只放行一台测试终端验证。
 - **LXC**。在宿主机确认 `nf_tables`、`nft_tproxy`、`nf_tproxy_ipv4`、`nf_conntrack` 可用，内建模块可能不显示在列表里。来宾需要网络管理、原始套接字和低端口绑定能力。只读 `/proc/sys` 可在宿主机为来宾预设参数。无法委派必要权限时改用 VM。安装器只维护自己创建的 `/etc/sysctl.d/99-policygate.conf`，卸载不重设运行中共享的内核参数。
 - **排查**。使用 `sudo journalctl -u policygate-gateway -u policygate-panel -n 80 --no-pager` 或 `sudo journalctl -eu policygate-aio`。使用 `systemctl edit` 创建覆盖项，保持托管 unit 原样。单独改面板配置后只需 `sudo systemctl restart policygate-panel`。
+
+## 纯备网关安装与入群（`--mode gateway`，双机高可用）
+
+第二台同网段 Linux 机器作为双机高可用备用节点时，无需部署 `panel`，使用 `--mode gateway` 仅安装并托管 `policygate-gateway.service`。该模式会自动在 `/etc/policygate/policygate.env` 写入 `GATEWAY_CTL_LISTEN=0.0.0.0:9096`，跳过面板服务和 `/etc/policygate/panel.env`，并在预检阶段检查 `9096` 控制端口。
+
+1. **只读预检与安装**（`install` 默认 `--gateway-network-mode none`，装备机时务必指定与主网关一致的网络模式：双网卡中转口用 `pbr-return`，单网卡旁路由用 `side-router`）：
+   ```bash
+   # 先跑预检（单网卡旁路由把 pbr-return 改为 side-router）：
+   sudo bash policygate-systemd.sh preflight --mode gateway \
+     --gateway-network-mode pbr-return --pbr-gw 10.0.0.1
+
+   # 双网卡中转口（主路由 PBR）模式安装：
+   sudo bash policygate-systemd.sh install --mode gateway \
+     --gateway-network-mode pbr-return --pbr-gw 10.0.0.1
+
+   # 单网卡旁路由模式安装：
+   sudo bash policygate-systemd.sh install --mode gateway \
+     --gateway-network-mode side-router
+   ```
+2. **核对配置与运行状态**：确认 `/etc/policygate/policygate.env` 中的 `GATEWAY_LAN_IFACE`、`GATEWAY_LAN_IP`（如 `192.168.1.3`）以及 `pbr_return` 的 `GATEWAY_TRANSIT_IFACE`、`GATEWAY_PBR_GW` 与主网关规划一致，可按需把 `GATEWAY_CTL_LISTEN` 收紧为 `192.168.1.3:9096` 后重启 `policygate-gateway`；防火墙放行主备间单播 UDP `5394`，并仅对主面板放行 TCP `9096` 与 `9095`：
+   ```bash
+   sudo policygate-manage check-credentials gateway
+   sudo policygate-manage status
+   ```
+3. **加入主面板网关池**：在主面板 **「系统设置 → 2. 代理网关与模板 → 多网关池 → 添加备用网关」** 生成一次性接入令牌。由于默认仅将 `policygate-manage` 软链到 `/usr/local/bin/`，执行入群命令需调用 `/opt/policygate/current/bin/policygate` 并传入 `GATEWAY_CTL_TOKEN_FILE`：
+   ```bash
+   printf '%s\n' "$POLICYGATE_JOIN_TOKEN" | sudo env \
+     GATEWAY_CTL_TOKEN_FILE=/etc/policygate/gateway-ctl.token \
+     /opt/policygate/current/bin/policygate gateway join \
+     --panel http://192.168.1.2:8080 \
+     --ctl-url http://192.168.1.3:9096 \
+     --api-url http://192.168.1.3:9095 \
+     --name "备用网关 B" \
+     --token-stdin --json
+   ```
+4. 后续在主面板配置浮动 VIP、执行 13 项预检、启用高可用与切换演练的完整步骤见 [**双网关高可用（浮动 VIP）运维手册**](HA-BY-AGENT.md)。
 
 ## 升级、回滚与卸载
 
