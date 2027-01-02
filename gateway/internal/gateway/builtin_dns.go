@@ -2,24 +2,44 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
+const (
+	dnsServeBackoffInitial = 5 * time.Millisecond
+	dnsServeBackoffMax     = 1 * time.Second
+)
+
+type dnsUDPConn interface {
+	ReadMsgUDPAddrPort(b, oob []byte) (n, oobn, flags int, addr netip.AddrPort, err error)
+	WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oobn int, err error)
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+	SetWriteDeadline(t time.Time) error
+	LocalAddr() net.Addr
+	Close() error
+}
+
 type builtinDNS struct {
-	cfg     builtinDNSConfig
-	rules   dnsRuleStore
-	log     dnsQueryLog
-	cache   dnsCache
-	tcp     net.Listener
-	udp     *net.UDPConn
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	running atomic.Bool
+	cfg         builtinDNSConfig
+	rules       dnsRuleStore
+	log         dnsQueryLog
+	cache       dnsCache
+	tcp         net.Listener
+	udp         dnsUDPConn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	running     atomic.Bool
+	activeLoops atomic.Int32
 
 	envUpstreams dnsUpstreamsSnapshot
 	upstreams    atomic.Pointer[dnsUpstreamsSnapshot]
@@ -101,6 +121,7 @@ func (d *builtinDNS) Start() error {
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.log.entries = make([]dnsLogEntry, d.cfg.LogCapacity)
 	d.cache.entries = make(map[string]dnsCacheEntry)
+	d.activeLoops.Store(2)
 	d.running.Store(true)
 	d.wg.Add(2)
 	go d.serveUDP()
@@ -114,8 +135,12 @@ func (d *builtinDNS) Shutdown(ctx context.Context) error {
 	}
 	d.running.Store(false)
 	d.cancel()
-	d.tcp.Close()
-	d.udp.Close()
+	if d.tcp != nil {
+		d.tcp.Close()
+	}
+	if d.udp != nil {
+		d.udp.Close()
+	}
 	done := make(chan struct{})
 	go func() { d.wg.Wait(); close(done) }()
 	select {
@@ -126,17 +151,82 @@ func (d *builtinDNS) Shutdown(ctx context.Context) error {
 	}
 }
 
+func isTransientDNSServeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.EINTR,
+			syscall.EAGAIN,
+			syscall.EMFILE,
+			syscall.ENFILE,
+			syscall.ENOBUFS,
+			syscall.ENOMEM,
+			syscall.ECONNABORTED,
+			syscall.ECONNRESET:
+			return true
+		}
+		if errno == syscall.EWOULDBLOCK {
+			return true
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return true
+		}
+		if tempErr, ok := any(netErr).(interface{ Temporary() bool }); ok && tempErr.Temporary() {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *builtinDNS) sleepServeBackoff(backoff time.Duration) (time.Duration, bool) {
+	if backoff <= 0 {
+		backoff = dnsServeBackoffInitial
+	}
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-d.ctx.Done():
+		return 0, false
+	case <-timer.C:
+		next := backoff * 2
+		if next > dnsServeBackoffMax {
+			next = dnsServeBackoffMax
+		}
+		return next, true
+	}
+}
+
 func (d *builtinDNS) serveUDP() {
 	defer d.wg.Done()
-	defer d.running.Store(false)
+	defer func() {
+		if d.activeLoops.Add(-1) <= 0 {
+			d.running.Store(false)
+		}
+	}()
 	slots := make(chan struct{}, 256)
 	buf := make([]byte, 65535)
 	oob := make([]byte, 128)
+	var backoff time.Duration
 	for {
 		n, addr, replyOOB, err := readDNSUDP(d.udp, buf, oob)
 		if err != nil {
-			return
+			if d.ctx.Err() != nil || errors.Is(err, net.ErrClosed) || !isTransientDNSServeError(err) {
+				return
+			}
+			var ok bool
+			backoff, ok = d.sleepServeBackoff(backoff)
+			if !ok {
+				return
+			}
+			continue
 		}
+		backoff = 0
 		select {
 		case slots <- struct{}{}:
 			pkt := append([]byte(nil), buf[:n]...)
@@ -156,13 +246,27 @@ func (d *builtinDNS) serveUDP() {
 
 func (d *builtinDNS) serveTCP() {
 	defer d.wg.Done()
-	defer d.running.Store(false)
+	defer func() {
+		if d.activeLoops.Add(-1) <= 0 {
+			d.running.Store(false)
+		}
+	}()
 	slots := make(chan struct{}, 128)
+	var backoff time.Duration
 	for {
 		conn, err := d.tcp.Accept()
 		if err != nil {
-			return
+			if d.ctx.Err() != nil || errors.Is(err, net.ErrClosed) || !isTransientDNSServeError(err) {
+				return
+			}
+			var ok bool
+			backoff, ok = d.sleepServeBackoff(backoff)
+			if !ok {
+				return
+			}
+			continue
 		}
+		backoff = 0
 		select {
 		case slots <- struct{}{}:
 			d.wg.Add(1)
@@ -312,6 +416,14 @@ func exchangeDNS(ctx context.Context, upstream, network string, pkt []byte) ([]b
 	return buf[:n], err
 }
 
+func randomDNSTXID() (uint16, error) {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	return dnsBE.Uint16(b[:]), nil
+}
+
 func (d *builtinDNS) forwardTo(upstream, network string, pkt []byte, q dnsMessage) ([]byte, dnsMessage, error) {
 	ctx, cancel := context.WithTimeout(d.ctx, d.cfg.Timeout)
 	defer cancel()
@@ -319,19 +431,30 @@ func (d *builtinDNS) forwardTo(upstream, network string, pkt []byte, q dnsMessag
 }
 
 func queryDNS(ctx context.Context, upstream, network string, pkt []byte, q dnsMessage) ([]byte, dnsMessage, error) {
+	if len(pkt) < 12 {
+		return nil, dnsMessage{}, errDNSWire
+	}
 	netw := network
 	for {
-		out, err := exchangeDNS(ctx, upstream, netw, pkt)
+		upID, err := randomDNSTXID()
 		if err != nil {
 			return nil, dnsMessage{}, err
 		}
-		if len(out) < 12 || dnsBE.Uint16(out) != q.id || out[2]&0x80 == 0 {
+		req := append([]byte(nil), pkt...)
+		dnsBE.PutUint16(req[:2], upID)
+
+		out, err := exchangeDNS(ctx, upstream, netw, req)
+		if err != nil {
+			return nil, dnsMessage{}, err
+		}
+		if len(out) < 12 || dnsBE.Uint16(out) != upID || out[2]&0x80 == 0 {
 			return nil, dnsMessage{}, errDNSWire
 		}
 		if netw == "udp" && out[2]&2 != 0 {
 			netw = "tcp"
 			continue
 		}
+		dnsBE.PutUint16(out[:2], q.id)
 		m, err := parseDNS(out, true)
 		if err != nil || m.name != q.name || m.qtype != q.qtype || m.class != q.class {
 			return nil, m, errDNSWire

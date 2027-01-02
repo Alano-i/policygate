@@ -150,6 +150,8 @@ func (c *dnsCache) lookup(key string, q dnsMessage) ([]byte, string, string, uin
 	return nil, "", "", c.generation
 }
 
+const maxDNSCacheTTL uint32 = 3600
+
 func (c *dnsCache) put(key string, generation uint64, q, m dnsMessage, pkt []byte, upstream, reason string) {
 	if m.flags&(dnsTC|15) != 0 || m.end != q.end || dnsBE.Uint16(pkt[6:]) != 1 ||
 		dnsBE.Uint32(pkt[8:]) != 0 || len(m.answers) != 1 || m.answers[0].TTL == 0 || m.answers[0].TTL > 0x7fffffff ||
@@ -157,6 +159,13 @@ func (c *dnsCache) put(key string, generation uint64, q, m dnsMessage, pkt []byt
 		dnsBE.Uint16(pkt[q.end+4:]) != 1 {
 		return
 	}
+	ttl := m.answers[0].TTL
+	if ttl > maxDNSCacheTTL {
+		ttl = maxDNSCacheTTL
+	}
+	wire := append([]byte(nil), pkt...)
+	dnsBE.PutUint32(wire[q.end+6:], ttl)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation != c.generation {
@@ -169,9 +178,9 @@ func (c *dnsCache) put(key string, generation uint64, q, m dnsMessage, pkt []byt
 		}
 	}
 	c.entries[key] = dnsCacheEntry{
-		wire:     append([]byte(nil), pkt...),
+		wire:     wire,
 		stored:   time.Now(),
-		ttl:      m.answers[0].TTL,
+		ttl:      ttl,
 		upstream: upstream,
 		reason:   reason,
 	}

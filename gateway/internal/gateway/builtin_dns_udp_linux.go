@@ -61,10 +61,10 @@ func dnsReplyOOB(oob []byte) []byte {
 	return mapped
 }
 
-func readDNSUDP(c *net.UDPConn, buf, oob []byte) (int, netip.AddrPort, []byte, error) {
+func readDNSUDP(c dnsUDPConn, buf, oob []byte) (int, netip.AddrPort, []byte, error) {
 	n, k, _, addr, err := c.ReadMsgUDPAddrPort(buf, oob)
 	return n, addr, dnsReplyOOB(oob[:k]), err
 }
-func writeDNSUDP(c *net.UDPConn, out, oob []byte, addr netip.AddrPort) {
+func writeDNSUDP(c dnsUDPConn, out, oob []byte, addr netip.AddrPort) {
 	_, _, _ = c.WriteMsgUDPAddrPort(out, oob, addr)
 }
