@@ -1453,3 +1453,295 @@ func decodeObj(t *testing.T, raw string) obj {
 	}
 	return asObj(v)
 }
+
+func TestRemoteAccessAllowedGatewayPorts(t *testing.T) {
+	baseReq := func(ra map[string]any, overlay map[string]any) []byte {
+		if overlay == nil {
+			overlay = map[string]any{
+				"inbounds": []map[string]any{
+					{"type": "tproxy", "tag": "tp", "listen": "::", "listen_port": 7893},
+				},
+				"experimental": map[string]any{
+					"clash_api": map[string]any{"external_controller": "127.0.0.1:9999"},
+				},
+			}
+		}
+		b, err := json.Marshal(map[string]any{
+			"compat":        map[string]any{"semver": "1.14.9", "tags_known": true, "tags": []string{"with_quic"}},
+			"overlay":       overlay,
+			"remote_access": ra,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("default off preserves exact original ACL order", func(t *testing.T) {
+		raw, err := Render(baseReq(map[string]any{
+			"enabled":            true,
+			"cert_chain_path":    "/certs/chain.pem",
+			"cert_key_path":      "/certs/key.pem",
+			"gateway_host_cidrs": []string{"192.0.2.2/32"},
+			"endpoints": []map[string]any{{
+				"tag":          "ra-home",
+				"protocol":     "anytls",
+				"listen_port":  4446,
+				"bind_address": "198.51.100.4",
+				"users":        []map[string]any{{"name": "ra-u-admin", "secret": "anytls-secret-0123456789"}},
+				"scope":        "lan_only",
+				"lan_cidrs":    []string{"192.0.2.0/24"},
+			}},
+		}, nil))
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Route struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal([]byte(out.Content), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Route.Rules[0]["ip_cidr"] == nil || doc.Route.Rules[0]["action"] != "reject" {
+			t.Fatalf("expected rules[0] protected reject when default off, got %+v", doc.Route.Rules[0])
+		}
+		if doc.Route.Rules[1]["domain_regex"] == nil || doc.Route.Rules[1]["action"] != "reject" {
+			t.Fatalf("expected rules[1] domain_regex reject when default off, got %+v", doc.Route.Rules[1])
+		}
+		for _, r := range doc.Route.Rules {
+			if r["network"] == "tcp" && r["outbound"] == "ra-lan" {
+				t.Fatalf("unexpected host mgmt TCP rule when allowed_gateway_ports is empty: %+v", r)
+			}
+		}
+	})
+
+	t.Run("opt-in TCP host allowlist IPv4 and IPv6 with per-endpoint isolation", func(t *testing.T) {
+		raw, err := Render(baseReq(map[string]any{
+			"enabled":                 true,
+			"cert_chain_path":         "/certs/chain.pem",
+			"cert_key_path":           "/certs/key.pem",
+			"gateway_host_cidrs":      []string{"192.0.2.2/32", "2001:db8::2/128"},
+			"forbidden_gateway_ports": []int{9199},
+			"endpoints": []map[string]any{
+				{
+					"tag":                   "ra-home-v4",
+					"protocol":              "anytls",
+					"listen_port":           4446,
+					"bind_address":          "198.51.100.4",
+					"users":                 []map[string]any{{"name": "ra-u-admin", "secret": "anytls-secret-0123456789"}},
+					"scope":                 "lan_direct_exit",
+					"lan_cidrs":             []string{"192.0.2.0/24"},
+					"allowed_gateway_ports": []int{8080, 22, 8080},
+				},
+				{
+					"tag":                   "ra-home-v6",
+					"protocol":              "trojan",
+					"listen_port":           4447,
+					"bind_address":          "2001:db8::4",
+					"users":                 []map[string]any{{"name": "ra-u-guest", "secret": "trojan-secret-0123456789"}},
+					"scope":                 "lan_only",
+					"lan_cidrs":             []string{"2001:db8::/64"},
+					"allowed_gateway_ports": []int{},
+				},
+			},
+		}, nil))
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Route struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal([]byte(out.Content), &doc); err != nil {
+			t.Fatal(err)
+		}
+		rules := doc.Route.Rules
+		if rules[0]["action"] != "reject" || rules[0]["domain_regex"] == nil {
+			t.Fatalf("expected rules[0] domain_regex reject before host allowlist, got %+v", rules[0])
+		}
+		if rules[1]["network"] != "tcp" || rules[1]["outbound"] != "ra-lan" || rules[1]["ip_version"] != float64(4) {
+			t.Fatalf("expected rules[1] IPv4 TCP host allowlist, got %+v", rules[1])
+		}
+		if gotPorts, _ := json.Marshal(rules[1]["port"]); string(gotPorts) != "[22,8080]" {
+			t.Fatalf("expected sorted/deduped ports [22,8080], got %s", gotPorts)
+		}
+		if gotCIDRs, _ := json.Marshal(rules[1]["ip_cidr"]); string(gotCIDRs) != `["192.0.2.2/32","198.51.100.4/32"]` {
+			t.Fatalf("unexpected IPv4 host CIDRs: %s", gotCIDRs)
+		}
+		if rules[2]["network"] != "tcp" || rules[2]["outbound"] != "ra-lan" || rules[2]["ip_version"] != float64(6) {
+			t.Fatalf("expected rules[2] IPv6 TCP host allowlist, got %+v", rules[2])
+		}
+		if gotCIDRs, _ := json.Marshal(rules[2]["ip_cidr"]); string(gotCIDRs) != `["2001:db8::2/128"]` {
+			t.Fatalf("unexpected IPv6 host CIDRs: %s", gotCIDRs)
+		}
+		if rules[3]["action"] != "reject" || rules[3]["ip_cidr"] == nil {
+			t.Fatalf("expected rules[3] protected reject after mgmt rules, got %+v", rules[3])
+		}
+		protJSON, _ := json.Marshal(rules[3]["ip_cidr"])
+		for _, want := range []string{"192.0.2.2/32", "198.51.100.4/32", "2001:db8::2/128", "2001:db8::4/128", "127.0.0.0/8", "169.254.169.254/32"} {
+			if !strings.Contains(string(protJSON), want) {
+				t.Fatalf("protected reject missing %s: %s", want, protJSON)
+			}
+		}
+	})
+
+	t.Run("render-side dual blacklist rejects all forbidden ports", func(t *testing.T) {
+		for _, badPort := range []any{53, 1053, 7890, 7895, 9095, 9999, 7893, 4446, 4447, 9199, 0, 65536, "8080"} {
+			_, err := Render(baseReq(map[string]any{
+				"enabled":                 true,
+				"cert_chain_path":         "/certs/chain.pem",
+				"cert_key_path":           "/certs/key.pem",
+				"gateway_host_cidrs":      []string{"192.0.2.2/32"},
+				"forbidden_gateway_ports": []int{9199},
+				"endpoints": []map[string]any{
+					{
+						"tag":                   "ra-home",
+						"protocol":              "anytls",
+						"listen_port":           4446,
+						"bind_address":          "198.51.100.4",
+						"users":                 []map[string]any{{"name": "ra-u-admin", "secret": "anytls-secret-0123456789"}},
+						"scope":                 "lan_only",
+						"lan_cidrs":             []string{"192.0.2.0/24"},
+						"allowed_gateway_ports": []any{badPort},
+					},
+					{
+						"tag":          "ra-peer",
+						"protocol":     "trojan",
+						"listen_port":  4447,
+						"bind_address": "198.51.100.5",
+						"users":        []map[string]any{{"name": "ra-u-peer", "secret": "trojan-secret-0123456789"}},
+						"scope":        "lan_only",
+						"lan_cidrs":    []string{"192.0.2.0/24"},
+					},
+				},
+			}, nil))
+			if err == nil {
+				t.Fatalf("expected forbidden/invalid gateway port %v to fail render", badPort)
+			}
+		}
+	})
+
+	t.Run("invalid gateway_host_cidrs fail closed", func(t *testing.T) {
+		for _, badHost := range []string{
+			"127.0.0.1/32", "::1/128", "169.254.169.254/32", "fe80::1/128",
+			"ff02::1/128", "::ffff:192.0.2.2/128", "198.18.0.1/32",
+			"192.0.2.0/24", "0.0.0.0/32", "fd00:ec2::254/128",
+		} {
+			_, err := Render(baseReq(map[string]any{
+				"enabled":            true,
+				"cert_chain_path":    "/certs/chain.pem",
+				"cert_key_path":      "/certs/key.pem",
+				"gateway_host_cidrs": []string{badHost},
+				"endpoints": []map[string]any{{
+					"tag":                   "ra-home",
+					"protocol":              "anytls",
+					"listen_port":           4446,
+					"bind_address":          "198.51.100.4",
+					"users":                 []map[string]any{{"name": "ra-u-admin", "secret": "anytls-secret-0123456789"}},
+					"scope":                 "lan_only",
+					"lan_cidrs":             []string{"192.0.2.0/24"},
+					"allowed_gateway_ports": []int{8080},
+				}},
+			}, nil))
+			if err == nil {
+				t.Fatalf("expected invalid gateway_host_cidrs %q to fail render", badHost)
+			}
+		}
+	})
+
+	t.Run("checkManagedACL tamper matrix rejects every invariant violation", func(t *testing.T) {
+		raw, err := Render(baseReq(map[string]any{
+			"enabled":                 true,
+			"cert_chain_path":         "/certs/chain.pem",
+			"cert_key_path":           "/certs/key.pem",
+			"gateway_host_cidrs":      []string{"192.0.2.2/32"},
+			"forbidden_gateway_ports": []int{9199},
+			"endpoints": []map[string]any{{
+				"tag":                   "ra-home",
+				"protocol":              "anytls",
+				"listen_port":           4446,
+				"bind_address":          "198.51.100.4",
+				"users":                 []map[string]any{{"name": "ra-u-admin", "secret": "anytls-secret-0123456789"}},
+				"scope":                 "lan_only",
+				"lan_cidrs":             []string{"192.0.2.0/24"},
+				"allowed_gateway_ports": []int{22, 8080},
+			}},
+		}, nil))
+		if err != nil {
+			t.Fatalf("baseline render failed: %v", err)
+		}
+		var out struct{ Content string }
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		parseDoc := func() obj {
+			v, err := decode(json.NewDecoder(strings.NewReader(out.Content)), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return asObj(v)
+		}
+		runCheck := func(doc obj) (panicked bool) {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			checkManagedACL(doc, []string{"ra-home"}, false, 5, []string{"192.0.2.2/32"}, map[int]bool{9199: true})
+			return false
+		}
+		if runCheck(parseDoc()) {
+			t.Fatal("expected clean rendered doc to pass checkManagedACL")
+		}
+		cases := []struct {
+			name   string
+			tamper func(doc obj)
+		}{
+			{"udp network", func(doc obj) { doc.sub("route").objects("rules")[1].set("network", "udp") }},
+			{"missing network", func(doc obj) { doc.sub("route").objects("rules")[1].del("network") }},
+			{"missing auth_user", func(doc obj) { doc.sub("route").objects("rules")[1].del("auth_user") }},
+			{"unknown auth_user", func(doc obj) { doc.sub("route").objects("rules")[1].set("auth_user", []any{"ra-u-other"}) }},
+			{"host removed from protected", func(doc obj) {
+				r := doc.sub("route").objects("rules")[2]
+				var kept []any
+				for _, c := range r.arr("ip_cidr") {
+					if str(c) != "192.0.2.2/32" {
+						kept = append(kept, c)
+					}
+				}
+				r.set("ip_cidr", kept)
+			}},
+			{"uncontrolled host IP", func(doc obj) { doc.sub("route").objects("rules")[1].set("ip_cidr", []any{"192.0.2.99/32"}) }},
+			{"loopback host IP", func(doc obj) { doc.sub("route").objects("rules")[1].set("ip_cidr", []any{"127.0.0.1/32"}) }},
+			{"subnet instead of host /32", func(doc obj) { doc.sub("route").objects("rules")[1].set("ip_cidr", []any{"192.0.2.0/24"}) }},
+			{"blacklisted port 7895", func(doc obj) { doc.sub("route").objects("rules")[1].set("port", []any{float64(7895)}) }},
+			{"blacklisted inbound port 4446", func(doc obj) { doc.sub("route").objects("rules")[1].set("port", []any{float64(4446)}) }},
+			{"blacklisted extra port 9199", func(doc obj) { doc.sub("route").objects("rules")[1].set("port", []any{float64(9199)}) }},
+			{"wrong outbound ra-exit", func(doc obj) { doc.sub("route").objects("rules")[1].set("outbound", "ra-exit") }},
+			{"domain_regex moved after mgmt rule", func(doc obj) {
+				rs := doc.sub("route").objects("rules")
+				rs[0], rs[1] = rs[1], rs[0]
+				doc.sub("route").set("rules", rs)
+			}},
+			{"injected domain_suffix matcher", func(doc obj) { doc.sub("route").objects("rules")[1].set("domain_suffix", []any{"example.test"}) }},
+		}
+		for _, tc := range cases {
+			doc := parseDoc()
+			tc.tamper(doc)
+			if !runCheck(doc) {
+				t.Fatalf("tamper case %q escaped checkManagedACL", tc.name)
+			}
+		}
+	})
+}

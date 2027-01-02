@@ -124,6 +124,27 @@ func (a *Service) protected(c, o M) []string {
 	return api.Unique(ips)
 }
 
+func (a *Service) gatewayHostCIDRs() []string {
+	raw := strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP"))
+	if raw == "" {
+		return nil
+	}
+	if u, e := url.Parse(raw); e == nil && u.Hostname() != "" {
+		raw = u.Hostname()
+	} else if h, _, e := net.SplitHostPort(raw); e == nil {
+		raw = h
+	}
+	ip, e := netip.ParseAddr(raw)
+	if e != nil || ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() {
+		return nil
+	}
+	p := netip.PrefixFrom(ip, ip.BitLen())
+	if overlaps(p, forbidden) {
+		return nil
+	}
+	return []string{p.String()}
+}
+
 func (a *Service) Prepare(ctx context.Context, active bool, policy M) (*Plan, error) {
 	a.Reconcile(ctx)
 	a.Live.RLock()
@@ -240,13 +261,15 @@ func (a *Service) Prepare(ctx context.Context, active bool, policy M) (*Plan, er
 		eps = append(eps, sv)
 	}
 	p.Server = M{
-		"enabled":              len(eps) > 0,
-		"fqdn":                 c["fqdn"],
-		"endpoints":            eps,
-		"legacy_strip_targets": strip,
-		"cert_chain_path":      api.Or(str(pre, "installed_chain_path"), "/secrets/tls/active/chain.pem"),
-		"cert_key_path":        api.Or(str(pre, "installed_key_path"), "/secrets/tls/active/key.pem"),
-		"protected_cidrs":      a.protected(c, o),
+		"enabled":                 len(eps) > 0,
+		"fqdn":                    c["fqdn"],
+		"endpoints":               eps,
+		"legacy_strip_targets":    strip,
+		"cert_chain_path":         api.Or(str(pre, "installed_chain_path"), "/secrets/tls/active/chain.pem"),
+		"cert_key_path":           api.Or(str(pre, "installed_key_path"), "/secrets/tls/active/key.pem"),
+		"protected_cidrs":         a.protected(c, o),
+		"gateway_host_cidrs":      a.gatewayHostCIDRs(),
+		"forbidden_gateway_ports": slices.Sorted(maps.Keys(a.forbiddenGatewayPorts(c, o))),
 	}
 	return p, nil
 }

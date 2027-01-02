@@ -642,7 +642,7 @@ export function RemoteAccessCard({
       Object.keys(built.endpointErrors).forEach((key) => {
         const i = Number(key);
         const errs = built.endpointErrors[i] || [];
-        if (errs.some((e) => e.includes("绑定地址") || e.includes("目标端口") || e.includes("监听端口"))) {
+        if (errs.some((e) => e.includes("绑定地址") || e.includes("目标端口") || e.includes("监听端口") || e.includes("宿主机管理端口"))) {
           nextAdv[i] = true;
         }
       });
@@ -3845,6 +3845,36 @@ export function RemoteAccessCard({
                                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                                   限制授权设备访问内网时仅可连接指定目标端口。
                                 </div>
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label className="block text-xs font-medium">
+                                  宿主机管理端口显式白名单（allowed_gateway_ports，默认关闭，仅 TCP）
+                                </label>
+                                {(ep.allowed_gateway_ports_text || "").trim() && (
+                                  <span
+                                    className="pp-chip text-[10px]"
+                                    style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
+                                  >
+                                    已显式放行宿主机 TCP 管理端口
+                                  </span>
+                                )}
+                              </div>
+                              <input
+                                type="text"
+                                className="pp-input w-full mono"
+                                placeholder="默认留空（拒绝访问宿主机）；按需显式填写如 8080, 22"
+                                value={ep.allowed_gateway_ports_text || ""}
+                                onChange={(e) => updateEndpoint(idx, { allowed_gateway_ports_text: e.target.value })}
+                                data-testid={`ra-ep-allowed-gateway-ports-${idx}`}
+                              />
+                              <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                仅对已认证设备放行 TCP 访问宿主机受控单播地址（GATEWAY_LAN_IP / 端点绑定地址），绝不放行回环或链路本地地址，且硬性禁止
+                                53 / 1053 / 7890 / 7895 / 9095 及控制/监听端口。若宿主机额外启用了内核层{" "}
+                                <code className="mono">policygate_ra_acl</code>，需同步配置{" "}
+                                <code className="mono">GATEWAY_RA_GATEWAY_MGMT_PORTS</code>。
                               </div>
                             </div>
 

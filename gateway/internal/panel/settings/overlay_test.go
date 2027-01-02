@@ -95,3 +95,34 @@ func TestOverlayLegacyMultiProtocolPortConflict(t *testing.T) {
 		t.Fatal("mismatched source_protocol escaped conflict detection")
 	}
 }
+
+func TestOverlayGatewayMgmtPortConflict(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{Manager: &gwdriver.Manager{State: &api.State{PolicyStore: st}}}
+	dir := filepath.Join(st.SecretsDir, "remote-access")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	draft := api.M{
+		"endpoints": []api.M{
+			{"listen_port": 4443, "allowed_gateway_ports": []int{22, 8080}},
+		},
+	}
+	if err := store.WriteJSON(filepath.Join(dir, "draft.json"), draft); err != nil {
+		t.Fatal(err)
+	}
+	cleanOverlay := api.M{"inbounds": []any{api.M{"tag": "tproxy-in", "type": "tproxy", "listen_port": 7895}}}
+	if s.conflict(cleanOverlay, 9095) {
+		t.Fatal("non-colliding clash_api port 9095 unexpectedly conflicted")
+	}
+	if !s.conflict(cleanOverlay, 8080) {
+		t.Fatal("clash_api port colliding with allowed_gateway_ports escaped conflict check")
+	}
+	collidingOverlay := api.M{"inbounds": []any{api.M{"tag": "custom-in", "type": "mixed", "listen_port": 22}}}
+	if !s.conflict(collidingOverlay, 9095) {
+		t.Fatal("overlay inbound colliding with allowed_gateway_ports escaped conflict check")
+	}
+}

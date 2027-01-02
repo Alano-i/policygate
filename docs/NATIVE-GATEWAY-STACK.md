@@ -182,6 +182,19 @@ Mixed 与 Clash API 默认仅监听网关回环地址。桥接网络中的面板
 | TUN 旁路由备选 | `0x0002` / `2` | `101` | `1100` | 仅 `side_router` + `tun` 备选模式启用 |
 | `sing-box` 出向防环 | `0x0200` / `512` | `main` | — | 对应 `route.default_mark: 512`，拦截链首行放行 `meta mark & 0x0200 == 0x0200` |
 | PBR 对称回程 | `0x1000` / `4096` | `90` | `2000` | 仅 `pbr_return` 模式启用，保证中转回包原路返回主路由 |
+| 远程接入内网直连 | `0x4200` / `16896` | `main` | — | 受管远程接入 `ra-lan` 出站标记，供可选 `policygate_ra_acl` 复核 |
+| 远程接入公网直出 | `0x8200` / `33280` | `main` | — | 受管远程接入 `ra-exit` 出站标记，供可选 `policygate_ra_acl` 复核 |
+
+#### 可选：受管远程接入内核层二次 ACL（`policygate_ra_acl`）与宿主机管理端口同步
+
+`policygate-dataplane.sh` 内置默认关闭的 `table inet policygate_ra_acl`（通过 `GATEWAY_RA_ACL_ENABLED=1` 或子命令 `ra-acl-apply` 启用），用于对 `0x4200`（`ra-lan`）和 `0x8200`（`ra-exit`）出向报文执行内核级二次防线；默认拒绝一切 `fib daddr type { local, broadcast, anycast, multicast }` 及受保护网段。
+
+若在面板受管远程接入端点中显式配置了宿主机管理端口白名单（`allowed_gateway_ports`，例如 `8080, 22`），且宿主机同时启用了 `policygate_ra_acl`，需在网关环境变量中同步配置：
+
+- `GATEWAY_RA_GATEWAY_MGMT_PORTS`：与端点一致的宿主机 TCP 管理端口白名单（逗号分隔，默认留空不放行）。硬性禁止 `53`、`1053`、`7890`、`7895`、`9095`、`GATEWAY_DNS_PORT`、`GATEWAY_TPROXY_PORT`，命中即 Fail-Closed 拒绝加载。
+- `GATEWAY_RA_GATEWAY_HOSTS_V4` / `GATEWAY_RA_GATEWAY_HOSTS_V6`：可选的受控宿主机单播 `/32` 或 `/128` 列表；均留空时默认回退到 `GATEWAY_LAN_IP/32`。拒绝回环、未指定、链路本地、多播、FakeIP、metadata、4-in-6 与非单主机前缀；无合法单播地址时 Fail-Closed。
+
+内核放行规则仅匹配 `meta mark & 0x4200 == 0x4200` + `fib daddr type local` + `meta l4proto tcp` + 白名单宿主机地址与端口，宿主机地址仍保留在后续 `protected` 拒绝集合中，其余端口、UDP 协议及 `ra-exit`（`0x8200`）仍全部拦截。
 
 #### 模式一：`pbr_return`（主路由策略路由 + Exclude NAT，推荐）
 

@@ -553,3 +553,73 @@ func TestCT08LegacyAnyTLSTakeover(t *testing.T) {
 	}
 	r.scan("legacy-overlay-secret-0123456789")
 }
+
+func TestCT09GatewayMgmtPortsOptIn(t *testing.T) {
+	v := seed(t)
+	f := mockRemote(t)
+	r := launchRemote(t, v, f, "GATEWAY_LAN_IP=192.0.2.10")
+	r.activate()
+
+	// Reject hard-blacklisted and own listen ports with RA_GATEWAY_PORT_FORBIDDEN.
+	for _, badPort := range []int{53, 7895, 9095, 4443} {
+		d := r.read("draft")
+		d["expected_revision"] = d["revision"]
+		delete(d, "revision")
+		ep := d["endpoints"].([]any)[0].(object)
+		ep["allowed_gateway_ports"] = []int{badPort}
+		resp := r.expect(t, 422, "PUT", raPath, body(d), "X-Admin-Token", admin)
+		if !strings.Contains(resp.body, "RA_GATEWAY_PORT_FORBIDDEN") {
+			t.Fatalf("port %d: expected RA_GATEWAY_PORT_FORBIDDEN, got %s", badPort, resp.body)
+		}
+	}
+
+	// Enable explicit opt-in host management TCP ports [8080, 22] and publish.
+	d := r.read("draft")
+	d["expected_revision"] = d["revision"]
+	delete(d, "revision")
+	ep := d["endpoints"].([]any)[0].(object)
+	ep["allowed_gateway_ports"] = []int{8080, 22}
+	saved := r.api("PUT", "remote-access", d)
+	gotEp := saved["draft"].(object)["endpoints"].([]any)[0].(object)
+	if gotJSON, _ := json.Marshal(gotEp["allowed_gateway_ports"]); string(gotJSON) != "[22,8080]" {
+		t.Fatalf("unexpected draft allowed_gateway_ports: %s", gotJSON)
+	}
+	r.publish()
+
+	f.mu.Lock()
+	delivered := f.lastConfig
+	f.mu.Unlock()
+	var doc struct {
+		Route struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	must(t, json.Unmarshal([]byte(delivered), &doc))
+	if len(doc.Route.Rules) < 4 {
+		t.Fatalf("expected managed ACL rules in delivered config, got %d", len(doc.Route.Rules))
+	}
+	if doc.Route.Rules[0]["action"] != "reject" || doc.Route.Rules[0]["domain_regex"] == nil {
+		t.Fatalf("expected rules[0] domain_regex reject, got %+v", doc.Route.Rules[0])
+	}
+	mgmt := doc.Route.Rules[1]
+	if mgmt["network"] != "tcp" || mgmt["outbound"] != "ra-lan" || mgmt["ip_version"] != float64(4) {
+		t.Fatalf("expected rules[1] TCP host allowlist to ra-lan, got %+v", mgmt)
+	}
+	if gotPorts, _ := json.Marshal(mgmt["port"]); string(gotPorts) != "[22,8080]" {
+		t.Fatalf("unexpected delivered mgmt ports: %s", gotPorts)
+	}
+	if gotCIDRs, _ := json.Marshal(mgmt["ip_cidr"]); string(gotCIDRs) != `["192.0.2.10/32","192.0.2.19/32"]` {
+		t.Fatalf("unexpected delivered mgmt host CIDRs: %s", gotCIDRs)
+	}
+	prot := doc.Route.Rules[2]
+	if prot["action"] != "reject" || prot["ip_cidr"] == nil {
+		t.Fatalf("expected rules[2] protected reject, got %+v", prot)
+	}
+	protJSON, _ := json.Marshal(prot["ip_cidr"])
+	for _, want := range []string{"192.0.2.10/32", "192.0.2.19/32", "127.0.0.0/8"} {
+		if !strings.Contains(string(protJSON), want) {
+			t.Fatalf("delivered protected reject missing %s: %s", want, protJSON)
+		}
+	}
+	r.scan()
+}

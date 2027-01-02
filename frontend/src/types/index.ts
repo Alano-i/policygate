@@ -2145,6 +2145,7 @@ export interface RemoteAccessEndpoint {
   scope: RemoteAccessScope;
   lan_cidrs: string[];
   allowed_ports: number[];
+  allowed_gateway_ports?: number[];
 }
 
 export interface RemoteAccessGrantView {

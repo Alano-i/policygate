@@ -200,7 +200,8 @@ func (f *fixture) control(w http.ResponseWriter, r *http.Request) {
 			f.mode = fmt.Sprint(binding["mode"])
 		}
 		f.gen, _ = b["generation"].(string)
-		f.hash = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(b["config_json"]))))
+		f.lastConfig = fmt.Sprint(b["config_json"])
+		f.hash = fmt.Sprintf("%x", sha256.Sum256([]byte(f.lastConfig)))
 		out["generation"] = f.gen
 		out["active_sha256"] = f.hash
 		out["applied"] = true

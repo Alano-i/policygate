@@ -683,3 +683,116 @@ nft() {
 		}
 	})
 }
+
+func TestDataplaneRAACLGatewayMgmtPorts(t *testing.T) {
+	const stubs = `
+exec 3>&1
+nft() {
+  case "$*" in
+    "-f -")
+      echo "NFT_BEGIN" >&3
+      cat >&3
+      echo "NFT_END" >&3 ;;
+    *) echo "NFT:$*" >&3 ;;
+  esac
+}
+`
+
+	t.Run("default off leaves local drop first with zero host exceptions", func(t *testing.T) {
+		out, err := runDataplaneWithStubs(t, "ra-acl-apply", stubs,
+			"GATEWAY_LAN_IP=192.0.2.10",
+			"GATEWAY_RA_LAN_CIDRS_V4=192.0.2.0/24",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		if strings.Contains(out, "fib daddr type local meta l4proto tcp") {
+			t.Fatalf("default off must not emit host mgmt accept rule:\n%s", out)
+		}
+		if !strings.Contains(out, "fib daddr type { local, broadcast, anycast, multicast } counter drop") {
+			t.Fatalf("missing local drop rule:\n%s", out)
+		}
+	})
+
+	t.Run("opt-in IPv4 auto falls back to GATEWAY_LAN_IP and keeps host in protected drop", func(t *testing.T) {
+		out, err := runDataplaneWithStubs(t, "ra-acl-apply", stubs,
+			"GATEWAY_LAN_IP=192.0.2.10",
+			"GATEWAY_RA_LAN_CIDRS_V4=192.0.2.0/24",
+			"GATEWAY_RA_GATEWAY_MGMT_PORTS=8080, 22, 8080",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		wantRule := "meta mark & 0x4200 == 0x4200 fib daddr type local meta l4proto tcp ip daddr { 192.0.2.10/32 } tcp dport { 8080, 22 } counter accept"
+		idxAccept := strings.Index(out, wantRule)
+		idxDrop := strings.Index(out, "fib daddr type { local, broadcast, anycast, multicast } counter drop")
+		if idxAccept < 0 || idxDrop < 0 || idxAccept >= idxDrop {
+			t.Fatalf("expected TCP host mgmt accept strictly before local drop:\n%s", out)
+		}
+		if strings.Contains(out, "0x8200") && strings.Contains(out, "0x8200 fib daddr type local") {
+			t.Fatalf("ra-exit mark 0x8200 must never receive local host exception:\n%s", out)
+		}
+		if got := strings.Count(out, "192.0.2.10/32"); got != 2 {
+			t.Fatalf("expected 192.0.2.10/32 once in accept and once (deduped) in protected drop, got %d:\n%s", got, out)
+		}
+	})
+
+	t.Run("opt-in explicit IPv4 and IPv6 hosts emit dual-stack TCP rules and preserve protected drop", func(t *testing.T) {
+		out, err := runDataplaneWithStubs(t, "ra-acl-apply", stubs,
+			"GATEWAY_LAN_IP=192.0.2.10",
+			"GATEWAY_RA_LAN_CIDRS_V4=192.0.2.0/24",
+			"GATEWAY_RA_GATEWAY_MGMT_PORTS=8080",
+			"GATEWAY_RA_GATEWAY_HOSTS_V4=192.0.2.10,198.51.100.4/32",
+			"GATEWAY_RA_GATEWAY_HOSTS_V6=2001:db8::10/128",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"meta mark & 0x4200 == 0x4200 fib daddr type local meta l4proto tcp ip daddr { 192.0.2.10/32, 198.51.100.4/32 } tcp dport { 8080 } counter accept",
+			"meta mark & 0x4200 == 0x4200 fib daddr type local meta l4proto tcp ip6 daddr { 2001:db8::10/128 } tcp dport { 8080 } counter accept",
+			"198.51.100.4/32",
+			"2001:db8::10/128",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in nft output:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("fail-closed on forbidden ports, invalid hosts, or empty host set", func(t *testing.T) {
+		cases := []struct {
+			name string
+			env  []string
+		}{
+			{"port 53", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=53"}},
+			{"port 1053", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=1053"}},
+			{"port 7890", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=7890"}},
+			{"port 7895", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=7895"}},
+			{"port 9095", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=9095"}},
+			{"custom DNS_PORT", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_DNS_PORT=5353", "GATEWAY_RA_GATEWAY_MGMT_PORTS=5353"}},
+			{"custom TPROXY_PORT", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_TPROXY_PORT=7899", "GATEWAY_RA_GATEWAY_MGMT_PORTS=7899"}},
+			{"leading zero port", []string{"GATEWAY_LAN_IP=192.0.2.10", "GATEWAY_RA_GATEWAY_MGMT_PORTS=08080"}},
+			{"loopback v4", []string{"GATEWAY_RA_GATEWAY_HOSTS_V4=127.0.0.1/32", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"link-local v4", []string{"GATEWAY_RA_GATEWAY_HOSTS_V4=169.254.169.254/32", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"fakeip v4", []string{"GATEWAY_RA_GATEWAY_HOSTS_V4=198.18.0.1/32", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"subnet v4", []string{"GATEWAY_RA_GATEWAY_HOSTS_V4=192.0.2.0/24", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"loopback v6", []string{"GATEWAY_RA_GATEWAY_HOSTS_V6=::1/128", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"link-local v6", []string{"GATEWAY_RA_GATEWAY_HOSTS_V6=fe80::1/128", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"multicast v6", []string{"GATEWAY_RA_GATEWAY_HOSTS_V6=ff02::1/128", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"4-in-6", []string{"GATEWAY_RA_GATEWAY_HOSTS_V6=::ffff:192.0.2.10/128", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"metadata v6", []string{"GATEWAY_RA_GATEWAY_HOSTS_V6=fd00:ec2::254/128", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"subnet v6", []string{"GATEWAY_RA_GATEWAY_HOSTS_V6=2001:db8::/64", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+			{"missing host IP", []string{"GATEWAY_LAN_IP=", "GATEWAY_RA_GATEWAY_MGMT_PORTS=8080"}},
+		}
+		for _, tc := range cases {
+			out, err := runDataplaneWithStubs(t, "ra-acl-apply", stubs, tc.env...)
+			if err == nil {
+				t.Fatalf("case %q expected fail-closed non-zero exit, got:\n%s", tc.name, out)
+			}
+			if strings.Contains(out, "NFT_BEGIN") {
+				t.Fatalf("case %q must fail before calling nft:\n%s", tc.name, out)
+			}
+		}
+	})
+}

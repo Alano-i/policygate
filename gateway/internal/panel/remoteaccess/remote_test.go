@@ -702,3 +702,116 @@ func TestLegacyTakeoverMultiProtocol(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowedGatewayPortsValidationAndView(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir:    st.DataDir,
+		SecretsDir: st.SecretsDir,
+		AdminToken: "fixture-admin",
+		Runtime: config.Runtime{
+			GatewayDriver:    "native_agent",
+			GatewayCtlSocket: "/unavailable",
+			GatewayCtlURL:    "http://127.0.0.1:9099",
+			GatewayAPIURL:    "http://127.0.0.1:9096",
+		},
+	}
+	s := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	a, err := New(s, &gwdriver.Manager{State: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWAY_DNS_PORT", "1054")
+	t.Setenv("GATEWAY_TPROXY_PORT", "7896")
+	t.Setenv("GATEWAY_BUILTIN_DNS_ENABLED", "1")
+	t.Setenv("GATEWAY_BUILTIN_DNS_LISTEN", ":5353")
+
+	makeDoc := func(gwPorts []any) M {
+		return M{
+			"schema_version": float64(1),
+			"enabled":        true,
+			"mode":           "external",
+			"fqdn":           "home.example.test",
+			"families":       []any{"ipv4"},
+			"cert_source":    M{"external_chain_relpath": "chain.pem", "external_key_relpath": "key.pem"},
+			"endpoints": []any{
+				M{
+					"id":                    "home-anytls",
+					"protocol":              "anytls",
+					"bind_address":          "192.0.2.10",
+					"listen_port":           float64(8443),
+					"public_port":           float64(8443),
+					"family":                "ipv4",
+					"scope":                 "lan_only",
+					"lan_cidrs":             []any{"192.0.2.0/24"},
+					"allowed_gateway_ports": gwPorts,
+				},
+				M{
+					"id":           "home-hy2",
+					"protocol":     "hysteria2",
+					"bind_address": "192.0.2.10",
+					"listen_port":  float64(8444),
+					"family":       "ipv4",
+					"scope":        "lan_only",
+					"lan_cidrs":    []any{"192.0.2.0/24"},
+				},
+			},
+			"grants": []any{},
+		}
+	}
+	overlay := M{
+		"inbounds": []any{
+			M{"tag": "custom-in", "type": "mixed", "listen_port": float64(7891)},
+		},
+		"experimental": M{
+			"clash_api": M{"external_controller": "127.0.0.1:9097"},
+		},
+	}
+
+	// Valid opt-in management ports (panel 8080 + SSH 22) normalize cleanly and pass validation.
+	c := defaults()
+	if !normalize(c, makeDoc([]any{float64(8080), float64(22), float64(8080)}), defaults()) {
+		t.Fatal("expected valid allowed_gateway_ports to normalize")
+	}
+	if code := a.validate(c, M{}, overlay); code != "" {
+		t.Fatalf("expected [22, 8080] to pass validation, got %s", code)
+	}
+	view := viewConfig(c)
+	ep0 := obj(arr(view["endpoints"])[0])
+	if got := portInts(ep0["allowed_gateway_ports"]); len(got) != 2 || got[0] != 22 || got[1] != 8080 {
+		t.Fatalf("viewConfig dropped or mangled allowed_gateway_ports: %+v", ep0["allowed_gateway_ports"])
+	}
+
+	// Malformed port values rejected by normalize.
+	for _, bad := range [][]any{{float64(0)}, {float64(65536)}, {"8080"}, {float64(8080.5)}} {
+		if normalize(defaults(), makeDoc(bad), defaults()) {
+			t.Fatalf("expected malformed allowed_gateway_ports %+v to fail normalize", bad)
+		}
+	}
+
+	// Every hard-blacklisted, control, DNS/TProxy, clash_api, overlay, or managed listen port rejected with RA_GATEWAY_PORT_FORBIDDEN.
+	for _, p := range []int{53, 1053, 7890, 7895, 9095, 9099, 9096, 9097, 7891, 1054, 7896, 5353, 8443, 8444} {
+		doc := defaults()
+		if !normalize(doc, makeDoc([]any{float64(p)}), defaults()) {
+			t.Fatalf("normalize failed unexpectedly for port %d", p)
+		}
+		if code := a.validate(doc, M{}, overlay); code != "RA_GATEWAY_PORT_FORBIDDEN" {
+			t.Fatalf("port %d: expected RA_GATEWAY_PORT_FORBIDDEN, got %q", p, code)
+		}
+	}
+
+	// gatewayHostCIDRs enforces unicast and rejects forbidden addresses.
+	t.Setenv("GATEWAY_LAN_IP", "192.0.2.10")
+	if got := a.gatewayHostCIDRs(); len(got) != 1 || got[0] != "192.0.2.10/32" {
+		t.Fatalf("expected [192.0.2.10/32], got %+v", got)
+	}
+	for _, badIP := range []string{"127.0.0.1", "::1", "169.254.169.254", "fe80::1", "::ffff:192.0.2.10", "0.0.0.0"} {
+		t.Setenv("GATEWAY_LAN_IP", badIP)
+		if got := a.gatewayHostCIDRs(); len(got) != 0 {
+			t.Fatalf("forbidden GATEWAY_LAN_IP %q should return empty host CIDRs, got %+v", badIP, got)
+		}
+	}
+}

@@ -36,6 +36,7 @@ import type {
 
 export const CERT_SOURCE_MOUNT_DIR = "/run/policygate-cert-source:ro";
 export const RESERVED_GATEWAY_PORTS = [53, 1053, 7890, 7895, 8080, 9095] as const;
+export const FORBIDDEN_GATEWAY_MGMT_PORTS = [53, 1053, 7890, 7895, 9095] as const;
 
 export const COMPOSE_CERT_MOUNT_SNIPPET = `# 在 gateway 服务 volumes 下添加受控只读证书目录挂载：
 volumes:
@@ -53,6 +54,7 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   RA_REVISION_CONFLICT: "草稿版本已发生并发变更，请刷新最新草稿后重试",
   RA_VALIDATION_FAILED: "远程接入配置校验失败",
   RA_OVERLAY_CONFLICT: "配置与受管远程接入保留标签或网关端口冲突",
+  RA_GATEWAY_PORT_FORBIDDEN: "宿主机管理端口白名单包含禁止放行的网关控制、代理或监听端口",
   RA_SINGBOX_SUB_DISABLED: "远程接入已启用，已禁止通过通用订阅拉取网关配置",
   RA_TARGET_REQUIRED: "远程接入已启用，请显式指定客户端目标（clash 或 surge）",
   RA_TOKEN_MISSING: "缺少访问令牌",
@@ -554,6 +556,47 @@ export function parseAllowedPortsInput(rawText: string): { ports: number[]; erro
   return { ports, errors };
 }
 
+export function parseAllowedGatewayPortsInput(
+  rawText: string,
+  extraForbiddenPorts: Iterable<number> = []
+): { ports: number[]; errors: string[] } {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { ports: [], errors: [] };
+  const tokens = trimmed
+    .split(/[\n,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const forbidden = new Set<number>(FORBIDDEN_GATEWAY_MGMT_PORTS);
+  for (const p of extraForbiddenPorts) {
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) forbidden.add(p);
+  }
+  const seen = new Set<number>();
+  const ports: number[] = [];
+  const errors: string[] = [];
+
+  for (const tok of tokens) {
+    if (!/^\d+$/.test(tok)) {
+      errors.push(`宿主机管理端口白名单包含无效端口：${tok}`);
+      continue;
+    }
+    const p = Number(tok);
+    if (p < 1 || p > 65535) {
+      errors.push(`宿主机管理端口超出范围 (1-65535)：${tok}`);
+      continue;
+    }
+    if (forbidden.has(p)) {
+      errors.push(`宿主机管理端口禁止放行保留或监听端口：${p}`);
+      continue;
+    }
+    if (!seen.has(p)) {
+      seen.add(p);
+      ports.push(p);
+    }
+  }
+  ports.sort((a, b) => a - b);
+  return { ports, errors };
+}
+
 // ---------------- Draft Form Model & Builders ----------------
 
 export interface RemoteAccessEndpointDraft {
@@ -567,6 +610,7 @@ export interface RemoteAccessEndpointDraft {
   scope: RemoteAccessScope;
   lan_cidrs_text: string;
   allowed_ports_text: string;
+  allowed_gateway_ports_text?: string;
   selected_devices: string[];
 }
 
@@ -711,6 +755,7 @@ export function createDefaultEndpointDraft(
     scope: "lan_only",
     lan_cidrs_text: "",
     allowed_ports_text: "",
+    allowed_gateway_ports_text: "",
     selected_devices: [],
   };
 }
@@ -740,6 +785,7 @@ export function stateToRemoteAccessDraft(state: RemoteAccessStateResponse): Remo
       scope: ep.scope || "lan_only",
       lan_cidrs_text: (ep.lan_cidrs || []).join(", "),
       allowed_ports_text: (ep.allowed_ports || []).join(", "),
+      allowed_gateway_ports_text: (ep.allowed_gateway_ports || []).join(", "),
       selected_devices: grantsByEndpoint.get(ep.id) || [],
     };
   });
@@ -827,6 +873,9 @@ export function buildRemoteAccessUpdatePayload(
 
   const seenIds = new Set<string>();
   const seenBindings = new Set<string>();
+  const allEndpointListenPorts = form.endpoints
+    .map((ep) => (ep.separate_ports ? Number(ep.listen_port) : Number(ep.public_port)))
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
   const endpointFamiliesSet = new Set<RemoteAccessFamily>();
   const builtEndpoints: RemoteAccessEndpoint[] = [];
   const builtGrants: RemoteAccessGrantInput[] = [];
@@ -891,6 +940,12 @@ export function buildRemoteAccessUpdatePayload(
     const { ports: allowedPorts, errors: portErrs } = parseAllowedPortsInput(ep.allowed_ports_text);
     if (portErrs.length > 0) epErrs.push(...portErrs);
 
+    const { ports: allowedGatewayPorts, errors: gwPortErrs } = parseAllowedGatewayPortsInput(
+      ep.allowed_gateway_ports_text || "",
+      allEndpointListenPorts
+    );
+    if (gwPortErrs.length > 0) epErrs.push(...gwPortErrs);
+
     if (epErrs.length > 0) {
       endpointErrors[idx] = epErrs;
       errors.push(...epErrs.map((m) => `端点 ${epId || `#${idx + 1}`}: ${m}`));
@@ -907,6 +962,7 @@ export function buildRemoteAccessUpdatePayload(
       scope: ep.scope,
       lan_cidrs: cidrs,
       allowed_ports: allowedPorts,
+      allowed_gateway_ports: allowedGatewayPorts,
     });
 
     for (const devId of ep.selected_devices) {
@@ -1504,6 +1560,10 @@ export function computeRemoteAccessDraftFingerprint(
           .map((s) => s.trim())
           .filter(Boolean),
         allowed_ports: ep.allowed_ports_text
+          .split(/[\n,，\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        allowed_gateway_ports: (ep.allowed_gateway_ports_text || "")
           .split(/[\n,，\s]+/)
           .map((s) => s.trim())
           .filter(Boolean),

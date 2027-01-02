@@ -115,12 +115,26 @@ func (s *Service) conflict(o api.M, port int) bool {
 			rec = cfg
 		}
 		for _, ep := range api.Arr(rec["endpoints"]) {
-			p := api.Int(api.Obj(ep)["listen_port"])
-			if p <= 0 {
-				continue
+			epObj := api.Obj(ep)
+			p := api.Int(epObj["listen_port"])
+			if p > 0 {
+				if p == port || len(ports[p]) > 1 || len(ports[p]) == 1 && !remoteaccess.SuppressesLegacy(api.Obj(rec["legacy_takeover"]), ports[p][0]) {
+					return true
+				}
 			}
-			if p == port || len(ports[p]) > 1 || len(ports[p]) == 1 && !remoteaccess.SuppressesLegacy(api.Obj(rec["legacy_takeover"]), ports[p][0]) {
-				return true
+			for _, raw := range api.Arr(epObj["allowed_gateway_ports"]) {
+				gp := api.Int(raw)
+				if gp <= 0 {
+					continue
+				}
+				if gp == port {
+					return true
+				}
+				for _, in := range ports[gp] {
+					if !remoteaccess.SuppressesLegacy(api.Obj(rec["legacy_takeover"]), in) {
+						return true
+					}
+				}
 			}
 		}
 	}

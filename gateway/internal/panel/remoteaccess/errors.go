@@ -49,6 +49,7 @@ var messages = map[string]string{
 	"RA_REVISION_CONFLICT":              "配置版本已变更，请刷新草稿后重试",
 	"RA_VALIDATION_FAILED":              "远程接入配置校验失败",
 	"RA_OVERLAY_CONFLICT":               "配置与受管远程接入保留标签或端口冲突",
+	"RA_GATEWAY_PORT_FORBIDDEN":         "宿主机管理端口白名单包含禁止放行的内部代理、DNS、控制通道或入站监听端口",
 	"RA_SINGBOX_SUB_DISABLED":           "远程接入已启用，已禁止通过通用订阅拉取网关配置",
 	"RA_TARGET_REQUIRED":                "远程接入已启用，请显式指定客户端目标（clash 或 surge）",
 	"RA_TOKEN_MISSING":                  "缺少访问令牌",

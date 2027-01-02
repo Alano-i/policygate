@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -127,6 +128,19 @@ func validPort(x any) bool {
 	return ok && n >= 1 && n <= 65535 && n == float64(int(n))
 }
 
+func portInts(v any) []int {
+	if xs, ok := v.([]int); ok {
+		return xs
+	}
+	var out []int
+	for _, x := range arr(v) {
+		if p := num(x); p > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 var forbidden = []string{
 	"0.0.0.0/8",
 	"127.0.0.0/8",
@@ -218,15 +232,16 @@ func normalize(c, b, old M) bool {
 	seen := map[string]bool{}
 	for i, v := range arr(c["endpoints"]) {
 		ep := M{
-			"id":            "",
-			"protocol":      "trojan",
-			"bind_address":  "",
-			"listen_port":   0,
-			"public_port":   nil,
-			"family":        "ipv4",
-			"scope":         "lan_only",
-			"lan_cidrs":     []any{},
-			"allowed_ports": []any{},
+			"id":                    "",
+			"protocol":              "trojan",
+			"bind_address":          "",
+			"listen_port":           0,
+			"public_port":           nil,
+			"family":                "ipv4",
+			"scope":                 "lan_only",
+			"lan_cidrs":             []any{},
+			"allowed_ports":         []any{},
+			"allowed_gateway_ports": []any{},
 		}
 		if !strict(ep, obj(v)) {
 			return false
@@ -270,6 +285,15 @@ func normalize(c, b, old M) bool {
 		}
 		slices.Sort(ports)
 		ep["allowed_ports"] = slices.Compact(ports)
+		gwPorts := []int{}
+		for _, x := range arr(ep["allowed_gateway_ports"]) {
+			if !validPort(x) {
+				return false
+			}
+			gwPorts = append(gwPorts, num(x))
+		}
+		slices.Sort(gwPorts)
+		ep["allowed_gateway_ports"] = slices.Compact(gwPorts)
 		arr(c["endpoints"])[i] = ep
 	}
 	seen = map[string]bool{}
@@ -330,6 +354,52 @@ func SuppressesLegacy(lt, in M) bool {
 		digest([]byte(canonical(in))) == lt["source_fingerprint"]
 }
 
+func (a *Service) forbiddenGatewayPorts(c, overlay M) map[int]bool {
+	ports := map[int]bool{53: true, 1053: true, 7890: true, 7895: true, 9095: true}
+	add := func(p int) {
+		if p >= 1 && p <= 65535 {
+			ports[p] = true
+		}
+	}
+	addHostPort := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if u, e := url.Parse(raw); e == nil && u.Port() != "" {
+			add(num(u.Port()))
+			return
+		}
+		if _, p, e := net.SplitHostPort(raw); e == nil && p != "" {
+			add(num(p))
+		}
+	}
+	rt := a.Runtime()
+	addHostPort(rt.GatewayCtlURL)
+	addHostPort(rt.GatewayAPIURL)
+	addHostPort(str(obj(obj(overlay["experimental"])["clash_api"]), "external_controller"))
+	for _, envKey := range []string{"GATEWAY_DNS_PORT", "GATEWAY_TPROXY_PORT"} {
+		if p, err := strconv.Atoi(strings.TrimSpace(os.Getenv(envKey))); err == nil {
+			add(p)
+		}
+	}
+	if b := strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_BUILTIN_DNS_ENABLED"))); b == "1" || b == "true" {
+		addHostPort(os.Getenv("GATEWAY_BUILTIN_DNS_LISTEN"))
+	}
+	lt := obj(c["legacy_takeover"])
+	for _, v := range arr(overlay["inbounds"]) {
+		in := obj(v)
+		if SuppressesLegacy(lt, in) {
+			continue
+		}
+		add(num(in["listen_port"]))
+	}
+	for _, v := range arr(c["endpoints"]) {
+		add(num(obj(v)["listen_port"]))
+	}
+	return ports
+}
+
 func (a *Service) validate(c, policy, overlay M) string {
 	if missing(c) {
 		return "RA_CERT_MISSING"
@@ -378,6 +448,14 @@ func (a *Service) validate(c, policy, overlay M) string {
 	for _, v := range arr(c["endpoints"]) {
 		if ports[num(obj(v)["listen_port"])] {
 			return "RA_OVERLAY_CONFLICT"
+		}
+	}
+	gwForbidden := a.forbiddenGatewayPorts(c, overlay)
+	for _, v := range arr(c["endpoints"]) {
+		for _, p := range portInts(obj(v)["allowed_gateway_ports"]) {
+			if gwForbidden[p] {
+				return "RA_GATEWAY_PORT_FORBIDDEN"
+			}
 		}
 	}
 	for _, v := range arr(c["grants"]) {

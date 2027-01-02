@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"net"
 	"net/netip"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -127,6 +129,111 @@ func protectedCIDRs(values []string) []string {
 	return unique(append(out, protectedBase...)...)
 }
 
+func gatewayHostPrefix(raw string) (netip.Prefix, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Prefix{}, false
+	}
+	var p netip.Prefix
+	if strings.Contains(s, "/") {
+		parsed, err := netip.ParsePrefix(s)
+		if err != nil || !parsed.IsSingleIP() || parsed.Masked() != parsed {
+			return netip.Prefix{}, false
+		}
+		p = parsed
+	} else {
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			return netip.Prefix{}, false
+		}
+		p = netip.PrefixFrom(addr, addr.BitLen())
+	}
+	addr := p.Addr()
+	if addr.Zone() != "" || addr.Is4In6() || !addr.IsGlobalUnicast() {
+		return netip.Prefix{}, false
+	}
+	for _, base := range protectedBase {
+		if p.Overlaps(netip.MustParsePrefix(base)) {
+			return netip.Prefix{}, false
+		}
+	}
+	return p, true
+}
+
+func parseStrictPorts(v any) ([]int, bool) {
+	if v == nil {
+		return nil, true
+	}
+	var ports []int
+	switch xs := v.(type) {
+	case []int:
+		for _, p := range xs {
+			if p < 1 || p > 65535 {
+				return nil, false
+			}
+			ports = append(ports, p)
+		}
+	case []any:
+		for _, item := range xs {
+			var p int
+			switch n := item.(type) {
+			case int:
+				p = n
+			case float64:
+				if n != float64(int(n)) {
+					return nil, false
+				}
+				p = int(n)
+			default:
+				return nil, false
+			}
+			if p < 1 || p > 65535 {
+				return nil, false
+			}
+			ports = append(ports, p)
+		}
+	default:
+		return nil, false
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports), true
+}
+
+func extractHostPort(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if u, err := url.Parse(raw); err == nil && u.Port() != "" {
+		return portNumber(u.Port())
+	}
+	if _, port, err := net.SplitHostPort(raw); err == nil && port != "" {
+		return portNumber(port)
+	}
+	return 0
+}
+
+func forbiddenGatewayPorts(doc, ra obj) map[int]bool {
+	ports := map[int]bool{53: true, 1053: true, 7890: true, 7895: true, 9095: true}
+	add := func(p int) {
+		if p >= 1 && p <= 65535 {
+			ports[p] = true
+		}
+	}
+	if doc != nil {
+		add(extractHostPort(doc.sub("experimental").sub("clash_api").trim("external_controller")))
+		for _, ib := range doc.objects("inbounds") {
+			add(portNumber(ib.get("listen_port")))
+		}
+	}
+	if ra != nil {
+		for _, v := range ra.arr("forbidden_gateway_ports") {
+			add(portNumber(v))
+		}
+	}
+	return ports
+}
+
 func managedTag(t string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(t)), "ra-")
 }
@@ -172,10 +279,13 @@ func managedInbound(ep, ra obj) obj {
 }
 
 type endpoint struct {
-	tag   string
-	users []string
-	exit  bool
-	spec  obj
+	tag       string
+	bind      string
+	users     []string
+	exit      bool
+	spec      obj
+	mgmtPorts []int
+	mgmtHosts []string
 }
 
 func (j job) remoteServer(doc, ra obj, c compat) {
@@ -217,7 +327,7 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		managed = append(managed, tag)
 		protected = append(protected, ib.s("listen"))
 		in = append(in, ib)
-		e := endpoint{tag: tag, exit: ep.s("scope") == "lan_direct_exit", spec: ep}
+		e := endpoint{tag: tag, bind: ib.s("listen"), exit: ep.s("scope") == "lan_direct_exit", spec: ep}
 		for _, u := range ib.objects("users") {
 			e.users = append(e.users, u.s("name"))
 		}
@@ -237,8 +347,94 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		out = append(out, newObj("type", "direct", "tag", "ra-exit", "routing_mark", 33280))
 	}
 	doc.set("inbounds", in, "outbounds", out)
-	protected = protectedCIDRs(append(protected, ra.list("protected_cidrs")...))
-	acl := []obj{newObj("inbound", managed, "ip_cidr", protected, "action", "reject"), newObj("inbound", managed, "domain_regex", []string{".+"}, "action", "reject")}
+	var gatewayHosts []string
+	if ra.has("gateway_host_cidrs") && ra.get("gateway_host_cidrs") != nil {
+		rawHosts := ra.arr("gateway_host_cidrs")
+		if rawHosts == nil {
+			fail("受管远程接入宿主机管理白名单目标地址格式无效")
+		}
+		for _, v := range rawHosts {
+			s, ok := v.(string)
+			if !ok {
+				fail("受管远程接入宿主机管理白名单目标地址格式无效")
+			}
+			p, ok := gatewayHostPrefix(s)
+			if !ok {
+				fail("受管远程接入宿主机管理白名单包含非法目标地址")
+			}
+			gatewayHosts = append(gatewayHosts, p.String())
+		}
+		gatewayHosts = unique(gatewayHosts...)
+	}
+	forbiddenPorts := forbiddenGatewayPorts(doc, ra)
+	hasMgmt := false
+	for i := range active {
+		e := &active[i]
+		if !e.spec.has("allowed_gateway_ports") || e.spec.get("allowed_gateway_ports") == nil {
+			continue
+		}
+		mgmtPorts, ok := parseStrictPorts(e.spec.get("allowed_gateway_ports"))
+		if !ok {
+			fail("受管远程接入宿主机管理端口白名单无效")
+		}
+		for _, p := range mgmtPorts {
+			if forbiddenPorts[p] {
+				fail("受管远程接入禁止将保留或监听端口加入宿主机管理白名单")
+			}
+		}
+		if len(mgmtPorts) == 0 {
+			continue
+		}
+		epHosts := append([]string(nil), gatewayHosts...)
+		if p, ok := gatewayHostPrefix(e.bind); ok {
+			epHosts = append(epHosts, p.String())
+		} else {
+			fail("受管远程接入端点绑定地址不满足宿主机管理白名单单播校验")
+		}
+		epHosts = unique(epHosts...)
+		if len(epHosts) == 0 {
+			fail("受管远程接入宿主机管理白名单缺少受控宿主机单播地址")
+		}
+		e.mgmtPorts = mgmtPorts
+		e.mgmtHosts = epHosts
+		hasMgmt = true
+	}
+	protected = protectedCIDRs(append(append(protected, gatewayHosts...), ra.list("protected_cidrs")...))
+	var acl []obj
+	if !hasMgmt {
+		acl = []obj{
+			newObj("inbound", managed, "ip_cidr", protected, "action", "reject"),
+			newObj("inbound", managed, "domain_regex", []string{".+"}, "action", "reject"),
+		}
+	} else {
+		acl = []obj{newObj("inbound", managed, "domain_regex", []string{".+"}, "action", "reject")}
+		for _, e := range active {
+			if len(e.mgmtPorts) == 0 {
+				continue
+			}
+			for _, family := range []int{4, 6} {
+				var cidrs []string
+				for _, s := range e.mgmtHosts {
+					if strings.Contains(s, ":") == (family == 6) {
+						cidrs = append(cidrs, s)
+					}
+				}
+				if len(cidrs) > 0 {
+					acl = append(acl, newObj(
+						"inbound", []string{e.tag},
+						"auth_user", e.users,
+						"network", "tcp",
+						"ip_version", family,
+						"ip_cidr", cidrs,
+						"port", e.mgmtPorts,
+						"action", "route",
+						"outbound", "ra-lan",
+					))
+				}
+			}
+		}
+		acl = append(acl, newObj("inbound", managed, "ip_cidr", protected, "action", "reject"))
+	}
 	for _, e := range active {
 		var ports []any
 		for _, v := range e.spec.arr("allowed_ports") {
@@ -301,12 +497,24 @@ func (j job) remoteServer(doc, ra obj, c compat) {
 		acl = append(acl, r)
 	}
 	route.set("rules", acl)
-	checkManagedACL(doc, managed, exit, aclCount)
+	checkManagedACL(doc, managed, exit, aclCount, gatewayHosts, forbiddenPorts)
+}
+
+func ruleIPVersion(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case float64:
+		if n == float64(int(n)) {
+			return int(n)
+		}
+	}
+	return 0
 }
 
 // Verify the finished document, including the boundary between the managed
 // ACL and the ordinary policy. No later adapter should rewrite these rules.
-func checkManagedACL(doc obj, managed []string, exit bool, count int) {
+func checkManagedACL(doc obj, managed []string, exit bool, count int, gatewayHosts []string, extraForbidden map[int]bool) {
 	require := func(ok bool) {
 		if !ok {
 			fail("受管远程接入后置校验失败：入站、路由或 ACL 结构异常")
@@ -314,27 +522,133 @@ func checkManagedACL(doc obj, managed []string, exit bool, count int) {
 	}
 	out := doc.objects("outbounds")
 	lan, wan := find(out, "tag", "ra-lan"), find(out, "tag", "ra-exit")
-	require(lan.s("type") == "direct" && lan.get("routing_mark") == 16896)
+	require(lan.s("type") == "direct" && (lan.get("routing_mark") == 16896 || lan.get("routing_mark") == float64(16896)))
 	require((wan != nil) == exit)
 	if exit {
-		require(wan.s("type") == "direct" && wan.get("routing_mark") == 33280)
+		require(wan.s("type") == "direct" && (wan.get("routing_mark") == 33280 || wan.get("routing_mark") == float64(33280)))
 	}
 	in := doc.objects("inbounds")
+	managedUsers := map[string]map[string]bool{}
+	managedBind := map[string]string{}
 	for _, tag := range managed {
 		ib := find(in, "tag", tag)
 		tls := ib.sub("tls")
-		require(len(ib.objects("users")) > 0 && tls.yes("enabled") && tls.truth("certificate_path") && tls.truth("key_path"))
+		users := ib.objects("users")
+		require(len(users) > 0 && tls.yes("enabled") && tls.truth("certificate_path") && tls.truth("key_path"))
+		uSet := map[string]bool{}
+		for _, u := range users {
+			uSet[u.s("name")] = true
+		}
+		managedUsers[tag] = uSet
+		if p, ok := gatewayHostPrefix(ib.s("listen")); ok {
+			managedBind[tag] = p.String()
+		}
 		for _, key := range []string{"sniff", "sniff_override_destination", "sniff_timeout", "domain_strategy", "udp_disable_domain_unmapping", "fallback", "fallback_for_alpn", "masquerade", "obfs"} {
 			require(!ib.has(key))
 		}
 	}
+	baseHostSet := map[string]bool{}
+	for _, h := range gatewayHosts {
+		p, ok := gatewayHostPrefix(h)
+		require(ok)
+		baseHostSet[p.String()] = true
+	}
+	forbiddenPorts := forbiddenGatewayPorts(doc, nil)
+	for p := range extraForbidden {
+		if p >= 1 && p <= 65535 {
+			forbiddenPorts[p] = true
+		}
+	}
 	rules := doc.sub("route").objects("rules")
 	require(count >= 3 && len(rules) >= count)
-	for _, i := range []int{0, 1, count - 1} {
-		require(rules[i].s("action") == "reject" && slices.Equal(rules[i].oneOrMany("inbound"), managed))
+	last := rules[count-1]
+	require(last.s("action") == "reject" && slices.Equal(last.oneOrMany("inbound"), managed) && len(last.keys) == 2)
+
+	isDomainReject := func(r obj) bool {
+		return r.s("action") == "reject" &&
+			slices.Equal(r.oneOrMany("inbound"), managed) &&
+			slices.Contains(r.oneOrMany("domain_regex"), ".+") &&
+			len(r.keys) == 3
 	}
-	require(len(rules[0].oneOrMany("ip_cidr")) > 0 && slices.Contains(rules[1].oneOrMany("domain_regex"), ".+"))
-	for _, rule := range rules[:count] {
+	isProtectedReject := func(r obj) bool {
+		return r.s("action") == "reject" &&
+			slices.Equal(r.oneOrMany("inbound"), managed) &&
+			len(r.oneOrMany("ip_cidr")) > 0 &&
+			len(r.keys) == 3
+	}
+
+	var protIdx, bodyStart int
+	var mgmtRules []obj
+	switch {
+	case isProtectedReject(rules[0]) && isDomainReject(rules[1]):
+		protIdx = 0
+		bodyStart = 2
+	case isDomainReject(rules[0]):
+		protIdx = -1
+		for i := 1; i < count-1; i++ {
+			if isProtectedReject(rules[i]) {
+				protIdx = i
+				break
+			}
+		}
+		require(protIdx >= 2 && protIdx < count-1)
+		mgmtRules = rules[1:protIdx]
+		bodyStart = protIdx + 1
+	default:
+		require(false)
+	}
+
+	protSet := map[string]bool{}
+	for _, c := range rules[protIdx].oneOrMany("ip_cidr") {
+		protSet[c] = true
+	}
+	for _, base := range protectedBase {
+		require(protSet[base])
+	}
+	for h := range baseHostSet {
+		require(protSet[h])
+	}
+	for _, h := range managedBind {
+		require(protSet[h])
+	}
+
+	allowedMgmtKeys := map[string]bool{
+		"inbound": true, "auth_user": true, "network": true, "ip_version": true,
+		"ip_cidr": true, "port": true, "action": true, "outbound": true,
+	}
+	for _, rule := range mgmtRules {
+		require(rule.s("action") == "route" && rule.s("outbound") == "ra-lan")
+		require(rule.s("network") == "tcp")
+		for _, k := range rule.keys {
+			require(allowedMgmtKeys[k])
+		}
+		inTags := rule.oneOrMany("inbound")
+		require(len(inTags) == 1 && slices.Contains(managed, inTags[0]))
+		tag := inTags[0]
+		authUsers := rule.oneOrMany("auth_user")
+		require(len(authUsers) > 0)
+		for _, u := range authUsers {
+			require(managedUsers[tag][u])
+		}
+		ver := ruleIPVersion(rule.get("ip_version"))
+		require(ver == 4 || ver == 6)
+		cidrs := rule.oneOrMany("ip_cidr")
+		require(len(cidrs) > 0)
+		for _, raw := range cidrs {
+			p, ok := gatewayHostPrefix(raw)
+			require(ok && p.Addr().Is4() == (ver == 4))
+			canon := p.String()
+			require(baseHostSet[canon] || (managedBind[tag] != "" && managedBind[tag] == canon))
+			require(protSet[canon])
+		}
+		ports, ok := parseStrictPorts(rule.get("port"))
+		require(ok && len(ports) > 0)
+		for _, p := range ports {
+			require(!forbiddenPorts[p])
+		}
+	}
+
+	for _, rule := range rules[bodyStart : count-1] {
 		if !rule.has("outbound") {
 			continue
 		}

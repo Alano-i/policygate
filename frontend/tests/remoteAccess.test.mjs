@@ -37,6 +37,7 @@ import {
   mergeRemoteAccessSideRefresh,
   mergeTokenRefreshState,
   normalizeRemoteDnsProvider,
+  parseAllowedGatewayPortsInput,
   parseAllowedPortsInput,
   parseLanCidrsInput,
   parseRemoteAccessError,
@@ -2828,4 +2829,61 @@ test("legacy takeover multi-protocol prefill, payload serialization, v1 fallback
     3
   );
   assert.notEqual(fpEmpty, fpAnyTLS);
+});
+
+test("allowed_gateway_ports parser, payload builder, draft round-trip, and fingerprint sensitivity", () => {
+  assert.equal(parseAllowedGatewayPortsInput("").ports.length, 0);
+  assert.equal(parseAllowedGatewayPortsInput("").errors.length, 0);
+
+  // Allows panel 8080 and SSH 22, sorts and deduplicates.
+  const ok = parseAllowedGatewayPortsInput("8080, 22, 8080");
+  assert.deepEqual(ok.ports, [22, 8080]);
+  assert.deepEqual(ok.errors, []);
+
+  // Rejects hard-blacklisted gateway/control/proxy ports and extra listen ports.
+  for (const bad of ["53", "1053", "7890", "7895", "9095", "8443", "0", "65536", "abc"]) {
+    const res = parseAllowedGatewayPortsInput(bad, [8443]);
+    assert.ok(res.errors.length > 0, `expected port ${bad} to be rejected`);
+  }
+
+  assert.ok(REMOTE_ACCESS_ERROR_LABELS.RA_GATEWAY_PORT_FORBIDDEN);
+
+  const state = makeBaseState();
+  state.draft.endpoints = [
+    {
+      id: "home-anytls",
+      protocol: "anytls",
+      bind_address: "192.0.2.10",
+      listen_port: 8443,
+      public_port: 8443,
+      family: "ipv4",
+      scope: "lan_only",
+      lan_cidrs: ["192.0.2.0/24"],
+      allowed_ports: [],
+      allowed_gateway_ports: [22, 8080],
+    },
+  ];
+  const draft = stateToRemoteAccessDraft(state);
+  assert.equal(draft.endpoints[0].allowed_gateway_ports_text, "22, 8080");
+
+  const fpWithMgmt = computeRemoteAccessDraftFingerprint(draft);
+  const built = buildRemoteAccessUpdatePayload(draft, 1, SAMPLE_DEVICES);
+  assert.equal(built.ok, true);
+  assert.deepEqual(built.payload.endpoints[0].allowed_gateway_ports, [22, 8080]);
+
+  // Changing allowed_gateway_ports_text changes the draft fingerprint.
+  const draftOff = {
+    ...draft,
+    endpoints: [{ ...draft.endpoints[0], allowed_gateway_ports_text: "" }],
+  };
+  assert.notEqual(computeRemoteAccessDraftFingerprint(draftOff), fpWithMgmt);
+
+  // Colliding with endpoint listen_port is rejected on client build.
+  const draftCollide = {
+    ...draft,
+    endpoints: [{ ...draft.endpoints[0], allowed_gateway_ports_text: "8443" }],
+  };
+  const badBuilt = buildRemoteAccessUpdatePayload(draftCollide, 1, SAMPLE_DEVICES);
+  assert.equal(badBuilt.ok, false);
+  assert.ok(badBuilt.errors.some((e) => e.includes("8443")));
 });

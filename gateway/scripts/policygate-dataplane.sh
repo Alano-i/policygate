@@ -84,6 +84,9 @@ RA_EXIT_CIDRS_V4="${GATEWAY_RA_EXIT_CIDRS_V4:-}"
 RA_WAN_OIFACE="${GATEWAY_RA_WAN_OIFACE:-}"
 RA_PROTECTED_V4="${GATEWAY_RA_PROTECTED_V4:-0.0.0.0/8,127.0.0.0/8,169.254.0.0/16,169.254.169.254/32,198.18.0.0/15,224.0.0.0/4,240.0.0.0/4,255.255.255.255/32}"
 RA_PROTECTED_V6="${GATEWAY_RA_PROTECTED_V6:-::/128,::1/128,::ffff:0:0/96,64:ff9b::/96,fe80::/10,ff00::/8,fd00:ec2::254/128}"
+RA_GATEWAY_MGMT_PORTS="${GATEWAY_RA_GATEWAY_MGMT_PORTS:-}"
+RA_GATEWAY_HOSTS_V4="${GATEWAY_RA_GATEWAY_HOSTS_V4:-}"
+RA_GATEWAY_HOSTS_V6="${GATEWAY_RA_GATEWAY_HOSTS_V6:-}"
 
 is_truthy() {
   case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
@@ -712,10 +715,168 @@ validate_nft_iface() {
   esac
 }
 
+validate_ra_gateway_mgmt_ports() {
+  raw="$1"
+  out=""
+  old_ifs="$IFS"
+  IFS=", "
+  for p in $raw; do
+    [ -n "$p" ] || continue
+    case "$p" in
+      ""|0*|*[!0-9]*|??????*)
+        IFS="$old_ifs"
+        log_err "invalid port in GATEWAY_RA_GATEWAY_MGMT_PORTS: ${p}"
+        exit 1
+        ;;
+    esac
+    if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+      IFS="$old_ifs"
+      log_err "port out of range in GATEWAY_RA_GATEWAY_MGMT_PORTS: ${p}"
+      exit 1
+    fi
+    if [ "$p" = "53" ] || [ "$p" = "1053" ] || [ "$p" = "7890" ] || [ "$p" = "7895" ] || [ "$p" = "9095" ] ||
+       [ "$p" = "$DNS_PORT" ] || [ "$p" = "$TPROXY_PORT" ]; then
+      IFS="$old_ifs"
+      log_err "forbidden control/proxy port in GATEWAY_RA_GATEWAY_MGMT_PORTS: ${p}"
+      exit 1
+    fi
+    case ",${out}," in
+      *",${p},"*) ;;
+      *)
+        if [ -z "$out" ]; then
+          out="$p"
+        else
+          out="${out},${p}"
+        fi
+        ;;
+    esac
+  done
+  IFS="$old_ifs"
+  printf '%s' "$out"
+}
+
+normalize_ra_gateway_hosts_v4() {
+  raw="$1"
+  [ -n "$raw" ] || return 0
+  if ! normalized="$(printf '%s\n' "$raw" | awk '
+    BEGIN { bad = 0; n = 0 }
+    {
+      gsub(/,/, " ")
+      for (i = 1; i <= NF; i++) {
+        tok = $i
+        if (tok == "") continue
+        addr = tok
+        if (index(tok, "/") > 0) {
+          if (split(tok, parts, "/") != 2 || parts[2] != "32") { bad = 1; exit 1 }
+          addr = parts[1]
+        }
+        if (split(addr, o, /[.]/) != 4) { bad = 1; exit 1 }
+        for (j = 1; j <= 4; j++) {
+          if (o[j] !~ /^[0-9]+$/ || o[j] ~ /^0./ || o[j] + 0 > 255) { bad = 1; exit 1 }
+          v[j] = o[j] + 0
+        }
+        if (v[1] == 0 || v[1] == 127 || v[1] >= 224) { bad = 1; exit 1 }
+        if (v[1] == 169 && v[2] == 254) { bad = 1; exit 1 }
+        if (v[1] == 198 && (v[2] == 18 || v[2] == 19)) { bad = 1; exit 1 }
+        canon = addr "/32"
+        if (!seen[canon]++) {
+          list[++n] = canon
+        }
+      }
+    }
+    END {
+      if (bad) exit 1
+      for (i = 1; i <= n; i++) {
+        printf "%s%s", (i > 1 ? "," : ""), list[i]
+      }
+    }')"
+  then
+    log_err "invalid or forbidden IPv4 host in GATEWAY_RA_GATEWAY_HOSTS_V4/GATEWAY_LAN_IP: ${raw}"
+    exit 1
+  fi
+  printf '%s' "$normalized"
+}
+
+normalize_ra_gateway_hosts_v6() {
+  raw="$1"
+  [ -n "$raw" ] || return 0
+  if ! normalized="$(printf '%s\n' "$raw" | awk '
+    function hexval(s,   k, c, d, val) {
+      if (s !~ /^[0-9a-fA-F]{1,4}$/) return -1
+      val = 0
+      s = tolower(s)
+      for (k = 1; k <= length(s); k++) {
+        c = substr(s, k, 1)
+        d = index("0123456789abcdef", c) - 1
+        if (d < 0) return -1
+        val = val * 16 + d
+      }
+      return val
+    }
+    BEGIN { bad = 0; n = 0 }
+    {
+      gsub(/,/, " ")
+      for (i = 1; i <= NF; i++) {
+        tok = $i
+        if (tok == "") continue
+        addr = tok
+        if (index(tok, "/") > 0) {
+          if (split(tok, parts, "/") != 2 || parts[2] != "128") { bad = 1; exit 1 }
+          addr = parts[1]
+        }
+        if (addr !~ /^[0-9a-fA-F:]+$/ || index(addr, ":::") > 0) { bad = 1; exit 1 }
+        dc = index(addr, "::")
+        if (dc > 0) {
+          left = substr(addr, 1, dc - 1)
+          right = substr(addr, dc + 2)
+          if (index(right, "::") > 0) { bad = 1; exit 1 }
+          nl = (left == "" ? 0 : split(left, lg, ":"))
+          nr = (right == "" ? 0 : split(right, rg, ":"))
+          if (nl + nr >= 8) { bad = 1; exit 1 }
+          for (j = 1; j <= 8; j++) g[j] = 0
+          for (j = 1; j <= nl; j++) {
+            val = hexval(lg[j]); if (val < 0) { bad = 1; exit 1 }; g[j] = val
+          }
+          for (j = 1; j <= nr; j++) {
+            val = hexval(rg[j]); if (val < 0) { bad = 1; exit 1 }; g[8 - nr + j] = val
+          }
+        } else {
+          if (split(addr, ag, ":") != 8) { bad = 1; exit 1 }
+          for (j = 1; j <= 8; j++) {
+            val = hexval(ag[j]); if (val < 0) { bad = 1; exit 1 }; g[j] = val
+          }
+        }
+        # Reject ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b::/96, fe80::/10, ff00::/8, fd00:ec2::254/128
+        if (g[1]==0 && g[2]==0 && g[3]==0 && g[4]==0 && g[5]==0 && g[6]==0 && g[7]==0 && (g[8]==0 || g[8]==1)) { bad = 1; exit 1 }
+        if (g[1]==0 && g[2]==0 && g[3]==0 && g[4]==0 && g[5]==0 && g[6]==65535) { bad = 1; exit 1 }
+        if (g[1]==100 && g[2]==65435 && g[3]==0 && g[4]==0 && g[5]==0 && g[6]==0) { bad = 1; exit 1 }
+        if (g[1] >= 65152 && g[1] <= 65215) { bad = 1; exit 1 }
+        if (g[1] >= 65280) { bad = 1; exit 1 }
+        if (g[1]==64768 && g[2]==3778 && g[3]==0 && g[4]==0 && g[5]==0 && g[6]==0 && g[7]==0 && g[8]==596) { bad = 1; exit 1 }
+        canon = tolower(addr) "/128"
+        if (!seen[canon]++) {
+          list[++n] = canon
+        }
+      }
+    }
+    END {
+      if (bad) exit 1
+      for (i = 1; i <= n; i++) {
+        printf "%s%s", (i > 1 ? "," : ""), list[i]
+      }
+    }')"
+  then
+    log_err "invalid or forbidden IPv6 host in GATEWAY_RA_GATEWAY_HOSTS_V6: ${raw}"
+    exit 1
+  fi
+  printf '%s' "$normalized"
+}
+
 apply_ra_acl() {
   is_truthy "$RA_ACL_ENABLED" || return 0
 
   prot_v4_raw="$RA_PROTECTED_V4"
+  prot_v6_raw="$RA_PROTECTED_V6"
   if [ -n "$LAN_IP" ]; then
     prot_v4_raw="${prot_v4_raw},${LAN_IP}/32"
   fi
@@ -723,8 +884,62 @@ apply_ra_acl() {
     prot_v4_raw="${prot_v4_raw},${PBR_GW}/32"
   fi
 
+  gw_mgmt_ports_clean=""
+  gw_mgmt_ports_nft=""
+  gw_hosts_v4_clean=""
+  gw_hosts_v6_clean=""
+  gw_hosts_v4_nft=""
+  gw_hosts_v6_nft=""
+  ra_gw_mgmt_rules=""
+  if [ -n "$RA_GATEWAY_MGMT_PORTS" ]; then
+    gw_mgmt_ports_clean="$(validate_ra_gateway_mgmt_ports "$RA_GATEWAY_MGMT_PORTS")"
+    if [ -n "$gw_mgmt_ports_clean" ]; then
+      gw_mgmt_ports_nft="$(format_bypass_cidrs "$gw_mgmt_ports_clean")"
+      gw_hosts_v4_src="$RA_GATEWAY_HOSTS_V4"
+      if [ -z "$gw_hosts_v4_src" ] && [ -z "$RA_GATEWAY_HOSTS_V6" ] && [ -n "$LAN_IP" ]; then
+        gw_hosts_v4_src="$LAN_IP"
+      fi
+      gw_hosts_v4_clean="$(normalize_ra_gateway_hosts_v4 "$gw_hosts_v4_src")"
+      gw_hosts_v6_clean="$(normalize_ra_gateway_hosts_v6 "$RA_GATEWAY_HOSTS_V6")"
+      if [ -z "$gw_hosts_v4_clean" ] && [ -z "$gw_hosts_v6_clean" ]; then
+        log_err "GATEWAY_RA_GATEWAY_MGMT_PORTS requires at least one valid unicast host IP (GATEWAY_LAN_IP or GATEWAY_RA_GATEWAY_HOSTS_V4/V6)"
+        exit 1
+      fi
+      if [ -n "$gw_hosts_v4_clean" ]; then
+        old_ifs="$IFS"
+        IFS=","
+        for h in $gw_hosts_v4_clean; do
+          [ -n "$h" ] || continue
+          case ",${prot_v4_raw}," in
+            *",${h},"*) ;;
+            *) prot_v4_raw="${prot_v4_raw},${h}" ;;
+          esac
+        done
+        IFS="$old_ifs"
+        gw_hosts_v4_nft="$(format_bypass_cidrs "$gw_hosts_v4_clean")"
+        ra_gw_mgmt_rules="${ra_gw_mgmt_rules}        meta mark & ${RA_LAN_MARK} == ${RA_LAN_MARK} fib daddr type local meta l4proto tcp ip daddr { ${gw_hosts_v4_nft} } tcp dport { ${gw_mgmt_ports_nft} } counter accept
+"
+      fi
+      if [ -n "$gw_hosts_v6_clean" ]; then
+        old_ifs="$IFS"
+        IFS=","
+        for h in $gw_hosts_v6_clean; do
+          [ -n "$h" ] || continue
+          case ",${prot_v6_raw}," in
+            *",${h},"*) ;;
+            *) prot_v6_raw="${prot_v6_raw},${h}" ;;
+          esac
+        done
+        IFS="$old_ifs"
+        gw_hosts_v6_nft="$(format_bypass_cidrs "$gw_hosts_v6_clean")"
+        ra_gw_mgmt_rules="${ra_gw_mgmt_rules}        meta mark & ${RA_LAN_MARK} == ${RA_LAN_MARK} fib daddr type local meta l4proto tcp ip6 daddr { ${gw_hosts_v6_nft} } tcp dport { ${gw_mgmt_ports_nft} } counter accept
+"
+      fi
+    fi
+  fi
+
   validate_nft_cidr_list "GATEWAY_RA_PROTECTED_V4" "$prot_v4_raw"
-  validate_nft_cidr_list "GATEWAY_RA_PROTECTED_V6" "$RA_PROTECTED_V6"
+  validate_nft_cidr_list "GATEWAY_RA_PROTECTED_V6" "$prot_v6_raw"
   validate_nft_cidr_list "GATEWAY_RA_LAN_CIDRS_V4" "$RA_LAN_CIDRS_V4"
   validate_nft_cidr_list "GATEWAY_RA_LAN_CIDRS_V6" "$RA_LAN_CIDRS_V6"
   validate_nft_cidr_list "GATEWAY_RA_EXIT_CIDRS_V4" "$RA_EXIT_CIDRS_V4"
@@ -733,7 +948,7 @@ apply_ra_acl() {
   validate_nft_iface "GATEWAY_RA_WAN_OIFACE" "$RA_WAN_OIFACE"
 
   prot_v4_nft="$(format_bypass_cidrs "$prot_v4_raw")"
-  prot_v6_nft="$(format_bypass_cidrs "$RA_PROTECTED_V6")"
+  prot_v6_nft="$(format_bypass_cidrs "$prot_v6_raw")"
   lan_v4_nft="$(format_bypass_cidrs "$RA_LAN_CIDRS_V4")"
   lan_v6_nft="$(format_bypass_cidrs "$RA_LAN_CIDRS_V6")"
   ports_nft="$(format_bypass_cidrs "$RA_LAN_PORTS")"
@@ -788,7 +1003,7 @@ table inet policygate_ra_acl {
     chain output {
         type filter hook output priority 5; policy accept;
         meta mark & ${RA_MARK_MASK} == 0 return
-        fib daddr type { local, broadcast, anycast, multicast } counter drop
+${ra_gw_mgmt_rules}        fib daddr type { local, broadcast, anycast, multicast } counter drop
         ip daddr { ${prot_v4_nft} } counter drop
         ip6 daddr { ${prot_v6_nft} } counter drop
 ${ra_lan_rules}
@@ -798,7 +1013,7 @@ ${ra_exit_rules}
 }
 EOF
 
-  log_info "applied inet policygate_ra_acl (lan_v4=$([ -n "$lan_v4_nft" ] && echo yes || echo no) lan_v6=$([ -n "$lan_v6_nft" ] && echo yes || echo no) exit=${RA_EXIT_ENABLED})"
+  log_info "applied inet policygate_ra_acl (lan_v4=$([ -n "$lan_v4_nft" ] && echo yes || echo no) lan_v6=$([ -n "$lan_v6_nft" ] && echo yes || echo no) exit=${RA_EXIT_ENABLED} gw_mgmt=$([ -n "$gw_mgmt_ports_nft" ] && echo yes || echo no))"
 }
 
 show_status() {
