@@ -46,7 +46,7 @@ func (m ruleMatch) or(n ruleMatch) ruleMatch {
 
 type domainMatcher struct {
 	host               string
-	ip                 netip.Addr
+	ip, sourceAddr     netip.Addr
 	preview            render.SingboxRoutePreview
 	geosite            func(string) (bool, string)
 	headless, sourceIP bool
@@ -84,6 +84,26 @@ func (m domainMatcher) domain(key, raw string) ruleMatch {
 	return result
 }
 
+func matchCIDR(key string, v any, addr netip.Addr) ruleMatch {
+	if !addr.IsValid() {
+		return unknown(key)
+	}
+	result := ruleMatch{field: key}
+	for _, cidr := range api.Strings(v) {
+		prefix, err := netip.ParsePrefix(cidr)
+		if ip, e := netip.ParseAddr(cidr); e == nil {
+			prefix = netip.PrefixFrom(ip, ip.BitLen())
+		} else if err != nil {
+			result = unknown(key)
+			continue
+		}
+		if prefix.Contains(addr) {
+			return ruleMatch{state: matchTrue, field: key, value: cidr}
+		}
+	}
+	return result
+}
+
 func (m domainMatcher) destination(key string, v any) ruleMatch {
 	switch key {
 	case "ip_is_private":
@@ -93,23 +113,7 @@ func (m domainMatcher) destination(key string, v any) ruleMatch {
 		}
 		return result
 	case "ip_cidr":
-		if !m.ip.IsValid() {
-			return unknown(key)
-		}
-		var result ruleMatch
-		for _, cidr := range api.Strings(v) {
-			prefix, err := netip.ParsePrefix(cidr)
-			if addr, e := netip.ParseAddr(cidr); e == nil {
-				prefix = netip.PrefixFrom(addr, addr.BitLen())
-			} else if err != nil {
-				result = unknown(key)
-				continue
-			}
-			if prefix.Contains(m.ip) {
-				return ruleMatch{state: matchTrue, field: key, value: cidr}
-			}
-		}
-		return result
+		return matchCIDR(key, v, m.ip)
 	case "geoip", "geosite":
 		return unknown(key)
 	}
@@ -164,9 +168,12 @@ func (m domainMatcher) fields(r api.M) matchGroups {
 			"method", "no_drop", "override_address", "override_port", "network_strategy", "fallback_delay",
 			"udp_disable_domain_unmapping", "udp_connect", "udp_timeout", "tls_fragment", "tls_fragment_fallback_delay", "tls_record_fragment":
 			continue
+		case "source_ip_cidr":
+			g.required = g.required.and(matchCIDR(key, v, m.sourceAddr))
+			continue
 		case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_is_private", "ip_cidr", "geoip", "geosite":
 			if key == "ip_cidr" && m.sourceIP {
-				g.required = g.required.and(unknown("source_ip_cidr"))
+				g.required = g.required.and(matchCIDR("source_ip_cidr", v, m.sourceAddr))
 			} else {
 				g.hasDest = true
 				if g.dest.state != matchTrue {

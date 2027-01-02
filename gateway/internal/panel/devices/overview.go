@@ -19,28 +19,30 @@ type boostView struct {
 }
 
 type row struct {
-	Kind        string     `json:"kind"`
-	Name        string     `json:"name"`
-	IP          string     `json:"ip"`
-	IconURL     string     `json:"device_icon_url,omitempty"`
-	IconCustom  bool       `json:"icon_custom,omitempty"`
-	MAC         string     `json:"mac,omitempty"`
-	Alias       string     `json:"alias,omitempty"`
-	Hostname    string     `json:"hostname,omitempty"`
-	Vendor      string     `json:"vendor,omitempty"`
-	Network     string     `json:"network,omitempty"`
-	VLAN        int        `json:"vlan,omitempty"`
-	Wired       any        `json:"wired,omitempty"`
-	Online      bool       `json:"online"`
-	Host        string     `json:"container_host,omitempty"`
-	Shared      bool       `json:"shared_ip,omitempty"`
-	Connections int        `json:"connections"`
-	Download    int64      `json:"download"`
-	Upload      int64      `json:"upload"`
-	Outbound    string     `json:"top_outbound,omitempty"`
-	Permanent   string     `json:"permanent_outbound,omitempty"`
-	Boost       *boostView `json:"boost,omitempty"`
-	counts      map[string]int
+	Kind               string     `json:"kind"`
+	Name               string     `json:"name"`
+	IP                 string     `json:"ip"`
+	IconURL            string     `json:"device_icon_url,omitempty"`
+	IconCustom         bool       `json:"icon_custom,omitempty"`
+	MAC                string     `json:"mac,omitempty"`
+	Alias              string     `json:"alias,omitempty"`
+	Hostname           string     `json:"hostname,omitempty"`
+	Vendor             string     `json:"vendor,omitempty"`
+	Network            string     `json:"network,omitempty"`
+	VLAN               int        `json:"vlan,omitempty"`
+	Wired              any        `json:"wired,omitempty"`
+	Online             bool       `json:"online"`
+	Host               string     `json:"container_host,omitempty"`
+	Shared             bool       `json:"shared_ip,omitempty"`
+	Connections        int        `json:"connections"`
+	Download           int64      `json:"download"`
+	Upload             int64      `json:"upload"`
+	Outbound           string     `json:"top_outbound,omitempty"`
+	Permanent          string     `json:"permanent_outbound,omitempty"`
+	PermanentScope     string     `json:"permanent_scope"`
+	PermanentRuleCount int        `json:"permanent_rule_count"`
+	Boost              *boostView `json:"boost,omitempty"`
+	counts             map[string]int
 }
 
 func (d *row) observe(item M) {
@@ -109,7 +111,7 @@ func (c *Center) overview(r *http.Request, _ M) (M, *api.Failure) {
 		if d.Kind == "container" {
 			summary["containers"]++
 		}
-		if d.Permanent != "" {
+		if d.PermanentRuleCount > 0 {
 			summary["permanent_ruled"]++
 		}
 		if d.Boost != nil {
@@ -124,6 +126,28 @@ func (c *Center) overview(r *http.Request, _ M) (M, *api.Failure) {
 		"connections_available":    err == nil,
 		"revert_pending":           len(current) < len(list),
 	}, nil
+}
+
+func (d *row) matchesSource(addr netip.Addr, match M) bool {
+	ips := api.Strings(match["source_ip_cidr"])
+	macs := api.Strings(match["source_mac_address"])
+	hosts := api.Strings(match["source_hostname"])
+	return len(ips)+len(macs)+len(hosts) > 0 &&
+		(len(ips) == 0 || slices.ContainsFunc(ips, func(x string) bool { return prefix(x).Contains(addr) })) &&
+		(len(macs) == 0 || slices.ContainsFunc(macs, func(x string) bool { return strings.EqualFold(x, d.MAC) })) &&
+		(len(hosts) == 0 || slices.ContainsFunc(hosts, func(x string) bool { return strings.EqualFold(x, d.Hostname) }))
+}
+
+func permanentScope(rule, match M) string {
+	for _, key := range []string{"domain", "domain_suffix", "geosite", "rule_set", "ip_cidr", "port", "port_range", "network"} {
+		if len(api.Arr(match[key])) > 0 || len(api.Strings(match[key])) > 0 {
+			return "conditional"
+		}
+	}
+	if rule["scope"] == "non_direct" {
+		return "non_direct"
+	}
+	return "all"
 }
 
 func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, now time.Time) []*row {
@@ -279,14 +303,22 @@ func (c *Center) rows(items []any, containers, policy M, boosts []DeviceBoost, n
 				continue
 			}
 			match := api.Obj(rule["match"])
-			if slices.ContainsFunc(api.Strings(match["source_ip_cidr"]), func(x string) bool { return prefix(x).Contains(addr) }) ||
-				slices.ContainsFunc(api.Strings(match["source_mac_address"]), func(x string) bool { return d.MAC != "" && strings.EqualFold(x, d.MAC) }) ||
-				slices.ContainsFunc(api.Strings(match["source_hostname"]), func(x string) bool { return d.Hostname != "" && strings.EqualFold(x, d.Hostname) }) {
-				d.Permanent = api.Or(api.S(rule, "to"), api.S(rule, "outbound"))
-				if strings.EqualFold(d.Permanent, "direct") {
-					d.Permanent = "🎯 全球直连"
-				}
-				break
+			if !d.matchesSource(addr, match) {
+				continue
+			}
+			d.PermanentRuleCount++
+			// Use the first whole-device rule in render order (all before non_direct).
+			scope := permanentScope(rule, match)
+			if d.PermanentScope == "all" || d.PermanentScope == "non_direct" && scope != "all" {
+				continue
+			}
+			d.PermanentScope = scope
+			if scope == "conditional" {
+				continue
+			}
+			d.Permanent = api.Or(api.S(rule, "to"), api.S(rule, "outbound"))
+			if strings.EqualFold(d.Permanent, "direct") {
+				d.Permanent = "🎯 全球直连"
 			}
 		}
 		if d.MAC != "" && preferred[d.MAC] != nil && preferred[d.MAC] != d && d.Connections == 0 && !explicit[d.IP] {

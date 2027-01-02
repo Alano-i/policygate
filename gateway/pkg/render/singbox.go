@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -136,6 +137,13 @@ func (j job) definitions() []obj {
 			add(j.ruleSet(r))
 		}
 	}
+	for _, client := range j.cfg.objects("client_routes") {
+		if client.get("enabled") != false {
+			for _, cat := range client.sub("match").list("geosite") {
+				add(j.ruleSet(newObj("type", "geosite", "category", cat)))
+			}
+		}
+	}
 	for _, section := range []string{"route", "dns"} {
 		for _, r := range j.cfg.sub(section).objects("rule_set") {
 			if d := j.downloadDetour(); d != direct && r.s("type") == "remote" {
@@ -148,6 +156,53 @@ func (j job) definitions() []obj {
 		}
 	}
 	return out
+}
+
+func panelMatcher(r obj) obj {
+	match := newObj()
+	if r.s("type") != "advanced" {
+		match.set("rule_set", ruleTag(r))
+	}
+	for _, key := range []string{"ip_cidr", "port", "port_range", "protocol", "network"} {
+		if r.has(key) {
+			match.set(key, r.get(key))
+		}
+	}
+	if len(match.keys) == 0 {
+		fail("路由缺少有效匹配条件")
+	}
+	return match
+}
+
+// Keep domain and IP sets separate so a domain preview can resolve the first
+// guard independently of opaque GeoIP data. Never widen a constrained set.
+func (j job) directGuards() []obj {
+	var domains, ips []string
+	var advanced []obj
+	for _, r := range j.cfg.objects("rules") {
+		if r.get("enabled") == false || r.s("outbound") != direct && r.low("outbound") != "direct" {
+			continue
+		}
+		if slices.ContainsFunc(r.keys, func(k string) bool { return strings.HasPrefix(k, "source_") }) {
+			continue
+		}
+		match := panelMatcher(r)
+		switch {
+		case !match.has("rule_set") || len(match.keys) > 1:
+			advanced = append(advanced, match)
+		case r.s("type") == "geoip" || r.s("type") == "geoip-lite" || r.s("behavior") == "ipcidr":
+			ips = append(ips, ruleTag(r))
+		default:
+			domains = append(domains, ruleTag(r))
+		}
+	}
+	guards := []obj{}
+	for _, sets := range [][]string{domains, ips} {
+		if len(sets) > 0 {
+			guards = append(guards, newObj("rule_set", unique(sets...)))
+		}
+	}
+	return append(guards, advanced...)
 }
 
 func checkReferences(rules []obj, defined set) {
@@ -344,20 +399,9 @@ func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 	rules = append(rules, clients...)
 	for i, r := range j.cfg.objects("rules") {
 		out := r.s("outbound")
-		match := newObj()
+		match := panelMatcher(r)
 		if origins != nil {
 			origins[match] = RouteRule{Source: "panel", SourceIndex: i, Kind: "panel_route"}
-		}
-		if r.s("type") != "advanced" {
-			match.set("rule_set", ruleTag(r))
-		}
-		for _, key := range []string{"ip_cidr", "port", "port_range", "protocol", "network"} {
-			if r.has(key) {
-				match.set(key, r.get(key))
-			}
-		}
-		if len(match.keys) == 0 {
-			fail("路由缺少有效匹配条件")
 		}
 		if out == "REJECT" {
 			rules = append(rules, match.set("action", "reject"))

@@ -3,6 +3,7 @@ package compiler
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +18,7 @@ import (
 )
 
 func simulate(p api.M, query string, nodes []api.M, idx *rulesets.Index) (api.M, *api.Failure) {
-	return simulateDraft(p, query, nodeparser.Inventory{Nodes: nodes}, nil, nil, idx)
+	return simulateDraft(p, query, netip.Addr{}, nodeparser.Inventory{Nodes: nodes}, nil, nil, idx)
 }
 
 func domainPolicy(rules ...any) api.M {

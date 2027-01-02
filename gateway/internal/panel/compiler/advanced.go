@@ -24,7 +24,7 @@ func conditional(m api.M) bool {
 }
 
 // Keep constraints on the route, outside the shared rule-set definition.
-func (c *Result) conditions(m, r api.M, i int) {
+func (c *Result) conditions(m, r api.M, path string) {
 	for _, k := range conditions {
 		raw, exists := m[k]
 		if !exists {
@@ -32,7 +32,7 @@ func (c *Result) conditions(m, r api.M, i int) {
 		}
 		if k == "network" {
 			if raw != "tcp" && raw != "udp" {
-				c.bad("routes[%d].network 必须为 tcp 或 udp", i)
+				c.bad("%s.network 必须为 tcp 或 udp", path)
 			} else {
 				r[k] = raw
 			}
@@ -40,7 +40,7 @@ func (c *Result) conditions(m, r api.M, i int) {
 		}
 		a := api.Arr(raw)
 		if len(a) == 0 {
-			c.bad("routes[%d].%s 必须为非空列表", i, k)
+			c.bad("%s.%s 必须为非空列表", path, k)
 			continue
 		}
 		out := make([]any, 0, len(a))
@@ -52,14 +52,14 @@ func (c *Result) conditions(m, r api.M, i int) {
 				if addr, e := netip.ParseAddr(s); e == nil && addr.Zone() == "" {
 					prefix = netip.PrefixFrom(addr, addr.BitLen())
 				} else if err != nil {
-					c.bad("routes[%d].ip_cidr 需要有效的 IPv4 或 IPv6 地址或前缀", i)
+					c.bad("%s.ip_cidr 需要有效的 IPv4 或 IPv6 地址或前缀", path)
 					continue
 				}
 				v = prefix.Masked().String()
 			case "port":
 				n := api.Int(v)
 				if n < 1 || n > 65535 || v != n && v != float64(n) {
-					c.bad("routes[%d].port 必须为 1 至 65535 的整数", i)
+					c.bad("%s.port 必须为 1 至 65535 的整数", path)
 					continue
 				}
 				v = n
@@ -72,11 +72,11 @@ func (c *Result) conditions(m, r api.M, i int) {
 						break
 					}
 				}
-				c.bad("routes[%d].port_range 需要 1 ≤ 起始端口 < 结束端口 ≤ 65535，如 6881:6889", i)
+				c.bad("%s.port_range 需要 1 ≤ 起始端口 < 结束端口 ≤ 65535，如 6881:6889", path)
 				continue
 			case "protocol":
 				if !slices.Contains(protocols, s) {
-					c.bad("routes[%d].protocol 不支持该嗅探协议", i)
+					c.bad("%s.protocol 不支持该嗅探协议", path)
 					continue
 				}
 				v = s

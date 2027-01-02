@@ -688,7 +688,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		if k != "advanced" {
 			register(tag, def)
 		}
-		c.conditions(m, r, i)
+		c.conditions(m, r, fmt.Sprintf("routes[%d]", i))
 		r["outbound"] = t
 		if m["surge"] != nil {
 			r["surge"] = c.object(m, "surge")
@@ -701,8 +701,23 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 	}
 	used[final] = true
 	clients := c.clients(p, known, used)
+	for _, client := range clients {
+		if client["enabled"] != false {
+			for _, cat := range api.Strings(api.Obj(client["match"])["geosite"]) {
+				register("geosite-"+cat, api.M{"type": "geosite", "category": cat})
+			}
+		}
+	}
 	dns, route := c.object(p, "dns"), c.object(p, "route")
 	c.dns(dns, route, defs, register)
+	// Resolve references after registering all client, DNS and native sets.
+	for _, client := range clients {
+		for _, ref := range api.Strings(api.Obj(client["match"])["rule_set"]) {
+			if defs[ref] == nil {
+				c.bad("设备分流 %s 引用未定义的 rule_set：%s", client["tag"], ref)
+			}
+		}
+	}
 	c.Rules = api.M{
 		"settings":      maps.Clone(c.object(p, "settings")),
 		"dns":           dns,
@@ -829,10 +844,15 @@ func (c *Result) clients(p api.M, known, used map[string]bool) []api.M {
 		seen[tag] = true
 		used[t] = true
 		c.bools(m, "enabled", "strict")
+		scope, present := m["scope"]
+		if present && scope != "" && scope != "all" && scope != "non_direct" {
+			c.bad("设备分流 %s 的 scope 仅支持 all、non_direct 或省略", tag)
+		}
+		rawMatch := api.Obj(m["match"])
 		match := api.M{}
 		for _, f := range []string{"source_ip_cidr", "source_mac_address", "source_hostname"} {
 			a := []string{}
-			for _, raw := range c.list(api.Obj(m["match"]), f, false) {
+			for _, raw := range c.list(rawMatch, f, false) {
 				x := api.Str(raw)
 				valid := true
 				switch f {
@@ -865,12 +885,46 @@ func (c *Result) clients(p api.M, known, used map[string]bool) []api.M {
 			continue
 		}
 		entry := api.M{"tag": tag, "match": match, "enabled": api.Default(m["enabled"], true), "strict": api.Default(m["strict"], false), "outbound": t}
+		target := c.clientTarget(rawMatch, tag)
+		if scope == "non_direct" && len(target) > 0 {
+			c.Warnings = append(c.Warnings, "含目标条件的设备规则始终优先生效，已忽略 scope 字段（设备分流「"+tag+"」）")
+		} else if scope == "all" || scope == "non_direct" {
+			entry["scope"] = scope
+		}
+		maps.Copy(match, target)
 		if why := api.S(m, "why"); why != "" {
 			entry["why"] = why
 		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+func (c *Result) clientTarget(match api.M, tag string) api.M {
+	label := "设备分流 " + tag + " 的 match"
+	target := api.M{}
+	for _, key := range []string{"domain", "domain_suffix", "geosite", "rule_set"} {
+		if raw, exists := match[key]; exists {
+			a := api.Arr(raw)
+			items := api.Strings(a)
+			if a == nil || len(a) != len(items) {
+				c.bad("%s.%s 必须是非空字符串组成的列表", label, key)
+			} else if len(items) > 0 {
+				target[key] = api.Unique(items)
+			}
+		}
+	}
+	if (target["domain"] != nil || target["domain_suffix"] != nil) && (target["geosite"] != nil || target["rule_set"] != nil) {
+		c.bad("%s 中域名直填（domain / domain_suffix）与规则集（geosite / rule_set）请二选一，或拆成两条设备规则", label)
+	}
+	for _, v := range api.Strings(match["port_range"]) {
+		if strings.Contains(v, "-") {
+			c.bad("%s.port_range 必须使用 起始端口:结束端口 格式", label)
+			break
+		}
+	}
+	c.conditions(api.Copy(match, "ip_cidr", "port", "port_range", "network"), target, label)
+	return target
 }
 
 func deriveCompilerDNSFinal(servers, d, r api.M) string {

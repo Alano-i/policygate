@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -294,8 +295,27 @@ func (j job) dnsOptions(c compat, dns, d obj) {
 	}
 }
 
+func clientTarget(match obj) obj {
+	target := newObj()
+	for _, key := range []string{"domain", "domain_suffix", "ip_cidr", "port", "port_range"} {
+		if values := match.arr(key); len(values) > 0 {
+			target.set(key, values)
+		}
+	}
+	target.optional("network", match, "network")
+	var sets []string
+	for _, cat := range match.list("geosite") {
+		sets = append(sets, "geosite-"+cat)
+	}
+	sets = append(sets, match.list("rule_set")...)
+	if len(sets) > 0 {
+		target.set("rule_set", unique(sets...))
+	}
+	return target
+}
+
 func (j job) clientRoutes(c compat, valid set) ([]obj, bool) {
-	var rules []obj
+	var conditional, all, nonDirect, guards []obj
 	neighbor := false
 	for i, raw := range j.cfg.arr("client_routes") {
 		cr := asObj(raw)
@@ -371,12 +391,28 @@ func (j job) clientRoutes(c compat, valid set) ([]obj, bool) {
 				}
 			}
 		}
+		dest := clientTarget(match)
+		switch {
+		case len(dest.keys) > 0:
+			conditional = append(conditional, r.merge(dest))
+		case cr.s("scope") == "non_direct":
+			if target != direct {
+				if guards == nil {
+					guards = j.directGuards()
+				}
+				for _, guard := range guards {
+					nonDirect = append(nonDirect, newObj().merge(r).merge(guard).set("outbound", direct))
+				}
+			}
+			nonDirect = append(nonDirect, r)
+		default:
+			all = append(all, r)
+		}
 		if reject {
 			r.set("action", "reject")
 		} else {
 			r.set("outbound", target)
 		}
-		rules = append(rules, r)
 	}
-	return rules, neighbor
+	return slices.Concat(conditional, all, nonDirect), neighbor
 }

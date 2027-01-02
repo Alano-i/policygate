@@ -16,6 +16,19 @@ const simulationAssumptions = "按规则模式下的普通公网非 DNS 域名�
 
 // TestDomain is shared by the quick test and the static part of diagnostics.
 func TestDomain(s *api.State, idx *rulesets.Service, query string) (api.M, *api.Failure) {
+	return TestDomainWithSource(s, idx, query, "")
+}
+
+// TestDomainWithSource optionally evaluates the source address of the connection.
+func TestDomainWithSource(s *api.State, idx *rulesets.Service, query, sourceIP string) (api.M, *api.Failure) {
+	var sourceAddr netip.Addr
+	if sourceIP = strings.TrimSpace(sourceIP); sourceIP != "" {
+		addr, err := netip.ParseAddr(sourceIP)
+		if err != nil || addr.Zone() != "" {
+			return api.Bad("source_ip 必须是有效的 IPv4 或 IPv6 地址")
+		}
+		sourceAddr = addr.Unmap()
+	}
 	p, _, err := s.Policy()
 	if err != nil || p == nil {
 		return api.Bad("读取草稿失败")
@@ -28,7 +41,7 @@ func TestDomain(s *api.State, idx *rulesets.Service, query string) (api.M, *api.
 	if err != nil {
 		return api.Bad("节点读取失败")
 	}
-	return simulateDraft(p, query, inventory, overlay, kernelcaps.CachedCompat(s), idx.Index())
+	return simulateDraft(p, query, sourceAddr, inventory, overlay, kernelcaps.CachedCompat(s), idx.Index())
 }
 
 func routingTarget(r render.RouteRule) string {
@@ -105,6 +118,9 @@ func precedingConditions(pending []pendingRule, target string) api.M {
 		}
 		r := item.rule
 		label := map[string]string{"panel": "面板", "native": "原生", "overlay": "网关前置", "builtin": "内置"}[r.Source]
+		if r.Kind == "client_route" {
+			label = "设备分流"
+		}
 		if r.SourceIndex >= 0 {
 			label += fmt.Sprintf(" #%d", r.SourceIndex+1)
 		}
@@ -117,7 +133,7 @@ func precedingConditions(pending []pendingRule, target string) api.M {
 	return api.M{"count": count, "first_source": source, "first_source_index": index, "first_reason": first, "reasons": reasons}
 }
 
-func simulateDraft(p api.M, query string, inventory nodeparser.Inventory, overlay, compat api.M, idx *rulesets.Index) (api.M, *api.Failure) {
+func simulateDraft(p api.M, query string, sourceAddr netip.Addr, inventory nodeparser.Inventory, overlay, compat api.M, idx *rulesets.Index) (api.M, *api.Failure) {
 	host := rulesets.Host(query)
 	if host == "" {
 		return api.Bad("请输入有效的域名或 URL")
@@ -138,7 +154,7 @@ func simulateDraft(p api.M, query string, inventory nodeparser.Inventory, overla
 		return api.Bad("草稿路由无法生成，请检查规则集及网关配置")
 	}
 	ip, _ := netip.ParseAddr(host)
-	matcher := domainMatcher{host: host, ip: ip.Unmap(), preview: preview, geosite: idx.Matcher(host)}
+	matcher := domainMatcher{host: host, ip: ip.Unmap(), sourceAddr: sourceAddr, preview: preview, geosite: idx.Matcher(host)}
 	panel, groups := panelTarget(p, host, matcher.geosite)
 	target := preview.Final
 	if raw := api.S(p, "final"); norm(raw) == target {

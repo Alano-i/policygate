@@ -301,7 +301,11 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 		return probe(r, b, rulesets.NewFetcher(s))
 	})
 	api.Bind(m, "POST /api/policy/test-domain", func(r *http.Request, b api.M) (api.M, *api.Failure) {
-		return TestDomain(s, idx, api.S(b, "query"))
+		source, _, ok := optionalStringField(b, "source_ip")
+		if !ok {
+			return api.Bad("source_ip 必须是 IP 地址字符串")
+		}
+		return TestDomainWithSource(s, idx, api.S(b, "query"), source)
 	})
 	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add", "POST /api/policy/rename-group"} {
 		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
