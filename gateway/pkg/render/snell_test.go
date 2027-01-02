@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	goyaml "go.yaml.in/yaml/v3"
 )
 
 func TestSnellCompatibilityMatrix(t *testing.T) {
@@ -308,26 +310,44 @@ func TestSnellThreeClientRenderAcrossKernelVersionsAndExitProbe(t *testing.T) {
 		t.Fatalf("expected 英国 and Snell专线 groups to be active on sing-box 1.14")
 	}
 
-	// 3. Mihomo (Clash)：v2 输出 udp: false，v3/v5/v6 输出 udp: true，v6 输出 mode 与 ip-version。
+	// 3. Mihomo (Clash)：结构化解析 YAML，逐个校验 v2 (udp: false) 及 v3/v5/v6 (udp: true) 与专属参数。
 	clashOut := resp.Results["clash"]
-	for _, mustHave := range []string{
-		"name: 'HK-Snell-v2'",
-		"udp: false",
-		"name: 'UK-Snell-v5'",
-		"version: 5",
-		"name: 'JP-Snell-v6'",
-		"mode: 'unshaped'",
-		"ip-version: 'ipv4-prefer'",
-	} {
-		if !strings.Contains(clashOut, mustHave) {
-			t.Fatalf("clash config missing %q:\n%s", mustHave, clashOut)
+	var clashDoc struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := goyaml.Unmarshal([]byte(clashOut), &clashDoc); err != nil {
+		t.Fatalf("unmarshal clash YAML failed: %v\n%s", err, clashOut)
+	}
+	clashByTag := map[string]map[string]any{}
+	for _, p := range clashDoc.Proxies {
+		if name, _ := p["name"].(string); name != "" {
+			clashByTag[name] = p
 		}
 	}
+	if p2 := clashByTag["HK-Snell-v2"]; p2 == nil || p2["version"] != 2 || p2["udp"] != false {
+		t.Fatalf("expected HK-Snell-v2 with udp=false in Clash output, got: %+v", p2)
+	}
+	if p3 := clashByTag["HK-Snell-v3"]; p3 == nil || p3["version"] != 3 || p3["udp"] != true {
+		t.Fatalf("expected HK-Snell-v3 with udp=true in Clash output, got: %+v", p3)
+	}
+	if p5 := clashByTag["UK-Snell-v5"]; p5 == nil || p5["version"] != 5 || p5["udp"] != true {
+		t.Fatalf("expected UK-Snell-v5 with udp=true in Clash output, got: %+v", p5)
+	}
+	if p6 := clashByTag["JP-Snell-v6"]; p6 == nil || p6["version"] != 6 || p6["udp"] != true || p6["mode"] != "unshaped" || p6["ip-version"] != "ipv4-prefer" {
+		t.Fatalf("expected JP-Snell-v6 with udp=true, mode=unshaped, ip-version=ipv4-prefer in Clash output, got: %+v", p6)
+	}
 
-	// 4. Surge：全部 v2/v3/v5/v6 原生保留。
+	// 4. Surge：精确断言 v2、v3、v5、v6 全部 4 条代理声明均完整保留。
 	surgeOut := resp.Results["surge"]
-	if !strings.Contains(surgeOut, "UK-Snell-v5 = snell, 198.51.100.22, 47781") || !strings.Contains(surgeOut, "JP-Snell-v6 = snell, 198.51.100.23, 6160") {
-		t.Fatalf("surge output missing Snell lines:\n%s", surgeOut)
+	for _, wantLine := range []string{
+		"HK-Snell-v2 = snell, 198.51.100.20, 6160, psk=v2secretkey, version=2",
+		"HK-Snell-v3 = snell, 198.51.100.21, 6160, psk=v3secretkey, version=3, reuse=true, tfo=true, obfs=tls, obfs-host=cdn.example.com",
+		"UK-Snell-v5 = snell, 198.51.100.22, 47781, psk=v5StrongSecretKey, version=5, reuse=true, tfo=true, obfs=http, obfs-host=example.com",
+		"JP-Snell-v6 = snell, 198.51.100.23, 6160, psk=SnellV6StrongSecretKey, version=6, reuse=false, tfo=true, mode=unshaped, dns-ip-preference=prefer-ipv4, underlying-proxy=UK-Snell-v5",
+	} {
+		if !strings.Contains(surgeOut, wantLine) {
+			t.Fatalf("surge output missing expected line %q:\n%s", wantLine, surgeOut)
+		}
 	}
 
 	// 5. ExitOutbounds：1.14.13 成功生成隔离探测出站链，1.13.5 安全拒绝。

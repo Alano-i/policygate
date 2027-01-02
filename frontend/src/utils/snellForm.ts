@@ -116,13 +116,41 @@ export function validateSnellForm(
   return null;
 }
 
+function hasValidSnellObfsLayout(fields: SnellFormFields): boolean {
+  const obfs = fields.snell_obfs;
+  const host = fields.obfs_host.trim();
+  const uri = fields.obfs_uri.trim();
+  if (fields.snell_version === 6) {
+    return obfs === "" && host === "" && uri === "";
+  }
+  if (obfs === "") {
+    return host === "" && uri === "";
+  }
+  if (obfs === "tls") {
+    return uri === "";
+  }
+  return obfs === "http";
+}
+
+// 判断当前 Snell 表单参数是否兼容 Surge (v1-v6)：v4/v5 不支持 TLS 混淆，v6 禁止任何混淆字段。
+export function isSnellSurgeCompatible(fields: SnellFormFields): boolean {
+  if (!hasValidSnellObfsLayout(fields)) {
+    return false;
+  }
+  if ((fields.snell_version === 4 || fields.snell_version === 5) && fields.snell_obfs === "tls") {
+    return false;
+  }
+  return fields.snell_version >= 1 && fields.snell_version <= 6;
+}
+
 // 判断当前 Snell 表单参数是否兼容 Mihomo (Clash)：支持 v1-v6（无独立 udp-port 与自定义 obfs-uri）。
 export function isSnellClashCompatible(fields: SnellFormFields): boolean {
   return (
+    hasValidSnellObfsLayout(fields) &&
     fields.snell_version >= 1 &&
     fields.snell_version <= 6 &&
     fields.udp_port.trim() === "" &&
-    (fields.snell_obfs !== "http" || fields.obfs_uri.trim() === "")
+    fields.obfs_uri.trim() === ""
   );
 }
 
@@ -130,10 +158,11 @@ export function isSnellClashCompatible(fields: SnellFormFields): boolean {
 export function isSnellSingboxCompatible(fields: SnellFormFields, gatewaySupportsSnell = true): boolean {
   return (
     gatewaySupportsSnell &&
+    hasValidSnellObfsLayout(fields) &&
     fields.snell_version >= 4 &&
     fields.snell_version <= 6 &&
     fields.udp_port.trim() === "" &&
-    (fields.snell_obfs !== "http" || fields.obfs_uri.trim() === "")
+    fields.obfs_uri.trim() === ""
   );
 }
 

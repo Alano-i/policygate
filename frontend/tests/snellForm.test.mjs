@@ -6,6 +6,7 @@ import {
   buildSnellPayloadFields,
   isSnellClashCompatible,
   isSnellSingboxCompatible,
+  isSnellSurgeCompatible,
   normalizeSnellVersion,
   validateSnellForm,
 } from "../src/utils/snellForm.ts";
@@ -110,6 +111,18 @@ test("isSnellClashCompatible, isSnellSingboxCompatible, and buildSnellPayloadFie
   const v6 = { ...DEFAULT_SNELL_FIELDS, psk: "Valid12Bytes", snell_version: 6, snell_mode: "unshaped" };
   assert.equal(isSnellClashCompatible(v6), true);
   assert.equal(isSnellSingboxCompatible(v6, true), true);
+  assert.equal(isSnellSurgeCompatible(v6), true);
+
+  // v6 rejects any stale obfs or obfs_host across all three predicates
+  assert.equal(isSnellClashCompatible({ ...v6, snell_obfs: "http" }), false);
+  assert.equal(isSnellSingboxCompatible({ ...v6, obfs_host: "stale.example.com" }, true), false);
+  assert.equal(isSnellSurgeCompatible({ ...v6, snell_obfs: "http" }), false);
+
+  // v4/v5 TLS obfs is rejected by Surge while accepted by sing-box 1.14+ and Mihomo
+  const v4Tls = { ...DEFAULT_SNELL_FIELDS, psk: "v4Secret", snell_version: 4, snell_obfs: "tls" };
+  assert.equal(isSnellSurgeCompatible(v4Tls), false);
+  assert.equal(isSnellClashCompatible(v4Tls), true);
+  assert.equal(isSnellSingboxCompatible(v4Tls, true), true);
 
   const payload = buildSnellPayloadFields(v3);
   assert.deepEqual(payload, {

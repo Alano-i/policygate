@@ -801,15 +801,17 @@ func Clash(p api.M) api.M {
 		}
 		if rawPref := api.Default(p["dns-ip-preference"], p["dns_ip_preference"]); rawPref != nil {
 			m["dns_ip_preference"] = rawPref
-		} else if rawIPVer := api.Default(p["ip-version"], p["ip_version"]); rawIPVer != nil {
-			if mapped := map[string]string{
-				"ipv4-prefer": "prefer-ipv4",
-				"ipv6-prefer": "prefer-ipv6",
-				"ipv4":        "ipv4-only",
-				"ipv6":        "ipv6-only",
-				"dual":        "default",
-			}[strings.ToLower(strings.TrimSpace(api.Str(rawIPVer)))]; mapped != "" {
-				m["dns_ip_preference"] = mapped
+		} else if ver, okVer := parseStrictInt(p["version"]); okVer && ver == 6 {
+			if rawIPVer := api.Default(p["ip-version"], p["ip_version"]); rawIPVer != nil {
+				if mapped := map[string]string{
+					"ipv4-prefer": "prefer-ipv4",
+					"ipv6-prefer": "prefer-ipv6",
+					"ipv4":        "ipv4-only",
+					"ipv6":        "ipv6-only",
+					"dual":        "default",
+				}[strings.ToLower(strings.TrimSpace(api.Str(rawIPVer)))]; mapped != "" {
+					m["dns_ip_preference"] = mapped
+				}
 			}
 		}
 		if v, exists := p["userkey"]; exists && v != nil {

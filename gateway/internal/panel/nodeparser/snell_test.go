@@ -108,9 +108,10 @@ func TestSnellParseSurgeLineURIAndClash(t *testing.T) {
 		"version":      3,
 		"reuse":        true,
 		"obfs-opts":    api.M{"mode": "tls", "host": "cdn.example.com"},
+		"ip-version":   "ipv4-prefer",
 		"dialer-proxy": "HK-Relay",
 	})
-	if clashV3 == nil || clashV3["psk"] != "12345678" || clashV3["version"] != 3 || clashV3["obfs"] != "tls" || clashV3["obfs_host"] != "cdn.example.com" || clashV3["detour"] != "HK-Relay" {
+	if clashV3 == nil || clashV3["psk"] != "12345678" || clashV3["version"] != 3 || clashV3["obfs"] != "tls" || clashV3["obfs_host"] != "cdn.example.com" || clashV3["detour"] != "HK-Relay" || clashV3["dns_ip_preference"] != nil {
 		t.Fatalf("unexpected Clash snell v3 node: %+v", clashV3)
 	}
 	if c := Compat(clashV3, "1.14.13"); c["singbox"] != false || c["clash"] != true || c["surge"] != true {

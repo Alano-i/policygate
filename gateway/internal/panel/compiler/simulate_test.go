@@ -351,3 +351,55 @@ func TestDomainGeositeDestination(t *testing.T) {
 	native["invert"] = true
 	check("other.example", "native", "取反 geosite:sample")
 }
+
+func TestSimulateDraftGatesSnellExitOnGatewayCompat(t *testing.T) {
+	p := api.M{
+		"regions": api.M{
+			"list": []any{
+				api.M{"name": "英国", "filter": "UK"},
+			},
+		},
+		"scenes": []any{
+			api.M{"name": "专线", "options": []any{"英国", "DIRECT"}},
+		},
+		"routes": []any{
+			api.M{"tag": "uk-route", "domain": []any{"uk.example.com"}, "to": "专线"},
+		},
+		"final": "DIRECT",
+	}
+	inv := nodeparser.Inventory{
+		Nodes: []api.M{
+			{
+				"type": "snell", "tag": "UK-Snell-v5", "server": "198.51.100.25", "server_port": 47781,
+				"psk": "v5StrongSecretKey", "version": 5, "reuse": true,
+			},
+		},
+	}
+	idx := &rulesets.Index{}
+
+	// 低于 1.14.0（或未探测基线）时，sing-box 端不得将 Snell 选为出口，应自动回退到下一个候选 DIRECT；Surge 端正常选出 UK-Snell-v5。
+	compat112 := api.M{"semver": "1.12.0", "major": 1, "minor": 12, "patch": 0, "source": "safe_baseline_112", "features": api.M{"snell_outbound": false}}
+	res112, fail112 := simulateDraft(p, "uk.example.com", netip.Addr{}, inv, api.M{}, compat112, idx)
+	if fail112 != nil {
+		t.Fatal(fail112)
+	}
+	sb112 := api.Obj(api.Obj(res112["per_client"])["singbox"])
+	surge112 := api.Obj(api.Obj(res112["per_client"])["surge"])
+	if sb112["exit"] == "UK-Snell-v5" || sb112["exit"] != direct {
+		t.Fatalf("expected sing-box 1.12 simulation to skip UK-Snell-v5 and fall back to DIRECT, got: %+v", sb112)
+	}
+	if surge112["exit"] != "UK-Snell-v5" {
+		t.Fatalf("expected surge simulation to select UK-Snell-v5, got: %+v", surge112)
+	}
+
+	// 已探测确认 sing-box 1.14.13 时，sing-box 端准确选出 UK-Snell-v5。
+	compat114 := api.M{"semver": "1.14.13", "major": 1, "minor": 14, "patch": 13, "source": "native_agent_live", "features": api.M{"snell_outbound": true}}
+	res114, fail114 := simulateDraft(p, "uk.example.com", netip.Addr{}, inv, api.M{}, compat114, idx)
+	if fail114 != nil {
+		t.Fatal(fail114)
+	}
+	sb114 := api.Obj(api.Obj(res114["per_client"])["singbox"])
+	if sb114["exit"] != "UK-Snell-v5" {
+		t.Fatalf("expected sing-box 1.14.13 simulation to select UK-Snell-v5, got: %+v", sb114)
+	}
+}

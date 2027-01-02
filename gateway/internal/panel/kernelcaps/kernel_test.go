@@ -350,8 +350,18 @@ func TestSnellOutboundRequiresConfirmed114Gateway(t *testing.T) {
 	if err := s.Settings.SavePanelData(api.M{"target_singbox_version": "1.14"}); err != nil {
 		t.Fatal(err)
 	}
-	if api.Obj(k.Resolve(false, false)["effective_map"])["snell_outbound"] == true {
+	unprobedSnap := k.Resolve(false, false)
+	if api.Obj(unprobedSnap["effective_map"])["snell_outbound"] == true {
 		t.Fatal("expected snell_outbound=false on unprobed gateway even with manual 1.14 override")
+	}
+	var snellReason string
+	for _, c := range unprobedSnap["capabilities"].([]api.M) {
+		if api.S(c, "id") == "snell_outbound" {
+			snellReason = api.S(c, "reason_code")
+		}
+	}
+	if snellReason != "probe_required" {
+		t.Fatalf("expected snell_outbound reason_code=probe_required on unprobed gateway, got %q", snellReason)
 	}
 
 	// 2. 实际探测到网关为 1.14.13 后，snell_outbound 解锁；若用户手动降级到 1.13 则尊重降级关闭。

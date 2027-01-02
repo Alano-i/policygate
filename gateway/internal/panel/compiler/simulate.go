@@ -138,7 +138,7 @@ func simulateDraft(p api.M, query string, sourceAddr netip.Addr, inventory nodep
 	if host == "" {
 		return api.Bad("请输入有效的域名或 URL")
 	}
-	compiled := compile(p, &inventory)
+	compiled := compile(p, &inventory, compat)
 	routes := api.Arr(p["routes"])
 	// Compilation skips unrecognized rows, but editing uses raw draft indexes.
 	panelIndexes := make([]int, 0, len(routes))
@@ -201,7 +201,7 @@ func simulateDraft(p api.M, query string, sourceAddr netip.Addr, inventory nodep
 		break
 	}
 	conditions := precedingConditions(pending, target)
-	singbox := resolve(p, target, inventory.Nodes, "singbox")
+	singbox := resolve(p, target, inventory.Nodes, "singbox", compat)
 	possibleFinal, possibleChain := "", []string{}
 	warn := ""
 	if conditions["count"] != 0 {
