@@ -18,7 +18,7 @@
 
 已有单机稳定运行后，不需要重装或改动现有规则，按以下 5 步即可平滑扩展为双机热备：
 
-1. **升级原单机**：将现有单机升级到支持高可用的版本（`v3.0+`），原单机配置、订阅和转发流量零改动；
+1. **升级原单机**：将现有单机升级到支持高可用的版本（`v2.8.0+`），原单机配置、订阅和转发流量零改动；
 2. **准备第二台纯备网关**：在同二层局域网准备第二台 Linux 机器，只装纯备网关（Docker `docker-compose.gateway.yml` 或原生 `systemd` `--mode gateway`，不装面板）；
 3. **令牌接入网关池**：打开主面板 **「系统设置 → 2. 代理网关与模板 → 多网关池」** 点 **「添加备用网关」** 生成一次性接入令牌，在备机执行 `policygate gateway join --token-stdin`，自动同步线上配置与内置 DNS；
 4. **配置高可用并演练**：在 **「双机高可用（浮动 VIP）」** 表单填好空闲浮动 VIP 与主路由仲裁 IP → 点 **「保存配置」** → **「运行预检」** → **「启用高可用」** → 用 1 台测试设备测通并点 **「切换演练」**；
@@ -58,7 +58,7 @@
 | **主路由防环豁免** | `pbr_return` 模式下，主路由 PBR 源地址必须**同时排除主网关（`192.168.1.2`）和备用网关（`192.168.1.3`）** | 避免网关自身流量回环 |
 | **NAS 宿主机建议** | 商业 NAS 部署备用网关时，优先用内置的**轻量 Linux 虚拟机**（独立内核、可写 `/proc/sys`、能正常发二层 GARP），避开定制网桥或权限限制 | Debian / Ubuntu 轻量 VM |
 
-> **注意**：主备两台网关的 `network_mode`（`pbr_return` 或 `side_router`）、`proxy_engine` 和网卡名（如 `eth0`、`eth0.90`）需要一致，版本均需为支持高可用的 `v3.0+`。如果主面板只监听 `127.0.0.1:8080`，后续可以直接在页面用「手动填写」添加备机，不用开放面板局域网监听。
+> **注意**：主备两台网关的 `network_mode`（`pbr_return` 或 `side_router`）、`proxy_engine` 和网卡名（如 `eth0`、`eth0.90`）需要一致，版本均需为支持高可用的 `v2.8.0+`。如果主面板只监听 `127.0.0.1:8080`，后续可以直接在页面用「手动填写」添加备机，不用开放面板局域网监听。
 
 **⏸️ 检查点**：确认三组 IP 规划、网卡名和主备网络模式后进入 Phase 1。
 
@@ -70,7 +70,7 @@
 
 ### 方式 A：Docker 独立备用网关（`docker-compose.gateway.yml`）
 
-> **版本注意**：`docker-compose.gateway.yml` 的默认回退标签仍指向历史单机镜像，直接 `up -d` 可能拉到不含 HA 的旧版。请务必在 `.env.gateway` 中显式指定 `v3.0+` 的 `GATEWAY_IMAGE`（或 `POLICYGATE_VERSION`），或在源码目录加 `--build` 本地构建。
+> **版本注意**：`docker-compose.gateway.yml` 的默认回退标签仍指向历史单机镜像，直接 `up -d` 可能拉到不含 HA 的旧版。请务必在 `.env.gateway` 中显式指定 `v2.8.0+` 的 `GATEWAY_IMAGE`（或 `POLICYGATE_VERSION`），或在源码目录加 `--build` 本地构建。
 
 1. `[AUTO]` 在备用宿主机（`192.168.1.3`）拉取支持 HA 的仓库版本，生成 `0600` 控制令牌（**不要打印令牌内容**）：
    ```bash
@@ -81,10 +81,10 @@
      chmod 600 ./secrets/gateway-ctl.token
    fi
    ```
-2. `[NEED_HUMAN]` 新建未追踪的 `.env.gateway`（不要修改受追踪的 `docker-compose.gateway.yml`），对齐主网关的 `GATEWAY_NETWORK_MODE` 和网卡名，把 `GATEWAY_LAN_IP` 改为备机固定 IP（如 `192.168.1.3`），指定 `v3.0+` 镜像标签（或改用 `--build`）；向用户展示配置与回滚命令（`docker compose -f docker-compose.gateway.yml --env-file .env.gateway down`）获确认后启动：
+2. `[NEED_HUMAN]` 新建未追踪的 `.env.gateway`（不要修改受追踪的 `docker-compose.gateway.yml`），对齐主网关的 `GATEWAY_NETWORK_MODE` 和网卡名，把 `GATEWAY_LAN_IP` 改为备机固定 IP（如 `192.168.1.3`），指定 `v2.8.0+` 镜像标签（或改用 `--build`）；向用户展示配置与回滚命令（`docker compose -f docker-compose.gateway.yml --env-file .env.gateway down`）获确认后启动：
    ```ini
    # .env.gateway 示例（按实际网络和版本调整；本地 --build 可省去 GATEWAY_IMAGE）
-   GATEWAY_IMAGE=ghcr.io/jsl9208/policygate-gateway:3.0.0
+   GATEWAY_IMAGE=ghcr.io/jsl9208/policygate-gateway:2.8.0
    GATEWAY_CTL_LISTEN=192.168.1.3:9096
    GATEWAY_NETWORK_MODE=pbr_return
    GATEWAY_PROXY_ENGINE=tproxy
@@ -99,7 +99,7 @@
    ```
    ```bash
    docker compose -f docker-compose.gateway.yml --env-file .env.gateway config -q
-   # 方式 A1（使用已发布的 v3.0+ 镜像）：
+   # 方式 A1（使用已发布的 v2.8.0+ 镜像）：
    docker compose -f docker-compose.gateway.yml --env-file .env.gateway up -d
    # 方式 A2（从当前源码目录本地构建）：
    docker compose -f docker-compose.gateway.yml --env-file .env.gateway up -d --build
@@ -111,7 +111,7 @@
 
 > **注意**：`policygate-systemd.sh install` 默认 `--gateway-network-mode none`，装备机时必须显式传与主网关一致的网络模式。安装后只有 `policygate-manage` 软链到 `/usr/local/bin/`，CLI 命令需用 `/opt/policygate/current/bin/policygate` 并传入 `GATEWAY_CTL_TOKEN_FILE=/etc/policygate/gateway-ctl.token`（本地排查再加载 `/etc/policygate/policygate.env`）。
 
-1. `[AUTO]` 按 [systemd 部署手册](SYSTEMD-INSTALL.md) 校验 `v3.0+` Release 和 `SHA256SUMS` 后跑只读预检：
+1. `[AUTO]` 按 [systemd 部署手册](SYSTEMD-INSTALL.md) 校验 `v2.8.0+` Release 和 `SHA256SUMS` 后跑只读预检：
    ```bash
    sudo bash policygate-systemd.sh preflight --gateway-network-mode pbr-return
    # 单网口旁路由改用：--gateway-network-mode side-router

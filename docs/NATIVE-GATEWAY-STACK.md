@@ -433,7 +433,7 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
 如需把单机双容器分离栈扩展为双机高可用（浮动 VIP）集群，第二台同网段 Linux 宿主机无需部署 `panel` 或外接 `dns`，直接使用专用编排文件 **`docker-compose.gateway.yml`** 运行纯数据面 `gateway` 容器即可：
 
 - **最小容器与权限边界**：`docker-compose.gateway.yml` 仅包含单个 `gateway` 服务，沿用 `network_mode: host` 与 `cap_drop: [ALL]` + `[NET_ADMIN, NET_RAW, NET_BIND_SERVICE]` 非特权边界，默认开启内置 `:53` DNS，并将 `GATEWAY_CTL_LISTEN` 默认设为 `0.0.0.0:9096`（建议在未追踪的 `.env.gateway` 中显式收紧为备机固定 LAN IP，如 `192.168.1.3:9096`，且仅对主面板放行 TCP `9096` / `9095`，主备之间放行单播 UDP `5394`）。
-- **配置与版本对齐**：不要直接修改受追踪的 `docker-compose.gateway.yml`；在未追踪的 `.env.gateway` 中显式指定 `v3.0+` 的 `GATEWAY_IMAGE`（或本地加 `--build` 构建），确保 `GATEWAY_NETWORK_MODE`、`GATEWAY_PROXY_ENGINE`、`GATEWAY_LAN_IFACE` 以及双网卡中转口（主路由 PBR）的 `GATEWAY_TRANSIT_IFACE` / `GATEWAY_PBR_GW` 与主网关一致，并把 `GATEWAY_LAN_IP` 设为备机固定 IP（如 `192.168.1.3`）。
+- **配置与版本对齐**：不要直接修改受追踪的 `docker-compose.gateway.yml`；在未追踪的 `.env.gateway` 中显式指定 `v2.8.0+` 的 `GATEWAY_IMAGE`（或本地加 `--build` 构建），确保 `GATEWAY_NETWORK_MODE`、`GATEWAY_PROXY_ENGINE`、`GATEWAY_LAN_IFACE` 以及双网卡中转口（主路由 PBR）的 `GATEWAY_TRANSIT_IFACE` / `GATEWAY_PBR_GW` 与主网关一致，并把 `GATEWAY_LAN_IP` 设为备机固定 IP（如 `192.168.1.3`）。
 - **启动与令牌入群**：
   ```bash
   umask 077

@@ -296,7 +296,7 @@ chmod 600 secrets/*.json
 
 ### 已有单机无损升级 5 步速查
 
-1. **升级原单机**：将现有单机升级到支持高可用的版本（`v3.0+`），原单机配置和流量零改动；
+1. **升级原单机**：将现有单机升级到支持高可用的版本（`v2.8.0+`），原单机配置和流量零改动；
 2. **装第二台纯备网关**：准备第二台同网段 Linux 机器，只部署纯备网关（下方 Docker 或 `systemd` 二选一，不用装面板）；
 3. **令牌接入网关池**：打开主面板 **「系统设置 → 2. 代理网关与模板 → 多网关池」** 点 **「添加备用网关」** 生成一次性接入令牌，在备机执行 `policygate gateway join --token-stdin` 入群，自动同步配置与内置 DNS；
 4. **配置高可用并演练**：在 **「双机高可用（浮动 VIP）」** 表单填好空闲浮动 VIP 与主路由仲裁 IP → 点 **「保存配置」** → **「运行预检」** → **「启用高可用」** → 用 1 台测试设备测通并点 **「切换演练」**；
@@ -308,7 +308,7 @@ chmod 600 secrets/*.json
 
 #### 路径 A：Docker 纯备网关（`docker-compose.gateway.yml`）
 
-1. 在备用宿主机（示例 `192.168.1.3`）生成 `0600` 控制令牌并准备未追踪的 `.env.gateway`（显式指定 `v3.0+` 镜像 `GATEWAY_IMAGE` 或本地 `--build`，核对网卡和 `GATEWAY_LAN_IP`）：
+1. 在备用宿主机（示例 `192.168.1.3`）生成 `0600` 控制令牌并准备未追踪的 `.env.gateway`（显式指定 `v2.8.0+` 镜像 `GATEWAY_IMAGE` 或本地 `--build`，核对网卡和 `GATEWAY_LAN_IP`）：
    ```bash
    umask 077
    mkdir -p ./secrets && chmod 700 ./secrets
@@ -316,7 +316,7 @@ chmod 600 secrets/*.json
    ```
    ```ini
    # .env.gateway 示例（双网卡中转口 pbr_return；单网卡 side_router 留空中转口两项）
-   GATEWAY_IMAGE=ghcr.io/jsl9208/policygate-gateway:3.0.0
+   GATEWAY_IMAGE=ghcr.io/jsl9208/policygate-gateway:2.8.0
    GATEWAY_CTL_LISTEN=192.168.1.3:9096
    GATEWAY_NETWORK_MODE=pbr_return
    GATEWAY_PROXY_ENGINE=tproxy
@@ -345,7 +345,7 @@ chmod 600 secrets/*.json
 
 #### 路径 B：Linux 原生 `systemd` 纯备网关（`--mode gateway`）
 
-按 [systemd 安装与运维手册](SYSTEMD-INSTALL.md) 校验 `v3.0+` 安装脚本与 `SHA256SUMS` 后，显式指定与主网关一致的网络模式（`install` 默认 `--gateway-network-mode none`，双网卡中转口 `pbr_return` 与单网卡旁路由 `side_router` 参数需与主网关一致）：
+按 [systemd 安装与运维手册](SYSTEMD-INSTALL.md) 校验 `v2.8.0+` 安装脚本与 `SHA256SUMS` 后，显式指定与主网关一致的网络模式（`install` 默认 `--gateway-network-mode none`，双网卡中转口 `pbr_return` 与单网卡旁路由 `side_router` 参数需与主网关一致）：
 
 ```bash
 # 双网卡中转口（主路由 PBR）模式：
