@@ -191,10 +191,12 @@ Mixed 与 Clash API 默认仅监听网关回环地址。桥接网络中的面板
 
 若在面板受管远程接入端点中显式配置了宿主机管理端口白名单（`allowed_gateway_ports`，例如 `8080, 22`），且宿主机同时启用了 `policygate_ra_acl`，需在网关环境变量中同步配置：
 
-- `GATEWAY_RA_GATEWAY_MGMT_PORTS`：与端点一致的宿主机 TCP 管理端口白名单（逗号分隔，默认留空不放行）。硬性禁止 `53`、`1053`、`7890`、`7895`、`9095`、`GATEWAY_DNS_PORT`、`GATEWAY_TPROXY_PORT`，命中即 Fail-Closed 拒绝加载。
-- `GATEWAY_RA_GATEWAY_HOSTS_V4` / `GATEWAY_RA_GATEWAY_HOSTS_V6`：可选的受控宿主机单播 `/32` 或 `/128` 列表；均留空时默认回退到 `GATEWAY_LAN_IP/32`。拒绝回环、未指定、链路本地、多播、FakeIP、metadata、4-in-6 与非单主机前缀；无合法单播地址时 Fail-Closed。
+- `GATEWAY_RA_GATEWAY_MGMT_PORTS`：与端点一致的宿主机 TCP 管理端口白名单（逗号分隔，默认留空不放行；多个端点启用 `allowed_gateway_ports` 时填各端点去重并集）。硬性禁止 `53`、`1053`、`7890`、`7895`、`9095`、`GATEWAY_DNS_PORT`、`GATEWAY_TPROXY_PORT`，命中即 Fail-Closed 拒绝加载。
+- `GATEWAY_RA_GATEWAY_HOSTS_V4` / `GATEWAY_RA_GATEWAY_HOSTS_V6`：可选的受控宿主机单播 `/32` 或 `/128` 列表；均留空时默认回退到 `GATEWAY_LAN_IP/32`，若端点 `bind_address` 与 `GATEWAY_LAN_IP` 不同，需将对应单播地址一并填入 `GATEWAY_RA_GATEWAY_HOSTS_V4` / `GATEWAY_RA_GATEWAY_HOSTS_V6`。拒绝回环、未指定、链路本地、多播、FakeIP、metadata、4-in-6 与非单主机前缀；无合法单播地址时 Fail-Closed。
 
-内核放行规则仅匹配 `meta mark & 0x4200 == 0x4200` + `fib daddr type local` + `meta l4proto tcp` + 白名单宿主机地址与端口，宿主机地址仍保留在后续 `protected` 拒绝集合中，其余端口、UDP 协议及 `ra-exit`（`0x8200`）仍全部拦截。
+宿主机本地管理端口放行规则仅匹配 `meta mark & 0x4200 == 0x4200` + `fib daddr type local` + `meta l4proto tcp` + 白名单宿主机地址与端口，宿主机地址仍保留在后续 `protected` 拒绝集合中；针对宿主机本地访问，未列入白名单的其余端口、UDP 协议及 `ra-exit`（`0x8200`）仍全部拦截（不影响后续独立的 `ra-lan` / `ra-exit` 规则对局域网与公网出向流量的判定）。
+
+> **部署提示**：在 3+1 栈（`docker-compose.stack.yml`）中，若 `panel` 运行在桥接网络并通过宿主机端口映射暴露（如 `PANEL_BIND_IP` 绑定局域网 IP 映射 `8080`），且同时启用了可选内核层 `policygate_ra_acl`（`GATEWAY_RA_ACL_ENABLED=1`），Docker 的 `nat OUTPUT`（优先级 `-100`）会在 `policygate_ra_acl`（优先级 `5`）之前将流量 DNAT 到容器桥接 IP，因此 `fib daddr type local` 仅适用于 `aio` 宿主机网络模式或宿主机本机服务（如 SSH `:22`），不匹配桥接端口映射的容器服务（默认 `sing-box` 应用层 ACL 不受此影响）。
 
 #### 模式一：`pbr_return`（主路由策略路由 + Exclude NAT，推荐）
 
