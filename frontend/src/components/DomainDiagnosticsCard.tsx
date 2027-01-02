@@ -90,7 +90,7 @@ export function DomainDiagnosticsCard({
   const steps: { title: string; badge: string; main: string; lines: string[] }[] = [
     {
       title: effectiveSourceIp
-        ? `策略静态推演（源 IP ${effectiveSourceIp}）`
+        ? `策略推演（${effectiveSourceIp}）`
         : "策略静态推演（草稿）",
       badge: policyView.badge,
       main: policyView.main,
@@ -98,7 +98,7 @@ export function DomainDiagnosticsCard({
     },
     {
       title: "实时 DNS 解析",
-      badge: effectiveSourceIp ? "网关探测（未指定源 IP）" : "实时",
+      badge: effectiveSourceIp ? "按网关探测" : "实时",
       main: dns?.resolver
         ? [dns.resolver, dns.rcode, `${dns.latency_ms} ms`].filter(Boolean).join(" · ")
         : dns?.skipped_reason || "",
@@ -110,7 +110,7 @@ export function DomainDiagnosticsCard({
     },
     {
       title: "实时组与近期连接观测",
-      badge: effectiveSourceIp ? "网关探测（未指定源 IP）" : "观测",
+      badge: effectiveSourceIp ? "按网关探测" : "观测",
       main: probeMain,
       lines: [liveGroupLine, observedLine].filter(Boolean),
     },
@@ -139,7 +139,7 @@ export function DomainDiagnosticsCard({
                 color: "var(--text-secondary)",
               }}
             >
-              网关探测（未指定源 IP）
+              实时探测未区分源 IP
             </span>
           )}
         </div>

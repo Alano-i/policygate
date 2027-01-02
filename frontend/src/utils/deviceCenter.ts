@@ -167,13 +167,13 @@ export function routeBadge(device: Device): DeviceRouteBadge {
     return {
       kind: "conditional",
       scope: "conditional",
-      label: `条件分流（${count} 条）`,
+      label: `条件分流 · ${count} 条`,
       extra: "",
       count,
     };
   }
 
-  return { kind: "default", scope: "", label: "默认分流", extra: "", count: 0 };
+  return { kind: "default", scope: "", label: "默认", extra: "", count: 0 };
 }
 
 export function visibleDevices(devices: Device[], filter: DeviceFilter, sort: DeviceSort, query: string): Device[] {

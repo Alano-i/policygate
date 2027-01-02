@@ -872,7 +872,7 @@ export function RulesWorkbench({
     const targetSourceIp =
       sourceIpOverride !== undefined ? sourceIpOverride.trim() : activeSourceIp;
     if (targetSourceIp && !isValidSingleIp(targetSourceIp)) {
-      const msg = "源设备 IP 必须是单个有效的 IPv4 或 IPv6 地址（不支持网段或端口）";
+      const msg = "请填写单个 IPv4 或 IPv6 地址（不含网段或端口）";
       setSourceIpError(msg);
       flash("error", msg);
       return;
@@ -2930,7 +2930,7 @@ export function RulesWorkbench({
               <input
                 type="text"
                 className="pp-input w-full !pl-9 !py-2 mono text-xs sm:text-[13px]"
-                placeholder="输入域名或粘贴 URL，进行草稿静态模拟（规则模式）..."
+                placeholder="输入域名或粘贴 URL，测试当前草稿路由..."
                 value={domainInput}
                 onChange={(e) => {
                   invalidateDomainTest();
@@ -2956,11 +2956,11 @@ export function RulesWorkbench({
                 style={{ color: "var(--text-secondary)" }}
               >
                 <Laptop size={13} style={{ color: "var(--accent)" }} />
-                <span>按设备模拟</span>
+                <span>模拟设备</span>
               </label>
               <select
                 id="pg-domain-test-source-ip"
-                aria-label="按设备模拟源 IP"
+                aria-label="选择模拟设备"
                 className="pp-input !py-1 !text-xs min-w-[190px] max-w-full"
                 value={sourceDeviceSelection}
                 onChange={(e) => {
@@ -2982,24 +2982,24 @@ export function RulesWorkbench({
                   }
                 }}
               >
-                <option value="">全局默认（不指定源 IP）</option>
+                <option value="">默认（不限设备）</option>
                 {sourceSimInfo.options.map((opt) => (
                   <option key={opt.ip} value={opt.ip}>
                     {opt.label}
                   </option>
                 ))}
-                <option value={CUSTOM_SOURCE_IP_VALUE}>手动输入单个 IP…</option>
+                <option value={CUSTOM_SOURCE_IP_VALUE}>自定义 IP…</option>
               </select>
 
               {sourceDeviceSelection === CUSTOM_SOURCE_IP_VALUE && (
                 <input
                   type="text"
-                  aria-label="手动输入模拟源 IP"
+                  aria-label="输入模拟设备 IP"
                   className="pp-input !py-1 !text-xs mono w-48 sm:w-56"
                   placeholder={
                     sourceSimInfo.subnetHints.length > 0
-                      ? `输入单 IP（如 ${sourceSimInfo.subnetHints[0].split("/")[0]}）`
-                      : "输入单个 IPv4 / IPv6"
+                      ? `如 ${sourceSimInfo.subnetHints[0].split("/")[0]}`
+                      : "IPv4 或 IPv6 地址"
                   }
                   value={customSourceIp}
                   onChange={(e) => {
@@ -3046,7 +3046,7 @@ export function RulesWorkbench({
                     className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium"
                     style={{ background: "var(--surface-1)", color: "var(--text-secondary)" }}
                   >
-                    草稿静态模拟 · 规则模式
+                    草稿模拟
                   </span>
 
                   {lastTestedSourceIp && (
@@ -3054,7 +3054,7 @@ export function RulesWorkbench({
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium mono"
                       style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                     >
-                      <Laptop size={11} /> 源设备 {lastTestedSourceIp}
+                      <Laptop size={11} /> 设备 {lastTestedSourceIp}
                     </span>
                   )}
 
@@ -3131,7 +3131,7 @@ export function RulesWorkbench({
                           color: "var(--accent)",
                         }}
                       >
-                        命中设备分流规则
+                        设备分流
                       </span>
                       <span className="mono">{diagMeta.matched.ident}</span>
                     </span>
@@ -3297,7 +3297,7 @@ export function RulesWorkbench({
                     {testResult.preceding_conditions.first_source === "overlay"
                       ? "来自网关 Overlay / 高级附加规则"
                       : isClientRoutePrecedingCondition(testResult)
-                        ? "来自设备分流规则"
+                        ? "来自设备分流"
                         : "来自 sing-box 内置守卫规则"}
                   </span>
                 ) : null}
@@ -3414,7 +3414,7 @@ export function RulesWorkbench({
                   }}
                 >
                   <Laptop size={11} style={{ color: "var(--accent)" }} />
-                  仅 sing-box 应用设备规则，Clash、Surge 按全局规则
+                  仅网关生效（Clash / Surge 走全局）
                 </span>
               ) : diagMeta.allClientsConsistent && diagMeta.clients ? (
                 <div className="flex items-center gap-1.5 flex-wrap">

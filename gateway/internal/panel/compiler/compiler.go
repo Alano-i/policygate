@@ -887,7 +887,7 @@ func (c *Result) clients(p api.M, known, used map[string]bool) []api.M {
 		entry := api.M{"tag": tag, "match": match, "enabled": api.Default(m["enabled"], true), "strict": api.Default(m["strict"], false), "outbound": t}
 		target := c.clientTarget(rawMatch, tag)
 		if scope == "non_direct" && len(target) > 0 {
-			c.Warnings = append(c.Warnings, "含目标条件的设备规则始终优先生效，已忽略 scope 字段（设备分流「"+tag+"」）")
+			c.Warnings = append(c.Warnings, "设备分流 "+tag+" 已配置目标条件，已忽略 scope 字段")
 		} else if scope == "all" || scope == "non_direct" {
 			entry["scope"] = scope
 		}
@@ -908,18 +908,18 @@ func (c *Result) clientTarget(match api.M, tag string) api.M {
 			a := api.Arr(raw)
 			items := api.Strings(a)
 			if a == nil || len(a) != len(items) {
-				c.bad("%s.%s 必须是非空字符串组成的列表", label, key)
+				c.bad("%s.%s 应为非空字符串列表", label, key)
 			} else if len(items) > 0 {
 				target[key] = api.Unique(items)
 			}
 		}
 	}
 	if (target["domain"] != nil || target["domain_suffix"] != nil) && (target["geosite"] != nil || target["rule_set"] != nil) {
-		c.bad("%s 中域名直填（domain / domain_suffix）与规则集（geosite / rule_set）请二选一，或拆成两条设备规则", label)
+		c.bad("%s 不能同时填写 domain/domain_suffix 与 geosite/rule_set，请拆成两条规则", label)
 	}
 	for _, v := range api.Strings(match["port_range"]) {
 		if strings.Contains(v, "-") {
-			c.bad("%s.port_range 必须使用 起始端口:结束端口 格式", label)
+			c.bad("%s.port_range 请使用 起始:结束 格式（如 6881:6889）", label)
 			break
 		}
 	}

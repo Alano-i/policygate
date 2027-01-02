@@ -217,7 +217,7 @@ export function inspectClientRouteItem(
   if (!isPlainObject(raw)) {
     return {
       valid: false,
-      issues: ["规则项须为对象"],
+      issues: ["规则项应为对象"],
       tagLabel: `client_routes[${index}]`,
     };
   }
@@ -229,26 +229,26 @@ export function inspectClientRouteItem(
       : `client_routes[${index}]`;
 
   if (raw.tag !== undefined && typeof raw.tag !== "string") {
-    issues.push("tag 须为字符串");
+    issues.push("tag 应为字符串");
   }
   if (raw.to !== undefined && typeof raw.to !== "string") {
-    issues.push("to 须为字符串");
+    issues.push("to 应为字符串");
   }
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
-    issues.push("enabled 须为布尔值");
+    issues.push("enabled 应为布尔值");
   }
   if (raw.strict !== undefined && typeof raw.strict !== "boolean") {
-    issues.push("strict 须为布尔值");
+    issues.push("strict 应为布尔值");
   }
   if (raw.scope !== undefined && typeof raw.scope !== "string") {
-    issues.push("scope 须为字符串");
+    issues.push("scope 应为字符串");
   }
   if (raw.why !== undefined && typeof raw.why !== "string") {
-    issues.push("why 须为字符串");
+    issues.push("why 应为字符串");
   }
 
   if (raw.match !== undefined && !isPlainObject(raw.match)) {
-    issues.push("match 须为对象");
+    issues.push("match 应为对象");
   } else if (isPlainObject(raw.match)) {
     const m = raw.match;
     for (const field of STRING_LIST_MATCH_FIELDS) {
@@ -257,7 +257,7 @@ export function inspectClientRouteItem(
         !Array.isArray(m[field]) ||
         !(m[field] as unknown[]).every((item) => typeof item === "string")
       ) {
-        issues.push(`match.${field} 须为字符串列表`);
+        issues.push(`match.${field} 应为字符串列表`);
       }
     }
     if (m.port !== undefined) {
@@ -267,11 +267,11 @@ export function inspectClientRouteItem(
           (item) => typeof item === "number" && Number.isInteger(item)
         )
       ) {
-        issues.push("match.port 须为整数列表");
+        issues.push("match.port 应为整数列表");
       }
     }
     if (m.network !== undefined && typeof m.network !== "string") {
-      issues.push("match.network 须为字符串");
+      issues.push("match.network 应为字符串");
     }
   }
 
@@ -379,22 +379,22 @@ export function getClientRouteModeMeta(mode: ClientRouteMode): {
       return {
         mode,
         badge: "海外代理",
-        title: "海外代理（仅保直连）",
-        description: "保留全局直连规则，其余流量走指定出口",
+        title: "海外代理",
+        description: "国内仍走直连，其余流量走指定出口",
       };
     case "all":
       return {
         mode,
         badge: "全流量",
-        title: "全流量（含国内）",
-        description: "该设备全部公网流量固定走指定出口",
+        title: "全流量",
+        description: "国内与海外全部走指定出口",
       };
     case "conditional":
       return {
         mode,
         badge: "条件分流",
         title: "按条件分流",
-        description: "设备 × 目标组合，按域名、规则集或端口分流",
+        description: "按域名、规则集或端口单独指定出口",
       };
   }
 }
@@ -575,7 +575,7 @@ export function parseTargetPortsInput(raw: string):
       if (start < 1 || end < 1 || start >= end || end > 65535) {
         return {
           ok: false,
-          error: `端口范围无效：${token}（须满足 1 ≤ 起始 < 结束 ≤ 65535，如 6881:6889）`,
+          error: `端口范围无效：${token}，格式如 6881:6889（1–65535）`,
         };
       }
       const normalized = `${start}:${end}`;
@@ -589,14 +589,14 @@ export function parseTargetPortsInput(raw: string):
     if (!SINGLE_PORT_REGEX.test(token)) {
       return {
         ok: false,
-        error: `端口或范围格式无效：${token}（应为 1–65535 整数或 起始:结束，如 443, 6881:6889）`,
+        error: `端口格式无效：${token}，请填端口号或范围（如 443、6881:6889）`,
       };
     }
     const portNum = Number(token);
     if (portNum < 1 || portNum > 65535) {
       return {
         ok: false,
-        error: `端口号超出范围：${token}（须为 1–65535 的整数）`,
+        error: `端口号超出范围：${token}（有效范围 1–65535）`,
       };
     }
     if (!seenPorts.has(portNum)) {
@@ -615,7 +615,7 @@ export function validateAndBuildClientRoute(
 ): ClientRouteValidationResult {
   const cleanTag = form.tag.trim();
   if (!cleanTag) {
-    return { ok: false, error: "规则标签 (tag) 不能为空" };
+    return { ok: false, error: "请填写规则标签" };
   }
   const duplicate = existingRules.some((r, idx) => {
     if (idx === editingIndex || !isPlainObject(r)) return false;
@@ -624,13 +624,13 @@ export function validateAndBuildClientRoute(
   if (duplicate) {
     return {
       ok: false,
-      error: `设备分流标签「${cleanTag}」已存在，请使用唯一标签`,
+      error: `标签「${cleanTag}」已存在，请换一个名称`,
     };
   }
 
   const cleanTo = form.to.trim();
   if (!cleanTo) {
-    return { ok: false, error: "请选择出口目标 (to)" };
+    return { ok: false, error: "请选择目标出口" };
   }
 
   const sourceIps = splitUniqueTokens(form.sourceIps);
@@ -643,7 +643,7 @@ export function validateAndBuildClientRoute(
     if (!isValidIpOrCidr(ip)) {
       return {
         ok: false,
-        error: `源 IP / 网段格式无效：${ip}（支持 IPv4 / IPv6 单地址或 CIDR）`,
+        error: `源 IP 格式无效：${ip}`,
       };
     }
   }
@@ -651,7 +651,7 @@ export function validateAndBuildClientRoute(
     if (!MAC_REGEX.test(mac)) {
       return {
         ok: false,
-        error: `MAC 地址格式无效：${mac}（应为 aa:bb:cc:dd:ee:ff）`,
+        error: `MAC 地址格式无效：${mac}，格式如 aa:bb:cc:dd:ee:ff`,
       };
     }
   }
@@ -659,7 +659,7 @@ export function validateAndBuildClientRoute(
     if (!isValidClientHostname(host)) {
       return {
         ok: false,
-        error: `设备主机名格式无效：${host}（仅允许字母、数字、点、横线或下划线）`,
+        error: `主机名格式无效：${host}`,
       };
     }
   }
@@ -670,7 +670,7 @@ export function validateAndBuildClientRoute(
   ) {
     return {
       ok: false,
-      error: "请至少填写一项设备匹配条件（源 IP/CIDR、MAC 地址或设备主机名）",
+      error: "请至少填写一个源 IP、MAC 或主机名",
     };
   }
 
@@ -690,7 +690,7 @@ export function validateAndBuildClientRoute(
         if (!norm) {
           return {
             ok: false,
-            error: `域名后缀格式无效：${item}（如 netflix.com 或 .netflix.com，无需包含协议或路径）`,
+            error: `域名后缀格式无效：${item}，无需协议或路径`,
           };
         }
         if (!suffixes.includes(norm)) suffixes.push(norm);
@@ -700,7 +700,7 @@ export function validateAndBuildClientRoute(
         if (!norm) {
           return {
             ok: false,
-            error: `精确域名格式无效：${item}（请填写完整域名如 api.example.com，无需前导点或路径）`,
+            error: `精确域名格式无效：${item}，不能带前导点或路径`,
           };
         }
         if (!exacts.includes(norm)) exacts.push(norm);
@@ -715,7 +715,7 @@ export function validateAndBuildClientRoute(
         if (!norm) {
           return {
             ok: false,
-            error: `Geosite 分类格式无效：${item}`,
+            error: `Geosite 分类无效：${item}`,
           };
         }
         if (!geosites.includes(norm)) geosites.push(norm);
@@ -731,7 +731,7 @@ export function validateAndBuildClientRoute(
       if (!isValidIpOrCidr(ip)) {
         return {
           ok: false,
-          error: `目标 IP / CIDR 格式无效：${ip}（支持 IPv4 / IPv6 地址或掩码前缀）`,
+          error: `目标 IP 格式无效：${ip}`,
         };
       }
     }
@@ -753,8 +753,7 @@ export function validateAndBuildClientRoute(
     if (!hasClientRouteTargetConditions(match)) {
       return {
         ok: false,
-        error:
-          "按条件分流模式下，请至少填写一项目标条件（域名、规则集、目标 IP、端口或协议）",
+        error: "请至少填写一项目标条件（域名、规则集、IP、端口或协议）",
       };
     }
   }

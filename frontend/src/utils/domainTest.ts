@@ -905,10 +905,9 @@ export function getGuardedSourceGuidance(
     return {
       showYamlAction: false,
       showPrecedingYamlAction,
-      sourceLabel: "设备分流规则",
-      bannerText:
-        "该域名命中设备分流规则（仅网关 sing-box 生效，优先级高于全局面板规则），可在「设备分流」列表中直接编辑或调整顺序。",
-      shortHint: "命中设备分流规则，请在「设备分流」列表查看或修改",
+      sourceLabel: "设备分流",
+      bannerText: "此域名优先命中设备分流，可在「设备分流」中编辑或调整顺序。",
+      shortHint: "已命中设备分流，可在「设备分流」中修改",
       topbarActionLabel: "查看设备分流",
       dnsActionLabel: "前往设备分流",
     };
@@ -957,7 +956,7 @@ export function getGuardedSourceGuidance(
           showPrecedingYamlAction: false,
           sourceLabel: "设备分流条件",
           bannerText: "",
-          shortHint: "前面存在设备分流条件规则，可在「按设备模拟」中选择源 IP 或前往「设备分流」查看",
+          shortHint: "前方有设备分流规则，可选择「模拟设备」或前往「设备分流」查看",
           topbarActionLabel: "查看设备分流",
           dnsActionLabel: "前往设备分流",
         };

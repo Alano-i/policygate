@@ -597,8 +597,11 @@ test("reorder, target chips, known rule_set tags, and source IP simulation optio
   assert.equal(hasClientRouteTargetConditions(rules[0].match), true);
   assert.equal(hasClientRouteTargetConditions(rules[1].match), false);
   assert.equal(getClientRouteModeMeta("non_direct").badge, "海外代理");
+  assert.equal(getClientRouteModeMeta("non_direct").title, "海外代理");
   assert.equal(getClientRouteModeMeta("all").badge, "全流量");
+  assert.equal(getClientRouteModeMeta("all").title, "全流量");
   assert.equal(getClientRouteModeMeta("conditional").badge, "条件分流");
+  assert.equal(getClientRouteModeMeta("conditional").title, "按条件分流");
   assert.deepEqual(
     formatClientRouteTargetChips(rules[0].match).map((c) => c.label),
     ["geosite: netflix", "tcp:443"]
@@ -773,7 +776,7 @@ test("device center formats all 4 permanent_scope states, legacy compat, and fix
   assert.deepEqual(routeBadge(devConditional), {
     kind: "conditional",
     scope: "conditional",
-    label: "条件分流（2 条）",
+    label: "条件分流 · 2 条",
     extra: "",
     count: 2,
   });
@@ -787,7 +790,7 @@ test("device center formats all 4 permanent_scope states, legacy compat, and fix
   assert.deepEqual(routeBadge(devDefault), {
     kind: "default",
     scope: "",
-    label: "默认分流",
+    label: "默认",
     extra: "",
     count: 0,
   });
@@ -879,7 +882,7 @@ test("domain test protects client_route index === -1 and never marks client_rout
 
   const guidance = getGuardedSourceGuidance(response);
   assert.equal(guidance.showYamlAction, false);
-  assert.equal(guidance.sourceLabel, "设备分流规则");
+  assert.equal(guidance.sourceLabel, "设备分流");
   assert.match(guidance.bannerText, /设备分流/);
 
   const diagView = resolveDiagnosticsPolicyView(response);

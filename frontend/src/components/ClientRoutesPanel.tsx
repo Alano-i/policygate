@@ -121,8 +121,8 @@ function modeBadgeStyle(mode: ClientRouteMode): React.CSSProperties {
 }
 
 const TARGET_KIND_OPTIONS: readonly SegmentedOption<ClientRouteTargetKind>[] = [
-  { value: "ruleset", label: "按规则集（Geosite / Rule Set）" },
-  { value: "domain", label: "按域名（Domain）" },
+  { value: "ruleset", label: "按规则集" },
+  { value: "domain", label: "按域名" },
 ];
 
 const NETWORK_OPTIONS: readonly SegmentedOption<"" | "tcp" | "udp">[] = [
@@ -256,11 +256,14 @@ export function ClientRoutesPanel({
       .slice(0, 20);
   }, [devices, deviceFilter]);
 
-  const modeOptions: readonly OptionCardItem<ClientRouteMode>[] = useMemo(
-    () => [
+  const modeOptions: readonly OptionCardItem<ClientRouteMode>[] = useMemo(() => {
+    const nonDirect = getClientRouteModeMeta("non_direct");
+    const all = getClientRouteModeMeta("all");
+    const conditional = getClientRouteModeMeta("conditional");
+    return [
       {
         value: "non_direct",
-        title: "海外代理（仅保直连）",
+        title: nonDirect.title,
         icon: <Globe size={15} />,
         badge: (
           <span
@@ -273,23 +276,22 @@ export function ClientRoutesPanel({
             推荐
           </span>
         ),
-        description: "保留全局直连规则，其余流量走指定出口",
+        description: nonDirect.description,
       },
       {
         value: "all",
-        title: "全流量（含国内）",
+        title: all.title,
         icon: <Layers size={15} />,
-        description: "该设备全部公网流量固定走指定出口",
+        description: all.description,
       },
       {
         value: "conditional",
-        title: "按条件分流",
+        title: conditional.title,
         icon: <SlidersHorizontal size={15} />,
-        description: "设备 × 目标组合，按域名、规则集或端口分流",
+        description: conditional.description,
       },
-    ],
-    []
-  );
+    ];
+  }, []);
 
   const patchForm = (patch: Partial<ClientRouteFormState>) => {
     setFormError("");
@@ -313,7 +315,7 @@ export function ClientRoutesPanel({
       } else if (guard.reason === "saving") {
         flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
       } else {
-        flash("warn", "当前草稿的 client_routes 格式异常，请先前往 YAML 修复");
+        flash("warn", "client_routes 格式有误，请先在 YAML 中修复");
       }
       return false;
     }
@@ -362,7 +364,7 @@ export function ClientRoutesPanel({
       return;
     }
     if (draftNonArray) {
-      flash("warn", "当前草稿的 client_routes 格式异常，请先前往 YAML 修复");
+      flash("warn", "client_routes 格式有误，请先在 YAML 中修复");
       return;
     }
     const defaultTarget =
@@ -407,7 +409,7 @@ export function ClientRoutesPanel({
     const target = next[idx];
     await persistClientRoutes(
       next,
-      `已${target.enabled !== false ? "启用" : "停用"}设备分流规则 ${target.tag}`
+      `已${target.enabled !== false ? "启用" : "停用"} ${target.tag}`
     );
   };
 
@@ -419,7 +421,7 @@ export function ClientRoutesPanel({
     const label = draftInspection.inspections[idx]?.tagLabel || `#${idx + 1}`;
     await persistClientRoutes(
       next,
-      `已${delta < 0 ? "上移" : "下移"}设备分流规则 ${label}`
+      `已${delta < 0 ? "上移" : "下移"} ${label}`
     );
   };
 
@@ -442,7 +444,7 @@ export function ClientRoutesPanel({
       return;
     }
     const next = clientRoutes.filter((_, i) => i !== deleteTarget.idx);
-    await persistClientRoutes(next, `已删除设备分流规则 ${deleteTarget.tag}`);
+    await persistClientRoutes(next, `已删除 ${deleteTarget.tag}`);
     setDeleteTarget(null);
   };
 
@@ -482,7 +484,7 @@ export function ClientRoutesPanel({
           ? VISUAL_WRITE_DIRTY_YAML_MESSAGE
           : guard.reason === "saving"
             ? POLICY_BUSY_BLOCK_MESSAGE
-            : "当前草稿的 client_routes 格式异常，请先前往 YAML 修复";
+            : "client_routes 格式有误，请先在 YAML 中修复";
       setFormError(msg);
       flash("warn", msg);
       return;
@@ -504,8 +506,8 @@ export function ClientRoutesPanel({
     const ok = await persistClientRoutes(
       next,
       editingIndex === null
-        ? `已新增设备分流规则 ${entry.tag}（草稿）`
-        : `已更新设备分流规则 ${entry.tag}（草稿）`
+        ? `已新增 ${entry.tag}（草稿）`
+        : `已保存 ${entry.tag}（草稿）`
     );
     if (ok) {
       setModalOpen(false);
@@ -528,7 +530,7 @@ export function ClientRoutesPanel({
           actions={
             onOpenYaml ? (
               <button type="button" className="pp-btn !py-1 !px-2 text-[11px]" onClick={onOpenYaml}>
-                <Code2 size={12} /> 前往 YAML 修复
+                <Code2 size={12} /> 编辑 YAML
               </button>
             ) : undefined
           }
@@ -544,7 +546,7 @@ export function ClientRoutesPanel({
           actions={
             onOpenYaml ? (
               <button type="button" className="pp-btn !py-1 !px-2 text-[11px]" onClick={onOpenYaml}>
-                <Code2 size={12} /> 返回 YAML
+                <Code2 size={12} /> 回到 YAML
               </button>
             ) : undefined
           }
@@ -559,7 +561,7 @@ export function ClientRoutesPanel({
           <div className="space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
               <Laptop size={16} style={{ color: "var(--accent)" }} />
-              <h3 className="text-sm font-semibold m-0">局域网设备分流（仅网关 sing-box）</h3>
+              <h3 className="text-sm font-semibold m-0">设备分流</h3>
               <span
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium mono"
                 style={{
@@ -568,7 +570,7 @@ export function ClientRoutesPanel({
                 }}
               >
                 <Cpu size={11} />
-                {loadingCaps ? "探测中..." : `sing-box ${effectiveVersion} · ${effectiveProfile}`}
+                {loadingCaps ? "检测中..." : `sing-box ${effectiveVersion} · ${effectiveProfile}`}
               </span>
               <span
                 className="px-2 py-0.5 rounded-md text-[11px] font-medium"
@@ -581,7 +583,7 @@ export function ClientRoutesPanel({
               </span>
             </div>
             <p className="text-[11px] m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              先匹配条件分流，再匹配全流量，最后匹配海外代理。同一模式按列表顺序生效。海外代理保留全局直连规则，其余流量走指定出口。Clash 和 Surge 仍按全局规则分流。
+              按「条件分流 → 全流量 → 海外代理」顺序匹配，仅网关生效（Clash / Surge 走全局规则）。
             </p>
           </div>
 
@@ -591,14 +593,14 @@ export function ClientRoutesPanel({
             disabled={saving || draftNonArray}
             onClick={openCreateModal}
           >
-            <Plus size={14} /> 新增设备分流
+            <Plus size={14} /> 新增规则
           </button>
         </div>
 
         {/* Global non-destructive downgrade banner */}
         {hasDowngradedMacOrHostRules && (
           <StatusBanner tone="warning" compact>
-            当前目标内核为 <span className="mono font-semibold">{effectiveVersion}</span>（低于 1.14.0）：MAC / 主机名规则会保留在配置中；发布时有源 IP 的规则回退为 IP 匹配，无 IP 的非严格规则跳过，严格模式规则将阻断发布。
+            当前内核为 <span className="mono font-semibold">{effectiveVersion}</span>（低于 1.14.0），MAC / 主机名规则会保留在配置中：有源 IP 时回退为 IP 匹配，无源 IP 时跳过（严格模式会阻断发布）。
           </StatusBanner>
         )}
 
@@ -613,7 +615,7 @@ export function ClientRoutesPanel({
           >
             <AlertTriangle size={13} className="shrink-0 mt-0.5" style={{ color: "var(--warning)" }} />
             <div>
-              当前处于策略路由模式：主路由转发会改写源 MAC，且同条规则按 AND 匹配，建议仅填源 IP（可从已发现设备直接填入）。
+              策略路由模式下主路由会改写源 MAC，建议仅用源 IP 匹配。
             </div>
           </div>
         )}
@@ -624,15 +626,15 @@ export function ClientRoutesPanel({
         <div className="pp-card p-6 space-y-3">
           <div className="flex items-center gap-2 font-semibold text-sm" style={{ color: "var(--critical-ink)" }}>
             <AlertTriangle size={16} />
-            <span>当前草稿中的 client_routes 格式无法可视化展示</span>
+            <span>client_routes 格式有误，暂无法展示</span>
           </div>
           <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            检测到 <span className="mono">client_routes</span> 不是有效的规则列表（可能来自包含编译错误的 YAML 草稿）。为避免覆盖原始草稿，已暂时停用可视化写入，请前往 <span className="mono">policy.yaml</span> 原文修复。
+            <span className="mono">client_routes</span> 应为规则列表。已暂停可视化编辑以免覆盖草稿，请在 <span className="mono">policy.yaml</span> 中修复。
           </p>
           {onOpenYaml && (
             <div>
               <button type="button" className="pp-btn pp-btn-primary text-xs" onClick={onOpenYaml}>
-                <Code2 size={14} /> 前往 policy.yaml 修复
+                <Code2 size={14} /> 在 YAML 中修复
               </button>
             </div>
           )}
@@ -640,10 +642,10 @@ export function ClientRoutesPanel({
       ) : clientRoutes.length === 0 ? (
         <div className="pp-card p-8 text-center space-y-2.5">
           <div className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
-            尚未配置局域网设备分流规则
+            还没有设备分流规则
           </div>
           <p className="text-xs max-w-md mx-auto m-0" style={{ color: "var(--text-muted)" }}>
-            可为客厅电视、游戏机、测试终端等局域网设备单独指定海外代理、全流量或按域名/规则集的条件分流，而不影响局域网内其他设备。
+            为电视、游戏机等局域网设备单独指定出口，不影响其他设备。
           </p>
           <div className="pt-1">
             <button
@@ -652,7 +654,7 @@ export function ClientRoutesPanel({
               disabled={saving}
               onClick={openCreateModal}
             >
-              <Plus size={14} /> 创建第一条设备分流规则
+              <Plus size={14} /> 新增规则
             </button>
           </div>
         </div>
@@ -680,7 +682,7 @@ export function ClientRoutesPanel({
                             color: "var(--critical-ink)",
                           }}
                         >
-                          格式异常 · 需在 YAML 修复
+                          格式有误
                         </span>
                       </div>
                       <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
@@ -693,7 +695,7 @@ export function ClientRoutesPanel({
                         className="pp-btn !py-1 !px-2 text-[11px] shrink-0"
                         onClick={onOpenYaml}
                       >
-                        <Code2 size={12} /> 前往 YAML 修复
+                        <Code2 size={12} /> 编辑 YAML
                       </button>
                     )}
                   </div>
@@ -765,7 +767,7 @@ export function ClientRoutesPanel({
                           <span
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
                             style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}
-                            title="内核低于 1.14.0 且无源 IP 回退时阻断发布"
+                            title="内核低于 1.14 且仅含 MAC/主机名时阻断发布"
                           >
                             <ShieldAlert size={10} /> 严格模式
                           </span>
@@ -867,10 +869,10 @@ export function ClientRoutesPanel({
                           <AlertTriangle size={12} className="shrink-0" />
                           <span>
                             {ips.length > 0
-                              ? `当前内核 ${effectiveVersion} 暂不支持 MAC/主机名 · 发布时将回退为源 IP`
+                              ? `当前内核 ${effectiveVersion} 不支持 MAC/主机名，发布时回退为源 IP`
                               : rule.strict
-                                ? `当前内核 ${effectiveVersion} 暂不生效 · 严格模式无 IP 回退将阻断发布`
-                                : `当前内核 ${effectiveVersion} 暂不生效 · 发布时将跳过此规则`}
+                                ? `当前内核 ${effectiveVersion} 不生效，严格模式将阻断发布`
+                                : `当前内核 ${effectiveVersion} 不生效，发布时跳过`}
                           </span>
                         </div>
                       )}
@@ -884,7 +886,7 @@ export function ClientRoutesPanel({
                           }}
                         >
                           <AlertTriangle size={12} className="shrink-0" />
-                          <span>策略路由模式下无法获取终端真实 MAC，建议仅使用源 IP</span>
+                          <span>策略路由下无法获取真实 MAC，建议改用源 IP</span>
                         </div>
                       )}
                     </div>
@@ -945,7 +947,7 @@ export function ClientRoutesPanel({
         open={modalOpen}
         maxWidth="max-w-3xl"
         closeDisabled={saving}
-        title={editingIndex === null ? "新增局域网设备分流规则" : `编辑设备分流 · ${form.tag}`}
+        title={editingIndex === null ? "新增设备分流" : `编辑规则 · ${form.tag}`}
         onClose={() => {
           if (!saving) setModalOpen(false);
         }}
@@ -982,11 +984,11 @@ export function ClientRoutesPanel({
           {/* Step 2: Tag & Outbound Target */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block mb-1 font-medium">规则标签 (tag)</label>
+              <label className="block mb-1 font-medium">规则标签</label>
               <input
                 type="text"
                 className="pp-input w-full mono"
-                placeholder="例如 dev-media-box"
+                placeholder="如 tv-netflix"
                 value={form.tag}
                 onChange={(e) => patchForm({ tag: e.target.value })}
                 required
@@ -994,14 +996,14 @@ export function ClientRoutesPanel({
             </div>
 
             <div>
-              <label className="block mb-1 font-medium">出口目标 (to)</label>
+              <label className="block mb-1 font-medium">目标出口</label>
               <select
                 className="pp-input w-full"
                 value={form.to}
                 onChange={(e) => patchForm({ to: e.target.value })}
               >
                 {!targets.includes(form.to) && (
-                  <option value={form.to}>未知或自定义目标（{form.to || "空"}）</option>
+                  <option value={form.to}>自定义目标（{form.to || "空"}）</option>
                 )}
                 {targets.map((t) => (
                   <option key={t} value={t}>
@@ -1020,7 +1022,7 @@ export function ClientRoutesPanel({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  目标条件（设备 × 目标）
+                  目标条件
                 </span>
                 <SegmentedControl<ClientRouteTargetKind>
                   ariaLabel="选择目标匹配类型"
@@ -1042,7 +1044,7 @@ export function ClientRoutesPanel({
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="例如 netflix, openai, disney（填原始分类名，多个用逗号分隔）"
+                      placeholder="netflix, openai, disney（逗号分隔）"
                       value={form.geosites}
                       onChange={(e) => patchForm({ geosites: e.target.value })}
                     />
@@ -1085,19 +1087,19 @@ export function ClientRoutesPanel({
 
                   <div>
                     <label className="block mb-1 font-medium">
-                      引用已有 Rule Set（可选）
+                      已有规则集（可选）
                     </label>
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="例如 geosite-netflix, Video Sites（多个用逗号分隔，保留标签内空格）"
+                      placeholder="geosite-netflix, Video Sites（逗号分隔）"
                       value={form.ruleSets}
                       onChange={(e) => patchForm({ ruleSets: e.target.value })}
                     />
                     {knownRuleSetTags.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                         <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          策略已有：
+                          已有：
                         </span>
                         {knownRuleSetTags.slice(0, 8).map((rsTag) => {
                           const selected = activeRuleSets.has(rsTag);
@@ -1137,24 +1139,27 @@ export function ClientRoutesPanel({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="block mb-1 font-medium">
-                      域名后缀 domain_suffix（含子域；前导点仅子域）
+                      域名后缀
+                      <span className="font-normal ml-1.5" style={{ color: "var(--text-muted)" }}>
+                        前导点仅匹配子域
+                      </span>
                     </label>
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="例如 netflix.com, .example.com"
+                      placeholder="netflix.com, .example.com"
                       value={form.domainSuffixes}
                       onChange={(e) => patchForm({ domainSuffixes: e.target.value })}
                     />
                   </div>
                   <div>
                     <label className="block mb-1 font-medium">
-                      精确域名 domain（可选）
+                      精确域名（可选）
                     </label>
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="例如 api.example.com"
+                      placeholder="api.example.com"
                       value={form.domains}
                       onChange={(e) => patchForm({ domains: e.target.value })}
                     />
@@ -1169,7 +1174,7 @@ export function ClientRoutesPanel({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
-                    附加目标条件（目标 IP / 端口 / 协议，可选）
+                    更多条件（可选）
                   </span>
                   <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                     域名或目标 IP 命中其一即可
@@ -1178,24 +1183,24 @@ export function ClientRoutesPanel({
                 <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2.5 items-end">
                   <div>
                     <label className="block mb-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                      目标 IP / CIDR
+                      目标 IP / 网段
                     </label>
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="如 198.51.100.0/24"
+                      placeholder="198.51.100.0/24"
                       value={form.targetIpCidrs}
                       onChange={(e) => patchForm({ targetIpCidrs: e.target.value })}
                     />
                   </div>
                   <div>
                     <label className="block mb-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                      端口 / 端口范围
+                      端口
                     </label>
                     <input
                       type="text"
                       className="pp-input w-full mono"
-                      placeholder="如 443, 6881:6889"
+                      placeholder="443, 6881:6889"
                       value={form.targetPorts}
                       onChange={(e) => patchForm({ targetPorts: e.target.value })}
                     />
@@ -1222,19 +1227,11 @@ export function ClientRoutesPanel({
           <div className="space-y-3">
             {/* source_ip_cidr (all versions & topologies) */}
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="font-medium">源 IP / 网段</label>
-                <span
-                  className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                  style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
-                >
-                  全版本 &amp; 全拓扑可用
-                </span>
-              </div>
+              <label className="block mb-1 font-medium">源 IP / 网段</label>
               <input
                 type="text"
                 className="pp-input w-full mono"
-                placeholder="例如 192.168.1.50/32（多个用逗号分隔，支持裸 IP 自动补 /32）"
+                placeholder="192.168.1.50 或 192.168.1.0/24（多个逗号分隔）"
                 value={form.sourceIps}
                 onChange={(e) => patchForm({ sourceIps: e.target.value })}
               />
@@ -1247,7 +1244,7 @@ export function ClientRoutesPanel({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  从已发现设备快捷填入
+                  从局域网设备选择
                 </span>
                 <button
                   type="button"
@@ -1257,7 +1254,7 @@ export function ClientRoutesPanel({
                   onClick={() => void loadDevices()}
                 >
                   <RefreshCw size={11} className={loadingDevices ? "animate-spin" : ""} />
-                  刷新设备表
+                  刷新
                 </button>
               </div>
 
@@ -1266,7 +1263,7 @@ export function ClientRoutesPanel({
                   <input
                     type="text"
                     className="pp-input w-full text-xs !py-1"
-                    placeholder="按设备名 / IP / MAC 筛选..."
+                    placeholder="搜索设备名、IP 或 MAC"
                     value={deviceFilter}
                     onChange={(e) => setDeviceFilter(e.target.value)}
                   />
@@ -1303,10 +1300,10 @@ export function ClientRoutesPanel({
                               disabled={!ge114 && !macHasValue}
                               title={
                                 !ge114
-                                  ? `需 sing-box >= 1.14.0（当前 ${effectiveVersion}）`
+                                  ? `需要 sing-box 1.14+（当前 ${effectiveVersion}）`
                                   : isPbrReturn
-                                    ? "策略路由模式下 MAC 不可靠，建议仅使用源 IP"
-                                    : "填入该设备 MAC"
+                                    ? "策略路由下 MAC 不可靠，建议用源 IP"
+                                    : "填入 MAC"
                               }
                               onClick={() => handlePickDeviceMac(dev)}
                             >
@@ -1328,7 +1325,7 @@ export function ClientRoutesPanel({
                 </>
               ) : (
                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  暂无已同步设备记录（配置路由器设备名同步或产生局域网流量后会自动出现在此列表中），可直接手动填写上方源 IP。
+                  暂无已发现设备，可直接填写上方源 IP。
                 </div>
               )}
             </div>
@@ -1345,7 +1342,7 @@ export function ClientRoutesPanel({
               >
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {showAdvancedSource ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <span className="font-medium">进阶设备标识（MAC / 主机名）</span>
+                  <span className="font-medium">按 MAC 或主机名匹配</span>
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                     style={{
@@ -1355,9 +1352,9 @@ export function ClientRoutesPanel({
                   >
                     {ge114
                       ? isSideRouterL2
-                        ? "1.14+ · 旁路由 L2 可用"
-                        : "1.14+ · 仅旁路由 L2 推荐"
-                      : `需 sing-box >= 1.14.0`}
+                        ? "1.14+"
+                        : "1.14+ · 建议旁路由 L2"
+                      : "需 1.14+"}
                   </span>
                 </div>
               </button>
@@ -1365,7 +1362,7 @@ export function ClientRoutesPanel({
               {showAdvancedSource && (
                 <div className="space-y-2.5 pt-1">
                   <p className="m-0 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    sing-box 1.14+ 按 AND 匹配同条规则的 IP、MAC 和主机名；策略路由模式建议仅填源 IP。
+                    同时填写 IP、MAC、主机名时需全部满足；策略路由建议仅填源 IP。
                   </p>
 
                   {/* MAC Address */}
@@ -1377,20 +1374,20 @@ export function ClientRoutesPanel({
                           className="px-1.5 py-0.5 rounded text-[10px]"
                           style={{ background: "var(--chip)", color: "var(--text-muted)" }}
                         >
-                          当前 {effectiveVersion} 暂不支持
+                          当前版本不支持
                         </span>
                       )}
                     </div>
 
                     {!ge114 && macHasValue && (
                       <StatusBanner tone="warning" compact>
-                        当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0）· 发布时将跳过或回退，已填项会保留
+                        当前内核 {effectiveVersion} 暂不支持，发布时将跳过或回退（配置会保留）
                       </StatusBanner>
                     )}
 
                     {ge114 && isPbrReturn && (
                       <StatusBanner tone="warning" compact>
-                        策略路由模式下主路由转发会改写源 MAC，可能导致规则不命中，建议改用上方的源 IP。
+                        策略路由下主路由会改写源 MAC，建议改用源 IP。
                       </StatusBanner>
                     )}
 
@@ -1398,7 +1395,7 @@ export function ClientRoutesPanel({
                       <input
                         type="text"
                         className="pp-input w-full mono"
-                        placeholder="例如 aa:bb:cc:dd:ee:ff（多个用逗号分隔）"
+                        placeholder="aa:bb:cc:dd:ee:ff（多个逗号分隔）"
                         value={form.sourceMacs}
                         onChange={(e) => patchForm({ sourceMacs: e.target.value })}
                       />
@@ -1425,9 +1422,9 @@ export function ClientRoutesPanel({
                       >
                         {ge114
                           ? dhcpReady
-                            ? "1.14+ · DHCP 就绪"
-                            : "1.14+ · 需 DHCP 租约文件"
-                          : "需 sing-box >= 1.14.0"}
+                            ? "DHCP 就绪"
+                            : "需 DHCP 租约"
+                          : "需 1.14+"}
                       </span>
                     </button>
 
@@ -1435,13 +1432,13 @@ export function ClientRoutesPanel({
                       <div className="space-y-1.5">
                         {!ge114 && hostHasValue && (
                           <StatusBanner tone="warning" compact>
-                            当前目标内核 {effectiveVersion} 暂不生效（需 &gt;= 1.14.0），已填项会保留
+                            当前内核 {effectiveVersion} 暂不支持（配置会保留）
                           </StatusBanner>
                         )}
                         <input
                           type="text"
                           className="pp-input w-full mono"
-                          placeholder="例如 living-room-tv（多个用逗号分隔）"
+                          placeholder="living-room-tv（多个逗号分隔）"
                           value={form.sourceHostnames}
                           onChange={(e) => patchForm({ sourceHostnames: e.target.value })}
                         />
@@ -1456,11 +1453,11 @@ export function ClientRoutesPanel({
           {/* Step 5: Note & Strict */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
             <div>
-              <label className="block mb-1 font-medium">备注说明 (why)</label>
+              <label className="block mb-1 font-medium">备注（可选）</label>
               <input
                 type="text"
                 className="pp-input w-full"
-                placeholder="例如 客厅电视默认海外走美国，保留国内直连"
+                placeholder="例如：客厅电视走美国"
                 value={form.why}
                 onChange={(e) => patchForm({ why: e.target.value })}
               />
@@ -1469,7 +1466,7 @@ export function ClientRoutesPanel({
             <div className="space-y-1.5 pt-2 sm:pt-4">
               <label
                 className="inline-flex items-center gap-2 cursor-pointer"
-                title="内核低于 1.14.0 且规则仅含 MAC/主机名、没有源 IP 回退时，勾选此项将阻断发布"
+                title="内核低于 1.14 且规则未填源 IP 时阻止发布，避免规则静默失效"
               >
                 <input
                   type="checkbox"
@@ -1477,7 +1474,7 @@ export function ClientRoutesPanel({
                   checked={form.strict}
                   onChange={(e) => patchForm({ strict: e.target.checked })}
                 />
-                <span className="font-medium">严格模式（无 IP 回退时降级阻断发布）</span>
+                <span className="font-medium">严格模式（无法降级时阻断发布）</span>
               </label>
             </div>
           </div>
@@ -1513,7 +1510,7 @@ export function ClientRoutesPanel({
 
       <ConfirmDialog
         open={deleteTarget !== null}
-        title="确认删除设备分流规则"
+        title="删除设备分流规则"
         targetName={deleteTarget?.tag}
         description="删除后，流量将继续匹配其余规则。"
         confirmLabel="确认删除"
