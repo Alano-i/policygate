@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"database/sql"
 	"math"
 	"net/http"
 	"slices"
@@ -108,7 +109,7 @@ func (c *TrafficCollector) handle(r *http.Request, b M) (M, *api.Failure) {
 			return nil, e
 		}
 	}
-	rows, e := c.db.QueryContext(r.Context(), "SELECT DISTINCT source_ip FROM traffic_hourly WHERE source_ip != '' LIMIT 500")
+	rows, e := c.reader().QueryContext(r.Context(), "SELECT DISTINCT source_ip FROM traffic_hourly WHERE source_ip != '' LIMIT 500")
 	if e != nil {
 		return api.Fail(500, "流量查询失败")
 	}
@@ -168,7 +169,7 @@ func (c *TrafficCollector) reports(r *http.Request, _ M) (M, *api.Failure) {
 			metered[n] = true
 		}
 	}
-	tx, e := c.db.BeginTx(r.Context(), nil)
+	tx, e := c.reader().BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 	if e != nil {
 		return api.Fail(500, "流量查询失败")
 	}

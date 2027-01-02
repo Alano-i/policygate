@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -78,26 +79,45 @@ ON CONFLICT(hour_ts, client_key, domain_root, rule, scene, outbound) DO UPDATE S
     download_bytes = download_bytes + excluded.download_bytes,
     conn_count = conn_count + excluded.conn_count`
 
-func openDB(root string) (*sql.DB, error) {
+var openSQLite = sql.Open
+
+func openDB(root string) (*sql.DB, *sql.DB, error) {
 	path := filepath.Join(root, filename)
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		if st, e := os.Lstat(path + suffix); e == nil && !st.Mode().IsRegular() {
-			return nil, errors.New("invalid traffic database file")
+			return nil, nil, errors.New("invalid traffic database file")
 		} else if e != nil && !os.IsNotExist(e) {
-			return nil, e
+			return nil, nil, e
 		}
 	}
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(10000)"}
-	db, e := sql.Open("sqlite", uri.String())
+	db, e := openSQLite("sqlite", uri.String())
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	db.SetMaxOpenConns(1)
 	if _, e = db.Exec(schema); e != nil {
 		db.Close()
-		return nil, e
+		return nil, nil, e
 	}
-	return db, nil
+	readURI := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(10000)"}
+	readDB, e := openSQLite("sqlite", readURI.String())
+	if e != nil {
+		log.Printf("traffic: read-only SQLite pool open failed, falling back to single connection: %v", e)
+		if readDB != nil {
+			_ = readDB.Close()
+		}
+		readDB = nil
+	} else {
+		readDB.SetMaxOpenConns(4)
+		readDB.SetMaxIdleConns(2)
+		if e = readDB.Ping(); e != nil {
+			log.Printf("traffic: read-only SQLite pool ping failed, falling back to single connection: %v", e)
+			_ = readDB.Close()
+			readDB = nil
+		}
+	}
+	return db, readDB, nil
 }
 
 type bucket struct {

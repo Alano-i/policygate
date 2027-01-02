@@ -39,6 +39,7 @@ type TrafficCollector struct {
 	monitors                        *vps.Service
 	index                           *rulesets.Service
 	db                              *sql.DB
+	readDB                          *sql.DB
 	started                         time.Time
 	flushMu                         sync.Mutex
 	lastPrune                       time.Time
@@ -56,7 +57,7 @@ type TrafficCollector struct {
 }
 
 func New(state *api.State, d *devices.DeviceRegistry, v *vps.Service, index *rulesets.Service) (*TrafficCollector, error) {
-	db, e := openDB(state.DataDir)
+	db, readDB, e := openDB(state.DataDir)
 	if e != nil {
 		return nil, e
 	}
@@ -70,6 +71,7 @@ func New(state *api.State, d *devices.DeviceRegistry, v *vps.Service, index *rul
 		monitors:       v,
 		index:          index,
 		db:             db,
+		readDB:         readDB,
 		started:        time.Now(),
 		active:         map[string]tracked{},
 		pending:        newBuffer(),
@@ -78,7 +80,23 @@ func New(state *api.State, d *devices.DeviceRegistry, v *vps.Service, index *rul
 	}, nil
 }
 
-func (c *TrafficCollector) Close() error { return errors.Join(c.flush(time.Now()), c.db.Close()) }
+func (c *TrafficCollector) reader() *sql.DB {
+	if c.readDB != nil {
+		return c.readDB
+	}
+	return c.db
+}
+
+func (c *TrafficCollector) Close() error {
+	err := c.flush(time.Now())
+	if c.readDB != nil {
+		err = errors.Join(err, c.readDB.Close())
+	}
+	if c.db != nil {
+		err = errors.Join(err, c.db.Close())
+	}
+	return err
+}
 
 func (c *TrafficCollector) status() M {
 	var size int64
@@ -423,7 +441,7 @@ func (c *TrafficCollector) LiveSummary(ctx context.Context) M {
 	}
 	c.mu.Unlock()
 	var u, d sql.NullInt64
-	if c.db.QueryRowContext(ctx, "SELECT SUM(upload_bytes),SUM(download_bytes) FROM "+table, midnight).Scan(&u, &d) == nil && (u.Valid || pending) {
+	if c.reader().QueryRowContext(ctx, "SELECT SUM(upload_bytes),SUM(download_bytes) FROM "+table, midnight).Scan(&u, &d) == nil && (u.Valid || pending) {
 		up += u.Int64
 		down += d.Int64
 		out["today_source"] = "collector_today"

@@ -69,6 +69,23 @@ func (f *filter) include(list []string) {
 	}
 }
 
+func (f filter) withIn(col string, values []string) filter {
+	out := filter{
+		where: f.where,
+		args:  append([]any(nil), f.args...),
+		empty: f.empty,
+	}
+	if len(values) == 0 {
+		out.empty = true
+		return out
+	}
+	out.where += " AND " + col + " IN (" + strings.Repeat("?,", len(values)-1) + "?)"
+	for _, v := range values {
+		out.args = append(out.args, v)
+	}
+	return out
+}
+
 func (f filter) group(q *report, fields, group, limit string) []M {
 	return q.rows("SELECT "+fields+" FROM traffic_hourly WHERE "+f.where+" GROUP BY "+group+" ORDER BY total_bytes DESC"+limit, f.args...)
 }
@@ -195,18 +212,25 @@ func (c *TrafficCollector) summary(q *report, params url.Values, d devices.Snaps
 		share(r)
 	}
 	out["scenes"] = scenes
+	clients := f.group(q, clientFields+","+totals+","+proxy, "client_key", " LIMIT 25")
 	top := map[string]string{}
 	bill := map[string]int64{}
-	for _, r := range f.group(q, "client_key,outbound,SUM(upload_bytes+download_bytes) total_bytes", "client_key,outbound", "") {
-		k, ob := api.S(r, "client_key"), api.S(r, "outbound")
-		if _, ok := top[k]; !ok {
-			top[k] = ob
+	if len(clients) > 0 {
+		keys := make([]string, 0, len(clients))
+		for _, r := range clients {
+			keys = append(keys, api.S(r, "client_key"))
 		}
-		if metered[ob] {
-			bill[k] += num(r["total_bytes"])
+		cf := f.withIn("client_key", keys)
+		for _, r := range cf.group(q, "client_key,outbound,SUM(upload_bytes+download_bytes) total_bytes", "client_key,outbound", "") {
+			k, ob := api.S(r, "client_key"), api.S(r, "outbound")
+			if _, ok := top[k]; !ok {
+				top[k] = ob
+			}
+			if metered[ob] {
+				bill[k] += num(r["total_bytes"])
+			}
 		}
 	}
-	clients := f.group(q, clientFields+","+totals+","+proxy, "client_key", " LIMIT 25")
 	for _, r := range clients {
 		k := api.S(r, "client_key")
 		r["display_name"], r["device_name"], r["device_source"] = display(d, r)
@@ -219,14 +243,25 @@ func (c *TrafficCollector) summary(q *report, params url.Values, d devices.Snaps
 	if len(clients) > 0 {
 		kpi["top_client"] = api.Copy(clients[0], "client_key", "display_name", "source_ip", "device_icon_url", "container_host", "container_name", "total_bytes")
 	}
+	domains := f.group(q, domainFields+","+totals, "domain_root", " LIMIT 30")
 	primary := map[string]M{}
-	for _, r := range f.group(q, "domain_root,scene,outbound,rule,SUM(upload_bytes+download_bytes) total_bytes", "domain_root,scene,outbound,rule", "") {
-		k := api.S(r, "domain_root")
-		if primary[k] == nil {
-			primary[k] = r
+	if len(domains) > 0 {
+		keys := make([]string, 0, len(domains))
+		for _, r := range domains {
+			keys = append(keys, api.S(r, "domain_root"))
+		}
+		df := f.withIn("domain_root", keys)
+		for _, r := range q.rows(
+			"SELECT domain_root,scene,outbound,rule FROM ("+
+				"SELECT domain_root,scene,outbound,rule,"+
+				"ROW_NUMBER() OVER (PARTITION BY domain_root ORDER BY SUM(upload_bytes+download_bytes) DESC, scene ASC, outbound ASC, rule ASC) rn "+
+				"FROM traffic_hourly WHERE "+df.where+" GROUP BY domain_root,scene,outbound,rule"+
+				") WHERE rn=1",
+			df.args...,
+		) {
+			primary[api.S(r, "domain_root")] = r
 		}
 	}
-	domains := f.group(q, domainFields+","+totals, "domain_root", " LIMIT 30")
 	for _, r := range domains {
 		k := api.S(r, "domain_root")
 		p := primary[k]

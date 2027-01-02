@@ -5,10 +5,19 @@ export const channelNames = {
 };
 export type Channel = keyof typeof channelNames;
 export const channels = Object.keys(channelNames) as Channel[];
+export const eventOrder = [
+  "vps_quota_warn", "vps_quota_offload", "vps_quota_restore",
+  "vps_fuse_trip", "vps_fuse_release", "vps_fuse_failed",
+  "sub_sync_failed", "cert_expiring", "gateway_health",
+  "sysupdate_succeeded", "sysupdate_rolled_back",
+  "ha_failover", "ha_flapping", "ha_standby_offline",
+] as const;
+
 export const eventNames: Record<string, string> = {
   vps_quota_warn: "VPS 配额预警", vps_quota_offload: "配额护航降级", vps_quota_restore: "原出口恢复",
   vps_fuse_trip: "阿里云流量熔断", vps_fuse_release: "阿里云熔断解除", vps_fuse_failed: "阿里云熔断异常",
   sub_sync_failed: "订阅同步或发布失败", cert_expiring: "证书到期或续签异常", gateway_health: "网关健康异常",
+  sysupdate_succeeded: "系统自动更新完成", sysupdate_rolled_back: "系统更新异常回退",
   ha_failover: "高可用主备切换", ha_flapping: "高可用切换防抖", ha_standby_offline: "备用网关离线",
   test: "测试通知",
 };

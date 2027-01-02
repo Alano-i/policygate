@@ -15,14 +15,25 @@ func (c *TrafficCollector) leaks(q *report, d devices.Snapshot, metered map[stri
 	totalsRow := q.one("SELECT "+proxy+",SUM(CASE WHEN "+leaked+" THEN upload_bytes+download_bytes ELSE 0 END) leak FROM traffic_hourly WHERE hour_ts>=?", start)
 	leak, all := num(totalsRow["leak"]), num(totalsRow["proxy_bytes"])
 	f := filter{where: "hour_ts>=? AND " + leaked, args: []any{start}}
+	items := f.group(q, domainFields+","+totals, "domain_root", " LIMIT 25")
 	top := map[string]M{}
-	for _, r := range f.group(q, "domain_root,"+clientFields+",outbound,SUM(upload_bytes+download_bytes) total_bytes", "domain_root,client_key,outbound", "") {
-		k := api.S(r, "domain_root")
-		if top[k] == nil {
-			top[k] = r
+	if len(items) > 0 {
+		keys := make([]string, 0, len(items))
+		for _, r := range items {
+			keys = append(keys, api.S(r, "domain_root"))
+		}
+		df := f.withIn("domain_root", keys)
+		for _, r := range q.rows(
+			"SELECT domain_root,client_key,source_ip,container_host,container_name,outbound FROM ("+
+				"SELECT domain_root,"+clientFields+",outbound,"+
+				"ROW_NUMBER() OVER (PARTITION BY domain_root ORDER BY SUM(upload_bytes+download_bytes) DESC, client_key ASC, outbound ASC) rn "+
+				"FROM traffic_hourly WHERE "+df.where+" GROUP BY domain_root,client_key,outbound"+
+				") WHERE rn=1",
+			df.args...,
+		) {
+			top[api.S(r, "domain_root")] = r
 		}
 	}
-	items := f.group(q, domainFields+","+totals, "domain_root", " LIMIT 25")
 	idx := c.index.Index()
 	policy, _, _ := c.Policy()
 	for _, r := range items {

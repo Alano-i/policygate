@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { notificationPayload, guardBadge, validateGuard } from "../src/utils/automation.ts";
+import { eventNames, eventOrder, notificationPayload, guardBadge, validateGuard } from "../src/utils/automation.ts";
 
 test("notification settings omit preserved credentials, respect explicit clearing and never send masks", () => {
   const config = {
@@ -39,4 +39,20 @@ test("guard badges distinguish offload, disabled, pending and normal states", ()
   assert.equal(guardBadge({ enabled: true, state: "normal" }).label, "监控中");
   assert.equal(guardBadge({ enabled: true, state: "offloaded" }).label, "已降级护航");
   assert.equal(guardBadge({ enabled: true, pending: true }).label, "切换未完成");
+});
+
+test("notification event catalog includes sysupdate_succeeded and sysupdate_rolled_back", () => {
+  for (const key of ["sysupdate_succeeded", "sysupdate_rolled_back"]) {
+    assert.ok(eventOrder.includes(key), `eventOrder missing ${key}`);
+    assert.ok(typeof eventNames[key] === "string" && eventNames[key].length > 0, `eventNames missing label for ${key}`);
+  }
+  const payload = notificationPayload({
+    telegram: { enabled: false },
+    feishu: { enabled: false },
+    bark: { enabled: false },
+    webhook: { enabled: false },
+    events: { sysupdate_succeeded: false, sysupdate_rolled_back: true },
+    cooldown_minutes: 30,
+  });
+  assert.deepEqual(payload.events, { sysupdate_succeeded: false, sysupdate_rolled_back: true });
 });

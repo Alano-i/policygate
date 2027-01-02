@@ -1149,22 +1149,14 @@ func (s *Service) StartKernelUpgrade(targetVersion string) (TaskStatus, error) {
 		UpdatedAt: s.now().UTC().Format(time.RFC3339),
 	}
 
-	// 与 PolicyGate 主程序升级/回退共享同一互斥锁与磁盘状态检查，杜绝并发踩踏
-	s.mu.Lock()
-	if s.inFlight != nil && s.inFlight.State == "running" {
-		existing := *s.inFlight
-		s.mu.Unlock()
-		return existing, errors.New("当前已有系统或内核更新任务正在进行，请稍候")
+	// 与 PolicyGate 主程序升级/回退共享同一互斥锁，并在入口先与磁盘终态对账，杜绝并发踩踏与陈旧内存态卡死
+	claimed, err := s.claimInFlight(initial, false, "当前已有系统或内核更新任务正在进行，请稍候")
+	if err != nil {
+		return claimed, err
 	}
-	if disk := s.readDiskStatus(); disk != nil && disk.State == "running" {
-		s.mu.Unlock()
-		return *disk, errors.New("当前已有系统或内核更新任务正在进行，请稍候")
-	}
-	s.inFlight = initial
-	s.mu.Unlock()
 
 	go s.runKernelUpgradePipeline(reqID, rel, kEnv.RestartsPanel)
-	return *initial, nil
+	return claimed, nil
 }
 
 func (s *Service) runKernelUpgradePipeline(reqID string, rel KernelReleaseInfo, restartsPanel bool) {
@@ -1234,6 +1226,7 @@ func (s *Service) runKernelUpgradePipeline(reqID string, rel KernelReleaseInfo, 
 		UpdatedAt: s.now().UTC().Format(time.RFC3339),
 	}
 	_ = s.writeStatusFile(handoff)
+	s.setInFlight(reqID, "kernel_upgrade", "running", targetTag, 40, handoff.Message, "manual", "")
 
 	reqBody := fmt.Sprintf(
 		"ID=%s\nACTION=kernel_upgrade\nVERSION=%s\nKERNEL_DIR=%s\nARCHIVE_FILE=%s\nARCHIVE_SHA256=%s\nKERNEL_SHA256=%s\nSOURCE=manual\n",
@@ -1244,7 +1237,6 @@ func (s *Service) runKernelUpgradePipeline(reqID string, rel KernelReleaseInfo, 
 		return
 	}
 	cleanupOnErr = false
-	s.setInFlight(reqID, "kernel_upgrade", "running", targetTag, 40, handoff.Message, "manual", "")
 }
 
 // StartKernelRollback 从已保留的最近 5 个历史槽位中任选一个非当前版本，
@@ -1343,22 +1335,9 @@ func (s *Service) StartKernelRollback(targetVersion string) (TaskStatus, error) 
 		UpdatedAt: s.now().UTC().Format(time.RFC3339),
 	}
 
-	s.mu.Lock()
-	if s.inFlight != nil && s.inFlight.State == "running" {
-		existing := *s.inFlight
-		s.mu.Unlock()
-		return existing, errors.New("当前已有系统或内核更新任务正在进行，请稍候")
+	if existing, err := s.claimInFlight(&st, true, "当前已有系统或内核更新任务正在进行，请稍候"); err != nil {
+		return existing, err
 	}
-	if disk := s.readDiskStatus(); disk != nil && disk.State == "running" {
-		s.mu.Unlock()
-		return *disk, errors.New("当前已有系统或内核更新任务正在进行，请稍候")
-	}
-	if err := s.writeStatusFile(st); err != nil {
-		s.mu.Unlock()
-		return TaskStatus{}, err
-	}
-	s.inFlight = &st
-	s.mu.Unlock()
 
 	reqBody := fmt.Sprintf("ID=%s\nACTION=kernel_rollback\nVERSION=%s\nSOURCE=manual\n", reqID, ver)
 	if err := s.writeRequestAtomically(reqBody); err != nil {

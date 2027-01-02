@@ -68,12 +68,19 @@ func probe(bin string) api.M {
 	return m
 }
 
+type localProbeCall struct {
+	epoch uint64
+	done  chan struct{}
+}
+
 type Resolver struct {
 	*api.State
 	Drivers           *gwdriver.Manager
+	probeFn           func(bin string) api.M
 	mu                sync.Mutex
 	local             api.M
 	checked           bool
+	localProbe        *localProbeCall
 	network           api.M
 	nextTrace         bool
 	networkGeneration uint64
@@ -154,12 +161,51 @@ func (k *Resolver) InvalidateAndRefresh() api.M {
 	k.probeEpoch++
 	k.checked = false
 	k.local = nil
+	k.localProbe = nil
 	k.network = nil
 	k.nextTrace = false
 	k.networkUntil = time.Time{}
 	_ = os.Remove(filepath.Join(k.DataDir, file))
 	k.mu.Unlock()
 	return k.Resolve(true, true)
+}
+
+// ensureLocalProbe executes the local sing-box version probe outside k.mu and
+// coalesces concurrent probes for the same probeEpoch so callers do not block
+// unrelated lock holders or spawn duplicate subprocesses.
+func (k *Resolver) ensureLocalProbe(refresh bool) {
+	k.mu.Lock()
+	if !refresh && k.checked {
+		k.mu.Unlock()
+		return
+	}
+	if call := k.localProbe; call != nil && call.epoch == k.probeEpoch {
+		k.mu.Unlock()
+		<-call.done
+		return
+	}
+	epoch := k.probeEpoch
+	bin := k.Config.SingBoxBin
+	fn := k.probeFn
+	if fn == nil {
+		fn = probe
+	}
+	call := &localProbeCall{epoch: epoch, done: make(chan struct{})}
+	k.localProbe = call
+	k.mu.Unlock()
+
+	res := fn(bin)
+
+	k.mu.Lock()
+	if k.probeEpoch == epoch {
+		k.local = res
+		k.checked = true
+	}
+	if k.localProbe == call {
+		k.localProbe = nil
+	}
+	k.mu.Unlock()
+	close(call.done)
 }
 
 // CachedFeature compares drafts with the last confirmed target state. Expiry
@@ -176,6 +222,9 @@ func CachedCompat(s *api.State) api.M {
 }
 
 func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
+	if !cachedOnly {
+		k.ensureLocalProbe(refresh)
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	rt := k.Runtime()
@@ -191,10 +240,7 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 	if store.ReadJSON(k.DataDir, file, &p) != nil || api.S(p, "cache_key") != key || api.S(p, "source") == "local_panel" {
 		p = nil
 	}
-	if !cachedOnly && (refresh || !k.checked) {
-		k.local = probe(k.Config.SingBoxBin)
-		k.checked = true
-	}
+	localMap := k.local
 	p, warning, hasStandby := k.poolCaps(p)
 	source := api.Or(api.S(p, "source"), "native_agent_live")
 	detected, _ := version(api.S(p, "detected_version"))
@@ -234,7 +280,7 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 	}
 	hints["ruleset_seed_dir_ready"] = len(api.Obj(hints["ruleset_seeds"])) > 0
 	mode, engine := k.topology(rt.DeploymentMode, p)
-	local, lv := version(api.S(k.local, "detected_version"))
+	local, lv := version(api.S(localMap, "detected_version"))
 	m := api.M{
 		"driver":                      rt.GatewayDriver,
 		"deployment_mode":             rt.DeploymentMode,
@@ -252,7 +298,7 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 		"network_mode":                mode,
 		"proxy_engine":                engine,
 		"runtime_hints":               hints,
-		"local_panel_version":         k.local["detected_version"],
+		"local_panel_version":         localMap["detected_version"],
 		"version_mismatch_with_local": local != "" && (lv[0] != v[0] || lv[1] != v[1]),
 	}
 	features := api.M{}

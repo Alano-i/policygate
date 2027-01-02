@@ -281,3 +281,89 @@ func TestHAEventCooldown(t *testing.T) {
 		t.Fatal("HA cooldown", len(e.queue))
 	}
 }
+
+func TestSysupdateEventsWhitelistAndDelivery(t *testing.T) {
+	e := fixture(t)
+	m := http.NewServeMux()
+	e.Register(m)
+
+	// 1. Default event whitelist must register and enable both sysupdate events.
+	defEvents := api.Obj(defaults()["events"])
+	for _, ev := range []string{"sysupdate_succeeded", "sysupdate_rolled_back"} {
+		if defEvents[ev] != true {
+			t.Fatalf("default events missing or disabled %q: %v", ev, defEvents)
+		}
+	}
+
+	// 2. Legacy persisted config without the new keys must inherit true on disk reload and fresh Engine startup.
+	if err := store.WriteJSON(filepath.Join(e.state.SecretsDir, configFile), M{
+		"events": M{"gateway_health": false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatalf("reload legacy config: %v", err)
+	}
+	gotCfg := call(t, m, "GET", "config", "", 200)
+	gotEvents := api.Obj(gotCfg["events"])
+	if gotEvents["gateway_health"] != false || gotEvents["sysupdate_succeeded"] != true || gotEvents["sysupdate_rolled_back"] != true {
+		t.Fatalf("reloaded legacy config did not merge persisted and new sysupdate events: %v", gotEvents)
+	}
+	fresh := New(e.state)
+	freshMux := http.NewServeMux()
+	fresh.Register(freshMux)
+	freshEvents := api.Obj(call(t, freshMux, "GET", "config", "", 200)["events"])
+	if freshEvents["gateway_health"] != false || freshEvents["sysupdate_succeeded"] != true || freshEvents["sysupdate_rolled_back"] != true {
+		t.Fatalf("new Engine did not merge persisted and new sysupdate events: %v", freshEvents)
+	}
+
+	// 3. Emit + Run must deliver both sysupdate events to configured webhook.
+	delivered := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b M
+		if err := json.NewDecoder(r.Body).Decode(&b); err == nil {
+			delivered <- api.S(b, "event")
+		}
+		w.WriteHeader(204)
+	}))
+	defer server.Close()
+	e.testClient = server.Client()
+	call(t, m, "PUT", "config", fmt.Sprintf(`{"webhook":{"enabled":true,"url":"%s/hook"}}`, server.URL), 200)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go e.Run(ctx)
+
+	if !e.Emit("sysupdate-done", Event{Event: "sysupdate_succeeded", Severity: "info", Title: "ok", Message: "ok"}, false) {
+		t.Fatal("sysupdate_succeeded was dropped by notify engine")
+	}
+	if !e.Emit("sysupdate-rollback", Event{Event: "sysupdate_rolled_back", Severity: "warning", Title: "rb", Message: "rb"}, false) {
+		t.Fatal("sysupdate_rolled_back was dropped by notify engine")
+	}
+
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case ev := <-delivered:
+			seen[ev] = true
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for sysupdate notifications, got %v", seen)
+		}
+	}
+	if !seen["sysupdate_succeeded"] || !seen["sysupdate_rolled_back"] {
+		t.Fatalf("missing delivered sysupdate events: %v", seen)
+	}
+
+	// 4. Toggling one event off via PUT must persist and suppress only that event.
+	call(t, m, "PUT", "config", `{"events":{"sysupdate_succeeded":false,"sysupdate_rolled_back":true}}`, 200)
+	afterCfg := api.Obj(call(t, m, "GET", "config", "", 200)["events"])
+	if afterCfg["sysupdate_succeeded"] != false || afterCfg["sysupdate_rolled_back"] != true {
+		t.Fatalf("toggled sysupdate events did not persist: %v", afterCfg)
+	}
+	if e.Emit("sysupdate-done-2", Event{Event: "sysupdate_succeeded"}, false) {
+		t.Fatal("disabled sysupdate_succeeded should not emit")
+	}
+	if !e.Emit("sysupdate-rollback-2", Event{Event: "sysupdate_rolled_back"}, false) {
+		t.Fatal("enabled sysupdate_rolled_back should still emit")
+	}
+}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Bell, ChevronDown, ChevronRight, History, RefreshCw, Send } from "lucide-react";
 import { api } from "../api/client";
 import {
-  channelNames, channels, eventNames, inputs, notificationPayload,
+  channelNames, channels, eventNames, eventOrder, inputs, notificationPayload,
   type Channel, type HistoryItem, type NotificationConfig,
 } from "../utils/automation";
 import {
@@ -12,12 +12,6 @@ import {
 } from "../utils/haCluster";
 import { useToast } from "./ToastProvider";
 
-const eventOrder = [
-  "vps_quota_warn", "vps_quota_offload", "vps_quota_restore",
-  "vps_fuse_trip", "vps_fuse_release", "vps_fuse_failed",
-  "sub_sync_failed", "cert_expiring", "gateway_health",
-  "ha_failover", "ha_flapping", "ha_standby_offline",
-];
 const muted = { color: "var(--text-muted)" };
 const panel = { background: "var(--surface-2)", border: "1px solid var(--border)" };
 

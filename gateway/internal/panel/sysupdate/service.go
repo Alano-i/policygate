@@ -478,6 +478,69 @@ func (s *Service) reconcileDiskStatus(disk *TaskStatus) {
 	}
 }
 
+// clearFinishedInFlightLocked 在持有 s.mu 的前提下将内存态 s.inFlight 与磁盘 status.json 对账：
+// 当磁盘上同一任务 ID 已达终态（succeeded/failed 或超时转为 failed）时释放 s.inFlight，
+// 避免 stack 模式内核更新/回滚完成后连续操作被陈旧内存态卡死返回 409。
+func (s *Service) clearFinishedInFlightLocked(disk *TaskStatus) *TaskStatus {
+	if s.inFlight == nil {
+		if disk != nil && disk.State != "running" {
+			return disk
+		}
+		return nil
+	}
+	if s.inFlight.State != "running" {
+		s.inFlight = nil
+		if disk != nil && disk.State != "running" {
+			return disk
+		}
+		return nil
+	}
+	if disk != nil && disk.ID == s.inFlight.ID && disk.State != "running" {
+		s.inFlight = nil
+		return disk
+	}
+	return nil
+}
+
+// claimInFlight 原子完成磁盘终态对账、运行中互斥检查与新任务占位（可选落盘初始状态），
+// 并在解锁后消费已结束的历史终态，防止锁内执行配置持久化或告警回调。
+func (s *Service) claimInFlight(next *TaskStatus, writeStatus bool, conflictMsg string) (TaskStatus, error) {
+	s.mu.Lock()
+	disk := s.readDiskStatus()
+	toReconcile := s.clearFinishedInFlightLocked(disk)
+	if s.inFlight != nil && s.inFlight.State == "running" {
+		existing := *s.inFlight
+		s.mu.Unlock()
+		if toReconcile != nil {
+			s.reconcileDiskStatus(toReconcile)
+		}
+		return existing, errors.New(conflictMsg)
+	}
+	if disk != nil && disk.State == "running" {
+		s.mu.Unlock()
+		if toReconcile != nil {
+			s.reconcileDiskStatus(toReconcile)
+		}
+		return *disk, errors.New(conflictMsg)
+	}
+	if writeStatus {
+		if err := s.writeStatusFile(*next); err != nil {
+			s.mu.Unlock()
+			if toReconcile != nil {
+				s.reconcileDiskStatus(toReconcile)
+			}
+			return TaskStatus{}, err
+		}
+	}
+	cp := *next
+	s.inFlight = &cp
+	s.mu.Unlock()
+	if toReconcile != nil {
+		s.reconcileDiskStatus(toReconcile)
+	}
+	return cp, nil
+}
+
 func (s *Service) effectiveTask() TaskStatus {
 	disk := s.readDiskStatus()
 	s.reconcileDiskStatus(disk)
@@ -1156,22 +1219,14 @@ func (s *Service) StartUpgrade(targetTag, source string) (TaskStatus, error) {
 		UpdatedAt: s.now().UTC().Format(time.RFC3339),
 	}
 
-	// 在同一把锁下原子校验内存与磁盘运行状态，杜绝升级与回退并发重入
-	s.mu.Lock()
-	if s.inFlight != nil && s.inFlight.State == "running" {
-		existing := *s.inFlight
-		s.mu.Unlock()
-		return existing, errors.New("当前已有系统更新任务正在进行，请稍候")
+	// 在同一把锁下原子对账磁盘终态并校验运行中状态，杜绝陈旧内存态卡死与并发重入
+	claimed, err := s.claimInFlight(initial, false, "当前已有系统更新任务正在进行，请稍候")
+	if err != nil {
+		return claimed, err
 	}
-	if disk := s.readDiskStatus(); disk != nil && disk.State == "running" {
-		s.mu.Unlock()
-		return *disk, errors.New("当前已有系统更新任务正在进行，请稍候")
-	}
-	s.inFlight = initial
-	s.mu.Unlock()
 
 	go s.runUpgradePipeline(reqID, tag, source)
-	return *initial, nil
+	return claimed, nil
 }
 
 func (s *Service) setInFlight(id, action, state, target string, progress int, msg, source, errText string) {
@@ -1285,23 +1340,10 @@ func (s *Service) StartRollback(snapshotID string) (TaskStatus, error) {
 		UpdatedAt: s.now().UTC().Format(time.RFC3339),
 	}
 
-	// 与 StartUpgrade 共享互斥锁，保证升级与回退绝不同时触发
-	s.mu.Lock()
-	if s.inFlight != nil && s.inFlight.State == "running" {
-		existing := *s.inFlight
-		s.mu.Unlock()
-		return existing, errors.New("当前已有更新或回退任务正在进行，请稍候")
+	// 与 StartUpgrade 共享互斥锁并先与磁盘终态对账，保证升级与回退绝不同时触发
+	if existing, err := s.claimInFlight(&st, true, "当前已有更新或回退任务正在进行，请稍候"); err != nil {
+		return existing, err
 	}
-	if disk := s.readDiskStatus(); disk != nil && disk.State == "running" {
-		s.mu.Unlock()
-		return *disk, errors.New("当前已有更新或回退任务正在进行，请稍候")
-	}
-	if err := s.writeStatusFile(st); err != nil {
-		s.mu.Unlock()
-		return TaskStatus{}, err
-	}
-	s.inFlight = &st
-	s.mu.Unlock()
 
 	reqBody := fmt.Sprintf("ID=%s\nACTION=rollback\nSNAPSHOT=%s\nSOURCE=manual\n", reqID, targetSnap)
 	if err := s.writeRequestAtomically(reqBody); err != nil {
